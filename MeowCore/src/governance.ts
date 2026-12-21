@@ -1,0 +1,506 @@
+/**
+ * Unified Governance Primitives:
+ * - Standardized 3-Level Ops Kill Switch (`normal` | `degraded_read_only` | `tool_shedding` | `global_kill`)
+ *   accepting BOTH standardized `{level, reason}` AND legacy `{active: bool}` payloads!
+ * - 5-Tier OPA/Rego Policy Engine (`priority in [0, 999]` + parallel sibling double-eval + `shadowMode`)
+ * - 8-State HITL Approval Status Enum
+ * - Crash-Safe External Side-Effect Ledger (`ToolEffectRecord`: `started -> completed|failed|unknown_after_crash`)
+ */
+
+import { utcNowIso } from "./crypto.js";
+
+export enum StandardKillSwitchLevel {
+  NORMAL = "normal",
+  DEGRADED_READ_ONLY = "degraded_read_only",
+  TOOL_SHEDDING = "tool_shedding",
+  GLOBAL_KILL = "global_kill",
+}
+
+export enum ApprovalStatus {
+  PENDING = "PENDING",
+  APPROVED = "APPROVED",
+  REJECTED = "REJECTED",
+  EXPIRED_CANCELLED = "EXPIRED_CANCELLED",
+  EXECUTED = "EXECUTED",
+  FAILED = "FAILED",
+  COMPENSATED = "COMPENSATED",
+  INDETERMINATE_RECONCILE_REQUIRED = "INDETERMINATE_RECONCILE_REQUIRED",
+}
+
+const KILL_SWITCH_ALIASES: Readonly<Record<string, StandardKillSwitchLevel>> = {
+  normal: StandardKillSwitchLevel.NORMAL,
+  off: StandardKillSwitchLevel.NORMAL,
+  degraded: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  degraded_read_only: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  degraded_audio_only: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  read_only: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  read_only_inbound: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  human_fallback: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+  tool_shedding: StandardKillSwitchLevel.TOOL_SHEDDING,
+  shed_tools: StandardKillSwitchLevel.TOOL_SHEDDING,
+  shed_writes_and_new_sandbox: StandardKillSwitchLevel.TOOL_SHEDDING,
+  global_kill: StandardKillSwitchLevel.GLOBAL_KILL,
+  kill: StandardKillSwitchLevel.GLOBAL_KILL,
+};
+
+export function normalizeKillSwitchLevel(
+  options: { level?: string | null; active?: boolean | null } = {},
+): StandardKillSwitchLevel {
+  if (options.level != null) {
+    const raw = options.level.trim().toLowerCase();
+    if (Object.hasOwn(KILL_SWITCH_ALIASES, raw)) {
+      return KILL_SWITCH_ALIASES[raw]!;
+    }
+    throw new Error(`UNSUPPORTED_KILL_SWITCH_LEVEL:${options.level}`);
+  }
+  if (options.active != null) {
+    return options.active ? StandardKillSwitchLevel.GLOBAL_KILL : StandardKillSwitchLevel.NORMAL;
+  }
+  throw new Error("MISSING_KILL_SWITCH_LEVEL");
+}
+
+export class StandardKillSwitchState {
+  public readonly level: StandardKillSwitchLevel;
+  public readonly reason: string;
+  public readonly updated_by: string;
+  public readonly updated_at: string;
+
+  public constructor(params: {
+    level?: StandardKillSwitchLevel;
+    reason?: string;
+    updatedBy?: string;
+    updatedAt?: string;
+  } = {}) {
+    this.level = params.level ?? StandardKillSwitchLevel.NORMAL;
+    this.reason = params.reason ?? "normal_operation";
+    this.updated_by = params.updatedBy ?? "system";
+    this.updated_at = params.updatedAt ?? utcNowIso();
+  }
+
+  public get active(): boolean {
+    return this.level !== StandardKillSwitchLevel.NORMAL;
+  }
+
+  public allowHighRiskWrites(): boolean {
+    return this.level === StandardKillSwitchLevel.NORMAL;
+  }
+
+  public allowReadOnlyWork(): boolean {
+    return this.level !== StandardKillSwitchLevel.GLOBAL_KILL;
+  }
+
+  public toDict(): Record<string, unknown> {
+    return {
+      level: this.level,
+      active: this.active,
+      reason: this.reason,
+      updated_by: this.updated_by,
+      updated_at: this.updated_at,
+    };
+  }
+}
+
+export class StandardKillSwitchController {
+  private _state: StandardKillSwitchState = new StandardKillSwitchState();
+
+  public get state(): StandardKillSwitchState {
+    return this._state;
+  }
+
+  public update(params: {
+    level?: string | StandardKillSwitchLevel | null;
+    active?: boolean | null;
+    reason?: string;
+    updatedBy?: string;
+  }): StandardKillSwitchState {
+    const resolved =
+      typeof params.level === "string" &&
+      (Object.values(StandardKillSwitchLevel) as string[]).includes(params.level)
+        ? (params.level as StandardKillSwitchLevel)
+        : normalizeKillSwitchLevel({ level: params.level, active: params.active });
+
+    this._state = new StandardKillSwitchState({
+      level: resolved,
+      reason: params.reason || `set_${resolved}`,
+      updatedBy: params.updatedBy ?? "ops",
+    });
+    return this._state;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5-Tier OPA/Rego Policy Engine with Parallel Sibling Double-Evaluation
+// ---------------------------------------------------------------------------
+
+export type PolicyDecisionKind = "approved" | "not_applicable" | "user_approval" | "denied";
+
+const DECISION_SEVERITY: Readonly<Record<PolicyDecisionKind, number>> = {
+  approved: 0,
+  not_applicable: 1,
+  user_approval: 2,
+  denied: 3,
+};
+
+export function moreRestrictive(a: PolicyDecisionKind, b: PolicyDecisionKind): PolicyDecisionKind {
+  return DECISION_SEVERITY[a] >= DECISION_SEVERITY[b] ? a : b;
+}
+
+export enum PolicyTier {
+  DEFAULT = 1,
+  EXTENSION = 2,
+  WORKSPACE = 3,
+  ORG = 4,
+  PLATFORM_ADMIN = 5,
+}
+
+export class PolicyRule {
+  public readonly rule_id: string;
+  public readonly tier: PolicyTier;
+  public readonly priority: number;
+  public readonly tool_pattern: string;
+  public readonly decision: PolicyDecisionKind;
+  public readonly reason: string;
+  public readonly max_writes_per_turn: number | null;
+  public readonly arg_substring_match: string | null;
+
+  public constructor(params: {
+    ruleId: string;
+    tier: PolicyTier;
+    priority: number;
+    toolPattern: string;
+    decision: PolicyDecisionKind;
+    reason: string;
+    maxWritesPerTurn?: number | null;
+    argSubstringMatch?: string | null;
+  }) {
+    if (params.priority < 0 || params.priority > 999 || !Number.isInteger(params.priority)) {
+      throw new RangeError(
+        `Policy priority must stay within [0, 999] to prevent tier overflow: ${params.priority}`,
+      );
+    }
+    this.rule_id = params.ruleId;
+    this.tier = params.tier;
+    this.priority = params.priority;
+    this.tool_pattern = params.toolPattern;
+    this.decision = params.decision;
+    this.reason = params.reason;
+    this.max_writes_per_turn = params.maxWritesPerTurn ?? null;
+    this.arg_substring_match = params.argSubstringMatch ?? null;
+  }
+
+  public get effectiveRank(): readonly [number, number] {
+    return [this.tier, this.priority];
+  }
+}
+
+export interface OpaEvaluationResult {
+  readonly decision: PolicyDecisionKind;
+  readonly matched_rule_id: string | null;
+  readonly reason: string;
+  readonly sibling_calls_considered: number;
+  readonly shadow_mode: boolean;
+}
+
+interface PriorSiblingCall {
+  tool_name: string;
+  args: Record<string, unknown>;
+  decision: PolicyDecisionKind;
+}
+
+const PROTOTYPE_GUARD_NAMES = new Set(["constructor", "__proto__", "prototype", "toString"]);
+const WRITE_TOOL_NAMES = new Set(["write", "edit", "Write", "Edit"]);
+
+export class FiveTierOpaPolicyEngine {
+  private readonly rules: PolicyRule[];
+  public readonly shadowMode: boolean;
+  private readonly turnTrackers = new Map<string, PriorSiblingCall[]>();
+  public readonly shadowAuditLog: Array<Record<string, unknown>> = [];
+
+  public constructor(options: { rules?: PolicyRule[]; shadowMode?: boolean } = {}) {
+    this.rules =
+      options.rules && options.rules.length > 0
+        ? [...options.rules]
+        : FiveTierOpaPolicyEngine.defaultEnterpriseRules();
+    this.shadowMode = options.shadowMode ?? false;
+  }
+
+  public static defaultEnterpriseRules(): PolicyRule[] {
+    return [
+      new PolicyRule({
+        ruleId: "admin_block_rm_rf",
+        tier: PolicyTier.PLATFORM_ADMIN,
+        priority: 999,
+        toolPattern: "bash",
+        argSubstringMatch: "rm -rf",
+        decision: "denied",
+        reason: "PLATFORM_ADMIN: destructive rm -rf is permanently blocked",
+      }),
+      new PolicyRule({
+        ruleId: "org_limit_parallel_writes",
+        tier: PolicyTier.ORG,
+        priority: 500,
+        toolPattern: "write",
+        decision: "user_approval",
+        maxWritesPerTurn: 2,
+        reason: "ORG_BUDGET_GUARD: >2 writes in a single response require approval/deny",
+      }),
+      new PolicyRule({
+        ruleId: "org_require_prod_release_approval",
+        tier: PolicyTier.ORG,
+        priority: 800,
+        toolPattern: "deploy_firmware_prod",
+        decision: "user_approval",
+        reason: "ORG_HITL: production firmware release requires cryptographic approval",
+      }),
+      new PolicyRule({
+        ruleId: "default_allow_reads",
+        tier: PolicyTier.DEFAULT,
+        priority: 100,
+        toolPattern: "read",
+        decision: "approved",
+        reason: "DEFAULT: read-only workspace inspection allowed",
+      }),
+    ];
+  }
+
+  public addRule(rule: PolicyRule): void {
+    this.rules.push(rule);
+  }
+
+  public filterVisibleTools(toolNames: readonly string[]): string[] {
+    const allowed: string[] = [];
+    for (const name of toolNames) {
+      if (PROTOTYPE_GUARD_NAMES.has(name)) continue;
+      const unconditionallyDenied = this.rules.some(
+        (r) =>
+          r.decision === "denied" &&
+          r.arg_substring_match === null &&
+          r.max_writes_per_turn === null &&
+          FiveTierOpaPolicyEngine.matchesTool(r.tool_pattern, name),
+      );
+      if (!unconditionallyDenied) {
+        allowed.push(name);
+      }
+    }
+    return allowed;
+  }
+
+  public evaluateToolCall(params: {
+    responseTurnId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }): OpaEvaluationResult {
+    if (PROTOTYPE_GUARD_NAMES.has(params.toolName)) {
+      return {
+        decision: "denied",
+        matched_rule_id: "anti_prototype_guard",
+        reason: "PROTOTYPE_TOOL_NAME_DENIED",
+        sibling_calls_considered: 0,
+        shadow_mode: false,
+      };
+    }
+
+    let priorCalls = this.turnTrackers.get(params.responseTurnId);
+    if (!priorCalls) {
+      priorCalls = [];
+      this.turnTrackers.set(params.responseTurnId, priorCalls);
+    }
+
+    let result: OpaEvaluationResult;
+    try {
+      const evalBaseline = this.evalSingle(params.toolName, params.args, []);
+      const evalWithSiblings = this.evalSingle(params.toolName, params.args, priorCalls);
+      const combinedDecision = moreRestrictive(evalBaseline.decision, evalWithSiblings.decision);
+      const winner =
+        DECISION_SEVERITY[evalWithSiblings.decision] >= DECISION_SEVERITY[evalBaseline.decision]
+          ? evalWithSiblings
+          : evalBaseline;
+      result = {
+        decision: combinedDecision,
+        matched_rule_id: winner.matched_rule_id,
+        reason: winner.reason,
+        sibling_calls_considered: priorCalls.length,
+        shadow_mode: this.shadowMode,
+      };
+    } catch (err) {
+      result = {
+        decision: "denied",
+        matched_rule_id: "opa_fail_closed",
+        reason: `POLICY_EVALUATION_FAILED_CLOSED:${err instanceof Error ? err.message : String(err)}`,
+        sibling_calls_considered: priorCalls.length,
+        shadow_mode: this.shadowMode,
+      };
+    }
+
+    priorCalls.push({
+      tool_name: params.toolName,
+      args: params.args,
+      decision: result.decision,
+    });
+
+    if (this.shadowMode) {
+      this.shadowAuditLog.push({
+        response_turn_id: params.responseTurnId,
+        tool_name: params.toolName,
+        would_decide: result.decision,
+        reason: result.reason,
+      });
+      return {
+        decision: "approved",
+        matched_rule_id: result.matched_rule_id,
+        reason: `SHADOW_OBSERVED:${result.decision}`,
+        sibling_calls_considered: result.sibling_calls_considered,
+        shadow_mode: true,
+      };
+    }
+    return result;
+  }
+
+  private evalSingle(
+    toolName: string,
+    args: Record<string, unknown>,
+    priorSiblings: readonly PriorSiblingCall[],
+  ): OpaEvaluationResult {
+    const argsFlat = JSON.stringify(args).toLowerCase();
+    const ordered = [...this.rules].sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      return b.priority - a.priority;
+    });
+
+    for (const rule of ordered) {
+      if (!FiveTierOpaPolicyEngine.matchesTool(rule.tool_pattern, toolName)) {
+        continue;
+      }
+      if (
+        rule.arg_substring_match !== null &&
+        !argsFlat.includes(rule.arg_substring_match.toLowerCase())
+      ) {
+        continue;
+      }
+      if (rule.max_writes_per_turn !== null) {
+        const priorWrites = priorSiblings.filter((s) => WRITE_TOOL_NAMES.has(s.tool_name)).length;
+        if (priorWrites + 1 > rule.max_writes_per_turn) {
+          return {
+            decision: "denied",
+            matched_rule_id: rule.rule_id,
+            reason: `${rule.reason} (parallel_writes=${priorWrites + 1}>${rule.max_writes_per_turn})`,
+            sibling_calls_considered: priorSiblings.length,
+            shadow_mode: false,
+          };
+        }
+        continue;
+      }
+      return {
+        decision: rule.decision,
+        matched_rule_id: rule.rule_id,
+        reason: rule.reason,
+        sibling_calls_considered: priorSiblings.length,
+        shadow_mode: false,
+      };
+    }
+
+    const lower = toolName.toLowerCase();
+    if (lower === "read" || lower === "grep" || lower === "glob") {
+      return {
+        decision: "approved",
+        matched_rule_id: "implicit_ro",
+        reason: "read-only default",
+        sibling_calls_considered: priorSiblings.length,
+        shadow_mode: false,
+      };
+    }
+    return {
+      decision: "user_approval",
+      matched_rule_id: "default_unknown_requires_approval",
+      reason: "unknown mutation defaults to approval",
+      sibling_calls_considered: priorSiblings.length,
+      shadow_mode: false,
+    };
+  }
+
+  private static matchesTool(pattern: string, toolName: string): boolean {
+    const p = pattern.toLowerCase();
+    const t = toolName.toLowerCase();
+    if (p === "*" || p === t) return true;
+    if (p.endsWith("*")) return t.startsWith(p.slice(0, -1));
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Crash-Safe External Side-Effect Ledger (`ToolEffectRecord`)
+// ---------------------------------------------------------------------------
+
+export type ToolEffectState = "started" | "completed" | "failed" | "unknown_after_crash";
+
+export interface ToolEffectRecord {
+  tool_call_id: string;
+  session_id: string;
+  tool_name: string;
+  idempotency_key: string;
+  state: ToolEffectState;
+  updated_at: string;
+}
+
+export class CrashSafeToolEffectLedger {
+  private readonly records = new Map<string, ToolEffectRecord>();
+
+  public recordStarted(params: {
+    toolCallId: string;
+    sessionId: string;
+    toolName: string;
+    idempotencyKey: string;
+  }): ToolEffectRecord {
+    const rec: ToolEffectRecord = {
+      tool_call_id: params.toolCallId,
+      session_id: params.sessionId,
+      tool_name: params.toolName,
+      idempotency_key: params.idempotencyKey,
+      state: "started",
+      updated_at: utcNowIso(),
+    };
+    this.records.set(params.toolCallId, rec);
+    return rec;
+  }
+
+  public recordCompleted(toolCallId: string): void {
+    const rec = this.records.get(toolCallId);
+    if (rec) {
+      rec.state = "completed";
+      rec.updated_at = utcNowIso();
+    }
+  }
+
+  public recordFailed(toolCallId: string): void {
+    const rec = this.records.get(toolCallId);
+    if (rec) {
+      rec.state = "failed";
+      rec.updated_at = utcNowIso();
+    }
+  }
+
+  public reconcileAfterCrash(sessionId: string): ToolEffectRecord[] {
+    const unresolved: ToolEffectRecord[] = [];
+    for (const rec of this.records.values()) {
+      if (rec.session_id === sessionId && rec.state === "started") {
+        rec.state = "unknown_after_crash";
+        rec.updated_at = utcNowIso();
+        unresolved.push(rec);
+      }
+    }
+    return unresolved;
+  }
+
+  public listUnresolved(sessionId: string): ToolEffectRecord[] {
+    const out: ToolEffectRecord[] = [];
+    for (const rec of this.records.values()) {
+      if (
+        rec.session_id === sessionId &&
+        (rec.state === "started" || rec.state === "unknown_after_crash")
+      ) {
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+}

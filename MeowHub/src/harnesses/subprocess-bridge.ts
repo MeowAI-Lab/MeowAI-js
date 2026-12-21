@@ -1,0 +1,407 @@
+/**
+ * Wave 4 P9: Real External CLI Subprocess Streaming Bridge (Claude Code / Codex / Gemini CLI / ACP).
+ *
+ * Spawns real external CLI binaries inside isolated temp `$HOME` with:
+ * - Scrubbed host environment (zero host API keys enter child processes; only `meowhc_*` placeholders + `:8041` proxy URL).
+ * - BatBadBut (CVE-2024-27980) `.bat`/`.cmd` executable block.
+ * - Bounded stderr capture (64 KiB hard cap) preventing memory exhaustion.
+ * - Hard turn timeout with POSIX process-group kill (`process.kill(-pid, "SIGKILL")`).
+ * - Real async stdout NDJSON / plain-text parser mapping child events onto canonical `HarnessEventFrame`s.
+ */
+
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+
+import { CommonToolName, type HarnessEventFrame, HarnessKind } from "../models.js";
+import {
+  BaseHarnessV1Adapter,
+  HarnessCapabilityError,
+  HarnessSessionHandle,
+  type HarnessStartOptions,
+  resolveNativePermissionConfig,
+} from "./base.js";
+
+const SECRET_ENV_SUBSTRINGS = [
+  "API_KEY",
+  "SECRET",
+  "TOKEN",
+  "PASSWORD",
+  "CREDENTIAL",
+  "PRIVATE_KEY",
+] as const;
+
+/** Build a scrubbed zero-secret child env with isolated `$HOME` and optional `:8041` egress proxy. */
+export function buildScrubbedCliEnv(input: {
+  isolated_home: string;
+  egress_proxy_url?: string | null;
+  placeholder_env?: Record<string, string> | null;
+  base_env?: Record<string, string | undefined> | null;
+}): Record<string, string> {
+  const src = input.base_env ?? process.env;
+  const clean: Record<string, string> = {
+    PATH: src["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    HOME: input.isolated_home,
+    XDG_CONFIG_HOME: path.join(input.isolated_home, ".config"),
+    XDG_CACHE_HOME: path.join(input.isolated_home, ".cache"),
+  };
+  if (input.egress_proxy_url) {
+    clean["HTTP_PROXY"] = input.egress_proxy_url;
+    clean["HTTPS_PROXY"] = input.egress_proxy_url;
+    clean["NO_PROXY"] = "127.0.0.1,localhost";
+  }
+  for (const [k, v] of Object.entries(input.placeholder_env ?? {})) {
+    const upperK = k.toUpperCase();
+    if (SECRET_ENV_SUBSTRINGS.some((s) => upperK.includes(s)) && !v.startsWith("meowhc_")) {
+      throw new HarnessCapabilityError(
+        `ZERO_SECRET_VIOLATION: refusing to inject raw secret into CLI env var '${k}'`,
+      );
+    }
+    clean[k] = v;
+  }
+  return clean;
+}
+
+export interface CliLaunchSpec {
+  readonly harness_kind: HarnessKind;
+  readonly executable: string;
+  readonly base_args: readonly string[];
+  readonly prompt_flag: string | null;
+  readonly workdir: string | null;
+  readonly egress_proxy_url: string | null;
+  readonly placeholder_env: Record<string, string>;
+  readonly timeout_seconds: number;
+  readonly max_stderr_bytes: number;
+}
+
+export function createCliLaunchSpec(
+  input: Pick<CliLaunchSpec, "harness_kind" | "executable"> &
+    Partial<Omit<CliLaunchSpec, "harness_kind" | "executable">>,
+): CliLaunchSpec {
+  return Object.freeze({
+    harness_kind: input.harness_kind,
+    executable: input.executable,
+    base_args: [...(input.base_args ?? [])],
+    prompt_flag: input.prompt_flag !== undefined ? input.prompt_flag : "-p",
+    workdir: input.workdir ?? null,
+    egress_proxy_url:
+      input.egress_proxy_url !== undefined ? input.egress_proxy_url : "http://127.0.0.1:8041",
+    placeholder_env: { ...(input.placeholder_env ?? {}) },
+    timeout_seconds: input.timeout_seconds ?? 120.0,
+    max_stderr_bytes: input.max_stderr_bytes ?? 65_536,
+  });
+}
+
+function whichExecutable(exe: string): string | null {
+  const pathEnv = process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, exe);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+/**
+ * Real subprocess streaming bridge conforming 100% to `BaseHarnessV1Adapter`.
+ */
+export class SubprocessCliHarnessBridge extends BaseHarnessV1Adapter {
+  public readonly spec: CliLaunchSpec;
+  public readonly harness_kind: HarnessKind;
+  public override supports_builtin_approvals = true;
+  public override supports_manual_compaction = false;
+  public override supports_lossless_suspend = true;
+  public readonly builtin_tool_map: Record<CommonToolName, string> = {
+    [CommonToolName.READ]: "read",
+    [CommonToolName.WRITE]: "write",
+    [CommonToolName.EDIT]: "edit",
+    [CommonToolName.BASH]: "bash",
+    [CommonToolName.GREP]: "grep",
+    [CommonToolName.GLOB]: "glob",
+    [CommonToolName.WEB_SEARCH]: "web_search",
+    [CommonToolName.ASK_USER_QUESTIONS]: "ask_user",
+  };
+
+  public constructor(spec: CliLaunchSpec) {
+    super();
+    this.spec = spec;
+    this.harness_kind = spec.harness_kind;
+  }
+
+  public resolveExecutable(): string {
+    const exe = this.spec.executable;
+    const lower = exe.toLowerCase();
+    if (lower.endsWith(".bat") || lower.endsWith(".cmd")) {
+      throw new HarnessCapabilityError(
+        `BATBADBUT_BLOCKED: refusing batch executable '${exe}'`,
+      );
+    }
+    if (path.isAbsolute(exe) && fs.existsSync(exe)) {
+      return exe;
+    }
+    const found = whichExecutable(exe);
+    if (!found) {
+      throw new HarnessCapabilityError(
+        `CLI_EXECUTABLE_NOT_FOUND: '${exe}' not found on PATH for ${this.harness_kind}`,
+      );
+    }
+    return found;
+  }
+
+  public buildCommand(prompt: string): string[] {
+    const exe = this.resolveExecutable();
+    const cmd = [exe, ...this.spec.base_args];
+    if (this.spec.prompt_flag !== null) {
+      cmd.push(this.spec.prompt_flag, prompt);
+    } else {
+      cmd.push(prompt);
+    }
+    return cmd;
+  }
+
+  public async doStart(options: HarnessStartOptions): Promise<HarnessSessionHandle> {
+    const nativePerm = resolveNativePermissionConfig({
+      harness_kind: this.harness_kind,
+      requested_tier: options.permission_tier,
+      managed_locks: options.managed_locks,
+    });
+    const handle = new HarnessSessionHandle({
+      session_id: options.session_id,
+      harness_kind: this.harness_kind,
+      permission_tier: options.permission_tier,
+      native_permission_config: nativePerm,
+      restricted_sandbox: options.restricted_sandbox,
+      active_model: options.model_id || `${this.harness_kind}-cli`,
+      extra_meta: {
+        executable: this.spec.executable,
+        egress_proxy_url: this.spec.egress_proxy_url,
+        rules_chars: options.trusted_rules_prompt.length,
+      },
+    });
+    this.handshakeEd25519Bridge({ host_keypair: options.host_keypair, handle });
+    return handle;
+  }
+
+  public async doPromptTurn(
+    handle: HarnessSessionHandle,
+    options: { prompt: string },
+  ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
+
+    const cmd = this.buildCommand(options.prompt);
+    const itemId = `cli_${crypto.randomBytes(5).toString("hex")}`;
+    const events: HarnessEventFrame[] = [
+      handle.emit("item_started", {
+        item_id: itemId,
+        harness: this.harness_kind,
+        executable: this.spec.executable,
+      }),
+    ];
+
+    const isolatedHome = fs.mkdtempSync(
+      path.join(os.tmpdir(), `meowhub_cli_${handle.session_id}_`),
+    );
+    try {
+      const env = buildScrubbedCliEnv({
+        isolated_home: isolatedHome,
+        egress_proxy_url: this.spec.egress_proxy_url,
+        placeholder_env: this.spec.placeholder_env,
+      });
+      const cwdStr = this.spec.workdir ? path.resolve(this.spec.workdir) : isolatedHome;
+      const useDetached = process.platform !== "win32";
+
+      const result = await new Promise<{
+        timedOut: boolean;
+        exitCode: number;
+        signal: NodeJS.Signals | null;
+        stderrBuf: Buffer;
+      }>(
+        (resolve, reject) => {
+          const proc = spawn(cmd[0]!, cmd.slice(1), {
+            cwd: cwdStr,
+            env,
+            detached: useDetached,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          const stderrChunks: Buffer[] = [];
+          let stderrBytes = 0;
+          const stdoutDecoder = new StringDecoder("utf8");
+          let stdoutRemainder = "";
+          let timedOut = false;
+
+          const timer = setTimeout(() => {
+            timedOut = true;
+            try {
+              if (useDetached && proc.pid !== undefined) {
+                process.kill(-proc.pid, "SIGKILL");
+              } else {
+                proc.kill("SIGKILL");
+              }
+            } catch {
+              // Process may have already exited
+            }
+          }, Math.max(1, Math.round(this.spec.timeout_seconds * 1000)));
+
+          proc.stdout.on("data", (chunk: Buffer) => {
+            stdoutRemainder += stdoutDecoder.write(chunk);
+            const lines = stdoutRemainder.split(/\r?\n/);
+            stdoutRemainder = lines.pop() ?? "";
+            for (const line of lines) {
+              if (!line) continue;
+              events.push(SubprocessCliHarnessBridge.mapStdoutLine(handle, itemId, line));
+            }
+          });
+
+          proc.stderr.on("data", (chunk: Buffer) => {
+            const remaining = this.spec.max_stderr_bytes - stderrBytes;
+            if (remaining > 0) {
+              const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+              stderrChunks.push(slice);
+              stderrBytes += slice.byteLength;
+            }
+          });
+
+          proc.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+
+          proc.once("close", (code, signal) => {
+            clearTimeout(timer);
+            stdoutRemainder += stdoutDecoder.end();
+            if (stdoutRemainder.trim().length > 0) {
+              events.push(
+                SubprocessCliHarnessBridge.mapStdoutLine(
+                  handle,
+                  itemId,
+                  stdoutRemainder.replace(/\r?\n$/, ""),
+                ),
+              );
+            }
+            const signalNum =
+              signal !== null
+                ? (os.constants.signals as Record<string, number | undefined>)[signal]
+                : undefined;
+            const exitCode = code !== null ? code : signal !== null ? -(signalNum ?? 1) : 0;
+            resolve({
+              timedOut,
+              exitCode,
+              signal,
+              stderrBuf: Buffer.concat(stderrChunks),
+            });
+          });
+        },
+      );
+
+      if (result.timedOut) {
+        events.push(
+          handle.emit("error", {
+            item_id: itemId,
+            code: "CLI_TURN_TIMEOUT",
+            detail: `CLI subprocess exceeded ${this.spec.timeout_seconds}s and was killed.`,
+          }),
+        );
+        return events;
+      }
+
+      if (result.exitCode !== 0) {
+        events.push(
+          handle.emit("error", {
+            item_id: itemId,
+            code: "CLI_NONZERO_EXIT",
+            exit_code: result.exitCode,
+            ...(result.signal !== null ? { signal: result.signal } : {}),
+            stderr: result.stderrBuf.toString("utf8"),
+            stderr_bytes: result.stderrBuf.byteLength,
+          }),
+        );
+      }
+      return events;
+    } finally {
+      fs.rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  }
+
+  public static mapStdoutLine(
+    handle: HarnessSessionHandle,
+    itemId: string,
+    line: string,
+  ): HarnessEventFrame {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return handle.emit("delta", { item_id: itemId, kind: "text", content: line });
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return handle.emit("delta", { item_id: itemId, kind: "text", content: line });
+    }
+    const obj = parsed as Record<string, unknown>;
+    const evType = String(obj["type"] ?? "").toLowerCase();
+    if (evType === "tool_use" || evType === "tool_call") {
+      return handle.emit("tool_call", {
+        item_id: itemId,
+        tool_name: String(obj["name"] ?? obj["tool_name"] ?? "unknown"),
+        args: (obj["input"] ?? obj["args"] ?? {}) as Record<string, unknown>,
+      });
+    }
+    if (evType === "file_change") {
+      return handle.emit("file_change", { item_id: itemId, ...obj });
+    }
+    if (evType === "error") {
+      return handle.emit("error", { item_id: itemId, ...obj });
+    }
+    const content = obj["content"] || obj["text"] || obj["result"] || line;
+    return handle.emit("delta", { item_id: itemId, kind: "text", content: String(content) });
+  }
+}
+
+/** Factory creating real CLI subprocess bridges for Claude Code, Codex, Gemini CLI, or ACP. */
+export function buildCliBridgeForHarness(
+  harnessKind: HarnessKind,
+  options: {
+    workdir?: string | null;
+    egress_proxy_url?: string | null;
+    placeholder_env?: Record<string, string> | null;
+    extra_args?: readonly string[];
+    timeout_seconds?: number;
+  } = {},
+): SubprocessCliHarnessBridge {
+  const defaults: Partial<Record<HarnessKind, [string, readonly string[], string | null]>> = {
+    [HarnessKind.CLAUDE_CODE]: [
+      "claude",
+      ["--output-format=stream-json", "--verbose", "--setting-sources=project"],
+      "-p",
+    ],
+    [HarnessKind.CODEX]: ["codex", ["exec", "--json"], null],
+    [HarnessKind.GEMINI_CLI]: ["gemini", ["--output-format=stream-json"], "-p"],
+    [HarnessKind.ACP_OPENHANDS]: ["openhands", ["--headless"], "-t"],
+  };
+  const [exe, baseArgs, promptFlag] = defaults[harnessKind] ?? ["sh", ["-c"], null];
+  const spec = createCliLaunchSpec({
+    harness_kind: harnessKind,
+    executable: exe,
+    base_args: [...baseArgs, ...(options.extra_args ?? [])],
+    prompt_flag: promptFlag,
+    workdir: options.workdir ?? null,
+    egress_proxy_url:
+      options.egress_proxy_url !== undefined ? options.egress_proxy_url : "http://127.0.0.1:8041",
+    placeholder_env: options.placeholder_env ?? {},
+    timeout_seconds: options.timeout_seconds ?? 120.0,
+  });
+  return new SubprocessCliHarnessBridge(spec);
+}

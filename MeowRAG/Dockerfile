@@ -1,0 +1,40 @@
+# Cloud-Native Production Dockerfile for MeowRAG (:8000, Node.js 24+ ESM)
+# Build from MeowAI-js root: docker build -f MeowRAG/Dockerfile -t meowai/meowrag:latest .
+
+FROM node:24-slim AS builder
+
+WORKDIR /workspace
+COPY MeowCore /workspace/MeowCore
+COPY MeowRAG/package.json MeowRAG/package-lock.json MeowRAG/tsconfig.json /workspace/MeowRAG/
+COPY MeowRAG/src /workspace/MeowRAG/src
+
+RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+ && cd /workspace/MeowRAG && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+ && npm install --no-save --omit=dev --no-audit --no-fund pg ioredis
+
+FROM node:24-slim AS runtime
+
+ENV NODE_ENV=production
+
+RUN groupadd -g 10001 meowrag && useradd -u 10001 -g 10001 -m meowrag \
+ && mkdir -p /data && chown -R 10001:10001 /data
+
+WORKDIR /workspace/MeowRAG
+COPY --from=builder /workspace/MeowCore /workspace/MeowCore
+COPY --from=builder /workspace/MeowRAG/package.json ./
+COPY --from=builder /workspace/MeowRAG/node_modules ./node_modules
+COPY --from=builder /workspace/MeowRAG/dist ./dist
+COPY MeowRAG/src/storage/postgres/schema.sql ./src/storage/postgres/schema.sql
+COPY MeowRAG/config ./config
+COPY MeowRAG/.agents ./.agents
+
+RUN chown -R 10001:10001 /workspace
+
+USER 10001:10001
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:8000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["node", "dist/cli.js"]
+CMD ["serve", "0.0.0.0", "8000"]

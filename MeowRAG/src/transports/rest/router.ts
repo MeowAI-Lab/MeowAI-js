@@ -1,0 +1,494 @@
+/**
+ * Thin REST API + SSE / AG-UI Router backed by shared ServiceContainer (Fastify v5).
+ */
+
+import { Readable } from "node:stream";
+
+import { StandardKillSwitchLevel, normalizeKillSwitchLevel } from "@meowai/core";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+
+import type { RequestContext } from "../../domain/context.js";
+import { TenantAccessDeniedError } from "../../domain/errors.js";
+import { QueryRequestSchema } from "../../domain/models.js";
+import { createIngestionJob } from "../../ingestion/worker.js";
+import {
+  BearerAuthVerifier,
+  buildProtectedResourceMetadata,
+} from "../auth.js";
+import { createSessionTurn, type ServiceContainer } from "../container.js";
+
+const RESTQueryPayloadSchema = z
+  .object({
+    question: z.string().min(1).max(8000),
+    mode: z.enum(["auto", "fast", "deep"]).default("auto"),
+    top_k: z.number().int().min(1).max(20).default(6),
+    category_filter: z.string().nullable().optional().default(null),
+    metadata_filter: z.record(z.unknown()).nullable().optional().default(null),
+    session_id: z.string().nullable().optional().default(null),
+  })
+  .strict();
+
+const DocumentUploadPayloadSchema = z
+  .object({
+    doc_id: z.string().min(1).max(128),
+    title: z.string().min(1).max(256),
+    content: z.string().min(1),
+    filename: z.string().min(1).max(256).nullable().optional().default(null),
+    category: z.string().default("general"),
+    acl_roles: z.array(z.string()).default(["public"]),
+  })
+  .strict();
+
+const MemoryWritePayloadSchema = z
+  .object({
+    scope: z.enum(["session", "user:", "app:", "temp:"]).default("user:"),
+    key: z.string().default("default"),
+    content: z.string().min(1).max(2000),
+  })
+  .strict();
+
+const SteerPayloadSchema = z
+  .object({
+    instruction: z.string().min(1).max(2000),
+  })
+  .strict();
+
+const ForkSessionPayloadSchema = z
+  .object({
+    up_to_turn: z.number().int().min(0).nullable().optional().default(null),
+  })
+  .strict();
+
+const KillSwitchPayloadSchema = z
+  .object({
+    active: z.boolean().nullable().optional().default(null),
+    level: z.string().nullable().optional().default(null),
+    reason: z.string().default(""),
+  })
+  .strict();
+
+const SheddingPayloadSchema = z
+  .object({
+    tool_name: z.string().min(1).max(64),
+    shed: z.boolean(),
+  })
+  .strict();
+
+const SessionsQuerySchema = z.object({
+  limit: z
+    .string()
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined) return 20;
+      const trimmed = val.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "limit must be a non-negative integer.",
+        });
+        return z.NEVER;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 200) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "limit must be between 0 and 200.",
+        });
+        return z.NEVER;
+      }
+      return parsed;
+    }),
+  offset: z
+    .string()
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined) return 0;
+      const trimmed = val.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "offset must be a non-negative integer.",
+        });
+        return z.NEVER;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "offset must be a non-negative integer.",
+        });
+        return z.NEVER;
+      }
+      return parsed;
+    }),
+});
+
+function formatSseFrame(
+  eventType: string,
+  data: Record<string, unknown>,
+  eventId?: number | null,
+): string {
+  const lines: string[] = [];
+  if (eventId != null) {
+    lines.push(`id: ${eventId}`);
+  }
+  lines.push(`event: ${eventType}`);
+  lines.push(`data: ${JSON.stringify(data)}`);
+  return `${lines.join("\n")}\n\n`;
+}
+
+export function registerRestRoutes(
+  app: FastifyInstance,
+  options: {
+    container: ServiceContainer;
+    authVerifier: BearerAuthVerifier;
+    resourceUrl?: string;
+  },
+): void {
+  const { container, authVerifier } = options;
+  const resourceUrl = options.resourceUrl ?? "https://meowrag.local/api";
+
+  const getAuthCtx = (request: FastifyRequest): RequestContext => {
+    const raw = request.headers["authorization"];
+    const header = typeof raw === "string" ? raw : null;
+    return authVerifier.verifyAuthorizationHeader(header);
+  };
+
+  const requireAdmin = (request: FastifyRequest): RequestContext => {
+    const ctx = getAuthCtx(request);
+    if (!ctx.acl_roles.has("admin")) {
+      throw new TenantAccessDeniedError("Admin role required.");
+    }
+    return ctx;
+  };
+
+  // ------------------------------------------------------------------
+  // Discovery & Health
+  // ------------------------------------------------------------------
+  app.get("/.well-known/oauth-protected-resource", async () =>
+    buildProtectedResourceMetadata({ resourceUrl }),
+  );
+
+  app.get("/healthz", async () => ({
+    status: "ok",
+    service: "MeowRAG",
+    kill_switch: container.control_plane.kill_switch_active ? "global_kill" : "normal",
+  }));
+
+  app.get("/readyz", async (_req, reply) => {
+    const payload = container.buildHealthPayload();
+    return reply.code(container.ready ? 200 : 503).send(payload);
+  });
+
+  // ------------------------------------------------------------------
+  // Query (Sync & SSE/AG-UI Streaming with Last-Event-ID)
+  // ------------------------------------------------------------------
+  app.post("/v1/query", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const body = RESTQueryPayloadSchema.parse(request.body ?? {});
+    reply.header("Cache-Control", "private, no-store");
+    const req = QueryRequestSchema.parse({
+      question: body.question,
+      mode: body.mode,
+      top_k: body.top_k,
+      category_filter: body.category_filter,
+      metadata_filter: body.metadata_filter,
+    });
+    const result = await container.executeQuery(ctx, req);
+    if (body.session_id) {
+      container.sessions.appendTurn(
+        ctx,
+        body.session_id,
+        createSessionTurn({
+          question: body.question,
+          answer: result.answer,
+          citations: result.citations,
+          run_id: result.run_id,
+        }),
+      );
+    }
+    return result;
+  });
+
+  app.post("/v1/query/stream", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const body = RESTQueryPayloadSchema.parse(request.body ?? {});
+    const req = QueryRequestSchema.parse({
+      question: body.question,
+      mode: body.mode,
+      top_k: body.top_k,
+      category_filter: body.category_filter,
+      metadata_filter: body.metadata_filter,
+    });
+
+    container.active_runs.registerOwner(ctx.run_id, {
+      tenantId: ctx.tenant_id,
+      userId: ctx.user_id,
+    });
+
+    let clientDisconnected = false;
+    const onReplyClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        clientDisconnected = true;
+      }
+    };
+    reply.raw.once("close", onReplyClose);
+
+    async function* eventGenerator(): AsyncGenerator<string> {
+      try {
+        yield ": ping\n\n";
+        const evPlan = await container.event_store.append(ctx.run_id, "plan_updated", {
+          question_len: body.question.length,
+          mode: body.mode,
+        });
+        yield formatSseFrame(evPlan.event_type, evPlan.payload, evPlan.seq);
+
+        if (clientDisconnected || container.active_runs.isAborted(ctx.run_id)) {
+          return;
+        }
+
+        const result = await container.executeQuery(ctx, req, { emitCompleted: false });
+        if (clientDisconnected || container.active_runs.isAborted(ctx.run_id)) {
+          return;
+        }
+        const replayed = await container.event_store.replaySince(ctx.run_id, evPlan.seq);
+        for (const ev of replayed) {
+          if (ev.event_type === "completed") continue;
+          yield formatSseFrame(ev.event_type, ev.payload, ev.seq);
+        }
+
+        if (result.citations.length > 0) {
+          const evCit = await container.event_store.append(ctx.run_id, "citation_ready", {
+            citations: result.citations,
+          });
+          yield formatSseFrame(evCit.event_type, evCit.payload, evCit.seq);
+        }
+
+        const redactedUi = await container.pii_gateway.redactForHumanUi(result.answer);
+        const evDelta = await container.event_store.append(ctx.run_id, "token_delta", {
+          delta: redactedUi.redacted_text,
+        });
+        yield formatSseFrame(evDelta.event_type, evDelta.payload, evDelta.seq);
+
+        // A-07: Persist stream session turn so GET /v1/sessions reflects streamed conversations!
+        if (body.session_id) {
+          container.sessions.appendTurn(
+            ctx,
+            body.session_id,
+            createSessionTurn({
+              question: body.question,
+              answer: redactedUi.redacted_text,
+              citations: result.citations,
+              run_id: result.run_id,
+            }),
+          );
+        }
+
+        const evDone = await container.event_store.append(ctx.run_id, "completed", {
+          run_id: result.run_id,
+          refused: result.refused,
+          turns_used: result.turns_used,
+          cost_usd_exact: result.cost_usd_exact,
+        });
+        yield formatSseFrame(evDone.event_type, evDone.payload, evDone.seq);
+      } finally {
+        reply.raw.off("close", onReplyClose);
+      }
+    }
+
+    reply
+      .type("text/event-stream; charset=utf-8")
+      .header("Cache-Control", "no-cache, no-transform, private")
+      .header("X-Accel-Buffering", "no")
+      .header("Connection", "keep-alive");
+
+    return reply.send(Readable.from(eventGenerator()));
+  });
+
+  app.get("/v1/runs/:run_id/events", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { run_id } = request.params as { run_id: string };
+    if (!container.active_runs.canAccess(run_id, ctx)) {
+      return reply.code(404).send({ detail: "Run not found or access denied." });
+    }
+    const rawLastId = request.headers["last-event-id"];
+    const lastIdStr = typeof rawLastId === "string" ? rawLastId.trim() : "";
+    const sinceSeq = /^\d+$/.test(lastIdStr) ? Number.parseInt(lastIdStr, 10) : 0;
+    const events = await container.event_store.replaySince(run_id, sinceSeq);
+
+    async function* replayGen(): AsyncGenerator<string> {
+      for (const ev of events) {
+        yield formatSseFrame(ev.event_type, ev.payload, ev.seq);
+      }
+    }
+
+    reply
+      .type("text/event-stream; charset=utf-8")
+      .header("Cache-Control", "no-cache, no-transform, private")
+      .header("X-Accel-Buffering", "no");
+
+    return reply.send(Readable.from(replayGen()));
+  });
+
+  app.post("/v1/runs/:run_id/cancel", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { run_id } = request.params as { run_id: string };
+    if (!container.active_runs.canAccess(run_id, ctx)) {
+      return reply.code(404).send({ detail: "Run not found or access denied." });
+    }
+    container.active_runs.requestAbort(run_id);
+    return { run_id, aborted: true };
+  });
+
+  app.post("/v1/runs/:run_id/steer", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { run_id } = request.params as { run_id: string };
+    if (!container.active_runs.canAccess(run_id, ctx)) {
+      return reply.code(404).send({ detail: "Run not found or access denied." });
+    }
+    const body = SteerPayloadSchema.parse(request.body ?? {});
+    const queued = container.active_runs.pushSteer(run_id, body.instruction);
+    return { run_id, queued_steers: queued };
+  });
+
+  // ------------------------------------------------------------------
+  // Documents & Incremental Ingestion
+  // ------------------------------------------------------------------
+  app.get("/v1/documents", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const q = (request.query as { category?: string } | undefined) ?? {};
+    const docs = await container.doc_store.listDocuments(ctx, {
+      category: q.category ?? null,
+    });
+    return {
+      documents: docs.map((d) => ({
+        doc_id: d.doc_id,
+        title: d.title,
+        category: d.category,
+        version: d.version,
+        status: d.status,
+      })),
+    };
+  });
+
+  app.post("/v1/documents", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const body = DocumentUploadPayloadSchema.parse(request.body ?? {});
+    const resolvedFilename = body.filename ?? `${body.doc_id}.md`;
+    const job = createIngestionJob({
+      tenant_id: ctx.tenant_id,
+      doc_id: body.doc_id,
+      title: body.title,
+      filename: resolvedFilename,
+      raw_bytes: Buffer.from(body.content, "utf8"),
+      category: body.category,
+      acl_roles: body.acl_roles,
+    });
+    container.ingestion_queue.enqueue(job);
+    const result = await container.ingestion_worker.processJob(job.job_id);
+    return reply.code(202).send({ job_id: job.job_id, result });
+  });
+
+  app.delete("/v1/documents/:doc_id", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { doc_id } = request.params as { doc_id: string };
+    const deleted = await container.doc_store.deleteDocument(ctx, doc_id);
+    if (!deleted) {
+      return reply.code(404).send({ detail: "Document not found or access denied." });
+    }
+    return { doc_id, deleted: true };
+  });
+
+  // ------------------------------------------------------------------
+  // Session Browser & Lossless `fork_session`
+  // ------------------------------------------------------------------
+  app.get("/v1/sessions", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const { limit, offset } = SessionsQuerySchema.parse(request.query ?? {});
+    const sessions = container.sessions.listSessions(ctx, { limit, offset });
+    return { sessions };
+  });
+
+  app.post(
+    "/v1/sessions/:session_id/fork",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const ctx = getAuthCtx(request);
+      const { session_id } = request.params as { session_id: string };
+      const body = ForkSessionPayloadSchema.parse(request.body ?? {});
+      const forked = container.sessions.forkSession(ctx, session_id, {
+        upToTurn: body.up_to_turn,
+      });
+      if (!forked) {
+        return reply.code(404).send({ detail: "Session not found." });
+      }
+      return forked;
+    },
+  );
+
+  // ------------------------------------------------------------------
+  // Memory & Physical Right-to-be-Forgotten
+  // ------------------------------------------------------------------
+  app.get("/v1/memories", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const q = (request.query as { query?: string } | undefined) ?? {};
+    const recs = await container.memory_store.queryMemories(ctx, { query: q.query ?? "" });
+    return { memories: recs };
+  });
+
+  app.post("/v1/memories", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const body = MemoryWritePayloadSchema.parse(request.body ?? {});
+    const rec = await container.memory_store.upsertMemory(ctx, {
+      scope: body.scope,
+      key: body.key,
+      content: body.content,
+    });
+    if (!rec) {
+      return { stored: false, reason: "Blocked by temporary-phrase write gate." };
+    }
+    return { stored: true, memory: rec };
+  });
+
+  app.post("/v1/memories/forget", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const receipt = await container.memory_store.forgetOwner(ctx);
+    return receipt;
+  });
+
+  // ------------------------------------------------------------------
+  // Admin Runtime Stop-Loss Controls (Kill Switch & Capability Shedding)
+  // ------------------------------------------------------------------
+  app.post("/v1/admin/kill-switch", async (request: FastifyRequest, reply: FastifyReply) => {
+    requireAdmin(request);
+    const body = KillSwitchPayloadSchema.parse(request.body ?? {});
+    let resolved: StandardKillSwitchLevel;
+    try {
+      resolved = normalizeKillSwitchLevel({ level: body.level, active: body.active });
+    } catch (err) {
+      return reply.code(400).send({ detail: err instanceof Error ? err.message : String(err) });
+    }
+    if (resolved !== StandardKillSwitchLevel.NORMAL) {
+      container.control_plane.activateKillSwitch(body.reason || resolved);
+    } else {
+      container.control_plane.deactivateKillSwitch();
+    }
+    return {
+      level: resolved,
+      active: container.control_plane.kill_switch_active,
+      kill_switch_active: container.control_plane.kill_switch_active,
+      reason: container.control_plane.kill_switch_reason,
+    };
+  });
+
+  app.post("/v1/admin/shedding", async (request: FastifyRequest) => {
+    requireAdmin(request);
+    const body = SheddingPayloadSchema.parse(request.body ?? {});
+    if (body.shed) {
+      container.control_plane.shedTool(body.tool_name);
+    } else {
+      container.control_plane.restoreTool(body.tool_name);
+    }
+    return { shedded_tools: [...container.control_plane.shedded_tools].sort() };
+  });
+}

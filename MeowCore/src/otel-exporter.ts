@@ -1,0 +1,211 @@
+/**
+ * Wave 4 P5: Standard OTLP/HTTP Trace Exporter (`POST /v1/traces`) + Optional OTel SDK Bridge.
+ *
+ * Exports `MeowSpanRecord` batches directly to Jaeger, Grafana Tempo, Honeycomb, Langfuse, or any
+ * OpenTelemetry Collector over OTLP/HTTP JSON using built-in `fetch` (zero extra deps required),
+ * with optional native `@opentelemetry/sdk-trace-node` bridge.
+ */
+
+import crypto from "node:crypto";
+
+import type { MeowSpanRecord } from "./observability.js";
+import { redactByokTelemetryCopy } from "./security.js";
+
+const SPAN_KIND_TO_OTLP: Readonly<Record<string, number>> = {
+  INTERNAL: 1,
+  SERVER: 2,
+  CLIENT: 3,
+};
+
+const STATUS_TO_OTLP: Readonly<Record<string, number>> = {
+  UNSET: 0,
+  OK: 1,
+  ERROR: 2,
+};
+
+function hexId(raw: string, length: number): string {
+  const cleaned = raw.replace(/^(?:tr_|sp_)/, "");
+  if (cleaned.length === length && /^[0-9a-fA-F]+$/.test(cleaned)) {
+    return cleaned.toLowerCase();
+  }
+  return crypto.createHash("sha256").update(raw, "utf8").digest("hex").slice(0, length);
+}
+
+function isoToUnixNanos(isoTs: string): string {
+  const ms = Date.parse(isoTs);
+  const safeMs = Number.isNaN(ms) ? Date.now() : ms;
+  return (BigInt(safeMs) * 1_000_000n).toString();
+}
+
+function encodeOtlpAttr(key: string, value: unknown): Record<string, unknown> {
+  if (typeof value === "boolean") {
+    return { key, value: { boolValue: value } };
+  }
+  if (typeof value === "number") {
+    if (Number.isInteger(value)) {
+      return { key, value: { intValue: String(value) } };
+    }
+    return { key, value: { doubleValue: value } };
+  }
+  return { key, value: { stringValue: String(value) } };
+}
+
+export function parseOtlpHeaders(raw: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const pair of raw.split(",")) {
+    const idx = pair.indexOf("=");
+    if (idx < 0) continue;
+    const kClean = pair.slice(0, idx).trim();
+    if (kClean) {
+      headers[kClean] = pair.slice(idx + 1).trim();
+    }
+  }
+  return headers;
+}
+
+export type FetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export class OtlpHttpSpanExporter {
+  public readonly endpoint: string;
+  public readonly serviceName: string;
+  public readonly headers: Record<string, string>;
+  public readonly timeoutSeconds: number;
+  private readonly fetchImpl: FetchLike;
+
+  public constructor(options: {
+    endpoint?: string;
+    serviceName?: string;
+    headers?: Record<string, string>;
+    timeoutSeconds?: number;
+    fetchImpl?: FetchLike;
+  } = {}) {
+    this.endpoint = (options.endpoint ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
+    this.serviceName = options.serviceName ?? "meow-service";
+    this.headers = { ...(options.headers ?? {}) };
+    this.timeoutSeconds = options.timeoutSeconds ?? 10.0;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  public static fromEnv(options: {
+    defaultServiceName?: string;
+    fetchImpl?: FetchLike;
+    env?: NodeJS.ProcessEnv;
+  } = {}): OtlpHttpSpanExporter {
+    const env = options.env ?? process.env;
+    const defaultServiceName = options.defaultServiceName ?? "meow-service";
+    const endpoint = (env["OTEL_EXPORTER_OTLP_ENDPOINT"] ?? "http://127.0.0.1:4318").trim();
+    const serviceName = (env["OTEL_SERVICE_NAME"] ?? defaultServiceName).trim() || defaultServiceName;
+    const headers = parseOtlpHeaders(env["OTEL_EXPORTER_OTLP_HEADERS"] ?? "");
+    return new OtlpHttpSpanExporter({
+      endpoint,
+      serviceName,
+      headers,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+
+  public buildOtlpPayload(spans: readonly MeowSpanRecord[]): Record<string, unknown> {
+    const encodedSpans = spans.map((sp) => {
+      const safeAttrs = redactByokTelemetryCopy({ ...sp.attributes });
+      const startNs = isoToUnixNanos(sp.started_at);
+      const sortedKeys = Object.keys(safeAttrs).sort();
+      return {
+        traceId: hexId(sp.trace_id, 32),
+        spanId: hexId(sp.span_id, 16),
+        name: sp.name,
+        kind: SPAN_KIND_TO_OTLP[sp.kind] ?? 1,
+        startTimeUnixNano: startNs,
+        endTimeUnixNano: startNs,
+        attributes: sortedKeys.map((k) => encodeOtlpAttr(k, safeAttrs[k])),
+        status: { code: STATUS_TO_OTLP[sp.status] ?? 0 },
+      };
+    });
+
+    return {
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              encodeOtlpAttr("service.name", this.serviceName),
+              encodeOtlpAttr("meowcore.privacy_mode", "metadata_only"),
+            ],
+          },
+          scopeSpans: [
+            {
+              scope: { name: "meowcore.otel", version: "0.1.0" },
+              spans: encodedSpans,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  public async exportSpans(spans: readonly MeowSpanRecord[]): Promise<Record<string, unknown>> {
+    if (spans.length === 0) {
+      return { exported: 0, status_code: 200 };
+    }
+    const url = this.endpoint.endsWith("/v1/traces")
+      ? this.endpoint
+      : `${this.endpoint}/v1/traces`;
+    const reqHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...this.headers,
+    };
+    const payload = this.buildOtlpPayload(spans);
+    const resp = await this.fetchImpl(url, {
+      method: "POST",
+      headers: reqHeaders,
+      body: JSON.stringify(payload),
+      redirect: "manual",
+      signal: AbortSignal.timeout(Math.max(100, Math.round(this.timeoutSeconds * 1000))),
+    });
+    if (resp.status >= 400) {
+      const errText = await resp.text();
+      throw new Error(`OTLP_EXPORT_FAILED: HTTP ${resp.status} (${errText.slice(0, 200)})`);
+    }
+    return { exported: spans.length, status_code: resp.status, endpoint: url };
+  }
+}
+
+export async function buildNativeOtelTracerProvider(options: {
+  serviceName?: string;
+  otlpEndpoint?: string | null;
+} = {}): Promise<unknown> {
+  const serviceName = options.serviceName ?? "meow-service";
+  try {
+    const resPkg = "@opentelemetry/resources";
+    const tracePkg = "@opentelemetry/sdk-trace-node";
+    const expPkg = "@opentelemetry/exporter-trace-otlp-http";
+    const resMod = (await import(resPkg)) as Record<string, unknown>;
+    const traceMod = (await import(tracePkg)) as Record<string, unknown>;
+    const expMod = (await import(expPkg)) as Record<string, unknown>;
+
+    const resourceFromAttributes = resMod["resourceFromAttributes"] as
+      | ((attrs: Record<string, string>) => unknown)
+      | undefined;
+    const NodeTracerProvider = traceMod["NodeTracerProvider"] as new (cfg: unknown) => unknown;
+    const BatchSpanProcessor = traceMod["BatchSpanProcessor"] as new (exp: unknown) => unknown;
+    const OTLPTraceExporter = expMod["OTLPTraceExporter"] as new (cfg: unknown) => unknown;
+
+    const exporter = new OTLPTraceExporter(
+      options.otlpEndpoint ? { url: options.otlpEndpoint } : {},
+    );
+    const resource = resourceFromAttributes
+      ? resourceFromAttributes({ "service.name": serviceName })
+      : undefined;
+    return new NodeTracerProvider({
+      resource,
+      spanProcessors: [new BatchSpanProcessor(exporter)],
+    });
+  } catch {
+    throw new Error(
+      "OpenTelemetry SDK is not installed. Install optional peer packages " +
+        "`@opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http @opentelemetry/resources` " +
+        "or use `OtlpHttpSpanExporter` for zero-extra OTLP/HTTP JSON export.",
+    );
+  }
+}

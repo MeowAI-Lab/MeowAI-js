@@ -1,0 +1,58 @@
+{
+  "name": "@meowai/rag",
+  "version": "0.1.0",
+  "description": "Enterprise Knowledge Retrieval & Agentic RAG Service Template with REST+SSE and Standard MCP Server (TypeScript / Node.js 24+)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "meowrag": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node dist/cli.js serve 127.0.0.1 8000",
+    "ci": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@meowai/core": "file:../MeowCore",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "fastify": "^5.3.3",
+    "yaml": "^2.7.1",
+    "zod": "^3.24.2"
+  },
+  "peerDependencies": {
+    "pg": "^8.15.0",
+    "ioredis": "^5.6.0",
+    "pdf-parse": "^1.1.1",
+    "mammoth": "^1.9.0",
+    "graphology": "^0.26.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": { "optional": true },
+    "ioredis": { "optional": true },
+    "pdf-parse": { "optional": true },
+    "mammoth": { "optional": true },
+    "graphology": { "optional": true }
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.27.0",
+    "@types/node": "^24.0.0",
+    "eslint": "^9.27.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.33.0",
+    "vitest": "^3.1.4"
+  }
+}

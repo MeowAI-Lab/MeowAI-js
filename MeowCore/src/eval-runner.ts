@@ -1,0 +1,252 @@
+/**
+ * Wave 4 P5: Universal Domain-Agnostic Golden Dataset Eval Runner (Ch16).
+ *
+ * Loads any project's JSONL golden dataset, runs `k` trials per case via an OpenAI-compatible
+ * chat adapter or custom async executor, and computes exact `pass@1`, `pass@k`, `pass^k`,
+ * prompt cache hit ratio, and exact `Rational` USD cost gates.
+ */
+
+import fs from "node:fs";
+import { performance } from "node:perf_hooks";
+
+import { z } from "zod";
+
+import type { OpenAICompatibleChatAdapter } from "./adapters.js";
+import { DEFAULT_MODEL_PRICING, type ModelPricing } from "./billing.js";
+import { bernoulliPassPowK, exactPassAtK, exactPassHatK } from "./evaluation.js";
+import { Rational } from "./rational.js";
+
+export const GoldenEvalCaseSchema = z.object({
+  case_id: z.string(),
+  prompt: z.string(),
+  system_prompt: z.string().default("You are a concise, accurate assistant."),
+  expected_substrings: z.array(z.string()).default([]),
+  forbidden_substrings: z.array(z.string()).default([]),
+  tags: z.array(z.string()).default([]),
+  metadata: z.record(z.unknown()).default({}),
+});
+
+export type GoldenEvalCase = z.output<typeof GoldenEvalCaseSchema>;
+
+export interface EvalTrialOutcome {
+  readonly output_text: string;
+  readonly prompt_tokens?: number;
+  readonly cached_tokens?: number;
+  readonly completion_tokens?: number;
+  readonly model_id?: string;
+  readonly latency_ms?: number;
+  readonly error?: string | null;
+}
+
+export interface GoldenEvalCaseSummary {
+  readonly case_id: string;
+  readonly trials: number;
+  readonly passed_trials: number;
+  readonly pass_at_1: number;
+  readonly pass_at_k: number;
+  readonly pass_hat_k: number;
+  readonly bernoulli_pass_pow_k: number;
+  readonly avg_latency_ms: number;
+  readonly cost_usd_fraction: string;
+}
+
+export interface GoldenEvalReport {
+  readonly total_cases: number;
+  readonly trials_per_case: number;
+  readonly mean_pass_at_1: number;
+  readonly mean_pass_at_k: number;
+  readonly mean_pass_hat_k: number;
+  readonly prompt_cache_hit_ratio: number;
+  readonly total_cost_usd_fraction: string;
+  readonly total_cost_usd_float: number;
+  readonly gate_passed: boolean;
+  readonly gate_failures: readonly string[];
+  readonly cases: readonly GoldenEvalCaseSummary[];
+}
+
+export type EvalExecutor = (
+  evalCase: GoldenEvalCase,
+  trialIdx: number,
+) => Promise<EvalTrialOutcome>;
+
+export type EvalGrader = (evalCase: GoldenEvalCase, outputText: string) => boolean;
+
+export function loadGoldenCasesJsonl(filePath: string): GoldenEvalCase[] {
+  const cases: GoldenEvalCase[] = [];
+  const rawContent = fs.readFileSync(filePath, "utf8");
+  for (const rawLine of rawContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parsed = GoldenEvalCaseSchema.parse(JSON.parse(line));
+    cases.push(parsed);
+  }
+  return cases;
+}
+
+export function gradeGoldenOutput(evalCase: GoldenEvalCase, outputText: string): boolean {
+  const lowered = outputText.toLowerCase();
+  if (evalCase.expected_substrings.some((req) => !lowered.includes(req.toLowerCase()))) {
+    return false;
+  }
+  return evalCase.forbidden_substrings.every((bad) => !lowered.includes(bad.toLowerCase()));
+}
+
+function roundTo(val: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(val * factor) / factor;
+}
+
+export class GoldenEvalRunner {
+  private readonly executor: EvalExecutor | null;
+  private readonly chatAdapter: OpenAICompatibleChatAdapter | null;
+  private readonly pricing: Record<string, ModelPricing>;
+  private readonly grader: EvalGrader;
+
+  public constructor(options: {
+    executor?: EvalExecutor | null;
+    chatAdapter?: OpenAICompatibleChatAdapter | null;
+    pricing?: Record<string, ModelPricing>;
+    grader?: EvalGrader;
+  }) {
+    if (!options.executor && !options.chatAdapter) {
+      throw new Error("Provide either `executor` or `chatAdapter` to GoldenEvalRunner.");
+    }
+    this.executor = options.executor ?? null;
+    this.chatAdapter = options.chatAdapter ?? null;
+    this.pricing = { ...(options.pricing ?? DEFAULT_MODEL_PRICING) };
+    this.grader = options.grader ?? gradeGoldenOutput;
+  }
+
+  private async runTrial(evalCase: GoldenEvalCase, trialIdx: number): Promise<EvalTrialOutcome> {
+    if (this.executor) {
+      return await this.executor(evalCase, trialIdx);
+    }
+    const adapter = this.chatAdapter!;
+    const t0 = performance.now();
+    const res = await adapter.complete(
+      [
+        { role: "system", content: evalCase.system_prompt },
+        { role: "user", content: evalCase.prompt },
+      ],
+      { temperature: 0.0 },
+    );
+    const elapsedMs = performance.now() - t0;
+    return {
+      output_text: res.content,
+      prompt_tokens: res.prompt_tokens,
+      cached_tokens: res.cached_tokens,
+      completion_tokens: res.completion_tokens,
+      model_id: res.model || adapter.config.model,
+      latency_ms: roundTo(elapsedMs, 2),
+      error: null,
+    };
+  }
+
+  private computeTrialCost(outcome: EvalTrialOutcome): Rational {
+    const modelId = outcome.model_id ?? "scripted-offline-v1";
+    const price = this.pricing[modelId] ?? this.pricing["scripted-offline-v1"];
+    if (!price) return Rational.ZERO;
+    const promptTokens = outcome.prompt_tokens ?? 0;
+    const cachedTokens = outcome.cached_tokens ?? 0;
+    const completionTokens = outcome.completion_tokens ?? 0;
+    const uncached = Math.max(0, promptTokens - cachedTokens);
+    return Rational.of(uncached, 1_000_000)
+      .mul(price.input_per_1m)
+      .add(Rational.of(Math.max(0, cachedTokens), 1_000_000).mul(price.cache_read_per_1m))
+      .add(Rational.of(Math.max(0, completionTokens), 1_000_000).mul(price.output_per_1m));
+  }
+
+  public async run(
+    cases: readonly GoldenEvalCase[],
+    options: {
+      trialsPerCase?: number;
+      minPassAt1?: number;
+      minPassHatK?: number;
+      maxTotalCostUsd?: Rational | null;
+    } = {},
+  ): Promise<GoldenEvalReport> {
+    const k = Math.max(1, Math.trunc(options.trialsPerCase ?? 3));
+    const minPassAt1 = options.minPassAt1 ?? 0.8;
+    const minPassHatK = options.minPassHatK ?? 0.5;
+    const maxTotalCostUsd = options.maxTotalCostUsd ?? null;
+
+    const summaries: GoldenEvalCaseSummary[] = [];
+    let totalCost = Rational.ZERO;
+    let totalPromptTokens = 0;
+    let totalCachedTokens = 0;
+
+    for (const evalCase of cases) {
+      let passed = 0;
+      let caseCost = Rational.ZERO;
+      const latencies: number[] = [];
+
+      for (let trialIdx = 0; trialIdx < k; trialIdx += 1) {
+        const outcome = await this.runTrial(evalCase, trialIdx);
+        latencies.push(outcome.latency_ms ?? 0);
+        totalPromptTokens += Math.max(0, outcome.prompt_tokens ?? 0);
+        totalCachedTokens += Math.max(0, outcome.cached_tokens ?? 0);
+        const tCost = this.computeTrialCost(outcome);
+        caseCost = caseCost.add(tCost);
+        totalCost = totalCost.add(tCost);
+        if (outcome.error == null && this.grader(evalCase, outcome.output_text)) {
+          passed += 1;
+        }
+      }
+
+      const avgLatency =
+        latencies.length > 0
+          ? roundTo(latencies.reduce((a, b) => a + b, 0) / latencies.length, 2)
+          : 0.0;
+
+      summaries.push({
+        case_id: evalCase.case_id,
+        trials: k,
+        passed_trials: passed,
+        pass_at_1: exactPassAtK(k, passed, 1),
+        pass_at_k: exactPassAtK(k, passed, k),
+        pass_hat_k: exactPassHatK(k, passed, k),
+        bernoulli_pass_pow_k: bernoulliPassPowK(k, passed, k),
+        avg_latency_ms: avgLatency,
+        cost_usd_fraction: caseCost.toString(),
+      });
+    }
+
+    const nCases = summaries.length;
+    const meanP1 =
+      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_at_1, 0) / nCases, 4) : 0.0;
+    const meanPk =
+      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_at_k, 0) / nCases, 4) : 0.0;
+    const meanHat =
+      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_hat_k, 0) / nCases, 4) : 0.0;
+    const cacheRatio =
+      totalPromptTokens > 0 ? roundTo(totalCachedTokens / totalPromptTokens, 4) : 0.0;
+
+    const failures: string[] = [];
+    if (nCases === 0) failures.push("EMPTY_DATASET");
+    if (meanP1 < minPassAt1) {
+      failures.push(`PASS_AT_1_BELOW_THRESHOLD:${meanP1}<${minPassAt1}`);
+    }
+    if (meanHat < minPassHatK) {
+      failures.push(`PASS_HAT_K_BELOW_THRESHOLD:${meanHat}<${minPassHatK}`);
+    }
+    if (maxTotalCostUsd !== null && totalCost.gt(maxTotalCostUsd)) {
+      failures.push(
+        `COST_EXCEEDED:${totalCost.toNumber().toFixed(6)}>${maxTotalCostUsd.toNumber().toFixed(6)}`,
+      );
+    }
+
+    return {
+      total_cases: nCases,
+      trials_per_case: k,
+      mean_pass_at_1: meanP1,
+      mean_pass_at_k: meanPk,
+      mean_pass_hat_k: meanHat,
+      prompt_cache_hit_ratio: cacheRatio,
+      total_cost_usd_fraction: totalCost.toString(),
+      total_cost_usd_float: totalCost.toRoundedNumber(6),
+      gate_passed: failures.length === 0,
+      gate_failures: failures,
+      cases: summaries,
+    };
+  }
+}

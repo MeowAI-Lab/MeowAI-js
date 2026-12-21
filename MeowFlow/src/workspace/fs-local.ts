@@ -1,0 +1,628 @@
+/**
+ * Bottom-layer controlled WorkspaceFilesystem (O_NOFOLLOW, Read-before-Write, Edit Router & Checkpoints).
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+import { PolicyDeniedError, TerminalBusinessError } from "../domain/errors.js";
+import { sha256Hex } from "../domain/ports.js";
+import type { WorkspaceFilesystemProtocol } from "../domain/protocols.js";
+import {
+  assertPathContained,
+  isProtectedPath,
+} from "../harness/capabilities/policy-and-authz.js";
+
+function compareCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function splitLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const trimmed = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n") || text.endsWith("\r")
+      ? text.slice(0, -1)
+      : text;
+  return trimmed.split(/\r\n|\n|\r/);
+}
+
+function matchGlobPath(relPath: string, pattern: string): boolean {
+  const normPattern = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  let regexStr = "^";
+  for (let i = 0; i < normPattern.length; i += 1) {
+    if (normPattern.slice(i, i + 3) === "**/") {
+      regexStr += "(?:.*/)?";
+      i += 2;
+      continue;
+    }
+    if (normPattern.slice(i, i + 2) === "**") {
+      regexStr += ".*";
+      i += 1;
+      continue;
+    }
+    const ch = normPattern[i]!;
+    if (ch === "*") {
+      regexStr += "[^/]*";
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+    } else if (ch === "[") {
+      let j = i + 1;
+      if (j < normPattern.length && normPattern[j] === "!") j += 1;
+      if (j < normPattern.length && normPattern[j] === "]") j += 1;
+      while (j < normPattern.length && normPattern[j] !== "]") j += 1;
+      if (j >= normPattern.length) {
+        regexStr += "\\[";
+      } else {
+        let cls = normPattern.slice(i + 1, j);
+        const negated = cls.startsWith("!");
+        if (negated) cls = cls.slice(1);
+        cls = cls.replace(/\\/g, "\\\\").replace(/\[/g, "\\[");
+        if (negated) cls = `^${cls}`;
+        else if (cls.startsWith("^")) cls = `\\^${cls.slice(1)}`;
+        regexStr += `[${cls}]`;
+        i = j;
+      }
+    } else if (/[.+^${}()|\\[\]]/.test(ch)) {
+      regexStr += `\\${ch}`;
+    } else {
+      regexStr += ch;
+    }
+  }
+  regexStr += "$";
+  return new RegExp(regexStr, "s").test(relPath);
+}
+
+function toPosixRelative(root: string, absPath: string): string {
+  return path.relative(root, absPath).split(path.sep).join("/");
+}
+
+function statMtimeMs(stat: fs.BigIntStats): number {
+  return Number(stat.mtimeNs / 1_000_000n);
+}
+
+function walkFilesRecursive(baseDir: string): string[] {
+  const results: string[] = [];
+  const visit = (dir: string): void => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      compareCodePoint(a.name, b.name),
+    );
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile()) {
+        results.push(full);
+      }
+    }
+  };
+  visit(baseDir);
+  return results;
+}
+
+export class ThreadStateFileReadTracker {
+  public readonly read_mtimes_ms: Record<string, number>;
+
+  public constructor(readMtimesMs?: Record<string, number>) {
+    this.read_mtimes_ms = { ...(readMtimesMs ?? {}) };
+  }
+
+  public markRead(relPath: string, mtimeMs: number): void {
+    this.read_mtimes_ms[relPath] = mtimeMs;
+  }
+
+  public assertReadAndFresh(
+    relPath: string,
+    options: { currentMtimeMs: number; expectedMtimeMs?: number | null },
+  ): void {
+    if (!(relPath in this.read_mtimes_ms)) {
+      throw new TerminalBusinessError(
+        `Read-before-Write violated for '${relPath}': read the file before modifying it.`,
+        {
+          errorCode: "READ_BEFORE_WRITE_REQUIRED",
+          hint: `Call read_file('${relPath}') first to observe current contents and mtime.`,
+        },
+      );
+    }
+    const reference =
+      options.expectedMtimeMs !== undefined && options.expectedMtimeMs !== null
+        ? options.expectedMtimeMs
+        : this.read_mtimes_ms[relPath]!;
+    if (options.currentMtimeMs !== reference) {
+      throw new TerminalBusinessError(
+        `Optimistic lock conflict on '${relPath}': expected mtime ${reference}, disk has ${options.currentMtimeMs}.`,
+        {
+          errorCode: "FILE_MTIME_CONFLICT",
+          hint: `Re-read '${relPath}' to merge latest disk state before retrying write/edit.`,
+        },
+      );
+    }
+  }
+
+  public exportState(): Record<string, number> {
+    return { ...this.read_mtimes_ms };
+  }
+
+  public static fromState(state: Record<string, number>): ThreadStateFileReadTracker {
+    return new ThreadStateFileReadTracker(state);
+  }
+}
+
+export class ModelAwareEditRouter {
+  public static selectEditTool(modelName: string): "apply_patch" | "editor" {
+    const lower = modelName.toLowerCase();
+    if (["gpt", "codex", "o1", "o3", "o4"].some((tok) => lower.includes(tok))) {
+      return "apply_patch";
+    }
+    return "editor";
+  }
+
+  public static assertNotBothExposed(toolNames: ReadonlySet<string>): void {
+    if (toolNames.has("apply_patch") && toolNames.has("editor")) {
+      throw new Error(
+        "Never expose both 'apply_patch' and 'editor' simultaneously; pick one via ModelAwareEditRouter.",
+      );
+    }
+  }
+}
+
+export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
+  private readonly _root: string;
+  public readonly read_tracker: ThreadStateFileReadTracker;
+  private readonly maxReadBytes: number;
+
+  public constructor(
+    root: string,
+    options: {
+      readTracker?: ThreadStateFileReadTracker | null;
+      maxReadBytes?: number;
+    } = {},
+  ) {
+    fs.mkdirSync(path.resolve(root), { recursive: true });
+    this._root = fs.realpathSync(path.resolve(root));
+    this.read_tracker = options.readTracker ?? new ThreadStateFileReadTracker();
+    this.maxReadBytes = options.maxReadBytes ?? 2_000_000;
+  }
+
+  public get root(): string {
+    return this._root;
+  }
+
+  private safeResolveSync(relPath: string): readonly [string, string] {
+    if (isProtectedPath(relPath)) {
+      throw new PolicyDeniedError(`Protected workspace path '${relPath}' is blocked.`, {
+        ruleId: "WORKSPACE_PROTECTED_PATH",
+      });
+    }
+    let candidate: string;
+    if (path.isAbsolute(relPath)) {
+      candidate = relPath;
+    } else {
+      candidate = path.join(this._root, relPath);
+      let walk = this._root;
+      const parts = relPath.split(/[\\/]+/);
+      for (const part of parts) {
+        if (part === "" || part === ".") continue;
+        if (part === "..") {
+          throw new PolicyDeniedError(
+            `Parent traversal '..' forbidden in workspace path '${relPath}'.`,
+            { ruleId: "WORKSPACE_TRAVERSAL_DENY" },
+          );
+        }
+        walk = path.join(walk, part);
+        try {
+          if (fs.lstatSync(walk).isSymbolicLink()) {
+            throw new PolicyDeniedError(
+              `Symlink component blocked in workspace path '${relPath}'.`,
+              { ruleId: "WORKSPACE_SYMLINK_DENY" },
+            );
+          }
+        } catch (err) {
+          if (err instanceof PolicyDeniedError) throw err;
+          // Non-existent intermediate path is fine for write creation.
+        }
+      }
+    }
+    const resolved = assertPathContained(this._root, candidate);
+    const canonicalRel = toPosixRelative(this._root, resolved);
+    if (isProtectedPath(canonicalRel)) {
+      throw new PolicyDeniedError(
+        `Resolved protected workspace path '${canonicalRel}' is blocked.`,
+        { ruleId: "WORKSPACE_PROTECTED_PATH" },
+      );
+    }
+    return [resolved, canonicalRel];
+  }
+
+  private readBytesNofollowSync(target: string): readonly [Buffer, number] {
+    const nofollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+    const fd = fs.openSync(target, fs.constants.O_RDONLY | nofollowFlag);
+    try {
+      const st = fs.fstatSync(fd, { bigint: true });
+      const size = Number(st.size);
+      if (size > this.maxReadBytes) {
+        throw new TerminalBusinessError(
+          `File exceeds max_read_bytes (${size} > ${this.maxReadBytes})`,
+          {
+            errorCode: "FILE_TOO_LARGE",
+            hint: "Use read_file with smaller offset_line/limit_lines or grep instead.",
+          },
+        );
+      }
+      const raw = fs.readFileSync(fd);
+      return [raw, statMtimeMs(st)];
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  public async ls(relPath = "."): Promise<string[]> {
+    const target =
+      relPath === "" || relPath === "." ? this._root : this.safeResolveSync(relPath)[0];
+    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      return [];
+    }
+    const entries: string[] = [];
+    const children = fs
+      .readdirSync(target, { withFileTypes: true })
+      .sort((a, b) => compareCodePoint(a.name, b.name));
+    for (const child of children) {
+      if (child.isSymbolicLink()) continue;
+      const full = path.join(target, child.name);
+      const rel = toPosixRelative(this._root, full);
+      if (isProtectedPath(rel)) continue;
+      entries.push(child.isDirectory() ? `${rel}/` : rel);
+    }
+    return entries;
+  }
+
+  public async readFile(
+    relPath: string,
+    options: { offsetLine?: number; limitLines?: number } = {},
+  ): Promise<string> {
+    const offsetLine = options.offsetLine ?? 1;
+    const limitLines = options.limitLines ?? 200;
+    const [target, rel] = this.safeResolveSync(relPath);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      throw new Error(`Workspace file not found: ${rel}`);
+    }
+    const [raw, mtimeMs] = this.readBytesNofollowSync(target);
+    this.read_tracker.markRead(rel, mtimeMs);
+    const decoded = raw.toString("utf8");
+    const lines = splitLines(decoded);
+    const start = Math.max(0, offsetLine - 1);
+    const end = Math.min(lines.length, start + Math.max(1, limitLines));
+    const header = `@@ lines ${start + 1}-${end} of ${lines.length} | mtime_ms=${mtimeMs} @@`;
+    const numbered: string[] = [];
+    for (let i = start; i < end; i += 1) {
+      numbered.push(`${i + 1}: ${lines[i]!}`);
+    }
+    return [header, ...numbered].join("\n");
+  }
+
+  private writeFileSyncInternal(
+    relPath: string,
+    content: string,
+    expectedMtimeMs: number | null,
+  ): Record<string, unknown> {
+    const [target, rel] = this.safeResolveSync(relPath);
+    if (fs.existsSync(target)) {
+      const currentMtime = statMtimeMs(fs.statSync(target, { bigint: true }));
+      this.read_tracker.assertReadAndFresh(rel, {
+        currentMtimeMs: currentMtime,
+        expectedMtimeMs,
+      });
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = path.join(path.dirname(target), `.${path.basename(target)}.tmp.${process.pid}`);
+    fs.writeFileSync(tmp, content, "utf8");
+    fs.renameSync(tmp, target);
+    const newMtime = statMtimeMs(fs.statSync(target, { bigint: true }));
+    this.read_tracker.markRead(rel, newMtime);
+    return {
+      path: rel,
+      sha256: sha256Hex(content),
+      mtime_ms: newMtime,
+      bytes: Buffer.byteLength(content, "utf8"),
+    };
+  }
+
+  public async writeFile(
+    relPath: string,
+    content: string,
+    options: { expectedMtimeMs?: number | null } = {},
+  ): Promise<Record<string, unknown>> {
+    return this.writeFileSyncInternal(relPath, content, options.expectedMtimeMs ?? null);
+  }
+
+  public async editFile(
+    relPath: string,
+    oldText: string,
+    newText: string,
+    options: { expectedMtimeMs?: number | null } = {},
+  ): Promise<Record<string, unknown>> {
+    const [target, rel] = this.safeResolveSync(relPath);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      throw new Error(`Workspace file not found: ${rel}`);
+    }
+    const [raw, currentMtime] = this.readBytesNofollowSync(target);
+    this.read_tracker.assertReadAndFresh(rel, {
+      currentMtimeMs: currentMtime,
+      expectedMtimeMs: options.expectedMtimeMs ?? null,
+    });
+    const text = raw.toString("utf8");
+    const occurrences = oldText.length === 0 ? 0 : text.split(oldText).length - 1;
+    if (occurrences !== 1) {
+      throw new TerminalBusinessError(
+        `Exact Search/Replace requires count(old_text)==1, found ${occurrences} in '${rel}'.`,
+        {
+          errorCode: "AMBIGUOUS_OR_MISSING_EDIT",
+          hint: "Include more surrounding context lines so old_text matches uniquely.",
+        },
+      );
+    }
+    const updated = text.replace(oldText, () => newText);
+    return this.writeFileSyncInternal(rel, updated, currentMtime);
+  }
+
+  public async delete(relPath: string): Promise<boolean> {
+    const [target, rel] = this.safeResolveSync(relPath);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      return false;
+    }
+    const currentMtime = statMtimeMs(fs.statSync(target, { bigint: true }));
+    this.read_tracker.assertReadAndFresh(rel, { currentMtimeMs: currentMtime });
+    fs.unlinkSync(target);
+    delete this.read_tracker.read_mtimes_ms[rel];
+    return true;
+  }
+
+  public async glob(pattern: string): Promise<string[]> {
+    if (pattern.includes("..")) {
+      throw new PolicyDeniedError("Parent traversal forbidden in glob pattern", {
+        ruleId: "GLOB_TRAVERSAL",
+      });
+    }
+    const allFiles = walkFilesRecursive(this._root);
+    const matches: string[] = [];
+    for (const full of allFiles) {
+      const rel = toPosixRelative(this._root, full);
+      if (isProtectedPath(rel)) continue;
+      if (matchGlobPath(rel, pattern)) {
+        matches.push(rel);
+      }
+    }
+    return matches.sort(compareCodePoint);
+  }
+
+  public async grep(
+    pattern: string,
+    options: { path?: string; maxHits?: number } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const relPath = options.path ?? ".";
+    const maxHits = options.maxHits ?? 50;
+    if (pattern.length > 200 || /\([^)]*[+*][^)]*\)[+*]/.test(pattern)) {
+      throw new PolicyDeniedError("Potential ReDoS regex pattern rejected by safe grep.", {
+        ruleId: "REDOS_PATTERN_DENY",
+      });
+    }
+    const compiled = new RegExp(pattern);
+    const base =
+      relPath === "" || relPath === "." ? this._root : this.safeResolveSync(relPath)[0];
+    const files =
+      fs.existsSync(base) && fs.statSync(base).isFile()
+        ? [base]
+        : fs.existsSync(base)
+          ? walkFilesRecursive(base)
+          : [];
+    const hits: Array<Record<string, unknown>> = [];
+    for (const f of files) {
+      const rel = toPosixRelative(this._root, f);
+      if (isProtectedPath(rel)) continue;
+      const text = fs.readFileSync(f, "utf8");
+      const lines = splitLines(text);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        if (compiled.test(line)) {
+          hits.push({ path: rel, line: i + 1, snippet: line.slice(0, 200) });
+          if (hits.length >= maxHits) return hits;
+        }
+      }
+    }
+    return hits;
+  }
+}
+
+export class VirtualStateFilesystem implements WorkspaceFilesystemProtocol {
+  private readonly files = new Map<string, string>();
+  private readonly versions = new Map<string, number>();
+
+  private static cleanRel(relPath: string): string {
+    return relPath.replace(/^[./]+/, "");
+  }
+
+  public async ls(relPath = "."): Promise<string[]> {
+    const prefix =
+      relPath === "" || relPath === "." ? "" : `${relPath.replace(/^\/+|\/+$/g, "")}/`;
+    return [...this.files.keys()].filter((p) => p.startsWith(prefix)).sort();
+  }
+
+  public async readFile(
+    relPath: string,
+    options: { offsetLine?: number; limitLines?: number } = {},
+  ): Promise<string> {
+    const rel = VirtualStateFilesystem.cleanRel(relPath);
+    if (isProtectedPath(rel)) {
+      throw new PolicyDeniedError(`Protected path '${rel}' denied.`, {
+        ruleId: "WORKSPACE_PROTECTED_PATH",
+      });
+    }
+    const content = this.files.get(rel);
+    if (content === undefined) {
+      throw new Error(`File not found: ${rel}`);
+    }
+    const lines = splitLines(content);
+    const start = Math.max(0, (options.offsetLine ?? 1) - 1);
+    const end = Math.min(lines.length, start + Math.max(1, options.limitLines ?? 200));
+    const numbered: string[] = [];
+    for (let i = start; i < end; i += 1) {
+      numbered.push(`${i + 1}: ${lines[i]!}`);
+    }
+    return numbered.join("\n");
+  }
+
+  public async writeFile(
+    relPath: string,
+    content: string,
+    options: { expectedMtimeMs?: number | null } = {},
+  ): Promise<Record<string, unknown>> {
+    const rel = VirtualStateFilesystem.cleanRel(relPath);
+    if (isProtectedPath(rel)) {
+      throw new PolicyDeniedError(`Protected path '${rel}' denied.`, {
+        ruleId: "WORKSPACE_PROTECTED_PATH",
+      });
+    }
+    const curV = this.versions.get(rel) ?? 0;
+    if (
+      options.expectedMtimeMs !== undefined &&
+      options.expectedMtimeMs !== null &&
+      options.expectedMtimeMs !== curV
+    ) {
+      throw new TerminalBusinessError("Version conflict", {
+        errorCode: "FILE_MTIME_CONFLICT",
+      });
+    }
+    this.files.set(rel, content);
+    this.versions.set(rel, curV + 1);
+    return { path: rel, sha256: sha256Hex(content), mtime_ms: curV + 1 };
+  }
+
+  public async editFile(
+    relPath: string,
+    oldText: string,
+    newText: string,
+    options: { expectedMtimeMs?: number | null } = {},
+  ): Promise<Record<string, unknown>> {
+    const rel = VirtualStateFilesystem.cleanRel(relPath);
+    const text = this.files.get(rel);
+    if (text === undefined) throw new Error(`File not found: ${rel}`);
+    const count = oldText.length === 0 ? 0 : text.split(oldText).length - 1;
+    if (count !== 1) {
+      throw new TerminalBusinessError("Exact match count != 1", {
+        errorCode: "AMBIGUOUS_OR_MISSING_EDIT",
+      });
+    }
+    return this.writeFile(rel, text.replace(oldText, () => newText), options);
+  }
+
+  public async delete(relPath: string): Promise<boolean> {
+    const rel = VirtualStateFilesystem.cleanRel(relPath);
+    return this.files.delete(rel);
+  }
+
+  public async glob(pattern: string): Promise<string[]> {
+    if (pattern.includes("..")) {
+      throw new PolicyDeniedError("Parent traversal forbidden in glob pattern", {
+        ruleId: "GLOB_TRAVERSAL",
+      });
+    }
+    return [...this.files.keys()]
+      .filter((p) => !isProtectedPath(p) && matchGlobPath(p, pattern))
+      .sort(compareCodePoint);
+  }
+
+  public async grep(
+    pattern: string,
+    options: { path?: string } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const compiled = new RegExp(pattern);
+    const hits: Array<Record<string, unknown>> = [];
+    for (const rel of await this.ls(options.path ?? ".")) {
+      const content = this.files.get(rel) ?? "";
+      const lines = splitLines(content);
+      for (let i = 0; i < lines.length; i += 1) {
+        if (compiled.test(lines[i]!)) {
+          hits.push({ path: rel, line: i + 1, snippet: lines[i]!.slice(0, 200) });
+        }
+      }
+    }
+    return hits;
+  }
+}
+
+export class WorkspaceCheckpointer {
+  private readonly root: string;
+  private readonly snapshots = new Map<string, Map<string, Buffer>>();
+  private readonly gitRefs = new Map<string, string>();
+
+  public constructor(root: string) {
+    this.root = fs.realpathSync(path.resolve(root));
+  }
+
+  private isGitRepo(): boolean {
+    return fs.existsSync(path.join(this.root, ".git"));
+  }
+
+  public async capture(checkpointId: string): Promise<string> {
+    if (this.isGitRepo()) {
+      const indexFile = path.join(this.root, ".git", `meowflow_idx_${checkpointId}`);
+      const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+      try {
+        execFileSync("git", ["add", "-A"], { cwd: this.root, env, stdio: "pipe" });
+        const tree = execFileSync("git", ["write-tree"], {
+          cwd: this.root,
+          env,
+          encoding: "utf8",
+          stdio: ["pipe", "pipe", "pipe"],
+        }).trim();
+        this.gitRefs.set(checkpointId, tree);
+        return tree;
+      } finally {
+        if (fs.existsSync(indexFile)) {
+          fs.unlinkSync(indexFile);
+        }
+      }
+    }
+
+    const files = new Map<string, Buffer>();
+    const hashes: Record<string, string> = {};
+    for (const p of walkFilesRecursive(this.root)) {
+      const rel = toPosixRelative(this.root, p);
+      if (isProtectedPath(rel)) continue;
+      const bytes = fs.readFileSync(p);
+      files.set(rel, bytes);
+      hashes[rel] = sha256Hex(bytes);
+    }
+    this.snapshots.set(checkpointId, files);
+    return sha256Hex(hashes);
+  }
+
+  public async restore(checkpointId: string): Promise<void> {
+    const gitTree = this.gitRefs.get(checkpointId);
+    if (gitTree && this.isGitRepo()) {
+      execFileSync("git", ["read-tree", "--reset", "-u", gitTree], {
+        cwd: this.root,
+        stdio: "pipe",
+      });
+      return;
+    }
+    const snapshot = this.snapshots.get(checkpointId);
+    if (!snapshot) {
+      throw new Error(`Workspace checkpoint '${checkpointId}' not found`);
+    }
+    for (const p of walkFilesRecursive(this.root)) {
+      const rel = toPosixRelative(this.root, p);
+      if (isProtectedPath(rel)) continue;
+      if (!snapshot.has(rel)) {
+        fs.unlinkSync(p);
+      }
+    }
+    for (const [rel, content] of snapshot.entries()) {
+      const dest = path.join(this.root, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content);
+    }
+  }
+}

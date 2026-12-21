@@ -1,0 +1,522 @@
+/**
+ * 5-Step Fan-Out Wiki Ingest Compiler, Mermaid Normalizer, Conflict Escalation & Source Retraction.
+ */
+
+import crypto from "node:crypto";
+
+import type { RequestContext } from "../domain/context.js";
+import { WikiShrinkViolationError, antiShrinkMerge } from "./compiler.js";
+import {
+  type RawSource,
+  type WikiPageRecord,
+  type WikiPageStatus,
+  type WikiPageType,
+  createWikiContribution,
+  createWikiFrontmatter,
+  createWikiLogEntry,
+  createWikiPageRecord,
+  createWikiReviewItem,
+} from "./models.js";
+import type { SQLiteWikiStore } from "./store.js";
+
+const SKU_OR_ERR_RE = /\b(?:[A-Z]{2,5}-[A-Z0-9-]+|ERR-[A-Z0-9-]+)\b/g;
+const PROTOCOL_RE = /\b(?:PROTO-[A-Z0-9]+|HTTP\/2|MQTT|gRPC|REST|GraphQL|OAuth2)\b/gi;
+const WARRANTY_CLAIM_RE = /([A-Z]{2,5}-[A-Z0-9-]+)[^\n。]*?(\d+)\s*年[^\n。]*?质保/g;
+const MERMAID_BLOCK_RE = /(```mermaid\s*\n)([\s\S]*?)(\n```)/g;
+const UNQUOTED_NODE_RE = /(\b[A-Za-z0-9_]+)\[([^"\]\n]*[()/:][^"\]\n]*)\]/g;
+
+export function normalizeMermaidBlocks(markdown: string): string {
+  return markdown.replace(
+    MERMAID_BLOCK_RE,
+    (_full, prefix: string, rawBody: string, suffix: string) => {
+      let body = rawBody.replace(/<br\s*\/?>/gi, " / ");
+      body = body.replace(/<[^>]+>/g, "");
+      body = body.replace(
+        UNQUOTED_NODE_RE,
+        (_m, nodeId: string, label: string) => `${nodeId}["${label.trim()}"]`,
+      );
+      return `${prefix}${body}${suffix}`;
+    },
+  );
+}
+
+export function slugifySegment(text: string): string {
+  const raw = text.trim();
+  const asciiStem = raw
+    .toLowerCase()
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const hasNonAscii = [...raw].some((ch) => ch.charCodeAt(0) > 127);
+  if (asciiStem && !hasNonAscii) {
+    return asciiStem;
+  }
+  const digest = crypto.createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 8);
+  return asciiStem ? `${asciiStem}-${digest}` : `doc-${digest}`;
+}
+
+function extractSummary(title: string, content: string): string {
+  for (const line of content.split(/\r?\n/)) {
+    const clean = line.trim().replace(/^[#*\-\s]+/, "").trim();
+    if (clean.length >= 8 && clean !== title) {
+      return clean.slice(0, 50);
+    }
+  }
+  return title.slice(0, 50);
+}
+
+export class WikiIngestEngine {
+  private readonly store: SQLiteWikiStore;
+  private readonly maxLines: number;
+  private readonly retentionFloor: number;
+  private readonly maxFanout: number;
+
+  public constructor(
+    store: SQLiteWikiStore,
+    options: {
+      maxLinesPerPage?: number;
+      retentionFloor?: number;
+      maxFanoutEntities?: number;
+    } = {},
+  ) {
+    this.store = store;
+    this.maxLines = options.maxLinesPerPage ?? 400;
+    this.retentionFloor = options.retentionFloor ?? 0.7;
+    this.maxFanout = options.maxFanoutEntities ?? 12;
+  }
+
+  public async ingestSource(
+    ctx: RequestContext,
+    source: RawSource,
+    options: { forceRecompile?: boolean; forceShrink?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    if (source.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(source.acl_roles)) {
+      throw new Error("Cannot ingest raw source outside caller's tenant/ACL boundary.");
+    }
+
+    const [savedRaw, changed] = await this.store.putRawSource(source);
+    if (!changed && !options.forceRecompile) {
+      return {
+        source_id: source.source_id,
+        action: "skipped_unchanged",
+        affected_slugs: [],
+        conflicts_detected: 0,
+      };
+    }
+
+    const skusAndErrs = [...new Set(savedRaw.content.match(SKU_OR_ERR_RE) ?? [])].sort();
+    const protocols = [
+      ...new Set(
+        (savedRaw.content.match(PROTOCOL_RE) ?? []).map((p) => p.replace(/\s+/g, " ").trim()),
+      ),
+    ].sort();
+    const entityTargets = skusAndErrs.slice(0, this.maxFanout);
+
+    const affectedSlugs: string[] = [];
+    let conflictsDetected = 0;
+    const sourceSlug = `sources/${slugifySegment(savedRaw.source_id)}`;
+
+    const isRestrictedSource = !savedRaw.acl_roles.has("public");
+    const sortedRoles = [...savedRaw.acl_roles].sort();
+    const aclSuffix =
+      isRestrictedSource && sortedRoles.length > 0
+        ? `--${sortedRoles.slice(0, 2).join("_")}`
+        : "";
+
+    // Step 2: Compile 1:1 `sources/<id>` summary page
+    const entityLinks = entityTargets.map((e) => `entities/${slugifySegment(e)}${aclSuffix}`);
+    const srcFacts: string[] = [];
+    const rawLinesList = savedRaw.content.split(/\r?\n/);
+    for (let i = 0; i < rawLinesList.length; i += 1) {
+      const stripped = (rawLinesList[i] ?? "").trim();
+      if (stripped && !stripped.startsWith("#")) {
+        srcFacts.push(`- [src: ${savedRaw.rel_path}#L${i + 1}] ${stripped.replace(/^-\s*/, "")}`);
+      }
+    }
+    const cappedFacts = srcFacts.slice(0, Math.max(10, this.maxLines - 30));
+
+    const inferredLinks =
+      entityLinks.length > 0
+        ? entityLinks.map((slug, idx) => `[[${slug}|${entityTargets[idx]}]]`).join(", ")
+        : "暂无跨页实体关联";
+
+    const sourceBody = normalizeMermaidBlocks(
+      `# ${savedRaw.title}\n\n` +
+        "## 已核验原文事实 ([src])\n" +
+        `${cappedFacts.join("\n")}\n\n` +
+        "## 关联实体与概念 ([inferred])\n" +
+        `- [inferred] 本文涉及核心实体：${inferredLinks}\n`,
+    );
+
+    const existingSrcPage = await this.store.getPage(ctx, sourceSlug);
+    const sourcePage = await this.mergeAndSavePage({
+      ctx,
+      existing: existingSrcPage,
+      slug: sourceSlug,
+      title: savedRaw.title,
+      pageType: "source",
+      summary: extractSummary(savedRaw.title, savedRaw.content),
+      aliases: [savedRaw.source_id, ...skusAndErrs.slice(0, 4)],
+      tags: [savedRaw.category, ...protocols.slice(0, 4).map((p) => slugifySegment(p))],
+      newSources: [savedRaw.rel_path],
+      aclRoles: sortedRoles,
+      candidateBody: sourceBody,
+      rawSource: savedRaw,
+      forceShrink: options.forceShrink ?? false,
+    });
+    affectedSlugs.push(sourcePage.frontmatter.slug);
+
+    // Step 3 & 4: Fan-out update linked entity pages + explicit conflict/contradiction detection
+    for (const ent of entityTargets) {
+      const entSlug = `entities/${slugifySegment(ent)}${aclSuffix}`;
+      const matchingLines: string[] = [];
+      let inEntitySectionLevel: number | null = null;
+
+      for (let i = 0; i < rawLinesList.length; i += 1) {
+        const line = rawLinesList[i] ?? "";
+        const hMatch = /^(#{1,6})\s+/.exec(line);
+        if (hMatch) {
+          const lvl = hMatch[1]!.length;
+          if (line.includes(ent)) {
+            inEntitySectionLevel = lvl;
+            matchingLines.push(
+              `- [src: ${savedRaw.rel_path}#L${i + 1}] ${line.trim().replace(/^[#*\-\s]+/, "")}`,
+            );
+            continue;
+          }
+          if (inEntitySectionLevel !== null && lvl <= inEntitySectionLevel) {
+            inEntitySectionLevel = null;
+          }
+        }
+        if (inEntitySectionLevel !== null || line.includes(ent)) {
+          const cleanLn = line.trim();
+          if (cleanLn) {
+            matchingLines.push(
+              `- [src: ${savedRaw.rel_path}#L${i + 1}] ${cleanLn.replace(/^[#*\-\s]+/, "")}`,
+            );
+          }
+        }
+      }
+
+      if (matchingLines.length === 0) {
+        continue;
+      }
+
+      const existingEnt = await this.store.getPage(ctx, entSlug);
+      let conflictNote = "";
+      let pageStatus: WikiPageStatus = "active";
+
+      if (existingEnt !== null) {
+        const oldYears = new Set<string>();
+        for (const m of existingEnt.body.matchAll(WARRANTY_CLAIM_RE)) {
+          if (m[1] === ent && m[2]) oldYears.add(m[2]);
+        }
+        const newYears = new Set<string>();
+        for (const m of matchingLines.join("\n").matchAll(WARRANTY_CLAIM_RE)) {
+          if (m[1] === ent && m[2]) newYears.add(m[2]);
+        }
+        const oldArr = [...oldYears].sort();
+        const newArr = [...newYears].sort();
+        const differs =
+          oldArr.length > 0 &&
+          newArr.length > 0 &&
+          (oldArr.length !== newArr.length || oldArr.some((v, idx) => v !== newArr[idx]));
+
+        if (differs) {
+          conflictsDetected += 1;
+          pageStatus = "contested";
+          conflictNote =
+            "\n\n## Contested / Disagreements\n" +
+            `- [open-question] 检测到 ${ent} 质保年限跨源冲突：` +
+            `既有记录 [${oldArr.join(", ")}] 年 vs 新来源 \`${savedRaw.rel_path}\` 声称 [${newArr.join(", ")}] 年，待人工复核裁决。\n`;
+          await this.store.createReview(
+            createWikiReviewItem({
+              tenant_id: ctx.tenant_id,
+              kind: "contradiction",
+              slug: entSlug,
+              severity: "HIGH",
+              summary: `实体 ${ent} 质保年限冲突 (${JSON.stringify(oldArr)} vs ${JSON.stringify(newArr)})`,
+              diff_preview: matchingLines.slice(0, 3).join("\n"),
+            }),
+          );
+        }
+      }
+
+      let mergedBody: string;
+      if (existingEnt !== null) {
+        const existingLines = existingEnt.body.trim();
+        const newLinesOnly = matchingLines.filter((ln) => !existingLines.includes(ln));
+        mergedBody = existingLines;
+        if (newLinesOnly.length > 0) {
+          mergedBody += `\n\n### 来自 [[${sourceSlug}|${savedRaw.title}]] 的补充事实\n${newLinesOnly.join("\n")}`;
+        }
+        mergedBody += conflictNote;
+      } else {
+        mergedBody =
+          `# ${ent}\n\n` +
+          "## 已核验原文事实 ([src])\n" +
+          `${matchingLines.join("\n")}\n\n` +
+          `## 来源索引 ([inferred])\n- [inferred] 主来源文档：[[${sourceSlug}|${savedRaw.title}]]\n` +
+          conflictNote;
+      }
+
+      mergedBody = normalizeMermaidBlocks(mergedBody);
+      const bodyLines = mergedBody.split(/\r?\n/);
+      if (bodyLines.length > this.maxLines - 25) {
+        mergedBody = bodyLines.slice(0, this.maxLines - 25).join("\n");
+      }
+
+      let entAclRoles: string[];
+      if (existingEnt !== null) {
+        const intersection = existingEnt.frontmatter.acl_roles.filter((r) =>
+          savedRaw.acl_roles.has(r),
+        );
+        entAclRoles =
+          intersection.length > 0 ? [...new Set(intersection)].sort() : sortedRoles;
+      } else {
+        entAclRoles = sortedRoles;
+      }
+
+      const savedEnt = await this.mergeAndSavePage({
+        ctx,
+        existing: existingEnt,
+        slug: entSlug,
+        title: existingEnt ? existingEnt.frontmatter.title : `${ent} 技术档案`,
+        pageType: "entity",
+        summary: existingEnt ? existingEnt.frontmatter.summary : `${ent} 规格/排障/质保聚合页`,
+        aliases: [ent],
+        tags: [savedRaw.category],
+        newSources: [savedRaw.rel_path],
+        aclRoles: entAclRoles,
+        candidateBody: mergedBody,
+        rawSource: savedRaw,
+        statusOverride: pageStatus,
+        forceShrink: options.forceShrink ?? false,
+      });
+      affectedSlugs.push(savedEnt.frontmatter.slug);
+    }
+
+    // Step 5: Append episodic `log.md` entry
+    await this.store.appendLog(
+      createWikiLogEntry({
+        tenant_id: ctx.tenant_id,
+        operation: "ingest",
+        summary: `Compiled source '${savedRaw.source_id}' (${affectedSlugs.length} page(s), ${conflictsDetected} conflict(s))`,
+        affected_slugs: affectedSlugs,
+      }),
+    );
+
+    return {
+      source_id: savedRaw.source_id,
+      action: "compiled",
+      affected_slugs: affectedSlugs,
+      conflicts_detected: conflictsDetected,
+    };
+  }
+
+  private async mergeAndSavePage(params: {
+    ctx: RequestContext;
+    existing: WikiPageRecord | null;
+    slug: string;
+    title: string;
+    pageType: WikiPageType;
+    summary: string;
+    aliases: string[];
+    tags: string[];
+    newSources: string[];
+    aclRoles: string[];
+    candidateBody: string;
+    rawSource: RawSource;
+    statusOverride?: WikiPageStatus | null;
+    forceShrink?: boolean;
+  }): Promise<WikiPageRecord> {
+    const { ctx, existing, slug, rawSource } = params;
+    const contrib = createWikiContribution({
+      tenant_id: ctx.tenant_id,
+      source_id: rawSource.source_id,
+      page_slug: slug,
+      source_sha256: rawSource.content_hash,
+    });
+
+    if (existing !== null) {
+      let checkedBody: string;
+      try {
+        checkedBody = antiShrinkMerge(existing.body, params.candidateBody, {
+          slug,
+          retentionFloor: this.retentionFloor,
+          force: params.forceShrink ?? false,
+        });
+      } catch (err) {
+        if (err instanceof WikiShrinkViolationError) {
+          await this.store.createReview(
+            createWikiReviewItem({
+              tenant_id: ctx.tenant_id,
+              kind: "shrink_blocked",
+              slug,
+              severity: "HIGH",
+              summary: `Page '${slug}' compile update blocked by 70% anti-shrink guard.`,
+            }),
+          );
+        }
+        throw err;
+      }
+
+      const mergedFm = {
+        ...existing.frontmatter,
+        aliases: [...new Set([...existing.frontmatter.aliases, ...params.aliases])].sort(),
+        tags: [...new Set([...existing.frontmatter.tags, ...params.tags])].sort(),
+        sources: [...new Set([...existing.frontmatter.sources, ...params.newSources])].sort(),
+        acl_roles: [...new Set(params.aclRoles)].sort(),
+        status: params.statusOverride ?? existing.frontmatter.status,
+        last_verified: new Date(),
+      };
+      const page = createWikiPageRecord({ frontmatter: mergedFm, body: checkedBody });
+      return this.store.savePage(page, {
+        expectedVersion: existing.frontmatter.version,
+        reason: `ingest:${rawSource.source_id}`,
+        authorId: ctx.user_id,
+        contributions: [contrib],
+      });
+    }
+
+    const fm = createWikiFrontmatter({
+      slug,
+      title: params.title,
+      type: params.pageType,
+      summary: params.summary.slice(0, 120),
+      aliases: [...new Set(params.aliases)].sort(),
+      tags: [...new Set(params.tags)].sort(),
+      status: params.statusOverride ?? "active",
+      sources: [...new Set(params.newSources)].sort(),
+      tenant_id: ctx.tenant_id,
+      acl_roles: [...new Set(params.aclRoles)].sort(),
+    });
+    const page = createWikiPageRecord({ frontmatter: fm, body: params.candidateBody });
+    return this.store.savePage(page, {
+      reason: `ingest:${rawSource.source_id}`,
+      authorId: ctx.user_id,
+      contributions: [contrib],
+    });
+  }
+
+  public async retractSource(
+    ctx: RequestContext,
+    sourceId: string,
+  ): Promise<Record<string, unknown>> {
+    const res = await this.store.deleteRawSource(ctx, sourceId);
+    if (!res.deleted) {
+      return { retracted: false, deleted_pages: [], recompile_pages: [] };
+    }
+
+    const deletedPages: string[] = [];
+    for (const slug of res.delete_candidates) {
+      if (await this.store.deletePage(ctx, slug)) {
+        deletedPages.push(slug);
+      }
+    }
+
+    const recompilePages = [...res.recompile_candidates];
+    const rebuiltPages: string[] = [];
+    const survivingSources = await this.store.listRawSources(ctx);
+
+    for (const slug of recompilePages) {
+      const existingPage = await this.store.getPage(ctx, slug);
+      if (existingPage !== null) {
+        const entityTokens = [
+          existingPage.frontmatter.title,
+          ...existingPage.frontmatter.aliases,
+        ];
+        const primaryToken =
+          existingPage.frontmatter.aliases[0] ?? slug.split("/").pop() ?? slug;
+        const rebuiltSections: string[] = [];
+        const survivingRels: string[] = [];
+        const survivingTags = new Set<string>();
+        const survivingAcl = new Set<string>();
+
+        for (const src of survivingSources) {
+          const matching = src.content
+            .split(/\r?\n/)
+            .filter((ln) => ln.trim().length > 0 && entityTokens.some((tok) => tok && ln.includes(tok)))
+            .map((ln) => `- [src] ${ln.trim()} (来源: \`${src.rel_path}\`)`);
+          if (matching.length > 0) {
+            const srcSlug = `sources/${slugifySegment(src.source_id)}`;
+            rebuiltSections.push(
+              `### 来自 [[${srcSlug}|${src.title}]] 的已核验事实\n${matching.join("\n")}`,
+            );
+            survivingRels.push(src.rel_path);
+            survivingTags.add(src.category);
+            for (const r of src.acl_roles) {
+              survivingAcl.add(r);
+            }
+          }
+        }
+
+        if (rebuiltSections.length > 0) {
+          const rebuiltBody =
+            `# ${primaryToken}\n\n` +
+            "## 已核验原文事实 ([src])\n\n" +
+            rebuiltSections.join("\n\n");
+          const rebuiltFm = {
+            ...existingPage.frontmatter,
+            sources: [...new Set(survivingRels)].sort(),
+            tags:
+              survivingTags.size > 0
+                ? [...survivingTags].sort()
+                : existingPage.frontmatter.tags,
+            acl_roles:
+              survivingAcl.size > 0
+                ? [...survivingAcl].sort()
+                : existingPage.frontmatter.acl_roles,
+            status: "active" as const,
+            last_verified: new Date(),
+          };
+          try {
+            await this.store.savePage(
+              createWikiPageRecord({
+                frontmatter: rebuiltFm,
+                body: normalizeMermaidBlocks(rebuiltBody),
+              }),
+              {
+                expectedVersion: existingPage.frontmatter.version,
+                reason: `retract_rebuild:${sourceId}`,
+                authorId: ctx.user_id,
+                allowHumanOverride: false,
+              },
+            );
+            rebuiltPages.push(slug);
+          } catch {
+            // Preserve human-locked or conflicted page for manual recompilation
+          }
+        }
+      }
+
+      await this.store.createReview(
+        createWikiReviewItem({
+          tenant_id: ctx.tenant_id,
+          kind: "stale",
+          slug,
+          severity: rebuiltPages.includes(slug) ? "LOW" : "MEDIUM",
+          summary: rebuiltPages.includes(slug)
+            ? `Source '${sourceId}' was retracted; page '${slug}' was automatically rebuilt from surviving sources.`
+            : `Source '${sourceId}' was retracted; page '${slug}' requires manual recompilation.`,
+        }),
+      );
+    }
+
+    await this.store.appendLog(
+      createWikiLogEntry({
+        tenant_id: ctx.tenant_id,
+        operation: "retract",
+        summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${recompilePages.length}, rebuilt=${rebuiltPages.length})`,
+        affected_slugs: [...deletedPages, ...recompilePages],
+      }),
+    );
+
+    return {
+      retracted: true,
+      source_id: sourceId,
+      deleted_pages: deletedPages,
+      recompile_pages: recompilePages,
+      rebuilt_pages: rebuiltPages,
+    };
+  }
+}

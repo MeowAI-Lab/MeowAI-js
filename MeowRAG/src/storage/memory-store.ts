@@ -1,0 +1,406 @@
+/**
+ * Zero-Docker in-memory storage, index-level pre-filtered hybrid search, spill & event stores.
+ */
+
+import { performance } from "node:perf_hooks";
+
+import type { RequestContext } from "../domain/context.js";
+import {
+  createRetrievedEvidence,
+  type Chunk,
+  type Document,
+  type GrepMatch,
+  type OutlineItem,
+  type RetrievedEvidence,
+  type RunEvent,
+} from "../domain/models.js";
+import type {
+  BlobSpillStore,
+  DocumentStore,
+  EventStore,
+  VectorIndex,
+} from "../domain/protocols.js";
+import { tokenizeCjkAndWords } from "../gateway/mock-provider.js";
+
+export function splitLines(text: string): string[] {
+  if (!text) return [];
+  return text.replace(/\r?\n$/, "").split(/\r?\n/);
+}
+
+export function utf8TruncateLines(
+  lines: readonly string[],
+  options: { startLineNo: number; maxBytes: number },
+): [string, number | null] {
+  const out: string[] = [];
+  let usedBytes = 0;
+  for (let offset = 0; offset < lines.length; offset += 1) {
+    const lineNo = options.startLineNo + offset;
+    const formatted = `${lineNo}: ${lines[offset]}`;
+    const encodedLen = Buffer.byteLength(`${formatted}\n`, "utf8");
+    if (out.length > 0 && usedBytes + encodedLen > options.maxBytes) {
+      return [out.join("\n"), lineNo];
+    }
+    if (out.length === 0 && encodedLen > options.maxBytes) {
+      let lo = 0;
+      let hi = formatted.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi + 1) / 2);
+        if (Buffer.byteLength(formatted.slice(0, mid), "utf8") <= options.maxBytes) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (lo > 0) {
+        const prevCode = formatted.charCodeAt(lo - 1);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+          lo -= 1;
+        }
+      }
+      out.push(formatted.slice(0, lo));
+      return [out.join("\n"), offset + 1 < lines.length ? lineNo + 1 : null];
+    }
+    out.push(formatted);
+    usedBytes += encodedLen;
+  }
+  return [out.join("\n"), null];
+}
+
+export function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
+  if (a.length !== b.length) return 0.0;
+  let dot = 0.0;
+  let naSq = 0.0;
+  let nbSq = 0.0;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    dot += x * y;
+    naSq += x * x;
+    nbSq += y * y;
+  }
+  const na = Math.sqrt(naSq);
+  const nb = Math.sqrt(nbSq);
+  if (na === 0.0 || nb === 0.0) return 0.0;
+  return dot / (na * nb);
+}
+
+export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
+  private readonly rrfK: number;
+  private readonly recencyHalfLifeDays: number;
+  private readonly docs = new Map<string, Document>();
+  private readonly chunks = new Map<string, Chunk[]>();
+
+  public constructor(options: { rrfK?: number; recencyHalfLifeDays?: number } = {}) {
+    this.rrfK = options.rrfK ?? 60;
+    this.recencyHalfLifeDays = options.recencyHalfLifeDays ?? 365.0;
+  }
+
+  private static docKey(tenantId: string, docId: string): string {
+    return `${tenantId}\0${docId}`;
+  }
+
+  public async upsertDocument(doc: Document, chunks: readonly Chunk[]): Promise<void> {
+    for (const ch of chunks) {
+      if (ch.tenant_id !== doc.tenant_id || ch.doc_id !== doc.doc_id) {
+        throw new Error("Chunk tenant_id/doc_id must match parent Document.");
+      }
+      if (ch.embedding !== null && !ch.embedding.every((v) => Number.isFinite(v))) {
+        throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
+      }
+    }
+    const key = InMemoryKnowledgeStore.docKey(doc.tenant_id, doc.doc_id);
+    this.docs.set(key, doc);
+    this.chunks.set(key, [...chunks]);
+  }
+
+  public async upsertChunks(chunks: readonly Chunk[]): Promise<void> {
+    const grouped = new Map<string, Chunk[]>();
+    for (const ch of chunks) {
+      if (ch.embedding !== null && !ch.embedding.every((v) => Number.isFinite(v))) {
+        throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
+      }
+      const key = InMemoryKnowledgeStore.docKey(ch.tenant_id, ch.doc_id);
+      const list = grouped.get(key) ?? [];
+      list.push(ch);
+      grouped.set(key, list);
+    }
+    for (const [key, items] of grouped.entries()) {
+      this.chunks.set(key, items);
+    }
+  }
+
+  public async deleteDocument(ctx: RequestContext, docId: string): Promise<boolean> {
+    const key = InMemoryKnowledgeStore.docKey(ctx.tenant_id, docId);
+    const doc = this.docs.get(key);
+    if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return false;
+    this.docs.delete(key);
+    this.chunks.delete(key);
+    return true;
+  }
+
+  public async deleteDocumentChunks(ctx: RequestContext, docId: string): Promise<number> {
+    const key = InMemoryKnowledgeStore.docKey(ctx.tenant_id, docId);
+    const doc = this.docs.get(key);
+    if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return 0;
+    const removed = this.chunks.get(key) ?? [];
+    this.chunks.delete(key);
+    return removed.length;
+  }
+
+  public async getDocument(ctx: RequestContext, docId: string): Promise<Document | null> {
+    const doc = this.docs.get(InMemoryKnowledgeStore.docKey(ctx.tenant_id, docId));
+    if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return null;
+    return doc;
+  }
+
+  public async listDocuments(
+    ctx: RequestContext,
+    options: { category?: string | null; prefix?: string | null } = {},
+  ): Promise<Document[]> {
+    const results: Document[] = [];
+    for (const doc of this.docs.values()) {
+      if (doc.tenant_id !== ctx.tenant_id) continue;
+      if (!ctx.canAccessRoles(doc.acl_roles)) continue;
+      if (options.category != null && doc.category !== options.category) continue;
+      if (
+        options.prefix != null &&
+        !doc.doc_id.startsWith(options.prefix) &&
+        !doc.title.startsWith(options.prefix)
+      ) {
+        continue;
+      }
+      results.push(doc);
+    }
+    results.sort((a, b) => (a.doc_id < b.doc_id ? -1 : a.doc_id > b.doc_id ? 1 : 0));
+    return results;
+  }
+
+  public async getOutline(ctx: RequestContext, docId: string): Promise<OutlineItem[]> {
+    const doc = await this.getDocument(ctx, docId);
+    if (!doc) return [];
+    const lines = splitLines(doc.content);
+    const rawHeadings: Array<[number, string, number]> = [];
+    let inFence = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (line.trim().startsWith("```")) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+      if (m) {
+        rawHeadings.push([m[1]!.length, m[2]!, i + 1]);
+      }
+    }
+    return rawHeadings.map(([level, heading, startLine], i) => {
+      const next = rawHeadings[i + 1];
+      const endLine = next ? next[2] - 1 : Math.max(startLine, lines.length);
+      return { level, heading, start_line: startLine, end_line: endLine };
+    });
+  }
+
+  public async readSection(
+    ctx: RequestContext,
+    docId: string,
+    options: { startLine?: number; endLine?: number | null; maxBytes?: number } = {},
+  ): Promise<[string, string | null]> {
+    const doc = await this.getDocument(ctx, docId);
+    if (!doc) return ["", null];
+    const lines = splitLines(doc.content);
+    const safeStart = Math.max(1, options.startLine ?? 1);
+    const safeEnd =
+      options.endLine != null ? Math.min(lines.length, options.endLine) : lines.length;
+    if (safeStart > lines.length || safeStart > safeEnd) return ["", null];
+    const slice = lines.slice(safeStart - 1, safeEnd);
+    const [formatted, nextLine] = utf8TruncateLines(slice, {
+      startLineNo: safeStart,
+      maxBytes: options.maxBytes ?? 30720,
+    });
+    return [formatted, nextLine !== null ? `${docId}:${nextLine}` : null];
+  }
+
+  public async grepDocuments(
+    ctx: RequestContext,
+    pattern: string,
+    options: { docIds?: readonly string[] | null; limit?: number } = {},
+  ): Promise<GrepMatch[]> {
+    if (pattern.length > 256) {
+      throw new Error("Regex pattern exceeds maximum allowed length (256 chars).");
+    }
+    const compiled = new RegExp(pattern, "i");
+    const limit = options.limit ?? 20;
+    const matches: GrepMatch[] = [];
+    let scannedBytes = 0;
+    const maxScanBytes = 1_048_576;
+
+    const docs = await this.listDocuments(ctx);
+    const docFilter = options.docIds ? new Set(options.docIds) : null;
+
+    for (const doc of docs) {
+      if (docFilter !== null && !docFilter.has(doc.doc_id)) continue;
+      const lines = splitLines(doc.content);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        scannedBytes += Buffer.byteLength(line, "utf8");
+        if (scannedBytes > maxScanBytes) return matches;
+        if (compiled.test(line)) {
+          matches.push({
+            doc_id: doc.doc_id,
+            title: doc.title,
+            line_no: i + 1,
+            line_text: line.trim(),
+          });
+          if (matches.length >= limit) return matches;
+        }
+      }
+    }
+    return matches;
+  }
+
+  public async searchHybrid(
+    ctx: RequestContext,
+    query: string,
+    queryEmbedding: readonly number[] | null,
+    options: { topK?: number; category?: string | null } = {},
+  ): Promise<RetrievedEvidence[]> {
+    const topK = options.topK ?? 10;
+    const authorizedChunks: Chunk[] = [];
+    for (const [key, chunkList] of this.chunks.entries()) {
+      const doc = this.docs.get(key);
+      if (!doc || doc.tenant_id !== ctx.tenant_id) continue;
+      if (!ctx.canAccessRoles(doc.acl_roles)) continue;
+      if (options.category != null && doc.category !== options.category) continue;
+      for (const ch of chunkList) {
+        if (ctx.canAccessRoles(ch.acl_roles)) {
+          authorizedChunks.push(ch);
+        }
+      }
+    }
+
+    if (authorizedChunks.length === 0) return [];
+
+    const qSet = new Set(tokenizeCjkAndWords(query));
+    const exactCodes = query.match(/[A-Z]{2,}(?:-[A-Z0-9]+)+/g) ?? [];
+
+    const lexicalScores: Array<[Chunk, number]> = [];
+    for (const ch of authorizedChunks) {
+      const cSet = new Set(tokenizeCjkAndWords(`${ch.title} ${ch.section_path} ${ch.content}`));
+      let lex = 0.0;
+      if (cSet.size > 0 && qSet.size > 0) {
+        let hits = 0;
+        for (const t of qSet) {
+          if (cSet.has(t)) hits += 1;
+        }
+        lex = hits / qSet.size;
+      }
+      if (exactCodes.some((code) => ch.content.includes(code))) {
+        lex += 0.5;
+      }
+      if (lex > 0) lexicalScores.push([ch, lex]);
+    }
+    lexicalScores.sort((a, b) => b[1] - a[1]);
+
+    const denseScores: Array<[Chunk, number]> = [];
+    if (queryEmbedding !== null) {
+      for (const ch of authorizedChunks) {
+        if (ch.embedding !== null) {
+          const sim = cosineSimilarity(queryEmbedding, ch.embedding);
+          if (sim > 0) denseScores.push([ch, sim]);
+        }
+      }
+      denseScores.sort((a, b) => b[1] - a[1]);
+    }
+
+    const rrfScores = new Map<string, number>();
+    const chunkById = new Map<string, Chunk>();
+    const candCap = Math.max(topK * 3, 20);
+    lexicalScores.slice(0, candCap).forEach(([ch], idx) => {
+      rrfScores.set(ch.chunk_id, (rrfScores.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
+      chunkById.set(ch.chunk_id, ch);
+    });
+    denseScores.slice(0, candCap).forEach(([ch], idx) => {
+      rrfScores.set(ch.chunk_id, (rrfScores.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
+      chunkById.set(ch.chunk_id, ch);
+    });
+
+    if (rrfScores.size === 0) return [];
+
+    const nowMs = Date.now();
+    let maxRrf = 0;
+    for (const v of rrfScores.values()) {
+      if (v > maxRrf) maxRrf = v;
+    }
+    if (maxRrf === 0) maxRrf = 1.0;
+
+    const fused: RetrievedEvidence[] = [];
+    for (const [cid, rawRrf] of rrfScores.entries()) {
+      const ch = chunkById.get(cid)!;
+      const ageDays = Math.max(0.0, (nowMs - ch.updated_at.getTime()) / 86_400_000);
+      const recencyFactor =
+        0.85 + 0.15 * Math.exp((-Math.LN2 * ageDays) / this.recencyHalfLifeDays);
+      const normalizedScore = (rawRrf / maxRrf) * recencyFactor;
+      fused.push(
+        createRetrievedEvidence({
+          chunk: ch,
+          score: Math.round(normalizedScore * 1_000_000) / 1_000_000,
+          source_engine: "hybrid_rrf",
+        }),
+      );
+    }
+
+    fused.sort((a, b) => b.score - a.score);
+    return fused.slice(0, topK);
+  }
+}
+
+export class InMemoryBlobSpillStore implements BlobSpillStore {
+  private readonly items = new Map<string, { content: string; expiresAt: number }>();
+
+  public async putSpill(
+    key: string,
+    content: string,
+    options: { ttlSeconds?: number } = {},
+  ): Promise<string> {
+    const uri = `spill://memory/${key}`;
+    const ttlMs = (options.ttlSeconds ?? 604800) * 1000;
+    this.items.set(uri, { content, expiresAt: performance.now() + ttlMs });
+    return uri;
+  }
+
+  public async getSpill(spillUri: string): Promise<string | null> {
+    const entry = this.items.get(spillUri);
+    if (!entry) return null;
+    if (performance.now() > entry.expiresAt) {
+      this.items.delete(spillUri);
+      return null;
+    }
+    return entry.content;
+  }
+}
+
+export class InMemoryEventStore implements EventStore {
+  private readonly events = new Map<string, RunEvent[]>();
+
+  public async append(
+    runId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): Promise<RunEvent> {
+    const list = this.events.get(runId) ?? [];
+    const ev: RunEvent = {
+      seq: list.length + 1,
+      run_id: runId,
+      event_type: eventType,
+      payload,
+      timestamp: new Date(),
+    };
+    list.push(ev);
+    this.events.set(runId, list);
+    return ev;
+  }
+
+  public async replaySince(runId: string, lastSeq = 0): Promise<RunEvent[]> {
+    return (this.events.get(runId) ?? []).filter((e) => e.seq > lastSeq);
+  }
+}

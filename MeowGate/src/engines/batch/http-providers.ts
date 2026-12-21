@@ -1,0 +1,779 @@
+/**
+ * Wave 4 P4: Real 50%-Discount Async HTTP Batch Adapters (OpenAI / Anthropic / Gemini).
+ *
+ * Implements `ProviderBatchProtocol` over native `fetch` with:
+ * - Zero hidden inner retries (`inner_llm_max_retries == 0`).
+ * - `redirect: "manual"` + explicit 3xx rejection to prevent cross-host credential leakage.
+ * - Injectable `fetchImpl` for 100% deterministic offline contract tests.
+ * - Explicit env selector (`MEOWGATE_BATCH_PROVIDER_MODE=scripted|http`, default `scripted`).
+ */
+
+import { TerminalBusinessError, TransientInfraError } from "../../domain/errors.js";
+import {
+  type BatchItemRequest,
+  type BatchItemResult,
+  type BatchJobRecord,
+  BatchJobStatus,
+  ProviderName,
+  ServiceTier,
+  createBatchItemResult,
+} from "../../domain/models.js";
+import type { ProviderBatchProtocol } from "../../domain/protocols.js";
+import { ScriptedBatchProvider } from "../../testing/scripted.js";
+
+export type BatchFetchLike = typeof fetch;
+
+function mapStatus(raw: string): BatchJobStatus {
+  const norm = raw.trim().toLowerCase();
+  if (
+    norm === "completed" ||
+    norm === "ended" ||
+    norm === "succeeded" ||
+    norm === "job_state_succeeded"
+  ) {
+    return BatchJobStatus.COMPLETED;
+  }
+  if (
+    norm === "cancelled" ||
+    norm === "canceled" ||
+    norm === "cancelling" ||
+    norm === "job_state_cancelled"
+  ) {
+    return BatchJobStatus.CANCELLED;
+  }
+  if (
+    norm === "failed" ||
+    norm === "expired" ||
+    norm === "job_state_failed" ||
+    norm === "job_state_expired"
+  ) {
+    return BatchJobStatus.FAILED;
+  }
+  if (
+    norm === "in_progress" ||
+    norm === "finalizing" ||
+    norm === "running" ||
+    norm === "processing" ||
+    norm === "job_state_running"
+  ) {
+    return BatchJobStatus.RUNNING;
+  }
+  return BatchJobStatus.QUEUED;
+}
+
+async function raiseForHttpError(provider: string, resp: Response): Promise<void> {
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new TerminalBusinessError(
+      `${provider} batch redirect HTTP ${resp.status} blocked (follow_redirects=False)`,
+      { errorCode: `${provider.toUpperCase()}_BATCH_REDIRECT_${resp.status}` },
+    );
+  }
+  if (resp.status < 400) {
+    return;
+  }
+  const snippet = (await resp.text()).slice(0, 300);
+  if (resp.status === 408 || resp.status === 429 || resp.status >= 500) {
+    throw new TransientInfraError(`${provider} batch HTTP ${resp.status}: ${snippet}`, {
+      statusCode: resp.status,
+      errorCode: `${provider.toUpperCase()}_BATCH_HTTP_${resp.status}`,
+    });
+  }
+  throw new TerminalBusinessError(`${provider} batch HTTP ${resp.status}: ${snippet}`, {
+    errorCode: `${provider.toUpperCase()}_BATCH_HTTP_${resp.status}`,
+  });
+}
+
+async function fetchNoRedirect(
+  fetchImpl: BatchFetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutSeconds: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
+  public readonly provider_name = ProviderName.OPENAI;
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly timeoutSeconds: number;
+  private readonly fetchImpl: BatchFetchLike;
+  private readonly remoteIds = new Map<string, string>();
+
+  public constructor(options: {
+    apiKey: string;
+    baseUrl?: string;
+    timeoutSeconds?: number;
+    fetchImpl?: BatchFetchLike;
+  }) {
+    this.apiKey = options.apiKey;
+    this.baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.apiKey) {
+      headers["Authorization"] = `Bearer ${this.apiKey}`;
+    }
+    return headers;
+  }
+
+  public async startBatch(params: {
+    batchId: string;
+    model: string;
+    items: readonly BatchItemRequest[];
+    systemPrompt: string;
+    jsonSchema?: Record<string, unknown> | null;
+  }): Promise<BatchJobRecord> {
+    const lines: string[] = [];
+    for (const it of params.items) {
+      const body: Record<string, unknown> = {
+        model: params.model,
+        messages: [
+          { role: "system", content: params.systemPrompt },
+          { role: "user", content: JSON.stringify(it.payload) },
+        ],
+        temperature: 0,
+      };
+      if (params.jsonSchema != null) {
+        body["response_format"] = {
+          type: "json_schema",
+          json_schema: { name: "batch_item", strict: true, schema: params.jsonSchema },
+        };
+      }
+      lines.push(
+        JSON.stringify({
+          custom_id: it.item_id,
+          method: "POST",
+          url: "/v1/chat/completions",
+          body,
+        }),
+      );
+    }
+    const jsonlContent = `${lines.join("\n")}\n`;
+    const form = new FormData();
+    form.append("purpose", "batch");
+    form.append(
+      "file",
+      new Blob([jsonlContent], { type: "application/jsonl" }),
+      `${params.batchId}.jsonl`,
+    );
+
+    const uploadResp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/files`,
+      { method: "POST", headers: this.authHeaders(), body: form },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("openai", uploadResp);
+    const uploadData = (await uploadResp.json()) as Record<string, unknown>;
+    const fileId = String(uploadData["id"] ?? "");
+
+    const batchResp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/batches`,
+      {
+        method: "POST",
+        headers: this.authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          input_file_id: fileId,
+          endpoint: "/v1/chat/completions",
+          completion_window: "24h",
+          metadata: { client_batch_id: params.batchId },
+        }),
+      },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("openai", batchResp);
+    const data = (await batchResp.json()) as Record<string, unknown>;
+
+    const remoteId = String(data["id"] ?? params.batchId);
+    this.remoteIds.set(params.batchId, remoteId);
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    return Object.freeze({
+      batch_id: params.batchId,
+      provider: ProviderName.OPENAI,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["status"] ?? "in_progress")),
+      total_items: Number(counts["total"] ?? params.items.length),
+      completed_items: Number(counts["completed"] ?? 0),
+      failed_items: Number(counts["failed"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: {
+        remote_batch_id: remoteId,
+        input_file_id: fileId,
+        output_file_id: data["output_file_id"] ?? null,
+      },
+    });
+  }
+
+  public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
+    const remoteId = this.remoteIds.get(batchId) ?? batchId;
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/batches/${remoteId}`,
+      { method: "GET", headers: this.authHeaders() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("openai", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.OPENAI,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["status"] ?? "in_progress")),
+      total_items: Number(counts["total"] ?? 0),
+      completed_items: Number(counts["completed"] ?? 0),
+      failed_items: Number(counts["failed"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: {
+        remote_batch_id: remoteId,
+        output_file_id: data["output_file_id"] ?? null,
+        error_file_id: data["error_file_id"] ?? null,
+      },
+    });
+  }
+
+  public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
+    const status = await this.getBatchStatus(batchId);
+    const outputFileId = status.metadata["output_file_id"];
+    if (typeof outputFileId !== "string" || !outputFileId) {
+      return [];
+    }
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/files/${outputFileId}/content`,
+      { method: "GET", headers: this.authHeaders() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("openai", resp);
+    const rawText = await resp.text();
+
+    const results: BatchItemResult[] = [];
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line) as Record<string, unknown>;
+      const itemId = String(row["custom_id"] ?? "");
+      const err = row["error"] as Record<string, unknown> | null | undefined;
+      if (err && Object.keys(err).length > 0) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: String(err["code"] ?? "BATCH_ITEM_ERROR"),
+            error_message: String(err["message"] ?? ""),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      const respObj = (row["response"] as Record<string, unknown> | undefined) ?? {};
+      const body = (respObj["body"] as Record<string, unknown> | undefined) ?? {};
+      const choices = Array.isArray(body["choices"])
+        ? (body["choices"] as Array<Record<string, unknown>>)
+        : [];
+      const firstMsg = (choices[0]?.["message"] as Record<string, unknown> | undefined) ?? {};
+      const content = String(firstMsg["content"] ?? "");
+      let parsed: Record<string, unknown>;
+      try {
+        const maybe = JSON.parse(content) as unknown;
+        parsed =
+          maybe && typeof maybe === "object" && !Array.isArray(maybe)
+            ? (maybe as Record<string, unknown>)
+            : { text: content };
+      } catch {
+        parsed = { text: content };
+      }
+      results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
+    }
+    return results;
+  }
+
+  public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
+    const remoteId = this.remoteIds.get(batchId) ?? batchId;
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/batches/${remoteId}/cancel`,
+      { method: "POST", headers: this.authHeaders() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("openai", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.OPENAI,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["status"] ?? "cancelled")),
+      total_items: Number(counts["total"] ?? 0),
+      completed_items: Number(counts["completed"] ?? 0),
+      failed_items: Number(counts["failed"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_id: remoteId },
+    });
+  }
+}
+
+export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
+  public readonly provider_name = ProviderName.ANTHROPIC;
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly anthropicVersion: string;
+  private readonly maxTokens: number;
+  private readonly timeoutSeconds: number;
+  private readonly fetchImpl: BatchFetchLike;
+  private readonly remoteIds = new Map<string, string>();
+
+  public constructor(options: {
+    apiKey: string;
+    baseUrl?: string;
+    anthropicVersion?: string;
+    maxTokens?: number;
+    timeoutSeconds?: number;
+    fetchImpl?: BatchFetchLike;
+  }) {
+    this.apiKey = options.apiKey;
+    this.baseUrl = (options.baseUrl ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    this.anthropicVersion = options.anthropicVersion ?? "2023-06-01";
+    this.maxTokens = options.maxTokens ?? 1024;
+    this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private headers(): Record<string, string> {
+    const h: Record<string, string> = {
+      "anthropic-version": this.anthropicVersion,
+      "content-type": "application/json",
+    };
+    if (this.apiKey) {
+      h["x-api-key"] = this.apiKey;
+    }
+    return h;
+  }
+
+  public async startBatch(params: {
+    batchId: string;
+    model: string;
+    items: readonly BatchItemRequest[];
+    systemPrompt: string;
+    jsonSchema?: Record<string, unknown> | null;
+  }): Promise<BatchJobRecord> {
+    const schemaHint =
+      params.jsonSchema != null
+        ? `\nRespond ONLY with JSON conforming to: ${JSON.stringify(params.jsonSchema)}`
+        : "";
+    const requestsPayload = params.items.map((it) => ({
+      custom_id: it.item_id,
+      params: {
+        model: params.model,
+        max_tokens: this.maxTokens,
+        system: params.systemPrompt + schemaHint,
+        messages: [{ role: "user", content: JSON.stringify(it.payload) }],
+      },
+    }));
+
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/messages/batches`,
+      {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify({ requests: requestsPayload }),
+      },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("anthropic", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+
+    const remoteId = String(data["id"] ?? params.batchId);
+    this.remoteIds.set(params.batchId, remoteId);
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    const succeeded = Number(counts["succeeded"] ?? 0);
+    const errored = Number(counts["errored"] ?? 0) + Number(counts["expired"] ?? 0);
+    const total =
+      succeeded + errored + Number(counts["processing"] ?? 0) + Number(counts["canceled"] ?? 0);
+    return Object.freeze({
+      batch_id: params.batchId,
+      provider: ProviderName.ANTHROPIC,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["processing_status"] ?? "in_progress")),
+      total_items: total || params.items.length,
+      completed_items: succeeded,
+      failed_items: errored,
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_id: remoteId, results_url: data["results_url"] ?? null },
+    });
+  }
+
+  public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
+    const remoteId = this.remoteIds.get(batchId) ?? batchId;
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/messages/batches/${remoteId}`,
+      { method: "GET", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("anthropic", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    const succeeded = Number(counts["succeeded"] ?? 0);
+    const errored = Number(counts["errored"] ?? 0) + Number(counts["expired"] ?? 0);
+    const total =
+      succeeded + errored + Number(counts["processing"] ?? 0) + Number(counts["canceled"] ?? 0);
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.ANTHROPIC,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["processing_status"] ?? "in_progress")),
+      total_items: total,
+      completed_items: succeeded,
+      failed_items: errored,
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_id: remoteId, results_url: data["results_url"] ?? null },
+    });
+  }
+
+  public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
+    const remoteId = this.remoteIds.get(batchId) ?? batchId;
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/messages/batches/${remoteId}/results`,
+      { method: "GET", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("anthropic", resp);
+    const rawText = await resp.text();
+
+    const results: BatchItemResult[] = [];
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line) as Record<string, unknown>;
+      const itemId = String(row["custom_id"] ?? "");
+      const resObj = (row["result"] as Record<string, unknown> | undefined) ?? {};
+      if (resObj["type"] !== "succeeded") {
+        const err = (resObj["error"] as Record<string, unknown> | undefined) ?? {};
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: String(err["type"] ?? resObj["type"] ?? "BATCH_ERROR"),
+            error_message: String(err["message"] ?? ""),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      const msg = (resObj["message"] as Record<string, unknown> | undefined) ?? {};
+      const blocks = Array.isArray(msg["content"]) ? msg["content"] : [];
+      const textParts = blocks
+        .filter(
+          (b): b is Record<string, unknown> =>
+            Boolean(b) && typeof b === "object" && (b as Record<string, unknown>)["type"] === "text",
+        )
+        .map((b) => String(b["text"] ?? ""));
+      const joined = textParts.join("\n");
+      let parsed: Record<string, unknown>;
+      try {
+        const maybe = JSON.parse(joined) as unknown;
+        parsed =
+          maybe && typeof maybe === "object" && !Array.isArray(maybe)
+            ? (maybe as Record<string, unknown>)
+            : { text: joined };
+      } catch {
+        parsed = { text: joined };
+      }
+      results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
+    }
+    return results;
+  }
+
+  public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
+    const remoteId = this.remoteIds.get(batchId) ?? batchId;
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/messages/batches/${remoteId}/cancel`,
+      { method: "POST", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("anthropic", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+    const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
+    const total = Object.values(counts).reduce<number>(
+      (acc, v) => (typeof v === "number" ? acc + Math.trunc(v) : acc),
+      0,
+    );
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.ANTHROPIC,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(String(data["processing_status"] ?? "cancelling")),
+      total_items: total,
+      completed_items: Number(counts["succeeded"] ?? 0),
+      failed_items: Number(counts["errored"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_id: remoteId },
+    });
+  }
+}
+
+export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
+  public readonly provider_name = ProviderName.GEMINI;
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly timeoutSeconds: number;
+  private readonly fetchImpl: BatchFetchLike;
+  private readonly remoteNames = new Map<string, string>();
+
+  public constructor(options: {
+    apiKey: string;
+    baseUrl?: string;
+    timeoutSeconds?: number;
+    fetchImpl?: BatchFetchLike;
+  }) {
+    this.apiKey = options.apiKey;
+    this.baseUrl = (
+      options.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta"
+    ).replace(/\/+$/, "");
+    this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private headers(): Record<string, string> {
+    const h: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.apiKey) {
+      h["x-goog-api-key"] = this.apiKey;
+    }
+    return h;
+  }
+
+  public async startBatch(params: {
+    batchId: string;
+    model: string;
+    items: readonly BatchItemRequest[];
+    systemPrompt: string;
+    jsonSchema?: Record<string, unknown> | null;
+  }): Promise<BatchJobRecord> {
+    const inlinedRequests = params.items.map((it) => {
+      const genCfg: Record<string, unknown> = { temperature: 0 };
+      if (params.jsonSchema != null) {
+        genCfg["responseMimeType"] = "application/json";
+        genCfg["responseSchema"] = params.jsonSchema;
+      }
+      return {
+        metadata: { key: it.item_id },
+        request: {
+          systemInstruction: { parts: [{ text: params.systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: JSON.stringify(it.payload) }] }],
+          generationConfig: genCfg,
+        },
+      };
+    });
+    const payload = {
+      batch: {
+        displayName: params.batchId,
+        inputConfig: { requests: { requests: inlinedRequests } },
+      },
+    };
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/models/${params.model}:batchGenerateContent`,
+      { method: "POST", headers: this.headers(), body: JSON.stringify(payload) },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("gemini", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+
+    const remoteName = String(data["name"] ?? `batches/${params.batchId}`);
+    this.remoteNames.set(params.batchId, remoteName);
+    const meta = (data["metadata"] as Record<string, unknown> | undefined) ?? {};
+    const state = String(meta["state"] || data["state"] || "JOB_STATE_PENDING");
+    const stats = (meta["batchStats"] as Record<string, unknown> | undefined) ?? {};
+    return Object.freeze({
+      batch_id: params.batchId,
+      provider: ProviderName.GEMINI,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(state),
+      total_items: Number(stats["requestCount"] ?? params.items.length),
+      completed_items: Number(stats["successfulRequestCount"] ?? 0),
+      failed_items: Number(stats["failedRequestCount"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_name: remoteName },
+    });
+  }
+
+  public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
+    const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/${remoteName}`,
+      { method: "GET", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("gemini", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+    const meta = (data["metadata"] as Record<string, unknown> | undefined) ?? {};
+    const state = String(
+      meta["state"] || data["state"] || (data["done"] ? "JOB_STATE_SUCCEEDED" : "JOB_STATE_RUNNING"),
+    );
+    const stats = (meta["batchStats"] as Record<string, unknown> | undefined) ?? {};
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.GEMINI,
+      service_tier: ServiceTier.BATCH,
+      status: mapStatus(state),
+      total_items: Number(stats["requestCount"] ?? 0),
+      completed_items: Number(stats["successfulRequestCount"] ?? 0),
+      failed_items: Number(stats["failedRequestCount"] ?? 0),
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_name: remoteName, done: Boolean(data["done"]) },
+    });
+  }
+
+  public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
+    const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/${remoteName}`,
+      { method: "GET", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("gemini", resp);
+    const data = (await resp.json()) as Record<string, unknown>;
+
+    const responseObj = (data["response"] as Record<string, unknown> | undefined) ?? {};
+    const inlinedWrapper =
+      (responseObj["inlinedResponses"] as Record<string, unknown> | undefined) ?? {};
+    const inlined = Array.isArray(inlinedWrapper["inlinedResponses"])
+      ? (inlinedWrapper["inlinedResponses"] as Array<Record<string, unknown>>)
+      : [];
+
+    const results: BatchItemResult[] = [];
+    for (let idx = 0; idx < inlined.length; idx += 1) {
+      const row = inlined[idx]!;
+      const meta = (row["metadata"] as Record<string, unknown> | undefined) ?? {};
+      const itemId = String(meta["key"] ?? `item_${idx}`);
+      const err = row["error"] as Record<string, unknown> | null | undefined;
+      if (err && Object.keys(err).length > 0) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: String(err["code"] ?? "GEMINI_BATCH_ERROR"),
+            error_message: String(err["message"] ?? ""),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      const respRow = (row["response"] as Record<string, unknown> | undefined) ?? {};
+      const cands = Array.isArray(respRow["candidates"])
+        ? (respRow["candidates"] as Array<Record<string, unknown>>)
+        : [{}];
+      const content = (cands[0]?.["content"] as Record<string, unknown> | undefined) ?? {};
+      const parts = Array.isArray(content["parts"]) ? content["parts"] : [];
+      const joined = parts
+        .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === "object")
+        .map((p) => String(p["text"] ?? ""))
+        .join("\n");
+      let parsed: Record<string, unknown>;
+      try {
+        const maybe = JSON.parse(joined) as unknown;
+        parsed =
+          maybe && typeof maybe === "object" && !Array.isArray(maybe)
+            ? (maybe as Record<string, unknown>)
+            : { text: joined };
+      } catch {
+        parsed = { text: joined };
+      }
+      results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
+    }
+    return results;
+  }
+
+  public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
+    const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
+    const resp = await fetchNoRedirect(
+      this.fetchImpl,
+      `${this.baseUrl}/${remoteName}:cancel`,
+      { method: "POST", headers: this.headers() },
+      this.timeoutSeconds,
+    );
+    await raiseForHttpError("gemini", resp);
+    return Object.freeze({
+      batch_id: batchId,
+      provider: ProviderName.GEMINI,
+      service_tier: ServiceTier.BATCH,
+      status: BatchJobStatus.CANCELLED,
+      total_items: 0,
+      completed_items: 0,
+      failed_items: 0,
+      created_at_utc: new Date().toISOString(),
+      estimated_discount_pct: 50,
+      metadata: { remote_batch_name: remoteName },
+    });
+  }
+}
+
+export function buildOfflineBatchProvidersFromEnv(options: {
+  mode?: string | null;
+} = {}): Map<ProviderName, ProviderBatchProtocol> {
+  const resolved = (
+    options.mode ??
+    process.env["MEOWGATE_BATCH_PROVIDER_MODE"] ??
+    "scripted"
+  )
+    .trim()
+    .toLowerCase();
+  if (resolved !== "http") {
+    return new Map<ProviderName, ProviderBatchProtocol>([
+      [ProviderName.OPENAI, new ScriptedBatchProvider(ProviderName.OPENAI)],
+      [ProviderName.ANTHROPIC, new ScriptedBatchProvider(ProviderName.ANTHROPIC)],
+      [ProviderName.GEMINI, new ScriptedBatchProvider(ProviderName.GEMINI)],
+    ]);
+  }
+  return new Map<ProviderName, ProviderBatchProtocol>([
+    [
+      ProviderName.OPENAI,
+      new OpenAIBatchHttpAdapter({
+        apiKey: process.env["OPENAI_API_KEY"] ?? "",
+        baseUrl: process.env["OPENAI_BASE_URL"] ?? "https://api.openai.com/v1",
+      }),
+    ],
+    [
+      ProviderName.ANTHROPIC,
+      new AnthropicBatchHttpAdapter({
+        apiKey: process.env["ANTHROPIC_API_KEY"] ?? "",
+        baseUrl: process.env["ANTHROPIC_BASE_URL"] ?? "https://api.anthropic.com/v1",
+      }),
+    ],
+    [
+      ProviderName.GEMINI,
+      new GeminiBatchHttpAdapter({
+        apiKey: process.env["GEMINI_API_KEY"] ?? "",
+        baseUrl:
+          process.env["GEMINI_BASE_URL"] ?? "https://generativelanguage.googleapis.com/v1beta",
+      }),
+    ],
+  ]);
+}

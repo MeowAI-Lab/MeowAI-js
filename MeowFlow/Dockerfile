@@ -1,0 +1,43 @@
+# Cloud-Native Production Dockerfile for MeowFlow (:8010)
+# Build from MeowAI-js root: docker build -f MeowFlow/Dockerfile -t meowai/meowflow:latest .
+
+FROM node:24-slim AS builder
+
+WORKDIR /workspace
+
+COPY MeowCore /workspace/MeowCore
+WORKDIR /workspace/MeowCore
+RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
+
+WORKDIR /workspace/MeowFlow
+COPY MeowFlow/package.json MeowFlow/package-lock.json MeowFlow/tsconfig.json MeowFlow/README.md ./
+COPY MeowFlow/src ./src
+COPY MeowFlow/.agents ./.agents
+RUN npm ci --no-audit --no-fund \
+    && npm run build \
+    && npm prune --omit=dev \
+    && npm install --no-save --no-audit --no-fund pg ioredis
+
+FROM node:24-slim AS runtime
+
+ENV NODE_ENV=production
+
+RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow
+
+WORKDIR /workspace/MeowFlow
+COPY --from=builder /workspace/MeowCore /workspace/MeowCore
+COPY --from=builder /workspace/MeowFlow/package.json ./
+COPY --from=builder /workspace/MeowFlow/node_modules ./node_modules
+COPY --from=builder /workspace/MeowFlow/dist ./dist
+COPY --from=builder /workspace/MeowFlow/.agents ./.agents
+
+RUN mkdir -p /data && chown -R 10001:10001 /workspace /data
+
+USER 10001:10001
+EXPOSE 8010
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:8010/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+ENTRYPOINT ["node", "dist/cli.js"]
+CMD ["serve", "0.0.0.0", "8010"]

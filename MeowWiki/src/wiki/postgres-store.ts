@@ -1,0 +1,297 @@
+/**
+ * Wave 4 (P2) + Wave A (A-03) + Wave C (C-03/C-05):
+ * Production PostgreSQL 16 (CJK FTS + RLS + Advisory Lock) Wiki Store Adapter.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildCjkSearchTokens,
+  ensurePostgresSchemaVersion,
+  type PgAsyncCursorLike,
+} from "@meowai/core";
+
+import type { RequestContext } from "../domain/context.js";
+import { OptimisticLockConflictError } from "../domain/errors.js";
+import type { WikiPageRecord } from "./models.js";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function resolvePgSchemaPath(): string {
+  const direct = path.join(THIS_DIR, "pg_schema.sql");
+  if (fs.existsSync(direct)) {
+    return direct;
+  }
+  return path.resolve(THIS_DIR, "..", "..", "src", "wiki", "pg_schema.sql");
+}
+
+function loadPgSchemaSql(): string {
+  return fs.readFileSync(resolvePgSchemaPath(), "utf8");
+}
+
+export const POSTGRES_WIKI_SCHEMA_SQL: string = loadPgSchemaSql();
+
+export function wikiAdvisoryLockKey(tenantId: string, slug: string): bigint {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`meowwiki:${tenantId}:${slug}`, "utf8")
+    .digest();
+  return digest.readBigInt64BE(0);
+}
+
+export interface PgQueryResult {
+  rows: Array<Record<string, unknown>>;
+}
+
+export interface PgClientLike extends PgAsyncCursorLike {
+  query(sql: string, params?: readonly unknown[]): Promise<PgQueryResult>;
+  release?(): void;
+}
+
+export interface PgPoolLike {
+  connect(): Promise<PgClientLike>;
+  end?(): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export class PostgresWikiStore {
+  private readonly dsn: string;
+  private readonly poolMinSize: number;
+  private readonly poolMaxSize: number;
+  private pool: PgPoolLike | null;
+
+  public constructor(
+    dsn: string,
+    options: { poolMinSize?: number; poolMaxSize?: number; pool?: PgPoolLike | null } = {},
+  ) {
+    this.dsn = dsn;
+    this.poolMinSize = options.poolMinSize ?? 2;
+    this.poolMaxSize = options.poolMaxSize ?? 10;
+    this.pool = options.pool ?? null;
+  }
+
+  public async open(): Promise<void> {
+    if (this.pool !== null) {
+      return;
+    }
+    try {
+      const pgModuleName = "pg";
+      const pgModule = (await import(pgModuleName)) as {
+        Pool?: new (opts: Record<string, unknown>) => PgPoolLike;
+        default?: { Pool?: new (opts: Record<string, unknown>) => PgPoolLike };
+      };
+      const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+      if (!PoolCtor) {
+        throw new Error("pg.Pool export not found");
+      }
+      this.pool = new PoolCtor({
+        connectionString: this.dsn,
+        min: this.poolMinSize,
+        max: this.poolMaxSize,
+      });
+    } catch (err) {
+      throw new Error(
+        `pg driver is required for PostgresWikiStore. Install optional dependency \`pg\`: ${String(err)}`,
+      );
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.pool !== null) {
+      if (typeof this.pool.end === "function") {
+        await this.pool.end();
+      } else if (typeof this.pool.close === "function") {
+        await this.pool.close();
+      }
+      this.pool = null;
+    }
+  }
+
+  public requirePool(): PgPoolLike {
+    if (this.pool === null) {
+      throw new Error("PostgresWikiStore is not opened. Call `await store.open()` first.");
+    }
+    return this.pool;
+  }
+
+  private async withTransaction<T>(fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+    const pool = this.requirePool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  public async ensureSchema(): Promise<void> {
+    const ddl = loadPgSchemaSql();
+    await this.withTransaction(async (client) => {
+      await client.query(ddl);
+      await ensurePostgresSchemaVersion(client, {
+        component: "meowwiki_postgres",
+        expectedVersion: 2,
+        description: "PG16 CJK search_tokens FTS + RLS + advisory-locked wiki_pages",
+      });
+    });
+  }
+
+  private static async bindRls(client: PgClientLike, ctx: RequestContext): Promise<void> {
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [ctx.tenant_id]);
+    await client.query("SELECT set_config('app.acl_roles', $1, true)", [
+      [...ctx.acl_roles].sort().join(","),
+    ]);
+  }
+
+  public async upsertPage(
+    page: WikiPageRecord,
+    options: { expectedVersion?: number | null } = {},
+  ): Promise<void> {
+    const expectedVersion = options.expectedVersion ?? null;
+    const fm = page.frontmatter;
+    const searchTokens = buildCjkSearchTokens(
+      `${fm.title} ${fm.summary} ${fm.aliases.join(" ")} ${fm.tags.join(" ")} ${page.body}`,
+    );
+    const lockKey = wikiAdvisoryLockKey(fm.tenant_id, fm.slug);
+
+    await this.withTransaction(async (client) => {
+      // Wave C-03 (W-02): serialize concurrent writers per (tenant_id, slug) inside transaction
+      await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey.toString()]);
+
+      let effectiveVersion = fm.version;
+      if (expectedVersion !== null) {
+        const res = await client.query(
+          "SELECT version FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+          [fm.tenant_id, fm.slug],
+        );
+        const firstRow = res.rows[0];
+        const actualVersion = firstRow ? Number(firstRow["version"]) : 0;
+        if (actualVersion !== expectedVersion) {
+          throw new OptimisticLockConflictError(
+            `Optimistic lock conflict for wiki_page:${fm.slug} ` +
+              `(expected v${expectedVersion}, actual v${actualVersion}).`,
+          );
+        }
+        effectiveVersion = Math.max(fm.version, actualVersion + 1);
+      }
+
+      await client.query(
+        `
+        INSERT INTO wiki_pages (
+            tenant_id, slug, page_id, title, page_type, summary, aliases, tags,
+            status, confidence, sources, acl_roles, locked_by_human, valid_from,
+            valid_to, git_commit_sha, version, body, markdown, search_tokens,
+            human_locked_hashes, source_sha256, line_count, created_at, updated_at, last_verified
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11, $12, $13, $14,
+            $15, $16, $17, $18, $19, $20,
+            $21::jsonb, $22, $23, $24, $25, $26
+        )
+        ON CONFLICT (tenant_id, slug) DO UPDATE SET
+            page_id = EXCLUDED.page_id,
+            title = EXCLUDED.title,
+            page_type = EXCLUDED.page_type,
+            summary = EXCLUDED.summary,
+            aliases = EXCLUDED.aliases,
+            tags = EXCLUDED.tags,
+            status = EXCLUDED.status,
+            confidence = EXCLUDED.confidence,
+            sources = EXCLUDED.sources,
+            acl_roles = EXCLUDED.acl_roles,
+            locked_by_human = EXCLUDED.locked_by_human,
+            valid_from = EXCLUDED.valid_from,
+            valid_to = EXCLUDED.valid_to,
+            git_commit_sha = EXCLUDED.git_commit_sha,
+            version = EXCLUDED.version,
+            body = EXCLUDED.body,
+            markdown = EXCLUDED.markdown,
+            search_tokens = EXCLUDED.search_tokens,
+            human_locked_hashes = EXCLUDED.human_locked_hashes,
+            source_sha256 = EXCLUDED.source_sha256,
+            line_count = EXCLUDED.line_count,
+            updated_at = EXCLUDED.updated_at,
+            last_verified = EXCLUDED.last_verified
+        `,
+        [
+          fm.tenant_id,
+          fm.slug,
+          fm.id,
+          fm.title,
+          fm.type,
+          fm.summary,
+          [...fm.aliases],
+          [...fm.tags],
+          fm.status,
+          fm.confidence,
+          [...fm.sources],
+          [...new Set(fm.acl_roles)].sort(),
+          fm.locked_by_human,
+          fm.valid_from.toISOString(),
+          fm.valid_to ? fm.valid_to.toISOString() : null,
+          fm.git_commit_sha,
+          effectiveVersion,
+          page.body,
+          page.markdown,
+          searchTokens,
+          JSON.stringify(page.human_locked_hashes),
+          page.source_sha256,
+          page.line_count,
+          fm.created_at.toISOString(),
+          fm.updated_at.toISOString(),
+          fm.last_verified.toISOString(),
+        ],
+      );
+    });
+  }
+
+  public async searchPagesPrefiltered(
+    ctx: RequestContext,
+    query: string,
+    options: { topK?: number } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const topK = options.topK ?? 8;
+    const roles = [...ctx.acl_roles].sort();
+    const pgQuery = buildCjkSearchTokens(query, { includeUnigrams: false }) || query;
+
+    return this.withTransaction(async (client) => {
+      await PostgresWikiStore.bindRls(client, ctx);
+      const res = await client.query(
+        `
+        SELECT slug, title, page_type, summary, body, version, status,
+               ts_rank_cd(fts_tsv, plainto_tsquery('simple', $1)) AS score
+        FROM wiki_pages
+        WHERE tenant_id = $2
+          AND ('public' = ANY(acl_roles) OR acl_roles && $3::TEXT[])
+          AND fts_tsv @@ plainto_tsquery('simple', $4)
+        ORDER BY score DESC
+        LIMIT $5
+        `,
+        [pgQuery, ctx.tenant_id, roles, pgQuery, topK],
+      );
+      return res.rows.map((r) => ({
+        slug: String(r["slug"]),
+        title: String(r["title"]),
+        type: String(r["page_type"]),
+        summary: String(r["summary"]),
+        snippet: String(r["body"] ?? "").slice(0, 320),
+        version: Number(r["version"]),
+        status: String(r["status"]),
+        score: Number(r["score"]),
+      }));
+    });
+  }
+}

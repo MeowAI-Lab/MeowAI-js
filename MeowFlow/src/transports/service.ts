@@ -1,0 +1,945 @@
+/**
+ * Shared MeowFlowService coordinating Sessions, Runs, SSE Replay, A2A Tasks, OAuth & Kill Switch.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import {
+  OpenAICompatibleChatAdapter,
+  OpenAICompatibleConfig,
+  resolveLlmProviderMode,
+} from "@meowai/core";
+
+import { PolicyDeniedError, ToolResultEnvelope } from "../domain/errors.js";
+import {
+  ApprovalDecisionType,
+  type ConfidentialityLabel,
+  type IntegrityLabel,
+  type Message,
+  Principal,
+  type RunEvent,
+  TaintLabels,
+  type ToolResult,
+  createMessage,
+  createReasoningBlock,
+  createRunEvent,
+  createToolCall,
+  createToolResult,
+} from "../domain/models.js";
+import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
+import { SQLiteCheckpointer } from "../graph/durable/sqlite-journal.js";
+import {
+  type CompiledGraph,
+  END,
+  type NodeContext,
+  START,
+  StateGraph,
+} from "../graph/engine.js";
+import { InterruptSignal, createResumeCommand } from "../graph/hitl.js";
+import { LastValue, StateSchema, Topic } from "../graph/state.js";
+import {
+  type KillSwitchLevel,
+  RuntimeControlPlane,
+} from "../harness/capabilities/policy-and-authz.js";
+
+export class NotFoundError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "NotFoundError";
+  }
+}
+
+export interface SessionRecord {
+  session_id: string;
+  tenant_id: string;
+  user_id: string;
+  title: string;
+  tags: string[];
+  messages: Message[];
+}
+
+export interface RunStateRecord {
+  run_id: string;
+  session_id: string;
+  tenant_id: string;
+  status: "running" | "completed" | "aborted" | "interrupted" | "failed";
+  answer: string;
+  steers: string[];
+  checkpoint_id: string | null;
+  pending_interrupt: Record<string, unknown> | null;
+  executed_nodes: string[];
+}
+
+export interface A2ATaskRecord {
+  task_id: string;
+  tenant_id: string;
+  status: "submitted" | "working" | "input-required" | "completed" | "failed" | "canceled";
+  input_text: string;
+  artifacts: Array<Record<string, unknown>>;
+}
+
+export class OAuthResourceConfig {
+  public readonly resource_id: string;
+  public readonly authorization_servers: readonly string[];
+  public readonly expected_audience: string;
+  public readonly valid_tokens: Record<string, Record<string, unknown>>;
+
+  public constructor(
+    options: {
+      resourceId?: string;
+      authorizationServers?: readonly string[];
+      expectedAudience?: string;
+      validTokens?: Record<string, Record<string, unknown>>;
+    } = {},
+  ) {
+    this.resource_id = options.resourceId ?? "https://meowflow.local/mcp";
+    this.authorization_servers = Object.freeze([
+      ...(options.authorizationServers ?? ["https://auth.meowflow.local"]),
+    ]);
+    this.expected_audience = options.expectedAudience ?? "https://meowflow.local/mcp";
+    this.valid_tokens = { ...(options.validTokens ?? {}) };
+  }
+
+  public metadataDocument(): Record<string, unknown> {
+    return {
+      resource: this.resource_id,
+      authorization_servers: [...this.authorization_servers],
+      bearer_methods_supported: ["header"],
+      scopes_supported: ["read", "write", "admin"],
+    };
+  }
+
+  public verifyBearer(authHeader: string | null | undefined): Principal {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      throw new PolicyDeniedError("Missing Bearer token.", { ruleId: "OAUTH_MISSING_TOKEN" });
+    }
+    const token = authHeader.slice(7).trim();
+    if (!token || !Object.hasOwn(this.valid_tokens, token)) {
+      throw new PolicyDeniedError("Invalid or expired Bearer token.", {
+        ruleId: "OAUTH_INVALID_TOKEN",
+      });
+    }
+    const claims = this.valid_tokens[token];
+    if (!claims || typeof claims !== "object") {
+      throw new PolicyDeniedError("Invalid or expired Bearer token.", {
+        ruleId: "OAUTH_INVALID_TOKEN",
+      });
+    }
+    if (claims["aud"] !== this.expected_audience) {
+      throw new PolicyDeniedError(
+        `RFC 8707 audience mismatch: expected '${this.expected_audience}'.`,
+        { ruleId: "OAUTH_AUD_MISMATCH" },
+      );
+    }
+    const roles = Array.isArray(claims["roles"])
+      ? claims["roles"].map(String)
+      : ["viewer"];
+    const scopes = Array.isArray(claims["scopes"])
+      ? claims["scopes"].map(String)
+      : ["read"];
+    return new Principal({
+      tenant_id: String(claims["tenant_id"]),
+      user_id: String(claims["user_id"]),
+      roles,
+      scopes,
+    });
+  }
+}
+
+function rehydrateTaint(raw: unknown): TaintLabels {
+  if (raw instanceof TaintLabels) return raw;
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    return new TaintLabels({
+      integrity:
+        typeof rec["integrity"] === "string"
+          ? (rec["integrity"] as IntegrityLabel)
+          : undefined,
+      confidentiality:
+        typeof rec["confidentiality"] === "string"
+          ? (rec["confidentiality"] as ConfidentialityLabel)
+          : undefined,
+      source: typeof rec["source"] === "string" ? rec["source"] : undefined,
+    });
+  }
+  return new TaintLabels();
+}
+
+function rehydrateEnvelope(raw: unknown): ToolResultEnvelope {
+  if (raw instanceof ToolResultEnvelope) return raw;
+  const rec = (raw ?? {}) as Record<string, unknown>;
+  return new ToolResultEnvelope({
+    status: (rec["status"] as "success" | "partial" | "error") ?? "success",
+    ok: Boolean(rec["ok"]),
+    data: rec["data"],
+    error_code:
+      rec["error_code"] !== undefined && rec["error_code"] !== null
+        ? String(rec["error_code"])
+        : null,
+    hint: rec["hint"] !== undefined && rec["hint"] !== null ? String(rec["hint"]) : null,
+    truncated: Boolean(rec["truncated"]),
+    has_more: Boolean(rec["has_more"]),
+    next_cursor:
+      rec["next_cursor"] !== undefined && rec["next_cursor"] !== null
+        ? String(rec["next_cursor"])
+        : null,
+    idempotency_key:
+      rec["idempotency_key"] !== undefined && rec["idempotency_key"] !== null
+        ? String(rec["idempotency_key"])
+        : null,
+  });
+}
+
+function rehydrateMessage(raw: Message): Message {
+  let toolResult: ToolResult | null = null;
+  if (raw.tool_result !== null && raw.tool_result !== undefined) {
+    const tr = raw.tool_result;
+    toolResult = createToolResult({
+      call_id: tr.call_id,
+      tool_name: tr.tool_name,
+      envelope: rehydrateEnvelope(tr.envelope),
+      is_error: tr.is_error,
+      taint: rehydrateTaint(tr.taint),
+    });
+  }
+  return createMessage({
+    message_id: raw.message_id,
+    role: raw.role,
+    content: raw.content,
+    reasoning_blocks: (raw.reasoning_blocks ?? []).map((rb) => createReasoningBlock(rb)),
+    tool_calls: (raw.tool_calls ?? []).map((tc) => createToolCall(tc)),
+    tool_result: toolResult,
+    taint: rehydrateTaint(raw.taint),
+    pinned: raw.pinned,
+  });
+}
+
+function cloneSession(sess: SessionRecord): SessionRecord {
+  return {
+    session_id: sess.session_id,
+    tenant_id: sess.tenant_id,
+    user_id: sess.user_id,
+    title: sess.title,
+    tags: [...sess.tags],
+    messages: sess.messages.map((m) => createMessage({ ...m })),
+  };
+}
+
+function cloneRun(rec: RunStateRecord): RunStateRecord {
+  return {
+    run_id: rec.run_id,
+    session_id: rec.session_id,
+    tenant_id: rec.tenant_id,
+    status: rec.status,
+    answer: rec.answer,
+    steers: [...rec.steers],
+    checkpoint_id: rec.checkpoint_id,
+    pending_interrupt: rec.pending_interrupt ? structuredClone(rec.pending_interrupt) : null,
+    executed_nodes: [...rec.executed_nodes],
+  };
+}
+
+export class MeowFlowService {
+  public readonly env: DeterministicEnv;
+  public readonly control_plane: RuntimeControlPlane;
+  public readonly oauth_config: OAuthResourceConfig;
+  private readonly sqlitePath: string | null;
+  private db: DatabaseSync | null = null;
+  private checkpointer: SQLiteCheckpointer | null = null;
+  private readonly sessions = new Map<string, SessionRecord>();
+  private readonly runs = new Map<string, RunStateRecord>();
+  private readonly runEvents = new Map<string, RunEvent[]>();
+  private readonly a2aTasks = new Map<string, A2ATaskRecord>();
+  private chatAdapter: OpenAICompatibleChatAdapter | null = null;
+  private readonly workflowGraph: CompiledGraph;
+
+  public constructor(
+    options: {
+      env?: DeterministicEnv | null;
+      controlPlane?: RuntimeControlPlane | null;
+      oauthConfig?: OAuthResourceConfig | null;
+      workflowGraph?: CompiledGraph | null;
+      sqlitePath?: string | null;
+    } = {},
+  ) {
+    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "svc" });
+    this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
+    this.oauth_config =
+      options.oauthConfig ??
+      new OAuthResourceConfig({
+        validTokens: {
+          "dev-sales-token": {
+            tenant_id: "tenant_default",
+            user_id: "alice",
+            roles: ["sales"],
+            scopes: ["read", "write"],
+            aud: "https://meowflow.local/mcp",
+          },
+          "dev-admin-token": {
+            tenant_id: "tenant_default",
+            user_id: "admin_bob",
+            roles: ["admin"],
+            scopes: ["read", "write", "admin"],
+            aud: "https://meowflow.local/mcp",
+          },
+          "wrong-aud-token": {
+            tenant_id: "tenant_default",
+            user_id: "mallory",
+            roles: ["sales"],
+            scopes: ["read"],
+            aud: "https://other-service.example",
+          },
+        },
+      });
+    const envDb = (process.env["MEOWFLOW_SQLITE_PATH"] ?? "").trim();
+    const resolvedDb = options.sqlitePath ?? (envDb || null);
+    this.sqlitePath = resolvedDb;
+    if (this.sqlitePath !== null) {
+      this.initSqlite(this.sqlitePath);
+    }
+    this.workflowGraph = options.workflowGraph ?? this.buildReferenceWorkflowGraph();
+  }
+
+  public async aclose(): Promise<void> {
+    if (this.chatAdapter !== null) {
+      await this.chatAdapter.aclose();
+      this.chatAdapter = null;
+    }
+  }
+
+  private initSqlite(dbPath: string): void {
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    const conn = new DatabaseSync(dbPath);
+    if (dbPath !== ":memory:") {
+      conn.exec("PRAGMA journal_mode = WAL;");
+    }
+    conn.exec(`
+      CREATE TABLE IF NOT EXISTS svc_sessions (
+          session_id TEXT PRIMARY KEY,
+          payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS svc_runs (
+          run_id TEXT PRIMARY KEY,
+          payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS svc_run_events (
+          run_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          PRIMARY KEY (run_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS svc_a2a_tasks (
+          task_id TEXT PRIMARY KEY,
+          payload TEXT NOT NULL
+      );
+    `);
+    this.db = conn;
+    this.checkpointer = new SQLiteCheckpointer(dbPath, { clock: this.env.clock });
+
+    const sessRows = conn.prepare("SELECT payload FROM svc_sessions").all() as Array<{
+      payload: string;
+    }>;
+    for (const row of sessRows) {
+      const parsed = JSON.parse(String(row.payload)) as SessionRecord;
+      parsed.messages = (parsed.messages ?? []).map((m) => rehydrateMessage(m));
+      this.sessions.set(parsed.session_id, parsed);
+    }
+
+    const runRows = conn.prepare("SELECT payload FROM svc_runs").all() as Array<{
+      payload: string;
+    }>;
+    for (const row of runRows) {
+      const parsed = JSON.parse(String(row.payload)) as RunStateRecord;
+      this.runs.set(parsed.run_id, parsed);
+    }
+
+    const evRows = conn
+      .prepare("SELECT run_id, payload FROM svc_run_events ORDER BY run_id, seq ASC")
+      .all() as Array<{ run_id: string; payload: string }>;
+    for (const row of evRows) {
+      const ev = createRunEvent(
+        JSON.parse(String(row.payload)) as Parameters<typeof createRunEvent>[0],
+      );
+      const rid = String(row.run_id);
+      const bucket = this.runEvents.get(rid) ?? [];
+      bucket.push(ev);
+      this.runEvents.set(rid, bucket);
+    }
+
+    const a2aRows = conn.prepare("SELECT payload FROM svc_a2a_tasks").all() as Array<{
+      payload: string;
+    }>;
+    for (const row of a2aRows) {
+      const task = JSON.parse(String(row.payload)) as A2ATaskRecord;
+      this.a2aTasks.set(task.task_id, task);
+    }
+  }
+
+  private nextUniqueId(prefix: string, existing: Map<string, unknown>): string {
+    let candidate = this.env.id_gen.nextId(prefix);
+    while (existing.has(candidate)) {
+      candidate = this.env.id_gen.nextId(prefix);
+    }
+    return candidate;
+  }
+
+  private saveSession(sess: SessionRecord): void {
+    if (!this.db) return;
+    this.db
+      .prepare(
+        "INSERT INTO svc_sessions(session_id, payload) VALUES (?, ?) " +
+          "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
+      )
+      .run(sess.session_id, JSON.stringify(sess));
+  }
+
+  private deleteSessionRow(sessionId: string): void {
+    if (!this.db) return;
+    this.db.prepare("DELETE FROM svc_sessions WHERE session_id = ?").run(sessionId);
+  }
+
+  private saveRun(rec: RunStateRecord): void {
+    if (!this.db) return;
+    this.db
+      .prepare(
+        "INSERT INTO svc_runs(run_id, payload) VALUES (?, ?) " +
+          "ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
+      )
+      .run(rec.run_id, JSON.stringify(rec));
+  }
+
+  private saveEvent(evt: RunEvent): void {
+    if (!this.db) return;
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO svc_run_events(run_id, seq, payload) VALUES (?, ?, ?)",
+      )
+      .run(evt.run_id, evt.seq, JSON.stringify(evt));
+  }
+
+  private saveA2a(task: A2ATaskRecord): void {
+    if (!this.db) return;
+    this.db
+      .prepare(
+        "INSERT INTO svc_a2a_tasks(task_id, payload) VALUES (?, ?) " +
+          "ON CONFLICT(task_id) DO UPDATE SET payload = excluded.payload",
+      )
+      .run(task.task_id, JSON.stringify(task));
+  }
+
+  public close(): void {
+    if (this.checkpointer !== null) {
+      this.checkpointer.close();
+      this.checkpointer = null;
+    }
+    if (this.db !== null) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  private buildReferenceWorkflowGraph(): CompiledGraph {
+    const schema = new StateSchema([
+      new LastValue("query", ""),
+      new LastValue("tenant_id", "tenant_default"),
+      new LastValue("requires_approval", false),
+      new LastValue("approval_decision", "auto"),
+      new LastValue("human_response", ""),
+      new LastValue("answer", ""),
+      new Topic("trace", { accumulate: true }),
+    ]);
+
+    const intake = async (
+      state: Record<string, unknown>,
+      _ctx: NodeContext,
+    ): Promise<Record<string, unknown>> => {
+      const q = String(state["query"] ?? "");
+      const lower = q.toLowerCase();
+      const needsHitl = [
+        "approve",
+        "approval",
+        "requires_approval",
+        "需要审批",
+        "发起审批",
+      ].some((k) => lower.includes(k));
+      return { requires_approval: needsHitl, trace: ["intake"] };
+    };
+
+    const routeAfterIntake = (state: Record<string, unknown>): string =>
+      state["requires_approval"] ? "approval_gate" : "execute";
+
+    const approvalGate = async (
+      state: Record<string, unknown>,
+      ctx: NodeContext,
+    ): Promise<Record<string, unknown>> => {
+      if (ctx.resume_command === null) {
+        const payload = {
+          action: "workflow_high_risk_commit",
+          query: state["query"] ?? "",
+          tenant_id: state["tenant_id"] ?? "",
+        };
+        throw new InterruptSignal({
+          ticketId: this.env.id_gen.nextId("tkt"),
+          actionDigest: sha256Hex(payload),
+          payload,
+        });
+      }
+      const decision = String(ctx.resume_command.decision);
+      const humanResp = String(
+        ctx.resume_command.response_text || ctx.resume_command.reason || "",
+      );
+      return {
+        approval_decision: decision,
+        human_response: humanResp,
+        trace: [`approval_gate:${decision}`],
+      };
+    };
+
+    const execute = async (
+      state: Record<string, unknown>,
+      _ctx: NodeContext,
+    ): Promise<Record<string, unknown>> => {
+      const decision = String(state["approval_decision"] ?? "auto");
+      const query = String(state["query"] ?? "");
+      const tenant = String(state["tenant_id"] ?? "tenant_default");
+      if (decision === "reject" || decision === "rejected") {
+        return {
+          answer: `Workflow execution halted: approval rejected for tenant '${tenant}'.`,
+          trace: ["execute:rejected"],
+        };
+      }
+      if (decision === "respond") {
+        const humanReply = String(state["human_response"] ?? "").trim();
+        return {
+          answer: humanReply,
+          trace: ["execute:human_responded_skipped_tool"],
+        };
+      }
+      if (resolveLlmProviderMode() === "openai_compat") {
+        if (this.chatAdapter === null) {
+          this.chatAdapter = new OpenAICompatibleChatAdapter(
+            OpenAICompatibleConfig.fromEnv(),
+          );
+        }
+        const res = await this.chatAdapter.complete([
+          { role: "system", content: "You are a concise enterprise workflow assistant." },
+          { role: "user", content: query },
+        ]);
+        return { answer: res.content, trace: ["execute:openai_compat"] };
+      }
+      return {
+        answer: `Workflow completed (${decision}) for tenant '${tenant}': ${query}`,
+        trace: ["execute:local"],
+      };
+    };
+
+    const g = new StateGraph(schema);
+    g.addNode("intake", intake);
+    g.addNode("approval_gate", approvalGate);
+    g.addNode("execute", execute);
+    g.addEdge(START, "intake");
+    g.addConditionalEdges("intake", routeAfterIntake);
+    g.addEdge("approval_gate", "execute");
+    g.addEdge("execute", END);
+    return g.compile({ env: this.env, runtime: this.checkpointer });
+  }
+
+  private appendEvent(
+    runId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): RunEvent {
+    let bucket = this.runEvents.get(runId);
+    if (!bucket) {
+      bucket = [];
+      this.runEvents.set(runId, bucket);
+    }
+    const evt = createRunEvent({
+      seq: bucket.length + 1,
+      run_id: runId,
+      event_type: eventType,
+      timestamp_utc: this.env.clock.nowUtc(),
+      payload,
+    });
+    bucket.push(evt);
+    this.saveEvent(evt);
+    return evt;
+  }
+
+  // --- Session Browser 5 Primitives ---
+  public listSessions(options: { principal: Principal }): SessionRecord[] {
+    return [...this.sessions.values()]
+      .filter(
+        (s) => s.tenant_id === options.principal.tenant_id && !s.tags.includes("__hidden"),
+      )
+      .map(cloneSession);
+  }
+
+  public getSessionMessages(options: {
+    principal: Principal;
+    sessionId: string;
+  }): Message[] {
+    const sess = this.sessions.get(options.sessionId);
+    if (!sess || sess.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Session '${options.sessionId}' not found`);
+    }
+    return sess.messages.map((m) => createMessage({ ...m }));
+  }
+
+  public renameSession(options: {
+    principal: Principal;
+    sessionId: string;
+    title?: string | null;
+    tags?: string[] | null;
+  }): SessionRecord {
+    const sess = this.sessions.get(options.sessionId);
+    if (!sess || sess.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Session '${options.sessionId}' not found`);
+    }
+    if (options.title != null) sess.title = options.title;
+    if (options.tags != null) sess.tags = [...options.tags];
+    this.saveSession(sess);
+    return cloneSession(sess);
+  }
+
+  public forkSession(options: {
+    principal: Principal;
+    sourceSessionId: string;
+    upToMessageId?: string | null;
+  }): SessionRecord {
+    const src = this.sessions.get(options.sourceSessionId);
+    if (!src || src.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Session '${options.sourceSessionId}' not found`);
+    }
+    const copiedMsgs: Message[] = [];
+    let found = options.upToMessageId == null;
+    for (const msg of src.messages) {
+      copiedMsgs.push(
+        createMessage({
+          ...msg,
+          message_id: this.env.id_gen.nextId("fmsg"),
+        }),
+      );
+      if (options.upToMessageId != null && msg.message_id === options.upToMessageId) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      throw new NotFoundError(
+        `Message '${options.upToMessageId}' not found in session '${options.sourceSessionId}'`,
+      );
+    }
+    const newId = this.nextUniqueId("sess", this.sessions);
+    const forked: SessionRecord = {
+      session_id: newId,
+      tenant_id: src.tenant_id,
+      user_id: options.principal.user_id,
+      title: `${src.title} (fork)`,
+      tags: [...src.tags],
+      messages: copiedMsgs,
+    };
+    this.sessions.set(newId, forked);
+    this.saveSession(forked);
+    return cloneSession(forked);
+  }
+
+  public deleteSession(options: { principal: Principal; sessionId: string }): boolean {
+    const sess = this.sessions.get(options.sessionId);
+    if (!sess || sess.tenant_id !== options.principal.tenant_id) {
+      return false;
+    }
+    this.sessions.delete(options.sessionId);
+    this.deleteSessionRow(options.sessionId);
+    return true;
+  }
+
+  // --- Runs, Real StateGraph Execution, HITL Resume, SSE Last-Event-ID Replay, Abort & Steer ---
+  public async astartRun(options: {
+    principal: Principal;
+    query: string;
+    sessionId?: string | null;
+  }): Promise<RunStateRecord> {
+    this.control_plane.assertModelAllowed();
+    const sid = options.sessionId || this.nextUniqueId("sess", this.sessions);
+    let sess = this.sessions.get(sid);
+    if (!sess) {
+      sess = {
+        session_id: sid,
+        tenant_id: options.principal.tenant_id,
+        user_id: options.principal.user_id,
+        title: options.query.slice(0, 40),
+        tags: [],
+        messages: [],
+      };
+      this.sessions.set(sid, sess);
+    } else if (sess.tenant_id !== options.principal.tenant_id) {
+      throw new PolicyDeniedError("Cross-tenant session access denied.", {
+        ruleId: "TENANT_ISOLATION",
+      });
+    }
+
+    const runId = this.nextUniqueId("run", this.runs);
+    const userMsg = createMessage({
+      message_id: this.env.id_gen.nextId("msg"),
+      role: "user",
+      content: options.query,
+    });
+    sess.messages.push(userMsg);
+    this.saveSession(sess);
+    this.appendEvent(runId, "run_started", { session_id: sid, query: options.query });
+
+    const graphRes = await this.workflowGraph.ainvoke(
+      { query: options.query, tenant_id: options.principal.tenant_id },
+      { threadId: runId, ownerId: options.principal.user_id },
+    );
+    for (const ev of graphRes.events) {
+      this.appendEvent(runId, ev.event_type, ev.payload);
+    }
+
+    const rawTrace = graphRes.state["trace"];
+    const executedNodes = Array.isArray(rawTrace) ? rawTrace.map(String) : [];
+
+    if (graphRes.status === "interrupted" && graphRes.pending_interrupt !== null) {
+      const rec: RunStateRecord = {
+        run_id: runId,
+        session_id: sid,
+        tenant_id: options.principal.tenant_id,
+        status: "interrupted",
+        answer: "",
+        steers: [],
+        checkpoint_id: graphRes.checkpoint_id,
+        pending_interrupt: { ...graphRes.pending_interrupt },
+        executed_nodes: executedNodes,
+      };
+      this.runs.set(runId, rec);
+      this.saveRun(rec);
+      this.appendEvent(runId, "interrupt_required", { ...graphRes.pending_interrupt });
+      return cloneRun(rec);
+    }
+
+    const answerText = String(graphRes.state["answer"] ?? "");
+    const asstMsg = createMessage({
+      message_id: this.env.id_gen.nextId("msg"),
+      role: "assistant",
+      content: answerText,
+    });
+    sess.messages.push(asstMsg);
+    this.saveSession(sess);
+
+    const rec: RunStateRecord = {
+      run_id: runId,
+      session_id: sid,
+      tenant_id: options.principal.tenant_id,
+      status: "completed",
+      answer: answerText,
+      steers: [],
+      checkpoint_id: graphRes.checkpoint_id,
+      pending_interrupt: null,
+      executed_nodes: executedNodes,
+    };
+    this.runs.set(runId, rec);
+    this.saveRun(rec);
+    this.appendEvent(runId, "token_delta", { delta: answerText });
+    this.appendEvent(runId, "completed", {
+      answer: answerText,
+      checkpoint_id: graphRes.checkpoint_id,
+    });
+    return cloneRun(rec);
+  }
+
+  public async aresumeRun(options: {
+    principal: Principal;
+    runId: string;
+    ticketId: string;
+    decision: "approve" | "approved" | "reject" | "rejected" | "respond";
+    reason?: string;
+    responseText?: string | null;
+  }): Promise<RunStateRecord> {
+    this.control_plane.assertModelAllowed();
+    const rec = this.runs.get(options.runId);
+    if (!rec || rec.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Run '${options.runId}' not found`);
+    }
+    if (rec.status !== "interrupted" || rec.pending_interrupt === null) {
+      throw new PolicyDeniedError(`Run '${options.runId}' has no pending interrupt`, {
+        ruleId: "NO_PENDING_INTERRUPT",
+      });
+    }
+
+    let effectiveResponse: string | null = null;
+    let normDecision: ApprovalDecisionType;
+    if (options.decision === "respond") {
+      effectiveResponse = (options.responseText || options.reason || "").trim();
+      if (!effectiveResponse) {
+        throw new PolicyDeniedError("Decision 'respond' requires non-empty response_text.", {
+          ruleId: "HUMAN_RESPONSE_REQUIRED",
+        });
+      }
+      normDecision = ApprovalDecisionType.RESPOND;
+    } else if (options.decision === "approve" || options.decision === "approved") {
+      normDecision = ApprovalDecisionType.APPROVE;
+    } else {
+      normDecision = ApprovalDecisionType.REJECT;
+    }
+
+    const resumed = await this.workflowGraph.aresume(
+      createResumeCommand({
+        ticket_id: options.ticketId,
+        decision: normDecision,
+        approver_id: options.principal.user_id,
+        response_text: effectiveResponse,
+        reason: options.reason ?? "",
+      }),
+      { threadId: options.runId, ownerId: options.principal.user_id },
+    );
+    for (const ev of resumed.events) {
+      this.appendEvent(options.runId, ev.event_type, ev.payload);
+    }
+
+    const answerText = String(resumed.state["answer"] ?? "");
+    const rawTrace = resumed.state["trace"];
+    rec.status = "completed";
+    rec.answer = answerText;
+    rec.checkpoint_id = resumed.checkpoint_id;
+    rec.pending_interrupt = null;
+    rec.executed_nodes = Array.isArray(rawTrace) ? rawTrace.map(String) : [];
+
+    const sess = this.sessions.get(rec.session_id);
+    if (sess) {
+      sess.messages.push(
+        createMessage({
+          message_id: this.env.id_gen.nextId("msg"),
+          role: "assistant",
+          content: answerText,
+        }),
+      );
+      this.saveSession(sess);
+    }
+    this.saveRun(rec);
+    this.appendEvent(options.runId, "token_delta", { delta: answerText });
+    this.appendEvent(options.runId, "completed", {
+      answer: answerText,
+      decision: options.decision,
+    });
+    return cloneRun(rec);
+  }
+
+  public getRun(options: { principal: Principal; runId: string }): RunStateRecord {
+    const rec = this.runs.get(options.runId);
+    if (!rec || rec.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Run '${options.runId}' not found`);
+    }
+    return cloneRun(rec);
+  }
+
+  public getEventsAfter(options: {
+    principal: Principal;
+    runId: string;
+    lastEventId?: number;
+  }): RunEvent[] {
+    this.getRun({ principal: options.principal, runId: options.runId });
+    const after = options.lastEventId ?? 0;
+    return (this.runEvents.get(options.runId) ?? [])
+      .filter((e) => e.seq > after)
+      .map((e) => createRunEvent({ ...e, payload: { ...e.payload } }));
+  }
+
+  public abortRun(options: { principal: Principal; runId: string }): RunStateRecord {
+    const rec = this.runs.get(options.runId);
+    if (!rec || rec.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Run '${options.runId}' not found`);
+    }
+    rec.status = "aborted";
+    this.saveRun(rec);
+    this.appendEvent(options.runId, "aborted", { by: options.principal.user_id });
+    return cloneRun(rec);
+  }
+
+  public steerRun(options: {
+    principal: Principal;
+    runId: string;
+    instruction: string;
+  }): RunStateRecord {
+    const rec = this.runs.get(options.runId);
+    if (!rec || rec.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`Run '${options.runId}' not found`);
+    }
+    rec.steers.push(options.instruction);
+    this.saveRun(rec);
+    this.appendEvent(options.runId, "steer_accepted", {
+      instruction: options.instruction,
+    });
+    return cloneRun(rec);
+  }
+
+  // --- Admin Control Plane ---
+  public setKillSwitch(options: {
+    principal: Principal;
+    level: KillSwitchLevel;
+    reason?: string;
+  }): Record<string, string> {
+    if (!options.principal.roles.includes("admin")) {
+      throw new PolicyDeniedError("Admin role required for Kill Switch control.", {
+        ruleId: "ADMIN_RBAC_DENY",
+      });
+    }
+    this.control_plane.setLevel(options.level, { reason: options.reason ?? "" });
+    return {
+      level: this.control_plane.level,
+      reason: this.control_plane.reason,
+    };
+  }
+
+  // --- A2A v1.0 AgentCard & Task FSM ---
+  public agentCard(): Record<string, unknown> {
+    return {
+      protocolVersion: "1.0",
+      name: "MeowFlow Orchestrator",
+      description:
+        "Deterministic State Graph + Pluggable Harness Enterprise Agent Service",
+      capabilities: {
+        streaming: true,
+        pushNotifications: false,
+        stateTransitionHistory: true,
+      },
+      authentication: { schemes: ["Bearer", "mTLS"] },
+      skills: [
+        {
+          id: "workflow_approval_orchestration",
+          name: "Enterprise Workflow Execution & Dual-Authority Approval",
+        },
+      ],
+    };
+  }
+
+  public submitA2aTask(options: {
+    principal: Principal;
+    inputText: string;
+  }): A2ATaskRecord {
+    this.control_plane.assertModelAllowed();
+    const tid = this.nextUniqueId("a2a", this.a2aTasks);
+    const task: A2ATaskRecord = {
+      task_id: tid,
+      tenant_id: options.principal.tenant_id,
+      status: "completed",
+      input_text: options.inputText,
+      artifacts: [{ type: "text", content: `A2A completed: ${options.inputText}` }],
+    };
+    this.a2aTasks.set(tid, task);
+    this.saveA2a(task);
+    return structuredClone(task);
+  }
+
+  public getA2aTask(options: { principal: Principal; taskId: string }): A2ATaskRecord {
+    const task = this.a2aTasks.get(options.taskId);
+    if (!task || task.tenant_id !== options.principal.tenant_id) {
+      throw new NotFoundError(`A2A task '${options.taskId}' not found`);
+    }
+    return structuredClone(task);
+  }
+}

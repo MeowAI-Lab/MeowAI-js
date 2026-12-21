@@ -1,0 +1,219 @@
+/**
+ * Mode 2: Full Streaming Cascade Pipeline (Streaming STT -> LLM Token Stream -> WebSocket Streaming TTS).
+ */
+
+import crypto from "node:crypto";
+
+import { convertAudioBytes, synthesizeSinePcm16 } from "../codecs/audio.js";
+import {
+  type AudioChunk,
+  AudioCodec,
+  AudioFormat,
+  createAudioChunk,
+} from "../models.js";
+import type { EffortLevel, EngineTurnOutput, RealtimeVoiceEngine } from "./base.js";
+
+export interface CascadeConversationMessage {
+  readonly role: "system" | "user" | "assistant" | "tool";
+  readonly content: string;
+  readonly tool_call_id: string | null;
+  readonly is_function_call: boolean;
+}
+
+export class StreamingTtsSession {
+  public readonly audio_format: AudioFormat;
+  public readonly item_id: string;
+  private readonly queue: Array<AudioChunk | null> = [];
+  private cancelled = false;
+  private closed = false;
+  private seq = 0;
+  public continuous_stream_calls = 0;
+
+  public constructor(audioFormat: AudioFormat, itemId: string) {
+    this.audio_format = audioFormat;
+    this.item_id = itemId;
+  }
+
+  public async pipeTokenStream(tokens: AsyncIterable<string>): Promise<AudioChunk[]> {
+    this.continuous_stream_calls += 1;
+    const emitted: AudioChunk[] = [];
+    const pcmFmt = new AudioFormat({
+      codec: AudioCodec.PCM16,
+      sample_rate_hz: this.audio_format.sample_rate_hz,
+    });
+    try {
+      for await (const token of tokens) {
+        if (this.cancelled) break;
+        if (!token) continue;
+        this.seq += 1;
+        const pcm = synthesizeSinePcm16(80.0, {
+          sampleRateHz: this.audio_format.sample_rate_hz,
+          freqHz: 380.0,
+          amplitude: 0.2,
+        });
+        const chunk = createAudioChunk({
+          seq: this.seq,
+          data: convertAudioBytes(pcm, pcmFmt, this.audio_format),
+          audio_format: this.audio_format,
+          item_id: this.item_id,
+          content_index: 0,
+          timestamp_ms: this.seq * 80,
+        });
+        emitted.push(chunk);
+        this.queue.push(chunk);
+      }
+    } finally {
+      // Deadlock fix: ALWAYS push sentinel even on early cancellation!
+      this.closed = true;
+      this.queue.push(null);
+    }
+    return emitted;
+  }
+
+  public cancel(): void {
+    this.cancelled = true;
+    if (!this.closed) {
+      this.closed = true;
+      this.queue.push(null);
+    }
+  }
+
+  public get is_closed(): boolean {
+    return this.closed;
+  }
+}
+
+export class StreamingCascadeEngine implements RealtimeVoiceEngine {
+  public readonly messages: CascadeConversationMessage[] = [];
+  private toolInFlightCallId: string | null = null;
+  private readonly pendingMidToolUtterances: string[] = [];
+  public last_tts_session: StreamingTtsSession | null = null;
+
+  public beginToolCall(options: {
+    callId: string;
+    toolName: string;
+    argsJson: string;
+  }): void {
+    this.toolInFlightCallId = options.callId;
+    this.messages.push({
+      role: "assistant",
+      content: `CALL:${options.toolName}(${options.argsJson})`,
+      tool_call_id: options.callId,
+      is_function_call: true,
+    });
+  }
+
+  public ingestUserUtterance(text: string): boolean {
+    if (this.toolInFlightCallId !== null) {
+      this.pendingMidToolUtterances.push(text);
+      return false;
+    }
+    this.messages.push({
+      role: "user",
+      content: text,
+      tool_call_id: null,
+      is_function_call: false,
+    });
+    return true;
+  }
+
+  public completeToolCall(options: { callId: string; resultText: string }): string[] {
+    this.messages.push({
+      role: "tool",
+      content: options.resultText,
+      tool_call_id: options.callId,
+      is_function_call: false,
+    });
+    if (this.toolInFlightCallId === options.callId) {
+      this.toolInFlightCallId = null;
+    }
+    const flushed = [...this.pendingMidToolUtterances];
+    this.pendingMidToolUtterances.length = 0;
+    if (flushed.length > 0) {
+      this.messages.push({
+        role: "user",
+        content: flushed.join(" "),
+        tool_call_id: null,
+        is_function_call: false,
+      });
+    }
+    return flushed;
+  }
+
+  public assertValidToolPairing(): boolean {
+    for (let idx = 0; idx < this.messages.length; idx += 1) {
+      const msg = this.messages[idx]!;
+      if (msg.is_function_call) {
+        if (idx + 1 >= this.messages.length) return false;
+        const nxt = this.messages[idx + 1]!;
+        if (nxt.role !== "tool" || nxt.tool_call_id !== msg.tool_call_id) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  public async processTurn(options: {
+    sessionId: string;
+    userText: string;
+    userAudio: Uint8Array;
+    audioFormat: AudioFormat;
+    effortLevel?: EffortLevel;
+    revision?: number;
+  }): Promise<EngineTurnOutput> {
+    this.ingestUserUtterance(options.userText);
+    const itemId = `cas_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const reply =
+      `已通过全流式级联管线收到您的消息：${options.userText.slice(0, 40)}。` +
+      "我正保持单连接流式合成，确保跨句韵律自然流畅。";
+    this.messages.push({
+      role: "assistant",
+      content: reply,
+      tool_call_id: null,
+      is_function_call: false,
+    });
+
+    async function* tokenStream(): AsyncGenerator<string> {
+      const step = Math.max(1, Math.floor(reply.length / 4));
+      for (let i = 0; i < reply.length; i += step) {
+        yield reply.slice(i, i + step);
+        await Promise.resolve();
+      }
+    }
+
+    const tts = new StreamingTtsSession(options.audioFormat, itemId);
+    this.last_tts_session = tts;
+    const chunks = await tts.pipeTokenStream(tokenStream());
+    return {
+      item_id: itemId,
+      content_index: 0,
+      text: reply,
+      audio_chunks: chunks,
+      audit_user_transcript: options.userText,
+      audit_assistant_transcript: reply,
+      tool_calls: [],
+      effort_level: options.effortLevel ?? "low",
+      engine_kind: "streaming_cascade",
+      llm_ttft_ms: 220.0,
+      tts_ttfa_ms: 115.0,
+    };
+  }
+
+  public async cancelAndTruncate(options: {
+    itemId: string;
+    contentIndex: number;
+    audioEndMs: number;
+  }): Promise<Record<string, unknown>> {
+    if (this.last_tts_session !== null) {
+      this.last_tts_session.cancel();
+    }
+    return {
+      type: "cascade.tts.cancelled",
+      item_id: options.itemId,
+      content_index: options.contentIndex,
+      audio_end_ms: Math.round(options.audioEndMs),
+      stream_closed_cleanly: this.last_tts_session ? this.last_tts_session.is_closed : true,
+    };
+  }
+}

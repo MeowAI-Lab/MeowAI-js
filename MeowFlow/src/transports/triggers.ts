@@ -1,0 +1,223 @@
+/**
+ * Event-driven triggers: Webhook HMAC dedup, DurableStreamQueue (+DLQ) & Always-On Cron dual guard.
+ */
+
+import crypto from "node:crypto";
+
+import { SqliteTombstoneRecordStore } from "@meowai/core";
+
+import { PolicyDeniedError } from "../domain/errors.js";
+import { PermissionTier } from "../domain/models.js";
+import { type ClockPort, SystemClock } from "../domain/ports.js";
+
+export interface SyncRedisSetNxLike {
+  set(key: string, value: string, options: { nx: boolean; ex: number }): unknown;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export class WebhookHmacVerifier {
+  private readonly secret: Buffer;
+  private readonly maxAgeSeconds: number;
+  private readonly clock: ClockPort;
+  private readonly requireTimestamp: boolean;
+  private readonly dedupTtlSeconds: number;
+  private readonly seenKeys = new Set<string>();
+  private readonly sqliteStore: SqliteTombstoneRecordStore | null;
+  private readonly redisClient: SyncRedisSetNxLike | null;
+
+  public constructor(options: {
+    secret: string;
+    maxAgeSeconds?: number;
+    clock?: ClockPort | null;
+    requireTimestamp?: boolean;
+    sqlitePath?: string | null;
+    redisClient?: SyncRedisSetNxLike | null;
+    dedupTtlSeconds?: number;
+  }) {
+    this.secret = Buffer.from(options.secret, "utf8");
+    this.maxAgeSeconds = Math.max(1, Math.trunc(options.maxAgeSeconds ?? 300));
+    this.clock = options.clock ?? new SystemClock();
+    this.requireTimestamp = options.requireTimestamp ?? false;
+    this.dedupTtlSeconds = Math.max(60, Math.trunc(options.dedupTtlSeconds ?? 86_400));
+    this.sqliteStore =
+      options.sqlitePath !== undefined && options.sqlitePath !== null
+        ? new SqliteTombstoneRecordStore(options.sqlitePath)
+        : null;
+    this.redisClient = options.redisClient ?? null;
+  }
+
+  public close(): void {
+    if (this.sqliteStore !== null) {
+      this.sqliteStore.close();
+    }
+  }
+
+  public sign(rawBody: Uint8Array | string, options: { timestamp?: number | null } = {}): string {
+    const bodyBuf =
+      typeof rawBody === "string" ? Buffer.from(rawBody, "utf8") : Buffer.from(rawBody);
+    const payload =
+      options.timestamp == null
+        ? bodyBuf
+        : Buffer.concat([Buffer.from(`${Math.trunc(options.timestamp)}.`, "ascii"), bodyBuf]);
+    return crypto.createHmac("sha256", this.secret).update(payload).digest("hex");
+  }
+
+  private claimDedupKey(turnId: string, callId: string): boolean {
+    const composite = `${turnId}:${callId}`;
+    if (this.redisClient !== null) {
+      const redisKey = `meowflow:webhook:dedup:${composite}`;
+      const acquired = this.redisClient.set(redisKey, "1", {
+        nx: true,
+        ex: this.dedupTtlSeconds,
+      });
+      return Boolean(acquired);
+    }
+    if (this.sqliteStore !== null) {
+      return this.sqliteStore.markDedupOnce({
+        namespace: "webhook_dedup",
+        markerId: composite,
+      });
+    }
+    if (this.seenKeys.has(composite)) {
+      return false;
+    }
+    this.seenKeys.add(composite);
+    return true;
+  }
+
+  public verifyAndDedup(options: {
+    rawBody: Uint8Array | string;
+    signatureHex: string;
+    turnId: string;
+    callId: string;
+    timestamp?: number | null;
+  }): boolean {
+    if (options.timestamp == null) {
+      if (this.requireTimestamp) {
+        throw new PolicyDeniedError(
+          "Webhook request missing required anti-replay timestamp.",
+          { ruleId: "WEBHOOK_TIMESTAMP_MISSING" },
+        );
+      }
+    } else {
+      const nowUnix = Math.floor(this.clock.nowUtc().getTime() / 1000);
+      if (Math.abs(nowUnix - Math.trunc(options.timestamp)) > this.maxAgeSeconds) {
+        throw new PolicyDeniedError(
+          `Webhook timestamp outside ±${this.maxAgeSeconds}s anti-replay window.`,
+          { ruleId: "WEBHOOK_TIMESTAMP_EXPIRED" },
+        );
+      }
+    }
+
+    const expected = this.sign(options.rawBody, { timestamp: options.timestamp });
+    if (!timingSafeHexEqual(expected, options.signatureHex.trim().toLowerCase())) {
+      throw new PolicyDeniedError("Webhook HMAC-SHA256 signature verification failed.", {
+        ruleId: "WEBHOOK_HMAC_INVALID",
+      });
+    }
+    return this.claimDedupKey(options.turnId, options.callId);
+  }
+}
+
+export interface StreamMessage {
+  readonly event_id: string;
+  readonly payload: Record<string, unknown>;
+  attempts: number;
+}
+
+export class DurableStreamQueue {
+  public readonly max_delivery_attempts: number;
+  private readonly seenEventIds = new Set<string>();
+  private readonly pending: StreamMessage[] = [];
+  private readonly inFlight = new Map<string, StreamMessage>();
+  public readonly acked_ids: string[] = [];
+  public readonly dlq: StreamMessage[] = [];
+
+  public constructor(options: { maxDeliveryAttempts?: number } = {}) {
+    this.max_delivery_attempts = options.maxDeliveryAttempts ?? 3;
+  }
+
+  public publish(options: { eventId: string; payload: Record<string, unknown> }): boolean {
+    if (this.seenEventIds.has(options.eventId)) return false;
+    this.seenEventIds.add(options.eventId);
+    this.pending.push({
+      event_id: options.eventId,
+      payload: { ...options.payload },
+      attempts: 0,
+    });
+    return true;
+  }
+
+  public readNext(): StreamMessage | null {
+    const msg = this.pending.shift();
+    if (!msg) return null;
+    msg.attempts += 1;
+    this.inFlight.set(msg.event_id, msg);
+    return msg;
+  }
+
+  public ack(eventId: string): void {
+    if (this.inFlight.delete(eventId)) {
+      this.acked_ids.push(eventId);
+    }
+  }
+
+  public nack(eventId: string): boolean {
+    const msg = this.inFlight.get(eventId);
+    if (!msg) return false;
+    this.inFlight.delete(eventId);
+    if (msg.attempts >= this.max_delivery_attempts) {
+      this.dlq.push(msg);
+      return true;
+    }
+    this.pending.push(msg);
+    return false;
+  }
+}
+
+export class AlwaysOnCronGuard {
+  public server_credentials_configured: boolean;
+  private readonly clock: ClockPort;
+  public readonly last_fired_at: Record<string, number> = {};
+
+  public constructor(
+    options: { serverCredentialsConfigured?: boolean; clock?: ClockPort } = {},
+  ) {
+    this.server_credentials_configured = options.serverCredentialsConfigured ?? false;
+    this.clock = options.clock ?? new SystemClock();
+  }
+
+  public evaluateJob(options: {
+    jobId: string;
+    tier: PermissionTier;
+    dryRun?: boolean;
+  }): Record<string, unknown> {
+    const dryRun = options.dryRun ?? true;
+    if (
+      options.tier === PermissionTier.L2_HIGH_RISK_WRITE ||
+      options.tier === PermissionTier.L3_FORBIDDEN
+    ) {
+      throw new PolicyDeniedError(
+        `Unattended cron job '${options.jobId}' cannot execute ${options.tier} mutations.`,
+        { ruleId: "CRON_L2_FORBIDDEN" },
+      );
+    }
+    this.last_fired_at[options.jobId] = this.clock.monotonicSeconds();
+    if (dryRun) {
+      return { job_id: options.jobId, executed_real_send: false, dry_run: true };
+    }
+    if (!this.server_credentials_configured) {
+      throw new PolicyDeniedError(
+        `Cron job '${options.jobId}' requested dry_run=False without verified server credentials.`,
+        { ruleId: "CRON_MISSING_SERVER_CREDS" },
+      );
+    }
+    return { job_id: options.jobId, executed_real_send: true, dry_run: false };
+  }
+}

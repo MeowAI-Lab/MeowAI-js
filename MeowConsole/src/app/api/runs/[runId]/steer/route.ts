@@ -1,0 +1,68 @@
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import {
+  buildBackendAuthHeaders,
+  resolvePrincipalFromRequest,
+  verifyMutationSecurity,
+} from "@/server/auth/session";
+import { buildNormalizedSteerRequest } from "@/server/adapters/backend-adapters";
+import { getConsoleRuntime } from "@/server/runtime";
+import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const SteerSchema = z.object({ instruction: z.string().min(1).max(2000) });
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ runId: string }> },
+): Promise<NextResponse> {
+  const { principal } = resolvePrincipalFromRequest(req);
+  const sec = verifyMutationSecurity(req, principal);
+  if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
+
+  const parsed = SteerSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return NextResponse.json({ error: "INVALID_STEER_INSTRUCTION" }, { status: 400 });
+  }
+  const { runId } = await context.params;
+  const runtimeSvc = getConsoleRuntime();
+  const result = runtimeSvc.steerRun(runId, principal.tenantId, parsed.data.instruction);
+  if (!result.ok) {
+    return NextResponse.json({ runId, ...result }, { status: 404 });
+  }
+
+  let remoteForwarded = false;
+  const activeRun = runtimeSvc.getActiveRun(runId, principal.tenantId);
+  if (activeRun && activeRun.remoteRunId && activeRun.backend !== "agui_external") {
+    const steerReq = buildNormalizedSteerRequest(
+      activeRun.backend,
+      activeRun.remoteRunId,
+      parsed.data.instruction,
+    );
+    if (steerReq) {
+      const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      try {
+        const res = await fetch(steerReq.url, {
+          method: "POST",
+          headers: {
+            ...buildBackendAuthHeaders(activeRun.backend, principal, trace.traceparent),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(steerReq.body),
+          signal: controller.signal,
+        });
+        remoteForwarded = res.ok;
+      } catch {
+        // Best-effort remote steer: never fail local steer if remote is offline
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  return NextResponse.json({ runId, ...result, remoteForwarded }, { status: 200 });
+}

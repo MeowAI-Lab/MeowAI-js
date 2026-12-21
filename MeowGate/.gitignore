@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+*.db
+*.db-wal
+*.db-shm
+.meowgate_state*
+.env
+.env.local
+.DS_Store

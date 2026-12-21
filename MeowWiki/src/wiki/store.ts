@@ -1,0 +1,1238 @@
+/**
+ * Zero-Vector Authoritative SQLite WAL + FTS5 WikiStore (PG16-Schema Compatible).
+ *
+ * Uses Node.js 24+ native `node:sqlite` (`DatabaseSync`, WAL + FTS5, zero native C++ addons).
+ */
+
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+import { ensureSqliteSchemaVersion, type SchemaVersionInfo } from "@meowai/core";
+
+import type { RequestContext } from "../domain/context.js";
+import { OptimisticLockConflictError } from "../domain/errors.js";
+import type { TaintLevel } from "../domain/models.js";
+import { utf8TruncateLines } from "../storage/memory-store.js";
+import {
+  type RawSource,
+  type WikiContribution,
+  type WikiLogEntry,
+  type WikiPageRecord,
+  type WikiPageRevision,
+  type WikiReviewItem,
+  assertHumanLockedBlocksIntact,
+  createRawSource,
+  createWikiFrontmatter,
+  createWikiLogEntry,
+  createWikiPageRecord,
+  createWikiPageRevision,
+  createWikiReviewItem,
+  extractWikilinks,
+  parseWikiMarkdown,
+  renderWikiMarkdown,
+  splitLines,
+} from "./models.js";
+import { RawPathSecurityError, isSensitiveOrExcludedPath } from "./raw-store.js";
+
+const HYPHEN_CODE_RE = /[a-z0-9]+(?:-[a-z0-9]+)+/g;
+const ALNUM_WORD_RE = /[a-z0-9_]+/g;
+const CJK_RUN_RE = /[\u4e00-\u9fff]+/g;
+
+export function buildCjkFtsTokens(text: string): string {
+  const lowered = text.toLowerCase();
+  const tokens: string[] = [];
+
+  for (const match of lowered.matchAll(HYPHEN_CODE_RE)) {
+    const code = match[0];
+    tokens.push(code.replaceAll("-", "_"));
+    tokens.push(...code.split("-"));
+  }
+
+  for (const match of lowered.matchAll(ALNUM_WORD_RE)) {
+    const word = match[0];
+    if (word.length >= 2) {
+      tokens.push(word);
+    }
+  }
+
+  for (const match of lowered.matchAll(CJK_RUN_RE)) {
+    const run = match[0];
+    if (run.length === 1) {
+      tokens.push(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        tokens.push(run.slice(i, i + 2));
+      }
+      for (const ch of run) {
+        tokens.push(ch);
+      }
+    }
+  }
+
+  return tokens.join(" ");
+}
+
+export function extractPrecisionTokens(text: string): string[] {
+  const lowered = text.toLowerCase();
+  const out: string[] = [];
+
+  for (const match of lowered.matchAll(HYPHEN_CODE_RE)) {
+    out.push(match[0].replaceAll("-", "_"));
+  }
+  for (const match of lowered.matchAll(ALNUM_WORD_RE)) {
+    if (match[0].length >= 2) {
+      out.push(match[0]);
+    }
+  }
+  for (const match of lowered.matchAll(CJK_RUN_RE)) {
+    const run = match[0];
+    if (run.length >= 2) {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        out.push(run.slice(i, i + 2));
+      }
+    } else {
+      out.push(run);
+    }
+  }
+
+  return out;
+}
+
+export function buildFts5MatchQuery(query: string): string {
+  const seen: string[] = [];
+  const seenSet = new Set<string>();
+  for (const tok of extractPrecisionTokens(query)) {
+    if (!seenSet.has(tok)) {
+      seenSet.add(tok);
+      seen.push(tok);
+    }
+    if (seen.length >= 48) {
+      break;
+    }
+  }
+  if (seen.length === 0) {
+    return "";
+  }
+  return seen.map((t) => `"${t}"`).join(" OR ");
+}
+
+const SQLITE_WIKI_DDL = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS wiki_raw_sources (
+    tenant_id    TEXT NOT NULL,
+    source_id    TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    rel_path     TEXT NOT NULL,
+    category     TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    acl_roles    TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    taint_level  TEXT NOT NULL,
+    metadata     TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, source_id)
+);
+
+CREATE TABLE IF NOT EXISTS wiki_pages (
+    tenant_id           TEXT NOT NULL,
+    slug                TEXT NOT NULL,
+    page_id             TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    page_type           TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    aliases             TEXT NOT NULL,
+    tags                TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    confidence          TEXT NOT NULL,
+    sources             TEXT NOT NULL,
+    acl_roles           TEXT NOT NULL,
+    locked_by_human     INTEGER NOT NULL,
+    valid_from          TEXT NOT NULL,
+    valid_to            TEXT,
+    git_commit_sha      TEXT,
+    version             INTEGER NOT NULL,
+    body                TEXT NOT NULL,
+    markdown            TEXT NOT NULL,
+    human_locked_hashes TEXT NOT NULL,
+    source_sha256       TEXT NOT NULL,
+    line_count          INTEGER NOT NULL,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    last_verified       TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, slug)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
+    tenant_id UNINDEXED,
+    slug UNINDEXED,
+    title_tokens,
+    alias_tokens,
+    body_tokens,
+    tokenize = 'unicode61 tokenchars _'
+);
+
+CREATE TABLE IF NOT EXISTS wiki_page_links (
+    tenant_id   TEXT NOT NULL,
+    source_slug TEXT NOT NULL,
+    target_slug TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, source_slug, target_slug),
+    FOREIGN KEY (tenant_id, source_slug) REFERENCES wiki_pages (tenant_id, slug) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_sqlite_wiki_links_target
+    ON wiki_page_links (tenant_id, target_slug);
+
+CREATE TABLE IF NOT EXISTS wiki_contributions (
+    tenant_id     TEXT NOT NULL,
+    source_id     TEXT NOT NULL,
+    page_slug     TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, source_id, page_slug),
+    FOREIGN KEY (tenant_id, page_slug) REFERENCES wiki_pages (tenant_id, slug) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS wiki_page_revisions (
+    tenant_id   TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    slug        TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    markdown    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    author_id   TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, revision_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sqlite_wiki_rev_slug
+    ON wiki_page_revisions (tenant_id, slug, version DESC);
+
+CREATE TABLE IF NOT EXISTS wiki_review_queue (
+    tenant_id    TEXT NOT NULL,
+    review_id    TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    slug         TEXT NOT NULL,
+    severity     TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    diff_preview TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    resolved_at  TEXT,
+    PRIMARY KEY (tenant_id, review_id)
+);
+
+CREATE TABLE IF NOT EXISTS wiki_log_entries (
+    tenant_id      TEXT NOT NULL,
+    entry_id       TEXT NOT NULL,
+    operation      TEXT NOT NULL,
+    summary        TEXT NOT NULL,
+    affected_slugs TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, entry_id)
+);
+`;
+
+class AsyncMutex {
+  private tail: Promise<void> = Promise.resolve();
+
+  public async run<T>(fn: () => T | Promise<T>): Promise<T> {
+    const prev = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
+type DbRow = Record<string, unknown>;
+
+function formatUtcMinute(d: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+export class SQLiteWikiStore {
+  public readonly db_path: string;
+  public readonly schema_info: SchemaVersionInfo;
+  private readonly conn: DatabaseSync;
+  private readonly globalLock = new AsyncMutex();
+  private readonly tenantLocks = new Map<string, AsyncMutex>();
+  private closed = false;
+
+  public constructor(dbPath = ":memory:") {
+    this.db_path = dbPath;
+    this.conn = new DatabaseSync(this.db_path);
+    this.conn.exec(SQLITE_WIKI_DDL);
+    this.schema_info = ensureSqliteSchemaVersion(this.conn, {
+      component: "meowwiki_sqlite",
+      expectedVersion: 2,
+      description: "Zero-vector Wiki raw sources, pages, CJK FTS5, revisions, and audit ledger",
+    });
+  }
+
+  public get connection(): DatabaseSync {
+    return this.conn;
+  }
+
+  public close(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.conn.close();
+    }
+  }
+
+  private lockFor(tenantId: string): AsyncMutex {
+    let lock = this.tenantLocks.get(tenantId);
+    if (!lock) {
+      lock = new AsyncMutex();
+      this.tenantLocks.set(tenantId, lock);
+    }
+    return lock;
+  }
+
+  private static rowToRaw(row: DbRow): RawSource {
+    return createRawSource({
+      source_id: String(row["source_id"]),
+      tenant_id: String(row["tenant_id"]),
+      title: String(row["title"]),
+      rel_path: String(row["rel_path"]),
+      category: String(row["category"]),
+      content: String(row["content"]),
+      acl_roles: JSON.parse(String(row["acl_roles"])) as string[],
+      content_hash: String(row["content_hash"]),
+      taint_level: String(row["taint_level"]) as TaintLevel,
+      metadata: JSON.parse(String(row["metadata"])) as Record<string, unknown>,
+      created_at: new Date(String(row["created_at"])),
+    });
+  }
+
+  private static rowToPage(row: DbRow, wikilinks?: string[]): WikiPageRecord {
+    const fm = createWikiFrontmatter({
+      id: String(row["page_id"]),
+      slug: String(row["slug"]),
+      title: String(row["title"]),
+      type: String(row["page_type"]) as
+        | "source"
+        | "concept"
+        | "entity"
+        | "synthesis"
+        | "decision",
+      summary: String(row["summary"]),
+      aliases: JSON.parse(String(row["aliases"])) as string[],
+      tags: JSON.parse(String(row["tags"])) as string[],
+      status: String(row["status"]) as "draft" | "active" | "contested" | "superseded",
+      confidence: String(row["confidence"]) as "high" | "medium" | "low",
+      sources: JSON.parse(String(row["sources"])) as string[],
+      tenant_id: String(row["tenant_id"]),
+      acl_roles: JSON.parse(String(row["acl_roles"])) as string[],
+      locked_by_human: Boolean(Number(row["locked_by_human"])),
+      valid_from: new Date(String(row["valid_from"])),
+      valid_to: row["valid_to"] ? new Date(String(row["valid_to"])) : null,
+      git_commit_sha: row["git_commit_sha"] ? String(row["git_commit_sha"]) : null,
+      version: Number(row["version"]),
+      created_at: new Date(String(row["created_at"])),
+      updated_at: new Date(String(row["updated_at"])),
+      last_verified: new Date(String(row["last_verified"])),
+    });
+    const body = String(row["body"]);
+    return createWikiPageRecord({
+      frontmatter: fm,
+      body,
+      markdown: String(row["markdown"]),
+      wikilinks: wikilinks ?? extractWikilinks(body),
+      human_locked_hashes: JSON.parse(String(row["human_locked_hashes"])) as string[],
+      source_sha256: String(row["source_sha256"]),
+      line_count: Number(row["line_count"]),
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Immutable `raw/` Sources
+  // ------------------------------------------------------------------
+  public async putRawSource(source: RawSource): Promise<[RawSource, boolean]> {
+    if (isSensitiveOrExcludedPath(source.rel_path)) {
+      throw new RawPathSecurityError(
+        `Sensitive/excluded raw path rejected: ${JSON.stringify(source.rel_path)}`,
+      );
+    }
+
+    return this.lockFor(source.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        const existing = this.conn
+          .prepare(
+            "SELECT content_hash FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
+          )
+          .get(source.tenant_id, source.source_id) as DbRow | undefined;
+
+        if (existing && String(existing["content_hash"]) === source.content_hash) {
+          return [source, false] as [RawSource, boolean];
+        }
+
+        this.conn
+          .prepare(
+            `
+            INSERT INTO wiki_raw_sources (
+                tenant_id, source_id, title, rel_path, category, content,
+                acl_roles, content_hash, taint_level, metadata, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (tenant_id, source_id) DO UPDATE SET
+                title = excluded.title,
+                rel_path = excluded.rel_path,
+                category = excluded.category,
+                content = excluded.content,
+                acl_roles = excluded.acl_roles,
+                content_hash = excluded.content_hash,
+                taint_level = excluded.taint_level,
+                metadata = excluded.metadata
+            `,
+          )
+          .run(
+            source.tenant_id,
+            source.source_id,
+            source.title,
+            source.rel_path,
+            source.category,
+            source.content,
+            JSON.stringify([...source.acl_roles].sort()),
+            source.content_hash,
+            source.taint_level,
+            JSON.stringify(source.metadata),
+            source.created_at.toISOString(),
+          );
+        return [source, true] as [RawSource, boolean];
+      }),
+    );
+  }
+
+  public async getRawSource(ctx: RequestContext, sourceId: string): Promise<RawSource | null> {
+    const row = await this.globalLock.run(
+      () =>
+        this.conn
+          .prepare("SELECT * FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
+          .get(ctx.tenant_id, sourceId) as DbRow | undefined,
+    );
+    if (!row) {
+      return null;
+    }
+    const src = SQLiteWikiStore.rowToRaw(row);
+    return ctx.canAccessRoles(src.acl_roles) ? src : null;
+  }
+
+  public async listRawSources(
+    ctx: RequestContext,
+    options: { category?: string | null } = {},
+  ): Promise<RawSource[]> {
+    let sql = "SELECT * FROM wiki_raw_sources WHERE tenant_id = ?";
+    const params: SQLInputValue[] = [ctx.tenant_id];
+    if (options.category != null) {
+      sql += " AND category = ?";
+      params.push(options.category);
+    }
+    sql += " ORDER BY source_id";
+
+    const rows = await this.globalLock.run(
+      () => this.conn.prepare(sql).all(...params) as DbRow[],
+    );
+    return rows
+      .map((r) => SQLiteWikiStore.rowToRaw(r))
+      .filter((s) => ctx.canAccessRoles(s.acl_roles));
+  }
+
+  public async readRawLines(
+    ctx: RequestContext,
+    sourceId: string,
+    options: { startLine?: number; endLine?: number | null; maxBytes?: number } = {},
+  ): Promise<[string, string | null]> {
+    const src = await this.getRawSource(ctx, sourceId);
+    if (!src) {
+      return ["", null];
+    }
+    const lines = splitLines(src.content);
+    const safeStart = Math.max(1, options.startLine ?? 1);
+    const safeEnd =
+      options.endLine != null ? Math.min(lines.length, options.endLine) : lines.length;
+    if (safeStart > lines.length || safeStart > safeEnd) {
+      return ["", null];
+    }
+    const [formatted, nextLine] = utf8TruncateLines(lines.slice(safeStart - 1, safeEnd), {
+      startLineNo: safeStart,
+      maxBytes: options.maxBytes ?? 30720,
+    });
+    return [formatted, nextLine !== null ? `${sourceId}:${nextLine}` : null];
+  }
+
+  public async decidePageFate(
+    ctx: RequestContext,
+    sourceId: string,
+  ): Promise<{ delete_candidates: string[]; recompile_candidates: string[] }> {
+    return this.globalLock.run(() => {
+      const affectedRows = this.conn
+        .prepare("SELECT page_slug FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?")
+        .all(ctx.tenant_id, sourceId) as DbRow[];
+
+      const deleteCandidates: string[] = [];
+      const recompileCandidates: string[] = [];
+      for (const row of affectedRows) {
+        const slug = String(row["page_slug"]);
+        const others = this.conn
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM wiki_contributions WHERE tenant_id = ? AND page_slug = ? AND source_id != ?",
+          )
+          .get(ctx.tenant_id, slug, sourceId) as DbRow;
+        if (Number(others["cnt"]) === 0) {
+          deleteCandidates.push(slug);
+        } else {
+          recompileCandidates.push(slug);
+        }
+      }
+      return {
+        delete_candidates: deleteCandidates.sort(),
+        recompile_candidates: recompileCandidates.sort(),
+      };
+    });
+  }
+
+  public async deleteRawSource(
+    ctx: RequestContext,
+    sourceId: string,
+  ): Promise<{
+    deleted: boolean;
+    delete_candidates: string[];
+    recompile_candidates: string[];
+  }> {
+    const src = await this.getRawSource(ctx, sourceId);
+    if (!src) {
+      return { deleted: false, delete_candidates: [], recompile_candidates: [] };
+    }
+    const fate = await this.decidePageFate(ctx, sourceId);
+    await this.lockFor(ctx.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        this.conn
+          .prepare("DELETE FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?")
+          .run(ctx.tenant_id, sourceId);
+        this.conn
+          .prepare("DELETE FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
+          .run(ctx.tenant_id, sourceId);
+      }),
+    );
+    return { deleted: true, ...fate };
+  }
+
+  // ------------------------------------------------------------------
+  // Compiled Wiki Pages, Links, Contributions & Revisions
+  // ------------------------------------------------------------------
+  public async savePage(
+    page: WikiPageRecord,
+    options: {
+      expectedVersion?: number | null;
+      reason?: string;
+      authorId?: string;
+      allowHumanOverride?: boolean;
+      contributions?: readonly WikiContribution[] | null;
+    } = {},
+  ): Promise<WikiPageRecord> {
+    const fm = page.frontmatter;
+    const expectedVersion = options.expectedVersion ?? null;
+    const reason = options.reason ?? "compile";
+    const authorId = options.authorId ?? "system";
+    const allowHumanOverride = options.allowHumanOverride ?? false;
+
+    return this.lockFor(fm.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        const existingRow = this.conn
+          .prepare(
+            "SELECT version, markdown, locked_by_human FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
+          )
+          .get(fm.tenant_id, fm.slug) as DbRow | undefined;
+
+        let nextVersion: number;
+        if (existingRow) {
+          const curVer = Number(existingRow["version"]);
+          if (expectedVersion !== null && curVer !== expectedVersion) {
+            throw new OptimisticLockConflictError(
+              `Wiki page '${fm.slug}' version mismatch: expected ${expectedVersion}, actual ${curVer}.`,
+            );
+          }
+          if (Boolean(Number(existingRow["locked_by_human"])) && !allowHumanOverride) {
+            throw new OptimisticLockConflictError(
+              `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
+            );
+          }
+          assertHumanLockedBlocksIntact({
+            slug: fm.slug,
+            existingMarkdown: String(existingRow["markdown"]),
+            candidateMarkdown: page.markdown,
+            allowHumanOverride,
+          });
+          nextVersion = curVer + 1;
+        } else {
+          if (expectedVersion !== null && expectedVersion !== 0) {
+            throw new OptimisticLockConflictError(
+              `Wiki page '${fm.slug}' does not exist yet (expected_version=${expectedVersion}).`,
+            );
+          }
+          nextVersion = 1;
+        }
+
+        const now = new Date();
+        const updatedFm = { ...fm, version: nextVersion, updated_at: now };
+        const renderedMd = renderWikiMarkdown(updatedFm, page.body);
+        const finalPage = createWikiPageRecord({
+          frontmatter: updatedFm,
+          body: page.body,
+          markdown: renderedMd,
+        });
+
+        this.conn.exec("BEGIN IMMEDIATE");
+        try {
+          this.conn
+            .prepare(
+              `
+              INSERT INTO wiki_pages (
+                  tenant_id, slug, page_id, title, page_type, summary, aliases, tags,
+                  status, confidence, sources, acl_roles, locked_by_human, valid_from,
+                  valid_to, git_commit_sha, version, body, markdown, human_locked_hashes,
+                  source_sha256, line_count, created_at, updated_at, last_verified
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (tenant_id, slug) DO UPDATE SET
+                  title = excluded.title,
+                  page_type = excluded.page_type,
+                  summary = excluded.summary,
+                  aliases = excluded.aliases,
+                  tags = excluded.tags,
+                  status = excluded.status,
+                  confidence = excluded.confidence,
+                  sources = excluded.sources,
+                  acl_roles = excluded.acl_roles,
+                  locked_by_human = excluded.locked_by_human,
+                  valid_from = excluded.valid_from,
+                  valid_to = excluded.valid_to,
+                  git_commit_sha = excluded.git_commit_sha,
+                  version = excluded.version,
+                  body = excluded.body,
+                  markdown = excluded.markdown,
+                  human_locked_hashes = excluded.human_locked_hashes,
+                  source_sha256 = excluded.source_sha256,
+                  line_count = excluded.line_count,
+                  updated_at = excluded.updated_at,
+                  last_verified = excluded.last_verified
+              `,
+            )
+            .run(
+              updatedFm.tenant_id,
+              updatedFm.slug,
+              updatedFm.id,
+              updatedFm.title,
+              updatedFm.type,
+              updatedFm.summary,
+              JSON.stringify(updatedFm.aliases),
+              JSON.stringify(updatedFm.tags),
+              updatedFm.status,
+              updatedFm.confidence,
+              JSON.stringify(updatedFm.sources),
+              JSON.stringify([...new Set(updatedFm.acl_roles)].sort()),
+              updatedFm.locked_by_human ? 1 : 0,
+              updatedFm.valid_from.toISOString(),
+              updatedFm.valid_to ? updatedFm.valid_to.toISOString() : null,
+              updatedFm.git_commit_sha,
+              updatedFm.version,
+              finalPage.body,
+              finalPage.markdown,
+              JSON.stringify(finalPage.human_locked_hashes),
+              finalPage.source_sha256,
+              finalPage.line_count,
+              updatedFm.created_at.toISOString(),
+              updatedFm.updated_at.toISOString(),
+              updatedFm.last_verified.toISOString(),
+            );
+
+          this.conn
+            .prepare("DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?")
+            .run(updatedFm.tenant_id, updatedFm.slug);
+
+          this.conn
+            .prepare(
+              `
+              INSERT INTO wiki_pages_fts (tenant_id, slug, title_tokens, alias_tokens, body_tokens)
+              VALUES (?, ?, ?, ?, ?)
+              `,
+            )
+            .run(
+              updatedFm.tenant_id,
+              updatedFm.slug,
+              buildCjkFtsTokens(`${updatedFm.title} ${updatedFm.summary}`),
+              buildCjkFtsTokens([...updatedFm.aliases, ...updatedFm.tags].join(" ")),
+              buildCjkFtsTokens(finalPage.body),
+            );
+
+          this.conn
+            .prepare("DELETE FROM wiki_page_links WHERE tenant_id = ? AND source_slug = ?")
+            .run(updatedFm.tenant_id, updatedFm.slug);
+
+          const insertLinkStmt = this.conn.prepare(
+            `
+            INSERT OR IGNORE INTO wiki_page_links (tenant_id, source_slug, target_slug)
+            VALUES (?, ?, ?)
+            `,
+          );
+          for (const target of finalPage.wikilinks) {
+            insertLinkStmt.run(updatedFm.tenant_id, updatedFm.slug, target);
+          }
+
+          if (options.contributions && options.contributions.length > 0) {
+            const insertContribStmt = this.conn.prepare(
+              `
+              INSERT INTO wiki_contributions (tenant_id, source_id, page_slug, source_sha256, updated_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT (tenant_id, source_id, page_slug) DO UPDATE SET
+                  source_sha256 = excluded.source_sha256,
+                  updated_at = excluded.updated_at
+              `,
+            );
+            for (const contrib of options.contributions) {
+              insertContribStmt.run(
+                contrib.tenant_id,
+                contrib.source_id,
+                contrib.page_slug,
+                contrib.source_sha256,
+                contrib.updated_at.toISOString(),
+              );
+            }
+          }
+
+          const rev = createWikiPageRevision({
+            tenant_id: updatedFm.tenant_id,
+            slug: updatedFm.slug,
+            version: updatedFm.version,
+            markdown: finalPage.markdown,
+            reason,
+            author_id: authorId,
+            created_at: now,
+          });
+          this.conn
+            .prepare(
+              `
+              INSERT INTO wiki_page_revisions (
+                  tenant_id, revision_id, slug, version, markdown, reason, author_id, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              `,
+            )
+            .run(
+              rev.tenant_id,
+              rev.revision_id,
+              rev.slug,
+              rev.version,
+              rev.markdown,
+              rev.reason,
+              rev.author_id,
+              rev.created_at.toISOString(),
+            );
+
+          this.conn.exec("COMMIT");
+          return finalPage;
+        } catch (err) {
+          this.conn.exec("ROLLBACK");
+          throw err;
+        }
+      }),
+    );
+  }
+
+  public async getPage(ctx: RequestContext, slug: string): Promise<WikiPageRecord | null> {
+    return this.globalLock.run(() => {
+      const row = this.conn
+        .prepare("SELECT * FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
+        .get(ctx.tenant_id, slug) as DbRow | undefined;
+      if (!row) {
+        return null;
+      }
+      const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
+      if (!ctx.canAccessRoles(roles)) {
+        return null;
+      }
+      const linkRows = this.conn
+        .prepare(
+          "SELECT target_slug FROM wiki_page_links WHERE tenant_id = ? AND source_slug = ? ORDER BY target_slug",
+        )
+        .all(ctx.tenant_id, slug) as DbRow[];
+      return SQLiteWikiStore.rowToPage(
+        row,
+        linkRows.map((r) => String(r["target_slug"])),
+      );
+    });
+  }
+
+  public async listPages(
+    ctx: RequestContext,
+    options: {
+      pageType?: string | null;
+      tag?: string | null;
+      status?: string | null;
+      domainPrefix?: string | null;
+    } = {},
+  ): Promise<WikiPageRecord[]> {
+    const clauses = ["tenant_id = ?"];
+    const params: SQLInputValue[] = [ctx.tenant_id];
+    if (options.pageType != null) {
+      clauses.push("page_type = ?");
+      params.push(options.pageType);
+    }
+    if (options.status != null) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    if (options.domainPrefix != null) {
+      clauses.push("slug LIKE ?");
+      params.push(`${options.domainPrefix.replace(/\/+$/, "")}/%`);
+    }
+
+    const sql = `SELECT * FROM wiki_pages WHERE ${clauses.join(" AND ")} ORDER BY slug`;
+    const rows = await this.globalLock.run(
+      () => this.conn.prepare(sql).all(...params) as DbRow[],
+    );
+
+    const pages: WikiPageRecord[] = [];
+    for (const r of rows) {
+      const roles = new Set<string>(JSON.parse(String(r["acl_roles"])) as string[]);
+      if (!ctx.canAccessRoles(roles)) {
+        continue;
+      }
+      const page = SQLiteWikiStore.rowToPage(r);
+      if (options.tag != null && !page.frontmatter.tags.includes(options.tag)) {
+        continue;
+      }
+      pages.push(page);
+    }
+    return pages;
+  }
+
+  public async deletePage(ctx: RequestContext, slug: string): Promise<boolean> {
+    const page = await this.getPage(ctx, slug);
+    if (!page) {
+      return false;
+    }
+    return this.lockFor(ctx.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        this.conn
+          .prepare("DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?")
+          .run(ctx.tenant_id, slug);
+        const res = this.conn
+          .prepare("DELETE FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
+          .run(ctx.tenant_id, slug);
+        return Number(res.changes) > 0;
+      }),
+    );
+  }
+
+  public async readPageLines(
+    ctx: RequestContext,
+    slug: string,
+    options: { startLine?: number; endLine?: number | null; maxBytes?: number } = {},
+  ): Promise<[string, string | null]> {
+    const page = await this.getPage(ctx, slug);
+    if (!page) {
+      return ["", null];
+    }
+    const lines = splitLines(page.markdown);
+    const safeStart = Math.max(1, options.startLine ?? 1);
+    const safeEnd =
+      options.endLine != null ? Math.min(lines.length, options.endLine) : lines.length;
+    if (safeStart > lines.length || safeStart > safeEnd) {
+      return ["", null];
+    }
+    const [formatted, nextLine] = utf8TruncateLines(lines.slice(safeStart - 1, safeEnd), {
+      startLineNo: safeStart,
+      maxBytes: options.maxBytes ?? 30720,
+    });
+    return [formatted, nextLine !== null ? `${slug}:${nextLine}` : null];
+  }
+
+  public async getBacklinks(ctx: RequestContext, targetSlug: string): Promise<string[]> {
+    const target = await this.getPage(ctx, targetSlug);
+    if (!target) {
+      return [];
+    }
+    const rows = await this.globalLock.run(
+      () =>
+        this.conn
+          .prepare(
+            `
+            SELECT p.slug, p.acl_roles
+            FROM wiki_page_links l
+            JOIN wiki_pages p ON p.tenant_id = l.tenant_id AND p.slug = l.source_slug
+            WHERE l.tenant_id = ? AND l.target_slug = ?
+            ORDER BY p.slug
+            `,
+          )
+          .all(ctx.tenant_id, targetSlug) as DbRow[],
+    );
+    return rows
+      .filter((r) => ctx.canAccessRoles(new Set(JSON.parse(String(r["acl_roles"])) as string[])))
+      .map((r) => String(r["slug"]));
+  }
+
+  public async listRevisions(ctx: RequestContext, slug: string): Promise<WikiPageRevision[]> {
+    const page = await this.getPage(ctx, slug);
+    if (!page) {
+      return [];
+    }
+    const rows = await this.globalLock.run(
+      () =>
+        this.conn
+          .prepare(
+            `
+            SELECT * FROM wiki_page_revisions
+            WHERE tenant_id = ? AND slug = ?
+            ORDER BY version DESC
+            `,
+          )
+          .all(ctx.tenant_id, slug) as DbRow[],
+    );
+    return rows.map((r) =>
+      createWikiPageRevision({
+        revision_id: String(r["revision_id"]),
+        tenant_id: String(r["tenant_id"]),
+        slug: String(r["slug"]),
+        version: Number(r["version"]),
+        markdown: String(r["markdown"]),
+        reason: String(r["reason"]),
+        author_id: String(r["author_id"]),
+        created_at: new Date(String(r["created_at"])),
+      }),
+    );
+  }
+
+  public async rollbackPage(
+    ctx: RequestContext,
+    slug: string,
+    options: { targetVersion: number; authorId?: string | null },
+  ): Promise<WikiPageRecord> {
+    const revs = await this.listRevisions(ctx, slug);
+    const chosen = revs.find((r) => r.version === options.targetVersion);
+    if (!chosen) {
+      throw new Error(`Revision v${options.targetVersion} not found for wiki page '${slug}'.`);
+    }
+    const [fm, body] = parseWikiMarkdown(chosen.markdown);
+    const restored = createWikiPageRecord({ frontmatter: fm, body });
+    return this.savePage(restored, {
+      reason: `rollback_to_v${options.targetVersion}`,
+      authorId: options.authorId ?? ctx.user_id,
+      allowHumanOverride: true,
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Zero-Vector CJK-Safe FTS5 Search (Tenant & ACL Pre-Filtered)
+  // ------------------------------------------------------------------
+  public async ftsSearch(
+    ctx: RequestContext,
+    query: string,
+    options: { topK?: number; pageType?: string | null; tag?: string | null } = {},
+  ): Promise<Array<[WikiPageRecord, number]>> {
+    const topK = options.topK ?? 10;
+    const matchExpr = buildFts5MatchQuery(query);
+    if (!matchExpr) {
+      return [];
+    }
+
+    const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
+    const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
+    const sqlClauses = [
+      "f.tenant_id = ?",
+      "wiki_pages_fts MATCH ?",
+      `(json_array_length(p.acl_roles) = 0 OR EXISTS (SELECT 1 FROM json_each(p.acl_roles) AS r WHERE r.value IN (${rolePlaceholders})))`,
+    ];
+    const sqlParams: SQLInputValue[] = [ctx.tenant_id, matchExpr, ...allowedRoles];
+    if (options.pageType != null) {
+      sqlClauses.push("p.page_type = ?");
+      sqlParams.push(options.pageType);
+    }
+    if (options.tag != null) {
+      sqlClauses.push("EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value = ?)");
+      sqlParams.push(options.tag);
+    }
+    sqlParams.push(Math.max(topK * 4, 30));
+
+    const rows = await this.globalLock.run(
+      () =>
+        this.conn
+          .prepare(
+            `
+            SELECT p.*, bm25(wiki_pages_fts, 0.0, 0.0, 3.0, 2.5, 1.0) AS raw_bm25
+            FROM wiki_pages_fts f
+            JOIN wiki_pages p ON p.tenant_id = f.tenant_id AND p.slug = f.slug
+            WHERE ${sqlClauses.join(" AND ")}
+            ORDER BY raw_bm25 ASC
+            LIMIT ?
+            `,
+          )
+          .all(...sqlParams) as DbRow[],
+    );
+
+    const candidates: Array<[WikiPageRecord, number]> = [];
+    for (const r of rows) {
+      const roles = new Set<string>(JSON.parse(String(r["acl_roles"])) as string[]);
+      if (!ctx.canAccessRoles(roles)) {
+        continue;
+      }
+      const page = SQLiteWikiStore.rowToPage(r);
+      const posScore = Math.abs(Number(r["raw_bm25"]));
+      candidates.push([page, posScore]);
+    }
+
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    const qTokens = [...new Set(extractPrecisionTokens(query))];
+    const pageTokenSets = candidates.map(([page]) =>
+      new Set(
+        extractPrecisionTokens(
+          `${page.frontmatter.title} ${page.frontmatter.aliases.join(" ")} ${page.body}`,
+        ),
+      ),
+    );
+    const nDocs = candidates.length;
+    const idf = new Map<string, number>();
+    let totalIdf = 0;
+    for (const tok of qTokens) {
+      let df = 0;
+      for (const pset of pageTokenSets) {
+        if (pset.has(tok)) df += 1;
+      }
+      const val = 1.0 + nDocs / (1.0 + df);
+      idf.set(tok, val);
+      totalIdf += val;
+    }
+    if (totalIdf === 0) {
+      totalIdf = 1.0;
+    }
+
+    const scored: Array<[WikiPageRecord, number]> = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const [page, bm25Mag] = candidates[i]!;
+      const pTokens = pageTokenSets[i]!;
+      let matchedIdf = 0;
+      for (const tok of qTokens) {
+        if (pTokens.has(tok)) {
+          matchedIdf += idf.get(tok) ?? 0;
+        }
+      }
+      const idfCoverage = matchedIdf / totalIdf;
+      const normBm25 = bm25Mag / (bm25Mag + 6.0);
+      const combined = Math.min(1.0, 0.78 * idfCoverage + 0.22 * normBm25);
+      scored.push([page, Number(combined.toFixed(6))]);
+    }
+
+    scored.sort((a, b) => b[1] - a[1]);
+    return scored.slice(0, topK);
+  }
+
+  // ------------------------------------------------------------------
+  // Dynamic ACL-Filtered `index.md`, `sub-index/<domain>.md`, `log.md`
+  // ------------------------------------------------------------------
+  public async renderIndexMd(ctx: RequestContext): Promise<string> {
+    const pages = await this.listPages(ctx);
+    const lines = [
+      `# Wiki Index (\`${ctx.tenant_id}\`)`,
+      "",
+      `> Total authorized pages: ${pages.length}`,
+      "",
+    ];
+    const byType = new Map<string, WikiPageRecord[]>();
+    for (const p of pages) {
+      const arr = byType.get(p.frontmatter.type) ?? [];
+      arr.push(p);
+      byType.set(p.frontmatter.type, arr);
+    }
+    for (const ptype of ["source", "entity", "concept", "synthesis", "decision"] as const) {
+      const group = byType.get(ptype);
+      if (!group || group.length === 0) {
+        continue;
+      }
+      lines.push(`## ${ptype}`);
+      for (const p of group) {
+        const summary = p.frontmatter.summary || p.frontmatter.title;
+        const aliasesStr =
+          p.frontmatter.aliases.length > 0
+            ? ` (aliases: ${p.frontmatter.aliases.slice(0, 3).join(", ")})`
+            : "";
+        lines.push(
+          `- [[${p.frontmatter.slug}|${p.frontmatter.title}]]: ${summary.slice(0, 50)}${aliasesStr}`,
+        );
+      }
+      lines.push("");
+    }
+    return `${lines.join("\n").trim()}\n`;
+  }
+
+  public async renderSubIndexMd(ctx: RequestContext, domain: string): Promise<string> {
+    const pages = await this.listPages(ctx, { domainPrefix: domain });
+    const lines = [`# Sub-Index: \`${domain}\``, ""];
+    for (const p of pages) {
+      const summary = p.frontmatter.summary || p.frontmatter.title;
+      lines.push(`- [[${p.frontmatter.slug}|${p.frontmatter.title}]]: ${summary.slice(0, 50)}`);
+    }
+    return `${lines.join("\n").trim()}\n`;
+  }
+
+  public async appendLog(entry: WikiLogEntry): Promise<WikiLogEntry> {
+    await this.lockFor(entry.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        this.conn
+          .prepare(
+            `
+            INSERT INTO wiki_log_entries (
+                tenant_id, entry_id, operation, summary, affected_slugs, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            `,
+          )
+          .run(
+            entry.tenant_id,
+            entry.entry_id,
+            entry.operation,
+            entry.summary,
+            JSON.stringify(entry.affected_slugs),
+            entry.created_at.toISOString(),
+          );
+      }),
+    );
+    return entry;
+  }
+
+  public async listLogs(
+    ctx: RequestContext,
+    options: { limit?: number } = {},
+  ): Promise<WikiLogEntry[]> {
+    const limit = options.limit ?? 50;
+    const rows = await this.globalLock.run(
+      () =>
+        this.conn
+          .prepare(
+            `
+            SELECT * FROM wiki_log_entries
+            WHERE tenant_id = ?
+            ORDER BY created_at DESC LIMIT ?
+            `,
+          )
+          .all(ctx.tenant_id, limit) as DbRow[],
+    );
+    return rows.map((r) =>
+      createWikiLogEntry({
+        entry_id: String(r["entry_id"]),
+        tenant_id: String(r["tenant_id"]),
+        operation: String(r["operation"]) as WikiLogEntry["operation"],
+        summary: String(r["summary"]),
+        affected_slugs: JSON.parse(String(r["affected_slugs"])) as string[],
+        created_at: new Date(String(r["created_at"])),
+      }),
+    );
+  }
+
+  public async renderLogMd(ctx: RequestContext, options: { limit?: number } = {}): Promise<string> {
+    const logs = await this.listLogs(ctx, { limit: options.limit ?? 100 });
+    const lines = ["# Wiki Changelog (`log.md`)", ""];
+    for (const entry of logs) {
+      const dateStr = formatUtcMinute(entry.created_at);
+      const slugsStr = entry.affected_slugs.map((s) => `[[${s}]]`).join(", ");
+      lines.push(`## [${dateStr}] ${entry.operation} | ${entry.summary}`);
+      if (slugsStr) {
+        lines.push(`- Affected: ${slugsStr}`);
+      }
+      lines.push("");
+    }
+    return `${lines.join("\n").trim()}\n`;
+  }
+
+  // ------------------------------------------------------------------
+  // HITL Review Queue
+  // ------------------------------------------------------------------
+  public async createReview(item: WikiReviewItem): Promise<WikiReviewItem> {
+    await this.lockFor(item.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        this.conn
+          .prepare(
+            `
+            INSERT INTO wiki_review_queue (
+                tenant_id, review_id, kind, slug, severity, summary,
+                diff_preview, status, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `,
+          )
+          .run(
+            item.tenant_id,
+            item.review_id,
+            item.kind,
+            item.slug,
+            item.severity,
+            item.summary,
+            item.diff_preview,
+            item.status,
+            item.created_at.toISOString(),
+            item.resolved_at ? item.resolved_at.toISOString() : null,
+          );
+      }),
+    );
+    return item;
+  }
+
+  public async listReviews(
+    ctx: RequestContext,
+    options: { status?: string | null } = { status: "open" },
+  ): Promise<WikiReviewItem[]> {
+    let sql = "SELECT * FROM wiki_review_queue WHERE tenant_id = ?";
+    const params: SQLInputValue[] = [ctx.tenant_id];
+    const status = options.status === undefined ? "open" : options.status;
+    if (status !== null) {
+      sql += " AND status = ?";
+      params.push(status);
+    }
+    sql += " ORDER BY created_at DESC";
+    const rows = await this.globalLock.run(
+      () => this.conn.prepare(sql).all(...params) as DbRow[],
+    );
+    return rows.map((r) =>
+      createWikiReviewItem({
+        review_id: String(r["review_id"]),
+        tenant_id: String(r["tenant_id"]),
+        kind: String(r["kind"]) as WikiReviewItem["kind"],
+        slug: String(r["slug"]),
+        severity: String(r["severity"]) as WikiReviewItem["severity"],
+        summary: String(r["summary"]),
+        diff_preview: String(r["diff_preview"]),
+        status: String(r["status"]) as WikiReviewItem["status"],
+        created_at: new Date(String(r["created_at"])),
+        resolved_at: r["resolved_at"] ? new Date(String(r["resolved_at"])) : null,
+      }),
+    );
+  }
+
+  public async resolveReview(
+    ctx: RequestContext,
+    reviewId: string,
+    options: { status?: string } = {},
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    const status = options.status ?? "resolved";
+    return this.lockFor(ctx.tenant_id).run(() =>
+      this.globalLock.run(() => {
+        const res = this.conn
+          .prepare(
+            `
+            UPDATE wiki_review_queue SET status = ?, resolved_at = ?
+            WHERE tenant_id = ? AND review_id = ?
+            `,
+          )
+          .run(status, now, ctx.tenant_id, reviewId);
+        return Number(res.changes) > 0;
+      }),
+    );
+  }
+}

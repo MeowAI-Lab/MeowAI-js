@@ -1,0 +1,334 @@
+/**
+ * Vehicle 3A: 10 Lifecycle Deterministic Hooks & 6-Mode PlanMode <-> ActMode Controller.
+ */
+
+import { SqliteTombstoneRecordStore } from "@meowai/core";
+
+import { HookBlockedError, PolicyDeniedError } from "../../domain/errors.js";
+import { PermissionMode, PermissionTier } from "../../domain/models.js";
+import { sha256Hex } from "../../domain/ports.js";
+import type { ToolSpec } from "../../domain/protocols.js";
+
+/**
+ * All 10 deterministic Claude-Code / Codex lifecycle hooks.
+ */
+export enum HookEvent {
+  SESSION_START = "SessionStart",
+  USER_PROMPT_SUBMIT = "UserPromptSubmit",
+  PRE_TOOL_USE = "PreToolUse",
+  POST_TOOL_USE = "PostToolUse",
+  POST_TOOL_USE_FAILURE = "PostToolUseFailure",
+  PERMISSION_REQUEST = "PermissionRequest",
+  PRE_COMPACT = "PreCompact",
+  SUBAGENT_START = "SubagentStart",
+  SUBAGENT_STOP = "SubagentStop",
+  STOP = "Stop",
+}
+
+/**
+ * Dual exit-code contract: exit 0 (+hookSpecificOutput) vs exit 2 (hard block w/ stderr feedback).
+ */
+export interface HookOutcome {
+  readonly exit_code: 0 | 2;
+  readonly stderr: string;
+  readonly additional_context: string;
+  readonly updated_input: Record<string, unknown> | null;
+  readonly defer: boolean;
+}
+
+export function createHookOutcome(input: Partial<HookOutcome> = {}): HookOutcome {
+  return Object.freeze({
+    exit_code: input.exit_code ?? 0,
+    stderr: input.stderr ?? "",
+    additional_context: input.additional_context ?? "",
+    updated_input: input.updated_input ? { ...input.updated_input } : null,
+    defer: input.defer ?? false,
+  });
+}
+
+export type HookHandlerFn = (
+  payload: Record<string, unknown>,
+) => Promise<HookOutcome> | HookOutcome;
+
+/**
+ * Bijectively escape <hook_context> tags to neutralize tag spoofing.
+ */
+export function escapeHookContext(rawText: string): string {
+  return rawText
+    .replace(/&/g, "&amp;")
+    .replace(/<hook_context>/g, "&lt;hook_context&gt;")
+    .replace(/<\/hook_context>/g, "&lt;/hook_context&gt;");
+}
+
+interface RegisteredHook {
+  readonly hook_id: string;
+  readonly event: HookEvent;
+  readonly handler: HookHandlerFn;
+  readonly timeout_seconds: number;
+  readonly on_failure: "block" | "warn";
+  readonly once: boolean;
+  fired: boolean;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutSeconds: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("HOOK_TIMEOUT"));
+    }, Math.max(1, Math.round(timeoutSeconds * 1000)));
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Deterministic 10-event Hook runtime with exit-2 hard block, fail-closed timeout & durable tombstones.
+ */
+export class HookEngine {
+  private readonly hooks: RegisteredHook[] = [];
+  public readonly stop_hook_block_cap: number;
+  private readonly postToolTombstones = new Set<string>();
+  private readonly ownsStore: boolean;
+  private readonly store: SqliteTombstoneRecordStore | null;
+  public stop_blocks_count = 0;
+
+  public constructor(
+    options: {
+      stopHookBlockCap?: number;
+      sqlitePath?: string | null;
+      backingStore?: SqliteTombstoneRecordStore | null;
+    } = {},
+  ) {
+    this.stop_hook_block_cap = options.stopHookBlockCap ?? 3;
+    this.ownsStore = !options.backingStore && Boolean(options.sqlitePath);
+    this.store =
+      options.backingStore ??
+      (options.sqlitePath ? new SqliteTombstoneRecordStore(options.sqlitePath) : null);
+  }
+
+  public close(): void {
+    if (this.ownsStore && this.store !== null) {
+      this.store.close();
+    }
+  }
+
+  public register(options: {
+    hookId: string;
+    event: HookEvent;
+    handler: HookHandlerFn;
+    timeoutSeconds?: number;
+    onFailure?: "block" | "warn";
+    once?: boolean;
+  }): void {
+    this.hooks.push({
+      hook_id: options.hookId,
+      event: options.event,
+      handler: options.handler,
+      timeout_seconds: options.timeoutSeconds ?? 5.0,
+      on_failure: options.onFailure ?? "block",
+      once: options.once ?? false,
+      fired: false,
+    });
+  }
+
+  public async dispatch(
+    event: HookEvent,
+    payload: Record<string, unknown>,
+    options: { dedupCallId?: string | null } = {},
+  ): Promise<HookOutcome[]> {
+    const dedupCallId = options.dedupCallId ?? null;
+    if (event === HookEvent.POST_TOOL_USE && dedupCallId) {
+      if (this.postToolTombstones.has(dedupCallId)) {
+        return [];
+      }
+      if (this.store !== null) {
+        const newlyMarked = this.store.markDedupOnce({
+          namespace: "post_tool_use",
+          markerId: dedupCallId,
+        });
+        if (!newlyMarked) {
+          this.postToolTombstones.add(dedupCallId);
+          return [];
+        }
+      }
+      this.postToolTombstones.add(dedupCallId);
+    }
+
+    const outcomes: HookOutcome[] = [];
+    for (const hook of this.hooks) {
+      if (hook.event !== event) continue;
+      if (hook.once && hook.fired) continue;
+      let outcome: HookOutcome;
+      try {
+        const raw = hook.handler({ ...payload });
+        outcome =
+          raw instanceof Promise
+            ? await withTimeout(raw, hook.timeout_seconds)
+            : raw;
+      } catch (err) {
+        if (err instanceof Error && err.message === "HOOK_TIMEOUT") {
+          if (hook.on_failure === "block") {
+            throw new HookBlockedError(
+              hook.hook_id,
+              `Hook timed out after ${hook.timeout_seconds}s (fail-closed).`,
+            );
+          }
+          continue;
+        }
+        throw err;
+      }
+      hook.fired = true;
+      if (outcome.exit_code === 2) {
+        if (event === HookEvent.STOP) {
+          this.stop_blocks_count += 1;
+        }
+        throw new HookBlockedError(hook.hook_id, outcome.stderr);
+      }
+      outcomes.push(outcome);
+    }
+    return outcomes;
+  }
+}
+
+export interface ApprovedPlanRecord {
+  plan_text: string;
+  plan_hash: string;
+  revision: number;
+  approved_by: string | null;
+}
+
+/**
+ * 6-mode permission & PlanMode <-> ActMode state machine with physical write removal & plan_hash lock.
+ */
+export class PlanModeController {
+  public mode: PermissionMode;
+  public readonly plan_model: string;
+  public readonly act_model: string;
+  public readonly in_isolated_sandbox: boolean;
+  public current_plan: ApprovedPlanRecord | null = null;
+  private revision = 0;
+  public auto_consecutive_blocks = 0;
+  public auto_total_blocks = 0;
+  public readonly history: string[];
+
+  public constructor(
+    options: {
+      mode?: PermissionMode;
+      planModel?: string;
+      actModel?: string;
+      inIsolatedSandbox?: boolean;
+    } = {},
+  ) {
+    const mode = options.mode ?? PermissionMode.DEFAULT;
+    const inIsolatedSandbox = options.inIsolatedSandbox ?? false;
+    if (mode === PermissionMode.BYPASS_PERMISSIONS && !inIsolatedSandbox) {
+      throw new PolicyDeniedError(
+        "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
+        { ruleId: "BYPASS_OUTSIDE_SANDBOX_DENY" },
+      );
+    }
+    this.mode = mode;
+    this.plan_model = options.planModel ?? "plan-reasoner";
+    this.act_model = options.actModel ?? "act-coder";
+    this.in_isolated_sandbox = inIsolatedSandbox;
+    this.history = [mode];
+  }
+
+  public activeModel(): string {
+    return this.mode === PermissionMode.PLAN ? this.plan_model : this.act_model;
+  }
+
+  /**
+   * Physically strip ALL mutating/write tools when in PlanMode!
+   */
+  public filterToolsForMode(tools: readonly ToolSpec[]): readonly ToolSpec[] {
+    if (this.mode === PermissionMode.PLAN) {
+      return tools.filter(
+        (t) => t.permission_tier === PermissionTier.L0_READ && !t.mutates_workspace,
+      );
+    }
+    return [...tools];
+  }
+
+  public submitPlanDraft(planText: string): ApprovedPlanRecord {
+    this.revision += 1;
+    const rec: ApprovedPlanRecord = {
+      plan_text: planText,
+      plan_hash: sha256Hex(planText),
+      revision: this.revision,
+      approved_by: null,
+    };
+    this.current_plan = rec;
+    return rec;
+  }
+
+  public approvePlanAndEnterAct(options: {
+    expectedPlanHash: string;
+    approverId: string;
+    targetMode?: PermissionMode;
+  }): ApprovedPlanRecord {
+    if (this.current_plan === null) {
+      throw new PolicyDeniedError("No plan draft submitted to approve.", {
+        ruleId: "PLAN_MISSING",
+      });
+    }
+    if (this.current_plan.plan_hash !== options.expectedPlanHash) {
+      throw new PolicyDeniedError(
+        "Plan text mutated since review (plan_hash mismatch); approval revoked.",
+        { ruleId: "PLAN_HASH_MISMATCH" },
+      );
+    }
+    const targetMode = options.targetMode ?? PermissionMode.ACCEPT_EDITS;
+    if (targetMode === PermissionMode.BYPASS_PERMISSIONS && !this.in_isolated_sandbox) {
+      throw new PolicyDeniedError("Cannot enter bypassPermissions outside an isolated sandbox.", {
+        ruleId: "BYPASS_OUTSIDE_SANDBOX_DENY",
+      });
+    }
+    this.current_plan.approved_by = options.approverId;
+    this.mode = targetMode;
+    this.history.push(targetMode);
+    return this.current_plan;
+  }
+
+  /**
+   * AgendaTaskManager intent-hash check: any edit bumps revision and revokes prior approval!
+   */
+  public assertPlanUnchanged(currentPlanText: string): void {
+    if (this.current_plan === null || this.current_plan.approved_by === null) {
+      throw new PolicyDeniedError("No approved plan active.", { ruleId: "PLAN_UNAPPROVED" });
+    }
+    if (sha256Hex(currentPlanText) !== this.current_plan.plan_hash) {
+      this.current_plan.approved_by = null;
+      this.mode = PermissionMode.PLAN;
+      throw new PolicyDeniedError(
+        "Approved plan was modified on disk; approval revoked and mode reverted to PLAN.",
+        { ruleId: "PLAN_TAMPERED_REVOKED" },
+      );
+    }
+  }
+
+  /**
+   * Auto-mode circuit breaker: 3 consecutive or 20 total blocks revert safely to DEFAULT.
+   */
+  public recordAutoModeBlock(): boolean {
+    this.auto_consecutive_blocks += 1;
+    this.auto_total_blocks += 1;
+    if (this.auto_consecutive_blocks >= 3 || this.auto_total_blocks >= 20) {
+      this.mode = PermissionMode.DEFAULT;
+      this.history.push("default(auto_breaker)");
+      return true;
+    }
+    return false;
+  }
+
+  public recordAutoModeAllow(): void {
+    this.auto_consecutive_blocks = 0;
+  }
+}

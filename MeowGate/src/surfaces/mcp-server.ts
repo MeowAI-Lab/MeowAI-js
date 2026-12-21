@@ -1,0 +1,155 @@
+/**
+ * Stateless MCP Server (2026-07-28 Spec: stateless HTTP, structuredContent & zero-stdout Stdio).
+ */
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+
+import { FailMode, RiskTier, createPrincipal } from "../domain/models.js";
+import { MEOWGATE_VERSION } from "../version.js";
+import { MeowGateSidecar } from "./sidecar-sdk.js";
+
+// Critical rules strictly self-contained in first 512 chars to survive client truncation!
+export const MCP_INSTRUCTIONS =
+  "MeowGate Stateless System-1 Server (0 Agent Loop): use meowgate_route before spawning MeowFlow/MeowHarness, " +
+  "meowgate_extract_compliance for 0-LLM invoice/contract checks, meowgate_guard_action for blind-to-tool-output " +
+  "approval, and meowgate_judge_output for calibrated evaluation. All tools return strict structuredContent.";
+
+const READONLY_TOOL_ANNOTATIONS: ToolAnnotations = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+});
+
+function toolResult(payload: Record<string, unknown>) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+export function createStatelessMcpServer(sidecar: MeowGateSidecar): McpServer {
+  const mcp = new McpServer(
+    { name: "MeowGate", version: MEOWGATE_VERSION },
+    { instructions: MCP_INSTRUCTIONS },
+  );
+  const defaultPrincipal = createPrincipal({
+    tenant_id: "tenant_default",
+    user_id: "mcp_caller",
+    roles: ["engineer"],
+    scopes: ["read", "write"],
+  });
+
+  mcp.registerTool(
+    "meowgate_route",
+    {
+      description:
+        "7-stage deterministic-first Pre-Router deciding DIRECT_ANSWER / MEOWRAG / MEOWFLOW / MEOWHARNESS / HUMAN_REVIEW.",
+      inputSchema: {
+        text: z.string(),
+        mime_type: z.string().optional().default("text/plain"),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ text, mime_type }) => {
+      const [dec, tp] = await sidecar.preRoute({
+        text,
+        principal: defaultPrincipal,
+        mimeType: mime_type,
+      });
+      return toolResult({ traceparent: tp, decision: dec });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_extract_compliance",
+    {
+      description:
+        "0-LLM invoice/contract table extraction, arithmetic reconciliation & compiled compliance rule evaluation.",
+      inputSchema: {
+        document_text: z.string(),
+        mime_type: z.string().optional().default("text/plain"),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ document_text, mime_type }) => {
+      const [out, tp] = await sidecar.extractAndCheckCompliance({
+        documentText: document_text,
+        principal: defaultPrincipal,
+        mimeType: mime_type,
+      });
+      return toolResult({ traceparent: tp, ...out });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_guard_action",
+    {
+      description:
+        "Auto-Mode blind-to-tool-output gatekeeper reviewing proposed actions strictly against trusted user intent.",
+      inputSchema: {
+        trusted_user_intent: z.string(),
+        proposed_action: z.string(),
+        proposed_args: z.record(z.string(), z.unknown()),
+        risk_tier: z.string().optional().default("medium"),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ trusted_user_intent, proposed_action, proposed_args, risk_tier }) => {
+      const rt =
+        risk_tier === "low"
+          ? RiskTier.LOW
+          : risk_tier === "high"
+            ? RiskTier.HIGH
+            : RiskTier.MEDIUM;
+      const [verdict, tp] = await sidecar.guardActionBlind({
+        trustedUserIntent: trusted_user_intent,
+        proposedAction: proposed_action,
+        proposedArgs: proposed_args,
+        principal: defaultPrincipal,
+        riskTier: rt,
+        failMode: FailMode.CLOSED,
+      });
+      return toolResult({ traceparent: tp, verdict });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_batch_cost_advisor",
+    {
+      description:
+        "Compares 50%-discount Offline Batch API vs Prompt-Cached Online Micro-Batch unit cost.",
+      inputSchema: {
+        item_count: z.number().int(),
+        shared_prefix_tokens: z.number().int(),
+        per_item_dynamic_tokens: z.number().int(),
+        per_item_output_tokens: z.number().int(),
+        sla_hours: z.number().optional().default(24.0),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({
+      item_count,
+      shared_prefix_tokens,
+      per_item_dynamic_tokens,
+      per_item_output_tokens,
+      sla_hours,
+    }) => {
+      const rec = MeowGateSidecar.adviseBatchVsCached({
+        itemCount: item_count,
+        sharedPrefixTokens: shared_prefix_tokens,
+        perItemDynamicTokens: per_item_dynamic_tokens,
+        perItemOutputTokens: per_item_output_tokens,
+        slaHours: sla_hours,
+      });
+      return toolResult({
+        recommended_track: rec.recommended_track,
+        online_cached_usd: rec.online_cached_usd.toString(),
+        offline_batch_usd: rec.offline_batch_usd.toString(),
+        reason: rec.reason,
+      });
+    },
+  );
+
+  return mcp;
+}

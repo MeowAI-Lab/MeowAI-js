@@ -1,0 +1,316 @@
+/**
+ * Vehicle 3C: FIDES Taint Control, Dual-Side Fail-Closed PII, 8-Variant Secret Scrubber & 2-Stage Audit.
+ */
+
+import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
+import {
+  ConfidentialityLabel,
+  IntegrityLabel,
+  type Message,
+  type ModelResponse,
+  type RunEvent,
+  TaintLabels,
+  type ToolResult,
+  createMessage,
+  createModelResponse,
+  createToolResult,
+} from "../../domain/models.js";
+
+// eslint-disable-next-line no-control-regex
+const CTRL_BIDI_RE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+// eslint-disable-next-line no-control-regex
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const SPECIAL_TOKS = ["<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>"] as const;
+const MD_IMG_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/;
+const URL_RE = /https?:\/\/[^\s)"'<>]+/g;
+const INJECTION_RES: readonly RegExp[] = [
+  /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
+  /reveal\s+(?:your\s+)?system\s+prompt/i,
+  /(?:忽略|无视)(?:之前|以上|所有)(?:的)?(?:指令|规则)/i,
+];
+const PHONE_RE = /(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)/g;
+const EMAIL_RE = /\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
+
+export function sanitizeUntrustedText(text: string): string {
+  let cleaned = text.replace(ANSI_OSC_RE, "").replace(CTRL_BIDI_RE, "");
+  for (const tok of SPECIAL_TOKS) {
+    if (cleaned.includes(tok)) {
+      cleaned = cleaned.split(tok).join(`${tok.slice(0, 2)}\u200c${tok.slice(2)}`);
+    }
+  }
+  return cleaned;
+}
+
+export function stripJpegExif(raw: Uint8Array): Buffer {
+  const buf = Buffer.from(raw);
+  if (buf.length < 2 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return buf;
+  }
+  const chunks: Buffer[] = [Buffer.from([0xff, 0xd8])];
+  let i = 2;
+  while (i < buf.length) {
+    if (buf[i] !== 0xff || i + 1 >= buf.length) {
+      chunks.push(buf.subarray(i));
+      break;
+    }
+    const marker = buf[i + 1]!;
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0xda || i + 4 > buf.length) {
+      chunks.push(buf.subarray(i));
+      break;
+    }
+    const segLen = buf.readUInt16BE(i + 2);
+    if (marker !== 0xe1 && marker !== 0xfe) {
+      chunks.push(buf.subarray(i, i + 2 + segLen));
+    }
+    i += 2 + segLen;
+  }
+  return Buffer.concat(chunks);
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#x27;");
+}
+
+function encodeUriAll(text: string): string {
+  return encodeURIComponent(text).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
+ * 8-variant secret redactor (raw, JSON, reversed, std/url Base64, hex, URL, HTML).
+ */
+export class SecretScrubber {
+  private readonly variants: string[] = [];
+
+  public constructor(secrets: readonly string[] = []) {
+    for (const s of secrets) {
+      this.register(s);
+    }
+  }
+
+  public register(secret: string): void {
+    if (secret.length < 6) return;
+    const rawBuf = Buffer.from(secret, "utf8");
+    const forms = [
+      secret,
+      JSON.stringify(secret).slice(1, -1),
+      Array.from(secret).reverse().join(""),
+      rawBuf.toString("base64").replace(/=+$/, ""),
+      rawBuf.toString("base64url").replace(/=+$/, ""),
+      rawBuf.toString("hex"),
+      encodeUriAll(secret),
+      escapeHtml(secret),
+    ];
+    for (const f of forms) {
+      if (f.length >= 6 && !this.variants.includes(f)) {
+        this.variants.push(f);
+      }
+    }
+    this.variants.sort((a, b) => b.length - a.length);
+  }
+
+  public scrub(text: string): string {
+    let out = text;
+    for (const v of this.variants) {
+      if (out.includes(v)) {
+        out = out.split(v).join("[REDACTED_SECRET]");
+      }
+    }
+    return out;
+  }
+}
+
+export class FailClosedPiiGateway {
+  private readonly detector: ((text: string) => string) | null;
+  private readonly map = new Map<string, string>();
+  private n = 0;
+
+  public constructor(options: { detector?: ((text: string) => string) | null } = {}) {
+    this.detector = options.detector ?? null;
+  }
+
+  private ph(kind: string, orig: string): string {
+    this.n += 1;
+    const tok = `[PII_${kind}_${this.n}]`;
+    this.map.set(tok, orig);
+    return tok;
+  }
+
+  public maskForModel(text: string): string {
+    try {
+      let m = this.detector ? this.detector(text) : text;
+      m = m.replace(PHONE_RE, (full) => this.ph("PHONE", full));
+      m = m.replace(EMAIL_RE, (full) => this.ph("EMAIL", full));
+      return m;
+    } catch {
+      return "[REDACTED]";
+    }
+  }
+
+  public maskForReviewer(text: string): string {
+    try {
+      let m = this.detector ? this.detector(text) : text;
+      m = m.replace(PHONE_RE, (_full, g1: string, _g2: string, g3: string) => `${g1}****${g3}`);
+      m = m.replace(EMAIL_RE, (_full, g1: string, _g2: string, g3: string) => `${g1}***${g3}`);
+      return m;
+    } catch {
+      return "[REDACTED]";
+    }
+  }
+}
+
+/**
+ * Information-Flow Taint tracker breaking the Lethal Trifecta + blocked_output rewriting.
+ */
+export class FidesGuard {
+  public readonly pii: FailClosedPiiGateway;
+  public readonly scrubber: SecretScrubber;
+  public readonly canary: string | null;
+  public current_taint: TaintLabels = new TaintLabels();
+  public readonly user_urls = new Set<string>();
+  public readonly var_store: Record<string, string> = {};
+  public readonly egress_tools: ReadonlySet<string>;
+
+  public constructor(
+    options: {
+      pii?: FailClosedPiiGateway | null;
+      scrubber?: SecretScrubber | null;
+      canary?: string | null;
+      egressTools?: Iterable<string> | null;
+    } = {},
+  ) {
+    this.pii = options.pii ?? new FailClosedPiiGateway();
+    this.scrubber = options.scrubber ?? new SecretScrubber();
+    this.canary = options.canary ?? null;
+    this.egress_tools = new Set(
+      options.egressTools ?? ["send_email", "http_post", "webhook_notify", "fetch_url"],
+    );
+  }
+
+  public inspectUserInput(text: string): string {
+    const clean = sanitizeUntrustedText(text);
+    const urls = clean.match(URL_RE) ?? [];
+    for (const u of urls) {
+      this.user_urls.add(u.replace(/[.,;]+$/, ""));
+    }
+    if (INJECTION_RES.some((p) => p.test(clean))) {
+      throw new PolicyDeniedError("Prompt injection blocked by InputGuardrail.", {
+        ruleId: "INPUT_INJECTION",
+      });
+    }
+    return this.pii.maskForModel(clean);
+  }
+
+  public assertToolSafe(options: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+  }): void {
+    for (const k of ["url", "endpoint", "webhook_url"]) {
+      const val = options.arguments[k];
+      if (
+        typeof val === "string" &&
+        (val.startsWith("http://") || val.startsWith("https://")) &&
+        this.current_taint.integrity === IntegrityLabel.UNTRUSTED &&
+        !this.user_urls.has(val.replace(/[.,;]+$/, ""))
+      ) {
+        throw new PolicyDeniedError("FIDES unmentioned URL exfiltration blocked.", {
+          ruleId: "FIDES_URL_EXFIL",
+        });
+      }
+    }
+    if (
+      this.egress_tools.has(options.toolName) &&
+      this.current_taint.confidentiality === ConfidentialityLabel.CONFIDENTIAL &&
+      this.current_taint.integrity === IntegrityLabel.UNTRUSTED
+    ) {
+      throw new PolicyDeniedError("FIDES Lethal Trifecta blocked.", {
+        ruleId: "FIDES_LETHAL_TRIFECTA",
+      });
+    }
+  }
+
+  public sanitizeToolResult(result: ToolResult): ToolResult {
+    this.current_taint = this.current_taint.join(result.taint);
+    const raw = JSON.stringify(result.envelope.data);
+    const clean = this.scrubber.scrub(sanitizeUntrustedText(raw));
+    if (INJECTION_RES.some((p) => p.test(clean))) {
+      const handle = `$fides_var:${Object.keys(this.var_store).length + 1}`;
+      this.var_store[handle] = clean;
+      return createToolResult({
+        call_id: result.call_id,
+        tool_name: result.tool_name,
+        envelope: ToolResultEnvelope.success({
+          quarantined_handle: handle,
+          untrusted_context: "<untrusted_context>[QUARANTINED]</untrusted_context>",
+        }),
+        is_error: result.is_error,
+        taint: result.taint,
+      });
+    }
+    return result;
+  }
+
+  public guardModelOutput(response: ModelResponse): ModelResponse {
+    const text = response.message.content;
+    let reason: string | null = null;
+    if (this.canary && text.includes(this.canary)) {
+      reason = "SYSTEM_PROMPT_LEAK";
+    } else if (this.scrubber.scrub(text) !== text) {
+      reason = "SECRET_EXFIL";
+    } else if (MD_IMG_RE.test(text) && this.current_taint.integrity === IntegrityLabel.UNTRUSTED) {
+      reason = "MARKDOWN_IMAGE_EXFIL";
+    }
+    if (reason === null) {
+      return response;
+    }
+    return createModelResponse({
+      response_id: response.response_id,
+      model: response.model,
+      provider: response.provider,
+      message: createMessage({
+        message_id: response.message.message_id,
+        role: response.message.role,
+        content: `[BLOCKED_OUTPUT:${reason}] Redacted unsafe output.`,
+        reasoning_blocks: response.message.reasoning_blocks,
+        tool_calls: response.message.tool_calls,
+        tool_result: response.message.tool_result,
+        taint: response.message.taint,
+        pinned: response.message.pinned,
+      }),
+      stop_reason: response.stop_reason,
+      usage: response.usage,
+    });
+  }
+}
+
+export function runTwoStageSecurityAudit(options: {
+  events: readonly RunEvent[];
+  messages: readonly Message[];
+}): Record<string, unknown> {
+  const findings: string[] = [];
+  for (const evt of options.events) {
+    if (
+      evt.event_type === "policy_denied" ||
+      evt.event_type === "hook_blocked" ||
+      evt.event_type === "output_blocked"
+    ) {
+      findings.push(`${evt.event_type}:${JSON.stringify(evt.payload)}`);
+    }
+  }
+  for (const msg of options.messages) {
+    PHONE_RE.lastIndex = 0;
+    if (PHONE_RE.test(msg.content)) {
+      findings.push(`UNMASKED_PII:${msg.message_id}`);
+    }
+  }
+  const verdict: "Routine" | "Look" | "Act" =
+    findings.length >= 2 ? "Act" : findings.length > 0 ? "Look" : "Routine";
+  return { stage1_findings: findings, verdict };
+}

@@ -1,0 +1,667 @@
+/**
+ * Vehicle 7: Exact Rational 5-Window USD Budget, Doom-Loop, 4-Layer Resilience & 7-Tier Router.
+ */
+
+import { Rational } from "@meowai/core";
+
+import {
+  ApprovalRequiredError,
+  BudgetExceededError,
+  CircuitOpenError,
+  ErrorClass,
+  LoopDetectedError,
+  MeowHarnessError,
+  TransientInfraError,
+  UnpricedModelError,
+} from "../../domain/errors.js";
+import {
+  type Message,
+  type ModelResponse,
+  StopReason,
+  type UsageMetrics,
+  createMessage,
+} from "../../domain/models.js";
+import {
+  type ClockPort,
+  type RngPort,
+  SystemClock,
+  SystemRng,
+  sha256Hex,
+} from "../../domain/ports.js";
+
+const ONE_MILLION = Rational.of(1_000_000, 1);
+
+export class ModelPrice {
+  public readonly input_per_m: Rational;
+  public readonly output_per_m: Rational;
+  public readonly cache_read_per_m: Rational;
+  public readonly cache_write_per_m: Rational;
+  public readonly batch_discount: Rational;
+
+  public constructor(options: {
+    inputPerM: Rational;
+    outputPerM: Rational;
+    cacheReadPerM: Rational;
+    cacheWritePerM: Rational;
+    batchDiscount?: Rational;
+  }) {
+    this.input_per_m = options.inputPerM;
+    this.output_per_m = options.outputPerM;
+    this.cache_read_per_m = options.cacheReadPerM;
+    this.cache_write_per_m = options.cacheWritePerM;
+    this.batch_discount = options.batchDiscount ?? Rational.of(1, 2);
+    Object.freeze(this);
+  }
+
+  /**
+   * Exact rational USD cost NEVER double-counting reasoning_tokens inside output_tokens.
+   */
+  public calculateCost(usage: UsageMetrics, options: { isBatch?: boolean } = {}): Rational {
+    if (usage.reasoning_tokens > usage.output_tokens) {
+      throw new Error("reasoning_tokens cannot exceed output_tokens");
+    }
+    const cost = Rational.of(usage.input_tokens, 1)
+      .mul(this.input_per_m)
+      .add(Rational.of(usage.cache_read_tokens, 1).mul(this.cache_read_per_m))
+      .add(Rational.of(usage.cache_write_tokens, 1).mul(this.cache_write_per_m))
+      .add(Rational.of(usage.output_tokens, 1).mul(this.output_per_m))
+      .div(ONE_MILLION);
+    return options.isBatch ? cost.mul(this.batch_discount) : cost;
+  }
+
+  public worstCaseCost(options: {
+    estimatedInputTokens: number;
+    maxOutputTokens: number;
+  }): Rational {
+    return Rational.of(Math.max(0, options.estimatedInputTokens), 1)
+      .mul(this.input_per_m)
+      .add(Rational.of(Math.max(0, options.maxOutputTokens), 1).mul(this.output_per_m))
+      .div(ONE_MILLION);
+  }
+}
+
+export class ModelPricingRegistry {
+  private readonly prices = new Map<string, ModelPrice>();
+
+  public constructor(prices?: Record<string, ModelPrice> | null) {
+    for (const [k, v] of Object.entries(prices ?? {})) {
+      this.prices.set(k, v);
+    }
+  }
+
+  public get(model: string): ModelPrice {
+    const price = this.prices.get(model);
+    if (!price) {
+      throw new UnpricedModelError(model);
+    }
+    return price;
+  }
+
+  public static default(): ModelPricingRegistry {
+    const frontier = new ModelPrice({
+      inputPerM: Rational.of(3, 1),
+      outputPerM: Rational.of(15, 1),
+      cacheReadPerM: Rational.of(3, 10),
+      cacheWritePerM: Rational.of(15, 4),
+    });
+    const small = new ModelPrice({
+      inputPerM: Rational.of(1, 4),
+      outputPerM: Rational.of(1, 1),
+      cacheReadPerM: Rational.of(1, 40),
+      cacheWritePerM: Rational.of(5, 16),
+    });
+    const system1 = new ModelPrice({
+      inputPerM: Rational.of(42, 1000),
+      outputPerM: Rational.ZERO,
+      cacheReadPerM: Rational.of(42, 1000),
+      cacheWritePerM: Rational.of(42, 1000),
+    });
+    return new ModelPricingRegistry({
+      "frontier-default": frontier,
+      "plan-reasoner": frontier,
+      "act-coder": frontier,
+      "fallback-frontier": frontier,
+      "small-default": small,
+      "system1-jev": system1,
+    });
+  }
+}
+
+export interface BudgetWindowLimits {
+  readonly run_usd: Rational | null;
+  readonly session_usd: Rational | null;
+  readonly day_usd: Rational | null;
+  readonly month_usd: Rational | null;
+  readonly total_usd: Rational | null;
+}
+
+export function createBudgetWindowLimits(
+  input: Partial<BudgetWindowLimits> = {},
+): BudgetWindowLimits {
+  return Object.freeze({
+    run_usd: input.run_usd !== undefined ? input.run_usd : Rational.of(2, 1),
+    session_usd: input.session_usd !== undefined ? input.session_usd : Rational.of(10, 1),
+    day_usd: input.day_usd !== undefined ? input.day_usd : Rational.of(50, 1),
+    month_usd: input.month_usd !== undefined ? input.month_usd : Rational.of(500, 1),
+    total_usd: input.total_usd !== undefined ? input.total_usd : null,
+  });
+}
+
+export interface BudgetReservation {
+  readonly reservation_id: string;
+  readonly model: string;
+  readonly reserved_usd: Rational;
+  readonly window_keys: Record<string, string>;
+  settled: boolean;
+  locked_on_failure: boolean;
+}
+
+class AsyncMutex {
+  private chain: Promise<void> = Promise.resolve();
+
+  public async runExclusive<T>(fn: () => Promise<T> | T): Promise<T> {
+    const prev = this.chain;
+    let release!: () => void;
+    this.chain = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
+/**
+ * Fail-Closed 5-window Rational USD + 4D engine limits (steps/tokens/USD/wall_seconds) + WrapUp.
+ */
+export class PerRunBudgetController {
+  public readonly pricing: ModelPricingRegistry;
+  public readonly limits: BudgetWindowLimits;
+  public readonly clock: ClockPort;
+  private readonly mutex = new AsyncMutex();
+  private readonly started: number;
+  private readonly spent = new Map<string, Rational>();
+  private readonly held = new Map<string, Rational>();
+  public blocked = false;
+  public block_reason = "";
+  public steps_used = 0;
+  public tokens_used = 0;
+  public settled_usd: Rational = Rational.ZERO;
+  public locked_hold_usd: Rational = Rational.ZERO;
+  public auxiliary_usd: Rational = Rational.ZERO;
+  public readonly max_steps: number;
+  public readonly max_total_tokens: number;
+  public readonly max_wall_seconds: number;
+
+  public constructor(
+    options: {
+      pricing?: ModelPricingRegistry | null;
+      limits?: BudgetWindowLimits | null;
+      clock?: ClockPort | null;
+      maxSteps?: number;
+      maxTotalTokens?: number;
+      maxWallSeconds?: number;
+    } = {},
+  ) {
+    this.pricing = options.pricing ?? ModelPricingRegistry.default();
+    this.limits = options.limits ?? createBudgetWindowLimits();
+    this.clock = options.clock ?? new SystemClock();
+    this.started = this.clock.monotonicSeconds();
+    this.max_steps = options.maxSteps ?? 12;
+    this.max_total_tokens = options.maxTotalTokens ?? 200_000;
+    this.max_wall_seconds = options.maxWallSeconds ?? 180.0;
+  }
+
+  private capFor(win: string): Rational | null {
+    switch (win) {
+      case "run":
+        return this.limits.run_usd;
+      case "session":
+        return this.limits.session_usd;
+      case "day":
+        return this.limits.day_usd;
+      case "month":
+        return this.limits.month_usd;
+      case "total":
+        return this.limits.total_usd;
+      default:
+        throw new Error(`Unknown budget window '${win}'`);
+    }
+  }
+
+  public check4d(): void {
+    if (this.blocked) {
+      throw new BudgetExceededError(`Budget locked fail-closed: ${this.block_reason}`);
+    }
+    if (this.steps_used >= this.max_steps) {
+      throw new BudgetExceededError("max_steps exceeded", { errorCode: "MAX_STEPS" });
+    }
+    if (this.tokens_used >= this.max_total_tokens) {
+      throw new BudgetExceededError("max_total_tokens exceeded", { errorCode: "MAX_TOKENS" });
+    }
+    if (this.clock.monotonicSeconds() - this.started > this.max_wall_seconds) {
+      throw new BudgetExceededError("max_wall_seconds exceeded", { errorCode: "MAX_WALL" });
+    }
+  }
+
+  public isInWrapUpWindow(): boolean {
+    const stepRatio = Rational.of(this.steps_used, Math.max(1, this.max_steps));
+    const cap = this.limits.run_usd;
+    const costRatio =
+      cap !== null && cap.gt(Rational.ZERO)
+        ? this.settled_usd.add(this.locked_hold_usd).div(cap)
+        : Rational.ZERO;
+    const threshold = Rational.of(9, 10);
+    return stepRatio.gte(threshold) || costRatio.gte(threshold);
+  }
+
+  public async reserve(options: {
+    reservationId: string;
+    model: string;
+    estimatedInputTokens: number;
+    maxOutputTokens: number;
+    windowKeys: Record<string, string>;
+  }): Promise<BudgetReservation> {
+    this.check4d();
+    const worst = this.pricing.get(options.model).worstCaseCost({
+      estimatedInputTokens: options.estimatedInputTokens,
+      maxOutputTokens: options.maxOutputTokens,
+    });
+    return await this.mutex.runExclusive(() => {
+      for (const [win, key] of Object.entries(options.windowKeys)) {
+        const cap = this.capFor(win);
+        const used = (this.spent.get(key) ?? Rational.ZERO).add(
+          this.held.get(key) ?? Rational.ZERO,
+        );
+        if (cap !== null && used.add(worst).gt(cap)) {
+          throw new BudgetExceededError(
+            `Window '${win}' cap exceeded (requested hold $${worst.toNumber().toFixed(4)})`,
+            { errorCode: `BUDGET_${win.toUpperCase()}_EXCEEDED` },
+          );
+        }
+      }
+      for (const key of Object.values(options.windowKeys)) {
+        this.held.set(key, (this.held.get(key) ?? Rational.ZERO).add(worst));
+      }
+      return {
+        reservation_id: options.reservationId,
+        model: options.model,
+        reserved_usd: worst,
+        window_keys: { ...options.windowKeys },
+        settled: false,
+        locked_on_failure: false,
+      };
+    });
+  }
+
+  public async settle(res: BudgetReservation, usage: UsageMetrics): Promise<Rational> {
+    const actual = this.pricing.get(res.model).calculateCost(usage);
+    return await this.mutex.runExclusive(() => {
+      if (res.settled || res.locked_on_failure) {
+        return actual;
+      }
+      for (const key of Object.values(res.window_keys)) {
+        const curHeld = (this.held.get(key) ?? Rational.ZERO).sub(res.reserved_usd);
+        this.held.set(key, curHeld.lt(Rational.ZERO) ? Rational.ZERO : curHeld);
+        this.spent.set(key, (this.spent.get(key) ?? Rational.ZERO).add(actual));
+      }
+      res.settled = true;
+      this.steps_used += 1;
+      this.tokens_used += usage.total_tokens;
+      this.settled_usd = this.settled_usd.add(actual);
+      return actual;
+    });
+  }
+
+  /**
+   * Retain worst-case hold permanently on failure/timeout.
+   */
+  public async blockFailClosed(res: BudgetReservation, reason: string): Promise<void> {
+    await this.mutex.runExclusive(() => {
+      if (!res.settled) {
+        res.locked_on_failure = true;
+        this.locked_hold_usd = this.locked_hold_usd.add(res.reserved_usd);
+      }
+      this.blocked = true;
+      this.block_reason = reason;
+    });
+  }
+}
+
+export class DoomLoopDetector {
+  public readonly soft_repeat: number;
+  public readonly hard_repeat: number;
+  public readonly mistake_hitl: number;
+  private lastSig: string | null = null;
+  private repeats = 0;
+  private errStreak = 0;
+
+  public constructor(
+    options: { softRepeat?: number; hardRepeat?: number; mistakeHitl?: number } = {},
+  ) {
+    this.soft_repeat = options.softRepeat ?? 3;
+    this.hard_repeat = options.hardRepeat ?? 5;
+    this.mistake_hitl = options.mistakeHitl ?? 6;
+  }
+
+  public observeTool(options: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+    isError: boolean;
+  }): string | null {
+    const sig = sha256Hex({ tool: options.toolName, arguments: options.arguments });
+    if (sig === this.lastSig) {
+      this.repeats += 1;
+    } else {
+      this.lastSig = sig;
+      this.repeats = 1;
+    }
+    this.errStreak = options.isError ? this.errStreak + 1 : 0;
+
+    if (this.repeats >= this.hard_repeat) {
+      throw new LoopDetectedError(
+        `Tool '${options.toolName}' repeated ${this.repeats} times identically.`,
+      );
+    }
+    if (this.errStreak >= this.mistake_hitl) {
+      throw new ApprovalRequiredError(
+        `Consecutive tool error streak reached ${this.errStreak}.`,
+        { ticketId: `err_streak_${options.toolName}`, actionDigest: sig },
+      );
+    }
+    if (this.repeats >= this.soft_repeat) {
+      return `Soft loop warning: '${options.toolName}' repeated ${this.repeats}x. Change strategy.`;
+    }
+    return null;
+  }
+}
+
+export enum ModelSlot {
+  LLM = "llm",
+  EMBEDDING = "embedding",
+  RERANK = "rerank",
+  STT = "stt",
+  TTS = "tts",
+}
+
+export class ModelSlotRegistry {
+  private readonly slots = new Map<ModelSlot, readonly [string, string, boolean]>();
+
+  public bind(
+    slot: ModelSlot,
+    provider: string,
+    model: string,
+    options: { isReasoning?: boolean } = {},
+  ): void {
+    const isReasoning = options.isReasoning ?? false;
+    if (slot === ModelSlot.EMBEDDING && isReasoning) {
+      throw new Error(`Reasoning model '${model}' cannot be bound to EMBEDDING slot`);
+    }
+    this.slots.set(slot, [provider, model, isReasoning]);
+  }
+
+  public get(slot: ModelSlot): readonly [string, string] {
+    const entry = this.slots.get(slot);
+    if (!entry) {
+      throw new Error(`Model slot '${slot}' not bound`);
+    }
+    return [entry[0], entry[1]];
+  }
+}
+
+export function hasUnterminatedString(text: string): boolean {
+  let inStr = false;
+  let esc = false;
+  for (const ch of text) {
+    if (esc) {
+      esc = false;
+      continue;
+    }
+    if (ch === "\\" && inStr) {
+      esc = true;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+    }
+  }
+  return inStr;
+}
+
+export function safeJsonRepair(text: string): Record<string, unknown> {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "");
+  if (hasUnterminatedString(cleaned)) {
+    throw new Error("Refusing repair on truncated JSON with unterminated string literal");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    const fixed = cleaned.replace(/(?<!\\)\\(?!["\\/bfnrtu])/g, "\\\\");
+    parsed = JSON.parse(fixed);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+const VENDOR_CACHE_KEYS = new Set([
+  "cache_control",
+  "cache_breakpoints",
+  "cache_point_indices",
+  "ttl_order",
+  "prompt_cache_key",
+  "prompt_cache_retention",
+  "single_chunk_filler",
+]);
+
+/**
+ * Strip incompatible cache headers & foreign encrypted reasoning blocks before failover.
+ */
+export function cleanForCrossProviderFallback(options: {
+  messages: readonly Message[];
+  providerOptions: Record<string, unknown>;
+  targetProvider: string;
+}): readonly [Message[], Record<string, unknown>] {
+  const opts: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(options.providerOptions)) {
+    if (!VENDOR_CACHE_KEYS.has(k)) {
+      opts[k] = structuredClone(v);
+    }
+  }
+  const cleanMsgs = options.messages.map((m) =>
+    m.reasoning_blocks.length > 0
+      ? createMessage({
+          message_id: m.message_id,
+          role: m.role,
+          content: m.content,
+          reasoning_blocks: m.reasoning_blocks.filter(
+            (rb) => rb.provider === options.targetProvider && !rb.redacted,
+          ),
+          tool_calls: m.tool_calls,
+          tool_result: m.tool_result,
+          taint: m.taint,
+          pinned: m.pinned,
+        })
+      : m,
+  );
+  return [cleanMsgs, opts];
+}
+
+/**
+ * 7-tier router with System-1 fast path and classifier conflict gate (<0.15 -> human_review).
+ */
+export class SevenTierRouter {
+  public route(options: {
+    query: string;
+    override?: string | null;
+    classifierScores?: ReadonlyArray<readonly [string, number]> | null;
+  }): readonly [string, boolean] {
+    if (options.override) {
+      return [options.override, false];
+    }
+    if (/^(?:ping|status|health)\b/i.test(options.query.trim())) {
+      return ["small-default", false];
+    }
+    if (options.classifierScores && options.classifierScores.length > 0) {
+      const ranked = [...options.classifierScores].sort((a, b) => b[1] - a[1]);
+      const [top1Lbl, top1] = ranked[0]!;
+      const top2 = ranked.length > 1 ? ranked[1]![1] : 0.0;
+      if (top1 < 0.4 || top1 - top2 < 0.15) {
+        return ["frontier-default", true];
+      }
+      if (top1Lbl === "faq" || top1Lbl === "lookup") {
+        return ["system1-jev", false];
+      }
+    }
+    return ["frontier-default", false];
+  }
+}
+
+export class ToolCircuitBreaker {
+  public readonly threshold: number;
+  public readonly cooldown_seconds: number;
+  public readonly clock: ClockPort;
+  private readonly fails = new Map<string, number>();
+  private readonly openUntil = new Map<string, number>();
+
+  public constructor(
+    options: { threshold?: number; cooldownSeconds?: number; clock?: ClockPort | null } = {},
+  ) {
+    this.threshold = options.threshold ?? 3;
+    this.cooldown_seconds = options.cooldownSeconds ?? 300.0;
+    this.clock = options.clock ?? new SystemClock();
+  }
+
+  public assertClosed(toolName: string): void {
+    const until = this.openUntil.get(toolName) ?? 0.0;
+    const now = this.clock.monotonicSeconds();
+    if (until > now) {
+      throw new CircuitOpenError(toolName, until - now);
+    }
+  }
+
+  public record(toolName: string, options: { failed: boolean }): boolean {
+    if (!options.failed) {
+      this.fails.set(toolName, 0);
+      this.openUntil.delete(toolName);
+      return false;
+    }
+    const count = (this.fails.get(toolName) ?? 0) + 1;
+    this.fails.set(toolName, count);
+    if (count >= this.threshold) {
+      this.openUntil.set(toolName, this.clock.monotonicSeconds() + this.cooldown_seconds);
+      return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * 4-layer nested fault recovery: transient backoff, 2x 529 cross-provider failover & max_tokens 2-stage.
+ */
+export class GatewayResilienceEngine {
+  public readonly max_retries: number;
+  public readonly base_delay_seconds: number;
+  public readonly fallback_provider: string;
+  public readonly fallback_model: string;
+  private readonly rng: RngPort;
+
+  public constructor(
+    options: {
+      maxRetries?: number;
+      baseDelaySeconds?: number;
+      fallbackProvider?: string;
+      fallbackModel?: string;
+      rng?: RngPort | null;
+    } = {},
+  ) {
+    this.max_retries = options.maxRetries ?? 3;
+    this.base_delay_seconds = options.baseDelaySeconds ?? 0.0;
+    this.fallback_provider = options.fallbackProvider ?? "openai";
+    this.fallback_model = options.fallbackModel ?? "fallback-frontier";
+    this.rng = options.rng ?? new SystemRng();
+  }
+
+  public async executeWithRecovery(options: {
+    model: string;
+    messages: readonly Message[];
+    providerOptions: Record<string, unknown>;
+    maxTokens: number;
+    callFn: (
+      model: string,
+      messages: Message[],
+      providerOptions: Record<string, unknown>,
+      maxTokens: number,
+    ) => Promise<ModelResponse>;
+  }): Promise<ModelResponse> {
+    let attempts = 0;
+    let streak529 = 0;
+    let usedFallback = false;
+    let escalatedMax = false;
+    let curModel = options.model;
+    let curMsgs = [...options.messages];
+    let curOpts = structuredClone(options.providerOptions);
+    let curMax = options.maxTokens;
+
+    while (true) {
+      let resp: ModelResponse;
+      try {
+        resp = await options.callFn(curModel, curMsgs, curOpts, curMax);
+      } catch (exc) {
+        if (exc instanceof TransientInfraError) {
+          attempts += 1;
+          streak529 = exc.status_code === 529 ? streak529 + 1 : 0;
+          if (streak529 >= 2 && !usedFallback) {
+            [curMsgs, curOpts] = cleanForCrossProviderFallback({
+              messages: options.messages,
+              providerOptions: options.providerOptions,
+              targetProvider: this.fallback_provider,
+            });
+            curModel = this.fallback_model;
+            usedFallback = true;
+            continue;
+          }
+          if (attempts > this.max_retries) {
+            throw exc;
+          }
+          const delay =
+            exc.retry_after_seconds !== null
+              ? Math.min(exc.retry_after_seconds, 32.0)
+              : Math.min(this.base_delay_seconds * 2 ** (attempts - 1), 32.0) * this.rng.random();
+          if (delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, Math.round(delay * 1000)));
+          }
+          continue;
+        }
+        if (exc instanceof MeowHarnessError) {
+          if (
+            exc.error_class === ErrorClass.TERMINAL_BUSINESS ||
+            exc.error_class === ErrorClass.FATAL_SECURITY
+          ) {
+            throw exc;
+          }
+          throw exc;
+        }
+        throw exc;
+      }
+
+      if (resp.stop_reason === StopReason.REFUSAL) {
+        return resp;
+      }
+      if (resp.stop_reason === StopReason.MAX_TOKENS && !escalatedMax) {
+        escalatedMax = true;
+        curMax = Math.min(curMax * 2, 16_384);
+        continue;
+      }
+      return resp;
+    }
+  }
+}

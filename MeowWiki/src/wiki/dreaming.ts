@@ -1,0 +1,140 @@
+/**
+ * Nightly Sleep-Time Compute `WikiDreamingEngine` (Ch 06 / Ch 12).
+ */
+
+import type { RequestContext } from "../domain/context.js";
+import { MemoryWriteGate } from "../memory/write-gate.js";
+import {
+  createWikiFrontmatter,
+  createWikiLogEntry,
+  createWikiPageRecord,
+  createWikiReviewItem,
+} from "./models.js";
+import type { SQLiteWikiStore } from "./store.js";
+
+function utcTodayYmd(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export class WikiDreamingEngine {
+  private readonly store: SQLiteWikiStore;
+  private readonly writeGate: MemoryWriteGate;
+  private readonly completedWindows = new Set<string>();
+
+  public constructor(store: SQLiteWikiStore, options: { writeGate?: MemoryWriteGate | null } = {}) {
+    this.store = store;
+    this.writeGate = options.writeGate ?? new MemoryWriteGate();
+  }
+
+  public async runNightlyDream(
+    ctx: RequestContext,
+    options: {
+      sessionNotes: readonly string[];
+      bizDate?: string | null;
+      dryRun?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
+    const window = options.bizDate || utcTodayYmd();
+    const dryRun = options.dryRun ?? true;
+    const lockKey = `${ctx.tenant_id}\0${window}`;
+
+    if (!dryRun && this.completedWindows.has(lockKey)) {
+      return {
+        biz_date: window,
+        dry_run: false,
+        action: "skipped_already_completed_window",
+        accepted_notes: 0,
+        rejected_notes: 0,
+      };
+    }
+
+    const existingPages = await this.store.listPages(ctx);
+    const existingSlugs = existingPages.map((p) => p.frontmatter.slug);
+
+    const accepted: string[] = [];
+    let rejected = 0;
+    for (const note of options.sessionNotes) {
+      const decision = await this.writeGate.evaluate(note, { scope: "app:" });
+      if (decision.allowed && decision.cleaned_content) {
+        accepted.push(decision.cleaned_content);
+      } else {
+        rejected += 1;
+      }
+    }
+
+    if (accepted.length === 0) {
+      return {
+        biz_date: window,
+        dry_run: dryRun,
+        action: "noop_no_durable_notes",
+        accepted_notes: 0,
+        rejected_notes: rejected,
+        existing_wiki_pages: existingSlugs.length,
+      };
+    }
+
+    const slug = `syntheses/dream-${window}`;
+    const body =
+      `# 夜间知识蒸馏提案 (${window})\n\n` +
+      "## 蒸馏要点 ([inferred] — 待知识主理人审阅)\n" +
+      `${accepted.map((item) => `- [inferred] ${item}`).join("\n")}\n`;
+
+    if (dryRun) {
+      return {
+        biz_date: window,
+        dry_run: true,
+        action: "dry_run_preview",
+        proposed_slug: slug,
+        accepted_notes: accepted.length,
+        rejected_notes: rejected,
+        existing_wiki_pages: existingSlugs.length,
+        preview_markdown: body,
+      };
+    }
+
+    const fm = createWikiFrontmatter({
+      slug,
+      title: `夜间知识蒸馏提案 (${window})`,
+      type: "synthesis",
+      summary: `${window} 离线蒸馏 ${accepted.length} 条业务经验（待审）`,
+      tags: ["dreaming", "draft"],
+      status: "draft",
+      confidence: "medium",
+      tenant_id: ctx.tenant_id,
+      acl_roles: [...ctx.acl_roles].sort(),
+    });
+    const saved = await this.store.savePage(createWikiPageRecord({ frontmatter: fm, body }), {
+      reason: `nightly_dream:${window}`,
+      authorId: "wiki_dreaming_agent",
+    });
+    const review = await this.store.createReview(
+      createWikiReviewItem({
+        tenant_id: ctx.tenant_id,
+        kind: "dream_pr",
+        slug: saved.frontmatter.slug,
+        severity: "MEDIUM",
+        summary: `夜间 Dreaming (${window}) 汇总 ${accepted.length} 条经验待人工 Diff 审阅`,
+        diff_preview: body.slice(0, 400),
+      }),
+    );
+    await this.store.appendLog(
+      createWikiLogEntry({
+        tenant_id: ctx.tenant_id,
+        operation: "dream",
+        summary: `Nightly dreaming (${window}) distilled ${accepted.length} note(s) into draft PR`,
+        affected_slugs: [saved.frontmatter.slug],
+      }),
+    );
+    this.completedWindows.add(lockKey);
+
+    return {
+      biz_date: window,
+      dry_run: false,
+      action: "draft_pr_created",
+      proposed_slug: saved.frontmatter.slug,
+      review_id: review.review_id,
+      accepted_notes: accepted.length,
+      rejected_notes: rejected,
+    };
+  }
+}

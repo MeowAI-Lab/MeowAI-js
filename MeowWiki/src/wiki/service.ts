@@ -1,0 +1,259 @@
+/**
+ * Unified Standalone Zero-RAG `WikiService` Facade.
+ */
+
+import { DEFAULT_TENANT_ID } from "../data/index.js";
+import { RequestContext } from "../domain/context.js";
+import { OptimisticLockConflictError } from "../domain/errors.js";
+import type { Document } from "../domain/models.js";
+import {
+  ApprovalManager,
+  type ApprovalTicket,
+  PinnedKeyRegistry,
+  type SignedReceipt,
+} from "../security/approval.js";
+import { RuntimeControlPlane } from "../security/kill-switch.js";
+import { unifiedDiff } from "./difflib.js";
+import { WikiDreamingEngine } from "./dreaming.js";
+import { WikiIngestEngine } from "./ingest.js";
+import { WikiLinter } from "./linter.js";
+import {
+  assertHumanLockedBlocksIntact,
+  createRawSource,
+  createWikiPageRecord,
+  createWikiReviewItem,
+  splitLines,
+} from "./models.js";
+import { WikiQueryEngine, type WikiQueryResponse } from "./query-engine.js";
+import { WikiSearchEngine } from "./search.js";
+import { SQLiteWikiStore } from "./store.js";
+import { ObsidianVaultSync } from "./vault.js";
+
+export interface WikiServiceOptions {
+  store: SQLiteWikiStore;
+  controlPlane?: RuntimeControlPlane | null;
+  approvalManager?: ApprovalManager | null;
+  defaultMcpCtx?: RequestContext | null;
+  mcpChunkTimeoutSeconds?: number;
+}
+
+export class WikiService {
+  public readonly store: SQLiteWikiStore;
+  public readonly control_plane: RuntimeControlPlane;
+  public readonly approval_manager: ApprovalManager;
+  public readonly ingest_engine: WikiIngestEngine;
+  public readonly search_engine: WikiSearchEngine;
+  public readonly query_engine: WikiQueryEngine;
+  public readonly linter: WikiLinter;
+  public readonly dreamer: WikiDreamingEngine;
+  public readonly vault_sync: ObsidianVaultSync;
+  public readonly default_mcp_ctx: RequestContext;
+  public mcp_chunk_timeout_seconds: number;
+  public ready = true;
+  private readonly continuationTasks = new Map<string, Promise<WikiQueryResponse>>();
+
+  public constructor(options: WikiServiceOptions) {
+    this.store = options.store;
+    this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
+    this.approval_manager =
+      options.approvalManager ??
+      new ApprovalManager({
+        registry: new PinnedKeyRegistry(),
+        controlPlane: this.control_plane,
+      });
+    this.ingest_engine = new WikiIngestEngine(this.store);
+    this.search_engine = new WikiSearchEngine(this.store);
+    this.query_engine = new WikiQueryEngine({
+      store: this.store,
+      searchEngine: this.search_engine,
+    });
+    this.linter = new WikiLinter(this.store);
+    this.dreamer = new WikiDreamingEngine(this.store);
+    this.vault_sync = new ObsidianVaultSync(this.store);
+    this.default_mcp_ctx =
+      options.defaultMcpCtx ??
+      new RequestContext({
+        tenant_id: DEFAULT_TENANT_ID,
+        user_id: "mcp_wiki_client",
+        acl_roles: ["public", "engineer", "support"],
+      });
+    this.mcp_chunk_timeout_seconds = options.mcpChunkTimeoutSeconds ?? 50.0;
+  }
+
+  public static async createStandalone(
+    options: {
+      dbPath?: string;
+      initialDocuments?: readonly Document[] | null;
+      controlPlane?: RuntimeControlPlane | null;
+      approvalManager?: ApprovalManager | null;
+      mcpChunkTimeoutSeconds?: number;
+    } = {},
+  ): Promise<WikiService> {
+    const store = new SQLiteWikiStore(options.dbPath ?? ":memory:");
+    const svc = new WikiService({
+      store,
+      controlPlane: options.controlPlane ?? null,
+      approvalManager: options.approvalManager ?? null,
+      mcpChunkTimeoutSeconds: options.mcpChunkTimeoutSeconds ?? 50.0,
+    });
+
+    for (const doc of options.initialDocuments ?? []) {
+      const roles = new Set([...doc.acl_roles, "public"]);
+      const docCtx = new RequestContext({
+        tenant_id: doc.tenant_id,
+        user_id: "wiki_seeder",
+        acl_roles: roles,
+      });
+      const raw = createRawSource({
+        source_id: doc.doc_id,
+        tenant_id: doc.tenant_id,
+        title: doc.title,
+        rel_path: `raw/sources/${doc.doc_id}.md`,
+        category: doc.category,
+        content: doc.content,
+        acl_roles: doc.acl_roles,
+      });
+      await svc.ingest_engine.ingestSource(docCtx, raw);
+    }
+    return svc;
+  }
+
+  public async proposeEdit(
+    ctx: RequestContext,
+    options: {
+      slug: string;
+      expectedVersion: number;
+      patchBody: string;
+      reason: string;
+      idempotencyKey: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    this.control_plane.assertToolAvailable("wiki_propose_edit");
+    const page = await this.store.getPage(ctx, options.slug);
+    if (!page) {
+      throw new Error(`Wiki page '${options.slug}' not found or access denied.`);
+    }
+    if (page.frontmatter.version !== options.expectedVersion) {
+      throw new OptimisticLockConflictError(
+        `Wiki page '${options.slug}' version conflict: expected ${options.expectedVersion}, actual ${page.frontmatter.version}.`,
+      );
+    }
+
+    assertHumanLockedBlocksIntact({
+      slug: options.slug,
+      existingMarkdown: page.body,
+      candidateMarkdown: options.patchBody,
+      allowHumanOverride: false,
+    });
+
+    const diffLines = unifiedDiff(
+      splitLines(page.body),
+      splitLines(options.patchBody),
+      {
+        fromfile: `a/${options.slug}@v${options.expectedVersion}`,
+        tofile: `b/${options.slug}@proposed`,
+      },
+    );
+    const diffText = diffLines.join("\n").slice(0, 4000);
+    const backlinks = await this.store.getBacklinks(ctx, options.slug);
+
+    const ticket = await this.approval_manager.createTicket(ctx, {
+      idempotencyKey: options.idempotencyKey,
+      targetResourceId: options.slug,
+      expectedVersion: options.expectedVersion,
+      actionType: "wiki_propose_edit",
+      payload: {
+        slug: options.slug,
+        patch_body: options.patchBody,
+        reason: options.reason,
+        blast_radius_backlinks: backlinks,
+      },
+    });
+    const review = await this.store.createReview(
+      createWikiReviewItem({
+        tenant_id: ctx.tenant_id,
+        kind: "edit_proposal",
+        slug: options.slug,
+        severity: "MEDIUM",
+        summary: `L2 Wiki 编辑提案 (${ticket.ticket_id}): ${options.reason.slice(0, 120)}`,
+        diff_preview: diffText,
+      }),
+    );
+
+    return {
+      ticket_id: ticket.ticket_id,
+      review_id: review.review_id,
+      slug: options.slug,
+      expected_version: options.expectedVersion,
+      payload_sha256: ticket.payload_sha256,
+      blast_radius_backlinks: backlinks,
+      diff_preview: diffText,
+      status: ticket.status,
+    };
+  }
+
+  public async resumeApprovedEdit(
+    ctx: RequestContext,
+    options: {
+      ticketId: string;
+      humanReceipt: SignedReceipt;
+      agentReceipt: SignedReceipt;
+    },
+  ): Promise<Record<string, unknown>> {
+    return this.approval_manager.resumeApproval(ctx, {
+      ticketId: options.ticketId,
+      humanReceipt: options.humanReceipt,
+      agentReceipt: options.agentReceipt,
+      getCurrentVersion: async (_tenant, slug) => {
+        const page = await this.store.getPage(ctx, slug);
+        return page ? page.frontmatter.version : 0;
+      },
+      executeWrite: async (ticket) => this.applyApprovedEdit(ctx, ticket),
+    });
+  }
+
+  public async applyApprovedEdit(
+    ctx: RequestContext,
+    ticket: ApprovalTicket,
+  ): Promise<Record<string, unknown>> {
+    const slug = String(ticket.payload["slug"]);
+    const patchBody = String(ticket.payload["patch_body"]);
+    const reason = String(ticket.payload["reason"] ?? "approved_edit");
+    const page = await this.store.getPage(ctx, slug);
+    if (!page) {
+      throw new Error(`Wiki page '${slug}' not found.`);
+    }
+    const updated = createWikiPageRecord({ frontmatter: page.frontmatter, body: patchBody });
+    const saved = await this.store.savePage(updated, {
+      expectedVersion: ticket.expected_version,
+      reason: `l2_approved:${ticket.ticket_id}:${reason}`,
+      authorId: ctx.user_id,
+    });
+    return {
+      applied: true,
+      slug: saved.frontmatter.slug,
+      new_version: saved.frontmatter.version,
+    };
+  }
+
+  public registerQueryTask(token: string, task: Promise<WikiQueryResponse>): void {
+    this.continuationTasks.set(token, task);
+  }
+
+  public getQueryTask(token: string): Promise<WikiQueryResponse> | undefined {
+    return this.continuationTasks.get(token);
+  }
+
+  public popQueryTask(token: string): Promise<WikiQueryResponse> | undefined {
+    const task = this.continuationTasks.get(token);
+    if (task !== undefined) {
+      this.continuationTasks.delete(token);
+    }
+    return task;
+  }
+
+  public async shutdown(): Promise<void> {
+    this.ready = false;
+    this.store.close();
+  }
+}

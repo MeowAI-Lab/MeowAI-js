@@ -1,0 +1,400 @@
+/**
+ * Zero-Credential Placeholder-Swap Broker, AWS SigV4 Proxy Re-Signing & RFC 8693 Token Exchange.
+ *
+ * Synthesizes Codex `credential_broker.rs` / `secret_substitution.rs` / `aws_sigv4.rs` +
+ * Vercel `sandbox-credential-brokering.ts` + Dify `destination_fields` + Goose OIDC per-`jti` quota.
+ */
+
+import crypto from "node:crypto";
+import { b64urlEncode } from "../crypto/jcs-receipts.js";
+
+export class CredentialBrokerError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "CredentialBrokerError";
+  }
+}
+
+const FORBIDDEN_BODY_SUB_HEADERS: ReadonlySet<string> = new Set([
+  "content-md5",
+  "x-amz-content-sha256",
+  "trailer",
+]);
+
+/** Generate a 43-char base64url non-secret placeholder (`meowhc_<43>`). */
+export function generateCredentialPlaceholder(): string {
+  return `meowhc_${b64urlEncode(crypto.randomBytes(32))}`;
+}
+
+export interface ScopedCredentialBinding {
+  readonly binding_id: string;
+  readonly placeholder: string;
+  real_secret: string;
+  allowed_host: string;
+  readonly allowed_path_prefix: string;
+  readonly allowed_methods: ReadonlySet<string>;
+  readonly allow_body_substitution: boolean;
+  readonly aws_region: string | null;
+  readonly aws_service: string | null;
+  readonly aws_access_key_id: string | null;
+  revoked: boolean;
+}
+
+export interface BrokeredRequestOutput {
+  readonly method: string;
+  readonly host: string;
+  readonly path: string;
+  readonly headers: Record<string, string>;
+  readonly body: Buffer;
+  readonly injected_binding_ids: string[];
+  readonly sigv4_resigned: boolean;
+}
+
+export interface ScopedExchangeToken {
+  readonly jti: string;
+  readonly subject: string;
+  readonly actor_agent: string;
+  readonly audience: string;
+  readonly scopes: string[];
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly max_requests: number;
+  used_requests: number;
+}
+
+function replaceBufferAll(source: Buffer, needle: Buffer, replacement: Buffer): Buffer {
+  if (needle.byteLength === 0) return source;
+  const parts: Buffer[] = [];
+  let start = 0;
+  let idx = source.indexOf(needle, start);
+  if (idx === -1) return source;
+  while (idx !== -1) {
+    parts.push(source.subarray(start, idx), replacement);
+    start = idx + needle.byteLength;
+    idx = source.indexOf(needle, start);
+  }
+  parts.push(source.subarray(start));
+  return Buffer.concat(parts);
+}
+
+/**
+ * Boundary credential injector keeping all real secrets strictly outside sandboxes.
+ */
+export class ZeroCredentialBroker {
+  public readonly max_body_bytes: number;
+  public readonly max_bindings: number;
+  private readonly _bindings = new Map<string, ScopedCredentialBinding>();
+  private readonly _exchanged_tokens = new Map<string, ScopedExchangeToken>();
+  private readonly _audit_decisions: Array<Record<string, unknown>> = [];
+
+  public constructor(options: { max_body_bytes?: number; max_bindings?: number } = {}) {
+    this.max_body_bytes = options.max_body_bytes ?? 16 * 1024 * 1024;
+    this.max_bindings = options.max_bindings ?? 32;
+  }
+
+  public registerBinding(input: {
+    binding_id: string;
+    real_secret: string;
+    allowed_host: string;
+    allowed_path_prefix?: string;
+    allowed_methods?: Iterable<string> | null;
+    allow_body_substitution?: boolean;
+    aws_region?: string | null;
+    aws_service?: string | null;
+    aws_access_key_id?: string | null;
+  }): ScopedCredentialBinding {
+    if (this._bindings.size >= this.max_bindings && !this._bindings.has(input.binding_id)) {
+      throw new CredentialBrokerError(`MAX_CREDENTIAL_BINDINGS_EXCEEDED:${this.max_bindings}`);
+    }
+    if (Buffer.byteLength(input.real_secret, "utf8") > 64 * 1024) {
+      throw new CredentialBrokerError("SECRET_EXCEEDS_64KIB_LIMIT");
+    }
+    const placeholder = generateCredentialPlaceholder();
+    const rawMethods = input.allowed_methods
+      ? Array.from(input.allowed_methods, (m) => m.toUpperCase()).filter(Boolean)
+      : [];
+    const methods =
+      rawMethods.length > 0
+        ? new Set(rawMethods)
+        : new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
+    const binding: ScopedCredentialBinding = {
+      binding_id: input.binding_id,
+      placeholder,
+      real_secret: input.real_secret,
+      allowed_host: input.allowed_host.toLowerCase().replace(/\.+$/, ""),
+      allowed_path_prefix: input.allowed_path_prefix || "/",
+      allowed_methods: methods,
+      allow_body_substitution: input.allow_body_substitution ?? false,
+      aws_region: input.aws_region ?? null,
+      aws_service: input.aws_service ?? null,
+      aws_access_key_id: input.aws_access_key_id ?? null,
+      revoked: false,
+    };
+    this._bindings.set(input.binding_id, binding);
+    return binding;
+  }
+
+  /** Dify `destination_fields` defense: mutating target host IMMEDIATELY clears/revokes secret! */
+  public updateBindingDestination(bindingId: string, newAllowedHost: string): void {
+    const existing = this._bindings.get(bindingId);
+    if (!existing) return;
+    const normNew = newAllowedHost.toLowerCase().replace(/\.+$/, "");
+    if (existing.allowed_host !== normNew) {
+      existing.real_secret = "";
+      existing.revoked = true;
+      existing.allowed_host = normNew;
+      this._audit_decisions.push({
+        event: "destination_changed_credential_wiped",
+        binding_id: bindingId,
+        new_host: existing.allowed_host,
+      });
+    }
+  }
+
+  public revokeBinding(bindingId: string): void {
+    const b = this._bindings.get(bindingId);
+    if (b) {
+      b.real_secret = "";
+      b.revoked = true;
+    }
+  }
+
+  /** Substitute authorized placeholders at proxy egress boundary (strict Fail-Closed checks). */
+  public transformOutboundRequest(input: {
+    method: string;
+    host: string;
+    path: string;
+    port: number;
+    headers: Record<string, string>;
+    body?: Uint8Array | Buffer;
+  }): BrokeredRequestOutput {
+    const normMethod = input.method.toUpperCase();
+    const normHost = input.host.toLowerCase().replace(/\.+$/, "");
+    const normPath = normMethod === "OPTIONS" && input.path === "*" ? "/" : input.path || "/";
+
+    const outHeaders: Record<string, string> = { ...input.headers };
+    let outBody: Buffer = input.body ? Buffer.from(input.body) : Buffer.alloc(0);
+    const injectedIds: string[] = [];
+    let sigv4Resigned = false;
+
+    const lowerHdrMap = new Map<string, string>();
+    for (const [k, v] of Object.entries(outHeaders)) {
+      lowerHdrMap.set(k.toLowerCase(), v);
+    }
+    const contentEncoding = (lowerHdrMap.get("content-encoding") ?? "identity")
+      .trim()
+      .toLowerCase();
+
+    for (const binding of this._bindings.values()) {
+      if (binding.revoked || !binding.real_secret) continue;
+      const ph = binding.placeholder;
+      const phBytes = Buffer.from(ph, "utf8");
+      const inHeaders = Object.values(outHeaders).some((v) => v.includes(ph));
+      const inBody = outBody.indexOf(phBytes) !== -1;
+
+      if (!inHeaders && !inBody) continue;
+
+      if (input.port !== 443) {
+        throw new CredentialBrokerError(
+          `CREDENTIAL_INJECTION_REQUIRES_HTTPS_443:port=${input.port}`,
+        );
+      }
+      if (normHost !== binding.allowed_host) {
+        throw new CredentialBrokerError(
+          `PLACEHOLDER_EXFIL_BLOCKED:binding=${binding.binding_id}:host=${normHost}`,
+        );
+      }
+      if (!normPath.startsWith(binding.allowed_path_prefix)) {
+        throw new CredentialBrokerError(
+          `PLACEHOLDER_PATH_SCOPE_DENIED:binding=${binding.binding_id}:path=${normPath}`,
+        );
+      }
+      if (!binding.allowed_methods.has(normMethod)) {
+        throw new CredentialBrokerError(
+          `PLACEHOLDER_METHOD_DENIED:binding=${binding.binding_id}:method=${normMethod}`,
+        );
+      }
+
+      if (inHeaders) {
+        for (const [hk, hv] of Object.entries(outHeaders)) {
+          if (hv.includes(ph)) {
+            outHeaders[hk] = hv.replaceAll(ph, () => binding.real_secret);
+          }
+        }
+        injectedIds.push(binding.binding_id);
+      }
+
+      if (inBody) {
+        if (!binding.allow_body_substitution) {
+          throw new CredentialBrokerError(
+            `BODY_SUBSTITUTION_NOT_ALLOWED:binding=${binding.binding_id}`,
+          );
+        }
+        if (outBody.byteLength > this.max_body_bytes) {
+          throw new CredentialBrokerError("BODY_SUBSTITUTION_EXCEEDS_16MIB_LIMIT");
+        }
+        if (contentEncoding !== "" && contentEncoding !== "identity") {
+          throw new CredentialBrokerError(`BODY_SUB_REJECTED_COMPRESSED:${contentEncoding}`);
+        }
+        for (const hname of lowerHdrMap.keys()) {
+          if (FORBIDDEN_BODY_SUB_HEADERS.has(hname) || hname.startsWith("x-amz-checksum-")) {
+            throw new CredentialBrokerError(`BODY_SUB_REJECTED_SIGNED_DIGEST:${hname}`);
+          }
+        }
+        outBody = replaceBufferAll(outBody, phBytes, Buffer.from(binding.real_secret, "utf8"));
+        if (!injectedIds.includes(binding.binding_id)) {
+          injectedIds.push(binding.binding_id);
+        }
+      }
+
+      if (binding.aws_region && binding.aws_service && binding.aws_access_key_id) {
+        if (
+          (lowerHdrMap.get("x-amz-content-sha256") ?? "").includes(
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+          )
+        ) {
+          throw new CredentialBrokerError(
+            "AWS_SIGV4_STREAMING_PAYLOAD_UNSUPPORTED_FAIL_CLOSED",
+          );
+        }
+        Object.assign(
+          outHeaders,
+          ZeroCredentialBroker.computeAwsSigv4Headers({
+            method: normMethod,
+            host: normHost,
+            path: normPath,
+            body: outBody,
+            access_key: binding.aws_access_key_id,
+            secret_key: binding.real_secret,
+            region: binding.aws_region,
+            service: binding.aws_service,
+          }),
+        );
+        sigv4Resigned = true;
+      }
+    }
+
+    this._audit_decisions.push({
+      event: "egress_transformed",
+      host: normHost,
+      path: normPath,
+      method: normMethod,
+      injected_bindings: injectedIds,
+      sigv4_resigned: sigv4Resigned,
+    });
+    return {
+      method: normMethod,
+      host: normHost,
+      path: normPath,
+      headers: outHeaders,
+      body: outBody,
+      injected_binding_ids: injectedIds,
+      sigv4_resigned: sigv4Resigned,
+    };
+  }
+
+  /** RFC 8693 short-lived token exchange (5-15m TTL, monotonic scope narrowing, per-jti cap). */
+  public exchangeRfc8693ScopedToken(input: {
+    subject: string;
+    actor_agent: string;
+    audience: string;
+    parent_scopes: Iterable<string>;
+    requested_scopes: Iterable<string>;
+    ttl_seconds?: number;
+    max_requests?: number;
+  }): ScopedExchangeToken {
+    const ttlSeconds = input.ttl_seconds ?? 600;
+    const maxRequests = input.max_requests ?? 200;
+    if (ttlSeconds < 300 || ttlSeconds > 900) {
+      throw new CredentialBrokerError("RFC8693_TTL_MUST_BE_BETWEEN_300_AND_900_SECONDS");
+    }
+    const parentSet = new Set(input.parent_scopes);
+    const narrowed = Array.from(new Set(input.requested_scopes))
+      .filter((s) => parentSet.has(s))
+      .sort();
+    if (narrowed.length === 0) {
+      throw new CredentialBrokerError("RFC8693_EMPTY_INTERSECTION_SCOPE_DENIED");
+    }
+    const now = Date.now() / 1000;
+    const tok: ScopedExchangeToken = {
+      jti: `jti_${crypto.randomBytes(12).toString("hex")}`,
+      subject: input.subject,
+      actor_agent: input.actor_agent,
+      audience: input.audience,
+      scopes: narrowed,
+      issued_at: now,
+      expires_at: now + ttlSeconds,
+      max_requests: maxRequests,
+      used_requests: 0,
+    };
+    this._exchanged_tokens.set(tok.jti, tok);
+    return tok;
+  }
+
+  /** Enforce expiry, audience binding, and Goose-style atomic per-`jti` request cap. */
+  public consumeExchangedToken(
+    jti: string,
+    options: { expected_audience: string; now_ts?: number | null },
+  ): boolean {
+    const tok = this._exchanged_tokens.get(jti);
+    if (!tok) return false;
+    const now = options.now_ts ?? Date.now() / 1000;
+    if (now > tok.expires_at || tok.audience !== options.expected_audience) {
+      return false;
+    }
+    if (tok.used_requests >= tok.max_requests) {
+      return false;
+    }
+    tok.used_requests += 1;
+    return true;
+  }
+
+  public static computeAwsSigv4Headers(input: {
+    method: string;
+    host: string;
+    path: string;
+    body: Buffer;
+    access_key: string;
+    secret_key: string;
+    region: string;
+    service: string;
+  }): Record<string, string> {
+    const now = new Date();
+    const iso = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const amzDate = iso;
+    const dateStamp = iso.slice(0, 8);
+    const payloadHash = crypto.createHash("sha256").update(input.body).digest("hex");
+    const canonicalHeaders = `host:${input.host}\nx-amz-date:${amzDate}\n`;
+    const signedHeaders = "host;x-amz-date";
+    const canonicalRequest = `${input.method}\n${input.path}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+    const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
+    const stringToSign =
+      `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n` +
+      crypto.createHash("sha256").update(canonicalRequest, "utf8").digest("hex");
+
+    const sign = (key: Buffer | string, msg: string): Buffer =>
+      crypto.createHmac("sha256", key).update(msg, "utf8").digest();
+
+    const kDate = sign(Buffer.from(`AWS4${input.secret_key}`, "utf8"), dateStamp);
+    const kRegion = sign(kDate, input.region);
+    const kService = sign(kRegion, input.service);
+    const kSigning = sign(kService, "aws4_request");
+    const signature = crypto
+      .createHmac("sha256", kSigning)
+      .update(stringToSign, "utf8")
+      .digest("hex");
+
+    return {
+      "x-amz-date": amzDate,
+      "x-amz-content-sha256": payloadHash,
+      Authorization:
+        `AWS4-HMAC-SHA256 Credential=${input.access_key}/${credentialScope}, ` +
+        `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+    };
+  }
+
+  public get audit_decisions(): Array<Record<string, unknown>> {
+    return [...this._audit_decisions];
+  }
+}

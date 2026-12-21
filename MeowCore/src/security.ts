@@ -1,0 +1,1295 @@
+/**
+ * Unified Enterprise Security Defenses:
+ * - Dial-Time DNS Pinning & Full-Spectrum SSRF Defense (IMDSv6 `fd00:ec2::254`, RFC 6052 NAT64,
+ *   6to4, Teredo, numeric IPv4 obfuscation, DoH/DoT block, cross-host redirect header stripping)
+ * - 8-Encoding Streaming Secret DLP Redactor + Invisible Unicode & URL Scrubber + BYOK Telemetry Scrubber
+ * - Fail-Closed Dual-End PII Redactor
+ * - Filesystem Containment (Windows 8.3 SFN, NTFS ADS, symlink escape), Streaming Anti-ZIP-Bomb, Safe Bare-Git Diff
+ * - Exception cause scrubber
+ * - Tool Rug-Pull Digest Pinning Guard
+ */
+
+import { execFileSync } from "node:child_process";
+import dns from "node:dns";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+
+import { sha256JcsHex } from "./crypto.js";
+
+const BLOCKED_DOH_HOSTS = new Set([
+  "dns.google",
+  "cloudflare-dns.com",
+  "dns.quad9.net",
+  "doh.opendns.com",
+]);
+
+const BOUNDED_ACCEPT_ENCODING = "identity, gzip";
+
+const INVISIBLE_UNICODE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const URL_QUERY_RE = /(https?|wss?):\/\/([^/\s]+)([^\s]*)/gi;
+const GENERIC_SECRET_RE =
+  /(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/g;
+
+const WINDOWS_SFN_RE = /^(?:vscode|vs[0-9a-f]{4}|gemini|gem[0-9a-f]{3})~\d+/i;
+const PROTECTED_METADATA_SEGMENTS = new Set([
+  ".git",
+  ".vscode",
+  ".gemini",
+  ".claude",
+  ".codex",
+  ".husky",
+]);
+
+export const PII_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  [
+    "SECRET",
+    /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})\b/,
+  ],
+  [
+    "IDCARD",
+    /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/,
+  ],
+  ["PHONE", /(?<!\d)1[3-9]\d{9}(?!\d)/],
+  ["BANKCARD", /(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)/],
+  ["EMAIL", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/],
+];
+
+const PII_RULES: ReadonlyArray<readonly [string, RegExp, string]> = [
+  [
+    "api_key",
+    /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g,
+    "[REDACTED_API_KEY]",
+  ],
+  [
+    "bearer_jwt",
+    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    "[REDACTED_JWT]",
+  ],
+  ["email", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]"],
+  ["cn_mobile", /(?<!\d)1[3-9]\d{9}(?!\d)/g, "[REDACTED_PHONE]"],
+  [
+    "cn_id_card",
+    /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g,
+    "[REDACTED_CN_ID]",
+  ],
+  ["bank_card", /(?<!\d)(?:62|4|5[1-5])\d{14,17}(?!\d)/g, "[REDACTED_BANK_CARD]"],
+];
+
+export class SsrfBlockedError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "SsrfBlockedError";
+  }
+}
+
+export class SandboxSecurityError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "SandboxSecurityError";
+  }
+}
+
+export class ToolRugPullError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "ToolRugPullError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. 128-bit BigInt IPv4/IPv6 Parser, Dial-Time DNS Pinning & SSRF Defense
+// ---------------------------------------------------------------------------
+
+function ipv4IntToString(val: number): string {
+  return [
+    (val >>> 24) & 0xff,
+    (val >>> 16) & 0xff,
+    (val >>> 8) & 0xff,
+    val & 0xff,
+  ].join(".");
+}
+
+function parseStrictIpv4Int(raw: string): number | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = (acc * 256) + n;
+  }
+  return acc;
+}
+
+function parseNumericIpv4Obfuscation(host: string): number | null {
+  const stripped = host.trim().replace(/\.+$/, "");
+  if (!stripped) return null;
+
+  const parsePart = (p: string): number | null => {
+    if (/^0x[0-9a-f]+$/i.test(p)) {
+      const v = Number.parseInt(p.slice(2), 16);
+      return Number.isSafeInteger(v) ? v : null;
+    }
+    if (p.length > 1 && p.startsWith("0")) {
+      if (/^0[0-7]+$/.test(p)) {
+        const v = Number.parseInt(p, 8);
+        return Number.isSafeInteger(v) ? v : null;
+      }
+      // Reject invalid octal like "08" fail-closed (matches Python int("08", 8) -> ValueError)
+      return null;
+    }
+    if (/^\d+$/.test(p)) {
+      const v = Number.parseInt(p, 10);
+      return Number.isSafeInteger(v) ? v : null;
+    }
+    return null;
+  };
+
+  if (!stripped.includes(".")) {
+    const val = parsePart(stripped);
+    if (val !== null && val >= 0 && val <= 0xffffffff) {
+      return val >>> 0;
+    }
+    return null;
+  }
+
+  const parts = stripped.split(".");
+  if (parts.length < 2 || parts.length > 4) return null;
+  const vals: number[] = [];
+  for (const p of parts) {
+    const v = parsePart(p);
+    if (v === null) return null;
+    vals.push(v);
+  }
+  if (vals.length === 2 && vals[0]! <= 0xff && vals[1]! <= 0xffffff) {
+    return (((vals[0]! << 24) >>> 0) | vals[1]!) >>> 0;
+  }
+  if (vals.length === 3 && vals[0]! <= 0xff && vals[1]! <= 0xff && vals[2]! <= 0xffff) {
+    return ((((vals[0]! << 24) >>> 0) | (vals[1]! << 16) | vals[2]!) >>> 0);
+  }
+  if (vals.length === 4 && vals.every((v) => v >= 0 && v <= 0xff)) {
+    return ((((vals[0]! << 24) >>> 0) | (vals[1]! << 16) | (vals[2]! << 8) | vals[3]!) >>> 0);
+  }
+  return null;
+}
+
+function parseIpv6BigInt(rawInput: string): bigint | null {
+  let raw = rawInput.trim();
+  if (raw.startsWith("[") && raw.endsWith("]")) {
+    raw = raw.slice(1, -1);
+  }
+  const zoneIdx = raw.indexOf("%");
+  if (zoneIdx >= 0) {
+    raw = raw.slice(0, zoneIdx);
+  }
+  if (!raw.includes(":")) return null;
+
+  // Handle trailing dotted IPv4 (e.g. ::ffff:127.0.0.1 or 64:ff9b::169.254.169.254)
+  const lastColon = raw.lastIndexOf(":");
+  const tail = raw.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = parseStrictIpv4Int(tail);
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    raw = `${raw.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = raw.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (segment === "") return [];
+    const tokens = segment.split(":");
+    const nums: number[] = [];
+    for (const t of tokens) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(t)) return null;
+      nums.push(Number.parseInt(t, 16));
+    }
+    return nums;
+  };
+
+  let groups: number[];
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]!);
+    const right = parseGroups(doubleColonParts[1]!);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array<number>(missing).fill(0), ...right];
+  } else {
+    const all = parseGroups(raw);
+    if (!all || all.length !== 8) return null;
+    groups = all;
+  }
+
+  let acc = 0n;
+  for (const g of groups) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+const AWS_IMDSV6 = parseIpv6BigInt("fd00:ec2::254")!;
+
+function inIpv4Cidr(ip: number, network: number, prefixLen: number): boolean {
+  const mask = prefixLen === 0 ? 0 : (~0 << (32 - prefixLen)) >>> 0;
+  return ((ip & mask) >>> 0) === ((network & mask) >>> 0);
+}
+
+function inIpv6Cidr(ip: bigint, network: bigint, prefixLen: number): boolean {
+  const shift = BigInt(128 - prefixLen);
+  return (ip >> shift) === (network >> shift);
+}
+
+const IPV4_NON_GLOBAL_CIDRS: ReadonlyArray<readonly [number, number]> = [
+  [0x00000000, 8], // 0.0.0.0/8 unspecified/this-network
+  [0x0a000000, 8], // 10.0.0.0/8 private
+  [0x64400000, 10], // 100.64.0.0/10 CGNAT
+  [0x7f000000, 8], // 127.0.0.0/8 loopback
+  [0xa9fe0000, 16], // 169.254.0.0/16 link-local / IMDS
+  [0xac100000, 12], // 172.16.0.0/12 private
+  [0xc0000000, 24], // 192.0.0.0/24 IETF protocol assignments
+  [0xc0000200, 24], // 192.0.2.0/24 TEST-NET-1
+  [0xc0a80000, 16], // 192.168.0.0/16 private
+  [0xc6120000, 15], // 198.18.0.0/15 benchmarking
+  [0xc6336400, 24], // 198.51.100.0/24 TEST-NET-2
+  [0xcb007100, 24], // 203.0.113.0/24 TEST-NET-3
+  [0xe0000000, 4], // 224.0.0.0/4 multicast
+  [0xf0000000, 4], // 240.0.0.0/4 reserved + 255.255.255.255
+];
+
+const IPV6_GLOBAL_UNICAST_NET = parseIpv6BigInt("2000::")!;
+
+// Non-global / reserved subnets inside 2000::/3 (matches Python ipaddress.IPv6Address.is_global)
+const IPV6_GLOBAL_EXCLUSION_CIDRS: ReadonlyArray<readonly [bigint, number]> = [
+  [parseIpv6BigInt("2001::")!, 23], // IETF protocol assignments (includes Teredo 2001:0::/32, ORCHID/ORCHIDv2, benchmarking 2001:2::/48)
+  [parseIpv6BigInt("2001:db8::")!, 32], // Documentation
+  [parseIpv6BigInt("2002::")!, 16], // 6to4
+];
+
+const IPV4_COMPAT_NET = 0n; // ::/96
+const SIIT_TRANSLATED_NET = parseIpv6BigInt("::ffff:0:0:0")!; // ::ffff:0:0:0/96
+const NAT64_NET = parseIpv6BigInt("64:ff9b::")!;
+const IPV4_MAPPED_NET = parseIpv6BigInt("::ffff:0:0")!;
+const SIXTOFOUR_NET = parseIpv6BigInt("2002::")!;
+const TEREDO_NET = parseIpv6BigInt("2001:0000::")!;
+
+/** Extract embedded IPv4 addresses from IPv4-mapped, IPv4-compatible, SIIT, 6to4, Teredo, and RFC 6052 NAT64 IPv6. */
+export function unwrapEmbeddedIpv4s(ipStr: string): string[] {
+  const obf = parseNumericIpv4Obfuscation(ipStr);
+  if (obf !== null) {
+    return [ipv4IntToString(obf)];
+  }
+  const v6 = parseIpv6BigInt(ipStr);
+  if (v6 === null) {
+    return [];
+  }
+  const embedded: string[] = [];
+  if (inIpv6Cidr(v6, IPV4_MAPPED_NET, 96)) {
+    embedded.push(ipv4IntToString(Number(v6 & 0xffffffffn)));
+  }
+  if (v6 > 1n && inIpv6Cidr(v6, IPV4_COMPAT_NET, 96)) {
+    embedded.push(ipv4IntToString(Number(v6 & 0xffffffffn)));
+  }
+  if (inIpv6Cidr(v6, SIIT_TRANSLATED_NET, 96)) {
+    embedded.push(ipv4IntToString(Number(v6 & 0xffffffffn)));
+  }
+  if (inIpv6Cidr(v6, SIXTOFOUR_NET, 16)) {
+    embedded.push(ipv4IntToString(Number((v6 >> 80n) & 0xffffffffn)));
+  }
+  if (inIpv6Cidr(v6, TEREDO_NET, 32)) {
+    const server = Number((v6 >> 64n) & 0xffffffffn);
+    const client = Number((v6 & 0xffffffffn) ^ 0xffffffffn);
+    embedded.push(ipv4IntToString(server), ipv4IntToString(client));
+  }
+  if (inIpv6Cidr(v6, NAT64_NET, 96)) {
+    embedded.push(ipv4IntToString(Number(v6 & 0xffffffffn)));
+  }
+  return embedded;
+}
+
+export function isForbiddenIp(ipStr: string): [boolean, string] {
+  const trimmed = ipStr.trim().replace(/^\[|\]$/g, "");
+  const obfV4 = parseNumericIpv4Obfuscation(trimmed);
+  if (obfV4 !== null) {
+    if (inIpv4Cidr(obfV4, 0x64400000, 10)) {
+      return [true, "CGNAT_100_64_BLOCKED"];
+    }
+    for (const [net, prefix] of IPV4_NON_GLOBAL_CIDRS) {
+      if (inIpv4Cidr(obfV4, net, prefix)) {
+        return [true, `NON_PUBLIC_IP_BLOCKED:${ipv4IntToString(obfV4)}`];
+      }
+    }
+    return [false, "PUBLIC_OK"];
+  }
+
+  const v6 = parseIpv6BigInt(trimmed);
+  if (v6 === null) {
+    return [true, `UNPARSEABLE_IP:${ipStr}`];
+  }
+  if (v6 === AWS_IMDSV6) {
+    return [true, "AWS_IMDSV6_BLOCKED"];
+  }
+  for (const innerV4 of unwrapEmbeddedIpv4s(trimmed)) {
+    const [bad, reason] = isForbiddenIp(innerV4);
+    if (bad) {
+      return [true, `EMBEDDED_IPV4_${reason}`];
+    }
+  }
+  // Fail-closed whitelist: ONLY global unicast 2000::/3 minus reserved/special-use exclusions is public
+  if (!inIpv6Cidr(v6, IPV6_GLOBAL_UNICAST_NET, 3)) {
+    return [true, `NON_PUBLIC_IP_BLOCKED:${trimmed}`];
+  }
+  for (const [net, prefix] of IPV6_GLOBAL_EXCLUSION_CIDRS) {
+    if (inIpv6Cidr(v6, net, prefix)) {
+      return [true, `NON_PUBLIC_IP_BLOCKED:${trimmed}`];
+    }
+  }
+  return [false, "PUBLIC_OK"];
+}
+
+export interface PinnedDialTarget {
+  readonly scheme: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly path: string;
+  readonly pinned_ip: string;
+  readonly sni_host: string;
+  readonly safe_accept_encoding: string;
+}
+
+export type SyncIpResolver = (hostname: string, port: number) => string[];
+export type AsyncIpResolver = (hostname: string, port: number) => Promise<string[]>;
+
+export class DialTimeDnsPinningGuard {
+  public readonly allowedDomains: Set<string>;
+  public readonly resolverOverride: Record<string, string[]>;
+  public readonly blockDohDot: boolean;
+
+  public constructor(options: {
+    allowedDomains?: Iterable<string>;
+    resolverOverride?: Record<string, string[]>;
+    blockDohDot?: boolean;
+  } = {}) {
+    this.allowedDomains = new Set(
+      [...(options.allowedDomains ?? [])].map((d) => d.toLowerCase().replace(/\.+$/, "")),
+    );
+    this.resolverOverride = options.resolverOverride ?? {};
+    this.blockDohDot = options.blockDohDot ?? true;
+  }
+
+  public validateAndPin(
+    urlStr: string,
+    options: {
+      hostHeader?: string | null;
+      allowHttpPlain?: boolean;
+      resolver?: SyncIpResolver;
+    } = {},
+  ): PinnedDialTarget {
+    const { parsed, scheme, rawHost, port } = this.preValidateUrl(urlStr, options);
+
+    const resolvedIps = this.resolveLiteralOrSync(rawHost, port, options.resolver);
+    return this.finalizePin(parsed, scheme, rawHost, port, resolvedIps);
+  }
+
+  public async validateAndPinAsync(
+    urlStr: string,
+    options: {
+      hostHeader?: string | null;
+      allowHttpPlain?: boolean;
+      resolver?: AsyncIpResolver;
+    } = {},
+  ): Promise<PinnedDialTarget> {
+    const { parsed, scheme, rawHost, port } = this.preValidateUrl(urlStr, options);
+    const literal = this.tryLiteralIp(rawHost);
+    let resolvedIps: string[];
+    if (literal !== null) {
+      resolvedIps = [literal];
+    } else if (rawHost in this.resolverOverride) {
+      resolvedIps = [...(this.resolverOverride[rawHost] ?? [])];
+    } else if (options.resolver) {
+      resolvedIps = await options.resolver(rawHost, port);
+    } else {
+      try {
+        const records = await dns.promises.lookup(rawHost, { all: true });
+        resolvedIps = [...new Set(records.map((r) => r.address))];
+      } catch {
+        throw new SsrfBlockedError(`DNS_RESOLUTION_FAILED:${rawHost}`);
+      }
+    }
+    return this.finalizePin(parsed, scheme, rawHost, port, resolvedIps);
+  }
+
+  private preValidateUrl(
+    urlStr: string,
+    options: { hostHeader?: string | null; allowHttpPlain?: boolean },
+  ): { parsed: URL; scheme: string; rawHost: string; port: number } {
+    const trimmed = urlStr.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new SsrfBlockedError(`INVALID_URL:${trimmed}`);
+    }
+    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+    if (scheme !== "https" && scheme !== "http") {
+      throw new SsrfBlockedError(`FORBIDDEN_SCHEME:${scheme}`);
+    }
+    if (scheme === "http" && !options.allowHttpPlain) {
+      throw new SsrfBlockedError("HTTPS_REQUIRED_FOR_CREDENTIAL_EGRESS");
+    }
+    if (parsed.username || parsed.password || parsed.host.includes("@")) {
+      throw new SsrfBlockedError("INLINE_URL_CREDENTIALS_FORBIDDEN");
+    }
+
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (!rawHost) {
+      throw new SsrfBlockedError("MISSING_HOSTNAME");
+    }
+
+    if (options.hostHeader) {
+      const hdrHost = (options.hostHeader.split(":")[0] ?? "").trim().toLowerCase().replace(/\.+$/, "");
+      if (hdrHost && hdrHost !== rawHost) {
+        throw new SsrfBlockedError(`HOST_AUTHORITY_MISMATCH:${hdrHost}!=${rawHost}`);
+      }
+    }
+
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+    if (this.blockDohDot && (port === 853 || BLOCKED_DOH_HOSTS.has(rawHost))) {
+      throw new SsrfBlockedError(`DOH_DOT_BYPASS_BLOCKED:${rawHost}:${port}`);
+    }
+    if (this.allowedDomains.size > 0 && !this.domainMatches(rawHost)) {
+      throw new SsrfBlockedError(`DOMAIN_NOT_IN_ALLOWLIST:${rawHost}`);
+    }
+
+    return { parsed, scheme, rawHost, port };
+  }
+
+  private tryLiteralIp(rawHost: string): string | null {
+    const obfV4 = parseNumericIpv4Obfuscation(rawHost);
+    if (obfV4 !== null) {
+      const ipStr = ipv4IntToString(obfV4);
+      const [bad, reason] = isForbiddenIp(ipStr);
+      if (bad) throw new SsrfBlockedError(reason);
+      return ipStr;
+    }
+    const v6 = parseIpv6BigInt(rawHost);
+    if (v6 !== null) {
+      const cleaned = rawHost.replace(/^\[|\]$/g, "");
+      const [bad, reason] = isForbiddenIp(cleaned);
+      if (bad) throw new SsrfBlockedError(reason);
+      return cleaned;
+    }
+    return null;
+  }
+
+  private resolveLiteralOrSync(
+    rawHost: string,
+    port: number,
+    resolver?: SyncIpResolver,
+  ): string[] {
+    const literal = this.tryLiteralIp(rawHost);
+    if (literal !== null) {
+      return [literal];
+    }
+    if (rawHost in this.resolverOverride) {
+      return [...(this.resolverOverride[rawHost] ?? [])];
+    }
+    if (resolver) {
+      return resolver(rawHost, port);
+    }
+    throw new SsrfBlockedError(
+      `DNS_RESOLUTION_SYNC_UNAVAILABLE:${rawHost} (provide resolverOverride/resolver or use validateAndPinAsync)`,
+    );
+  }
+
+  private finalizePin(
+    parsed: URL,
+    scheme: string,
+    rawHost: string,
+    port: number,
+    resolvedIps: string[],
+  ): PinnedDialTarget {
+    if (resolvedIps.length === 0) {
+      throw new SsrfBlockedError(`DNS_RESOLUTION_EMPTY:${rawHost}`);
+    }
+    for (const ipAddr of resolvedIps) {
+      const [bad, reason] = isForbiddenIp(ipAddr);
+      if (bad) {
+        throw new SsrfBlockedError(`RESOLVED_TARGET_DENIED:${reason}`);
+      }
+    }
+    const cleanPath = parsed.pathname === "" || parsed.pathname === "*" ? "/" : parsed.pathname;
+    return {
+      scheme,
+      hostname: rawHost,
+      port,
+      path: cleanPath,
+      pinned_ip: resolvedIps[0]!,
+      sni_host: rawHost,
+      safe_accept_encoding: BOUNDED_ACCEPT_ENCODING,
+    };
+  }
+
+  private domainMatches(host: string): boolean {
+    for (const allowed of this.allowedDomains) {
+      if (allowed.startsWith("*.")) {
+        const suffix = allowed.slice(1);
+        if (host.endsWith(suffix) && host.length > suffix.length) {
+          return true;
+        }
+      } else if (host === allowed) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+export function stripCrossHostRedirectHeaders(params: {
+  originalUrl: string;
+  redirectUrl: string;
+  headers: Record<string, string>;
+}): Record<string, string> {
+  let sameOrigin = false;
+  try {
+    const orig = new URL(params.originalUrl);
+    const redir = new URL(params.redirectUrl);
+    sameOrigin = orig.origin.toLowerCase() === redir.origin.toLowerCase();
+  } catch {
+    // Relative or malformed redirect target: fail-closed and strip sensitive headers (matches Python urlsplit)
+    sameOrigin = false;
+  }
+  if (sameOrigin) {
+    return { ...params.headers };
+  }
+  const stripped: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params.headers)) {
+    const lk = k.toLowerCase();
+    if (
+      lk !== "authorization" &&
+      lk !== "cookie" &&
+      lk !== "proxy-authorization" &&
+      lk !== "x-api-key"
+    ) {
+      stripped[k] = v;
+    }
+  }
+  return stripped;
+}
+
+export function validateUrlSsrf(
+  urlStr: string,
+  options: {
+    allowedHosts?: Iterable<string> | null;
+    resolver?: SyncIpResolver | null;
+  } = {},
+): PinnedDialTarget {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new SsrfBlockedError(`Invalid URL: ${urlStr}`);
+  }
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    throw new SsrfBlockedError(`Unsupported URL scheme: '${scheme}'`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SsrfBlockedError("Credentials in URL are forbidden.");
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!hostname) {
+    throw new SsrfBlockedError("URL hostname is empty.");
+  }
+  if (options.allowedHosts != null) {
+    const allowedSet = new Set([...options.allowedHosts].map((h) => h.toLowerCase()));
+    if (!allowedSet.has(hostname)) {
+      throw new SsrfBlockedError(`Hostname '${hostname}' not in SSRF allowlist.`);
+    }
+  }
+  if (BLOCKED_DOH_HOSTS.has(hostname)) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}`);
+  }
+
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  let resolvedIps: string[];
+  const obf = parseNumericIpv4Obfuscation(hostname);
+  if (obf !== null) {
+    resolvedIps = [ipv4IntToString(obf)];
+  } else if (parseIpv6BigInt(hostname) !== null) {
+    resolvedIps = [hostname];
+  } else if (options.resolver) {
+    try {
+      resolvedIps = options.resolver(hostname, port);
+    } catch {
+      throw new SsrfBlockedError(`DNS resolution failed for '${hostname}'.`);
+    }
+  } else {
+    throw new SsrfBlockedError(`DNS resolution requires resolver or async lookup for '${hostname}'.`);
+  }
+
+  if (resolvedIps.length === 0) {
+    throw new SsrfBlockedError(`No IP addresses resolved for '${hostname}'.`);
+  }
+  for (const ipStr of resolvedIps) {
+    const [bad, reason] = isForbiddenIp(ipStr);
+    if (bad) {
+      throw new SsrfBlockedError(
+        `SSRF blocked: '${hostname}' resolves to forbidden IP ${ipStr} (${reason}).`,
+      );
+    }
+  }
+
+  return {
+    scheme,
+    hostname,
+    port,
+    path: parsed.pathname || "/",
+    pinned_ip: resolvedIps[0]!,
+    sni_host: hostname,
+    safe_accept_encoding: BOUNDED_ACCEPT_ENCODING,
+  };
+}
+
+/** Async SSRF validator supporting live `dns.promises.lookup` resolution for public hostnames. */
+export async function validateUrlSsrfAsync(
+  urlStr: string,
+  options: {
+    allowedHosts?: Iterable<string> | null;
+    resolver?: AsyncIpResolver | null;
+  } = {},
+): Promise<PinnedDialTarget> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new SsrfBlockedError(`Invalid URL: ${urlStr}`);
+  }
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    throw new SsrfBlockedError(`Unsupported URL scheme: '${scheme}'`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SsrfBlockedError("Credentials in URL are forbidden.");
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!hostname) {
+    throw new SsrfBlockedError("URL hostname is empty.");
+  }
+  if (options.allowedHosts != null) {
+    const allowedSet = new Set([...options.allowedHosts].map((h) => h.toLowerCase()));
+    if (!allowedSet.has(hostname)) {
+      throw new SsrfBlockedError(`Hostname '${hostname}' not in SSRF allowlist.`);
+    }
+  }
+  if (BLOCKED_DOH_HOSTS.has(hostname)) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}`);
+  }
+
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  let resolvedIps: string[];
+  const obf = parseNumericIpv4Obfuscation(hostname);
+  if (obf !== null) {
+    resolvedIps = [ipv4IntToString(obf)];
+  } else if (parseIpv6BigInt(hostname) !== null) {
+    resolvedIps = [hostname];
+  } else if (options.resolver) {
+    try {
+      resolvedIps = await options.resolver(hostname, port);
+    } catch {
+      throw new SsrfBlockedError(`DNS resolution failed for '${hostname}'.`);
+    }
+  } else {
+    try {
+      const records = await dns.promises.lookup(hostname, { all: true });
+      resolvedIps = [...new Set(records.map((r) => r.address))];
+    } catch {
+      throw new SsrfBlockedError(`DNS resolution failed for '${hostname}'.`);
+    }
+  }
+
+  if (resolvedIps.length === 0) {
+    throw new SsrfBlockedError(`No IP addresses resolved for '${hostname}'.`);
+  }
+  for (const ipStr of resolvedIps) {
+    const [bad, reason] = isForbiddenIp(ipStr);
+    if (bad) {
+      throw new SsrfBlockedError(
+        `SSRF blocked: '${hostname}' resolves to forbidden IP ${ipStr} (${reason}).`,
+      );
+    }
+  }
+
+  return {
+    scheme,
+    hostname,
+    port,
+    path: parsed.pathname || "/",
+    pinned_ip: resolvedIps[0]!,
+    sni_host: hostname,
+    safe_accept_encoding: BOUNDED_ACCEPT_ENCODING,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. 8-Encoding Streaming DLP Redactor, Invisible Unicode & Fail-Closed PII
+// ---------------------------------------------------------------------------
+
+export function stripInvisibleUnicode(text: string): string {
+  return text.replace(INVISIBLE_UNICODE_RE, "");
+}
+
+export function scrubUrlsForLogs(text: string): string {
+  return text.replace(URL_QUERY_RE, (_m, scheme: string, host: string) => `${scheme}://${host}/***`);
+}
+
+export function redactByokTelemetryCopy(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const sensitiveKeys = new Set([
+    "byok",
+    "api_key",
+    "apikey",
+    "authorization",
+    "refresh_token",
+    "client_secret",
+  ]);
+  for (const [k, v] of Object.entries(payload)) {
+    if (sensitiveKeys.has(k.toLowerCase())) {
+      out[k] = "[redacted]";
+    } else if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      out[k] = redactByokTelemetryCopy(v as Record<string, unknown>);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) =>
+        item !== null && typeof item === "object" && !Array.isArray(item)
+          ? redactByokTelemetryCopy(item as Record<string, unknown>)
+          : item,
+      );
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function htmlEscape(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+}
+
+function rfc3986EncodeAll(s: string): string {
+  return encodeURIComponent(s).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function asciiJsonEscapeInner(s: string): string {
+  return JSON.stringify(s)
+    .slice(1, -1)
+    .replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function reprEscapeInner(s: string): string {
+  return s
+    .replaceAll("\\", "\\\\")
+    .replaceAll("'", "\\'")
+    .replaceAll("\n", "\\n")
+    .replaceAll("\r", "\\r")
+    .replaceAll("\t", "\\t");
+}
+
+function eightEncodingVariants(secret: string): Set<string> {
+  const variants = new Set<string>([secret]);
+  if (secret.length < 6) {
+    return variants;
+  }
+  variants.add(JSON.stringify(secret).slice(1, -1));
+  variants.add(asciiJsonEscapeInner(secret));
+  variants.add(reprEscapeInner(secret));
+  variants.add(htmlEscape(secret));
+  variants.add([...secret].reverse().join(""));
+  const raw = Buffer.from(secret, "utf8");
+  for (const offset of [0, 1, 2]) {
+    const padded = Buffer.concat([Buffer.alloc(offset, 0x58), raw]);
+    for (const enc of [padded.toString("base64"), padded.toString("base64url")]) {
+      const stripped = enc.replace(/=+$/, "");
+      const core = stripped.length > 10 ? stripped.slice(4, -2) : stripped;
+      if (core.length >= 8) {
+        variants.add(core);
+      }
+    }
+  }
+  variants.add(raw.toString("hex"));
+  variants.add(encodeURIComponent(secret));
+  variants.add(rfc3986EncodeAll(secret));
+  return new Set([...variants].filter((v) => v.length >= 6));
+}
+
+export class EightEncodingStreamRedactor {
+  private readonly variants: string[] = [];
+  private maxVariantLen = 32;
+  private tail = "";
+
+  public constructor(secretsToGuard: readonly string[] = []) {
+    for (const sec of secretsToGuard) {
+      this.registerSecret(sec);
+    }
+  }
+
+  public registerSecret(secret: string): void {
+    if (!secret || secret.length < 6) return;
+    for (const variant of eightEncodingVariants(secret)) {
+      if (!this.variants.includes(variant)) {
+        this.variants.push(variant);
+        this.maxVariantLen = Math.max(this.maxVariantLen, variant.length);
+      }
+    }
+    this.variants.sort((a, b) => b.length - a.length);
+  }
+
+  public redactText(text: string): [string, number] {
+    let cleaned = stripInvisibleUnicode(text);
+    let hits = 0;
+    for (const variant of this.variants) {
+      if (cleaned.includes(variant)) {
+        const parts = cleaned.split(variant);
+        hits += parts.length - 1;
+        cleaned = parts.join("[REDACTED_SECRET]");
+      }
+    }
+    let genHits = 0;
+    cleaned = cleaned.replace(GENERIC_SECRET_RE, () => {
+      genHits += 1;
+      return "[REDACTED_KEY]";
+    });
+    return [cleaned, hits + genHits];
+  }
+
+  public feedChunk(chunk: string): string {
+    const combined = this.tail + chunk;
+    const [redacted] = this.redactText(combined);
+    const keep = Math.min(redacted.length, this.maxVariantLen);
+    const emit = keep > 0 ? redacted.slice(0, redacted.length - keep) : redacted;
+    this.tail = keep > 0 ? redacted.slice(redacted.length - keep) : "";
+    return emit;
+  }
+
+  public flush(): string {
+    const [redacted] = this.redactText(this.tail);
+    this.tail = "";
+    return redacted;
+  }
+}
+
+export interface PiiRedactionResult {
+  readonly redacted_text: string;
+  readonly triggered_labels: string[];
+}
+
+export class FailClosedPiiRedactor {
+  public redact(
+    text: string,
+    options: { forceFailureForTest?: boolean } = {},
+  ): PiiRedactionResult {
+    try {
+      if (options.forceFailureForTest) {
+        throw new Error("Simulated PII detector outage");
+      }
+      let out = stripInvisibleUnicode(text);
+      const triggered: string[] = [];
+      for (const [label, pattern, replacement] of PII_RULES) {
+        pattern.lastIndex = 0;
+        if (pattern.test(out)) {
+          triggered.push(label);
+          pattern.lastIndex = 0;
+          out = out.replace(pattern, replacement);
+        }
+      }
+      return { redacted_text: out, triggered_labels: triggered };
+    } catch {
+      return {
+        redacted_text: "[REDACTED_PII_GATEWAY_FAIL_CLOSED]",
+        triggered_labels: ["fail_closed_error"],
+      };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Filesystem Containment, Streaming ZIP Bomb, Bare-Git & Exception Hygiene
+// ---------------------------------------------------------------------------
+
+function resolveWithExistingRealpath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const partsToReattach: string[] = [];
+  let cursor = abs;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    partsToReattach.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  let realBase: string;
+  try {
+    realBase = fs.realpathSync(cursor);
+  } catch {
+    realBase = cursor;
+  }
+  return partsToReattach.length > 0 ? path.join(realBase, ...partsToReattach) : realBase;
+}
+
+export function isPathRelativeTo(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+export function resolveContainedPath(
+  workspaceRoot: string,
+  candidatePath: string,
+  options: { allowProtectedMetadata?: boolean } = {},
+): string {
+  if (!candidatePath || candidatePath.includes("\0")) {
+    throw new SandboxSecurityError("INVALID_EMPTY_OR_NUL_PATH");
+  }
+  if (candidatePath.includes("\\") || /^[A-Za-z]:/.test(candidatePath)) {
+    throw new SandboxSecurityError(`WINDOWS_DRIVE_OR_BACKSLASH_FORBIDDEN:${candidatePath}`);
+  }
+
+  for (const seg of candidatePath.split("/")) {
+    const cleanedSeg = seg.replace(/[ .]+$/, "");
+    if (seg.includes(":")) {
+      throw new SandboxSecurityError(`NTFS_ADS_STREAM_FORBIDDEN:${seg}`);
+    }
+    if (WINDOWS_SFN_RE.test(cleanedSeg)) {
+      throw new SandboxSecurityError(`WINDOWS_8_3_SFN_BLOCKED:${seg}`);
+    }
+    if (!options.allowProtectedMetadata && PROTECTED_METADATA_SEGMENTS.has(cleanedSeg.toLowerCase())) {
+      throw new SandboxSecurityError(`PROTECTED_METADATA_WRITE_FORBIDDEN:${cleanedSeg}`);
+    }
+  }
+
+  const rootReal = resolveWithExistingRealpath(workspaceRoot);
+  const joined = path.isAbsolute(candidatePath)
+    ? candidatePath
+    : path.join(rootReal, candidatePath);
+  const resolved = resolveWithExistingRealpath(joined);
+
+  if (!isPathRelativeTo(resolved, rootReal)) {
+    throw new SandboxSecurityError(
+      `PATH_ESCAPE_BLOCKED:target=${resolved} not inside root=${rootReal}`,
+    );
+  }
+  return resolved;
+}
+
+interface ParsedZipEntry {
+  filename: string;
+  compressionMethod: number;
+  crc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  externalAttr: number;
+  localHeaderOffset: number;
+}
+
+function zipCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
+  // Locate End of Central Directory signature 0x06054b50 from tail
+  const minEocd = 22;
+  const maxComment = Math.min(buf.length - minEocd, 0xffff);
+  let eocdOffset = -1;
+  for (let i = buf.length - minEocd; i >= Math.max(0, buf.length - minEocd - maxComment); i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new SandboxSecurityError("INVALID_ZIP_ARCHIVE:EOCD_NOT_FOUND");
+  }
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const entries: ParsedZipEntry[] = [];
+  let cursor = cdOffset;
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new SandboxSecurityError("INVALID_ZIP_ARCHIVE:CORRUPT_CENTRAL_DIR");
+    }
+    const compressionMethod = buf.readUInt16LE(cursor + 10);
+    const crc32 = buf.readUInt32LE(cursor + 16);
+    const compressedSize = buf.readUInt32LE(cursor + 20);
+    const uncompressedSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const externalAttr = buf.readUInt32LE(cursor + 38);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+
+    entries.push({
+      filename,
+      compressionMethod,
+      crc32,
+      compressedSize,
+      uncompressedSize,
+      externalAttr,
+      localHeaderOffset,
+    });
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return entries;
+}
+
+export function safeExtractZipStreaming(
+  zipBytes: Buffer | Uint8Array,
+  destRoot: string,
+  options: {
+    maxMembers?: number;
+    maxExtractedBytes?: number;
+  } = {},
+): string[] {
+  const maxMembers = options.maxMembers ?? 2000;
+  const maxExtractedBytes = options.maxExtractedBytes ?? 32 * 1024 * 1024;
+  const buf = Buffer.from(zipBytes);
+
+  fs.mkdirSync(destRoot, { recursive: true });
+  const root = resolveWithExistingRealpath(destRoot);
+  const extractedPaths: string[] = [];
+  const seenTargets = new Set<string>();
+  let totalWritten = 0;
+
+  const entries = parseZipCentralDirectory(buf);
+  if (entries.length > maxMembers) {
+    throw new SandboxSecurityError(`ZIP_MEMBER_CAP_EXCEEDED:${entries.length}>${maxMembers}`);
+  }
+
+  for (const entry of entries) {
+    const name = entry.filename;
+    if (name.endsWith("/")) {
+      continue;
+    }
+    const unixMode = (entry.externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new SandboxSecurityError(`ZIP_SYMLINK_FORBIDDEN:${name}`);
+    }
+    if (name.startsWith("/") || name.split("/").includes("..")) {
+      throw new SandboxSecurityError(`ZIP_SLIP_PATH_FORBIDDEN:${name}`);
+    }
+
+    const target = resolveContainedPath(root, name, { allowProtectedMetadata: false });
+    if (seenTargets.has(target)) {
+      throw new SandboxSecurityError(`ZIP_DUPLICATE_ENTRY_FORBIDDEN:${name}`);
+    }
+    seenTargets.add(target);
+
+    let cur = path.dirname(target);
+    while (cur !== root && isPathRelativeTo(cur, root)) {
+      if (fs.existsSync(cur) && fs.lstatSync(cur).isSymbolicLink()) {
+        throw new SandboxSecurityError(`ZIP_PARENT_SYMLINK_ESCAPE:${cur}`);
+      }
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+
+    const lfh = entry.localHeaderOffset;
+    if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
+      throw new SandboxSecurityError(`INVALID_ZIP_LOCAL_HEADER:${name}`);
+    }
+    const lfhNameLen = buf.readUInt16LE(lfh + 26);
+    const lfhExtraLen = buf.readUInt16LE(lfh + 28);
+    const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataEnd > buf.length) {
+      throw new SandboxSecurityError(`INVALID_ZIP_DATA_RANGE:${name}`);
+    }
+    const rawSlice = buf.subarray(dataStart, dataEnd);
+
+    const remaining = maxExtractedBytes - totalWritten;
+    let payload: Buffer;
+    if (entry.compressionMethod === 0) {
+      if (rawSlice.length > remaining) {
+        throw new SandboxSecurityError(
+          `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten + rawSlice.length}>${maxExtractedBytes}`,
+        );
+      }
+      payload = rawSlice;
+    } else if (entry.compressionMethod === 8) {
+      try {
+        // Bounded C++ zlib decompression aborts BEFORE allocating past remaining bytes;
+        // use maxOutputLength >= 1 so valid 0-byte deflate entries at remaining===0 do not trip ERR_OUT_OF_RANGE.
+        payload = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, remaining) });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code ?? "";
+        const msg = err instanceof Error ? err.message : "";
+        if (code === "ERR_BUFFER_TOO_LARGE" || msg.includes("maxOutputLength") || msg.includes("Cannot create a Buffer")) {
+          throw new SandboxSecurityError(
+            `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:>${maxExtractedBytes}`,
+          );
+        }
+        throw new SandboxSecurityError(`ZIP_DECOMPRESSION_FAILED:${name}`);
+      }
+      if (payload.length > remaining) {
+        throw new SandboxSecurityError(
+          `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten + payload.length}>${maxExtractedBytes}`,
+        );
+      }
+    } else {
+      throw new SandboxSecurityError(`ZIP_UNSUPPORTED_METHOD:${entry.compressionMethod}`);
+    }
+
+    if (zipCrc32(payload) !== entry.crc32) {
+      throw new SandboxSecurityError(`ZIP_CRC32_MISMATCH:${name}`);
+    }
+
+    totalWritten += payload.length;
+    if (totalWritten > maxExtractedBytes) {
+      throw new SandboxSecurityError(
+        `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten}>${maxExtractedBytes}`,
+      );
+    }
+
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(target, flags, 0o600);
+    try {
+      fs.writeSync(fd, payload);
+    } finally {
+      fs.closeSync(fd);
+    }
+    extractedPaths.push(name);
+  }
+
+  return extractedPaths;
+}
+
+export function readSandboxGitDiffSafely(sandboxRepoDir: string): Record<string, unknown> {
+  const repo = resolveWithExistingRealpath(sandboxRepoDir);
+  const gitDir = path.join(repo, ".git");
+  if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) {
+    return { has_git: false, status_lines: [], alternates_stripped: false };
+  }
+
+  let alternatesStripped = false;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowcore-bare-git-"));
+  try {
+    const safeGitDir = path.join(tmpDir, "bare.git");
+    fs.mkdirSync(safeGitDir, { recursive: true });
+    for (const sub of ["HEAD", "index", "refs", "objects"]) {
+      const src = path.join(gitDir, sub);
+      const dst = path.join(safeGitDir, sub);
+      if (fs.existsSync(src)) {
+        fs.cpSync(src, dst, { recursive: true, dereference: true });
+      }
+    }
+
+    const altFile = path.join(safeGitDir, "objects", "info", "alternates");
+    if (fs.existsSync(altFile)) {
+      fs.unlinkSync(altFile);
+      alternatesStripped = true;
+    }
+
+    fs.writeFileSync(
+      path.join(safeGitDir, "config"),
+      "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" +
+        "\thooksPath = /dev/null\n\tfsmonitor = false\n" +
+        "[diff]\n\texternal = \n\ttextconv = \n",
+      "utf8",
+    );
+
+    const cleanEnv: NodeJS.ProcessEnv = {
+      PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+
+    let stdout = "";
+    let returncode = 0;
+    try {
+      stdout = execFileSync(
+        "git",
+        [
+          `--git-dir=${safeGitDir}`,
+          `--work-tree=${repo}`,
+          "-c",
+          "core.hooksPath=/dev/null",
+          "status",
+          "--porcelain",
+        ],
+        { env: cleanEnv, timeout: 10_000, encoding: "utf8" },
+      );
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string };
+      returncode = typeof e.status === "number" ? e.status : 1;
+      stdout = typeof e.stdout === "string" ? e.stdout : "";
+    }
+
+    const lines = stdout
+      .split(/\r?\n/)
+      .filter((ln) => ln.trim().length > 0);
+    return {
+      has_git: true,
+      returncode,
+      status_lines: lines,
+      alternates_stripped: alternatesStripped,
+      hooks_disabled: true,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Throw safeError with `cause` stripped so inner secret exceptions cannot leak upward. */
+export function raiseRedactedWithoutContext(safeError: Error): never {
+  (safeError as Error & { cause?: unknown }).cause = undefined;
+  throw safeError;
+}
+
+// ---------------------------------------------------------------------------
+// 4. MCP Tool Rug-Pull Digest Guard (Ch14 §14.3)
+// ---------------------------------------------------------------------------
+
+export class ToolRugPullGuard {
+  private readonly pinnedDigests = new Map<string, string>();
+
+  public pinOrVerify(toolName: string, schemaOrMetadata: Record<string, unknown>): string {
+    const digest = sha256JcsHex(schemaOrMetadata);
+    const existing = this.pinnedDigests.get(toolName);
+    if (existing === undefined) {
+      this.pinnedDigests.set(toolName, digest);
+      return digest;
+    }
+    if (existing !== digest) {
+      throw new ToolRugPullError(
+        `TOOL_RUG_PULL_DETECTED:${toolName}:expected=${existing.slice(0, 12)}..got=${digest.slice(0, 12)}..`,
+      );
+    }
+    return digest;
+  }
+}

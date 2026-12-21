@@ -1,0 +1,42 @@
+name: MeowGate Dual-Job CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # Job 1: Untrusted PR code runs strictly secret-free with read-only permissions
+  verify_offline:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund
+        working-directory: MeowCore
+      - run: npm run build
+        working-directory: MeowCore
+      - run: npm ci --no-audit --no-fund
+        working-directory: MeowGate
+      - run: npm run typecheck && npm run lint && npm run test
+        working-directory: MeowGate
+
+  # Job 2: Build & CLI verification gate (0 live API keys)
+  eval_gate:
+    runs-on: ubuntu-latest
+    needs: verify_offline
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund && npm run build
+        working-directory: MeowCore
+      - run: npm ci --no-audit --no-fund && npm run build && node dist/cli.js info
+        working-directory: MeowGate

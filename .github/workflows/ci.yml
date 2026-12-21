@@ -1,0 +1,141 @@
+name: MeowAI-js 9-Repo Enterprise CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: meowai-js-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  purity-gate:
+    name: Strict Zero-Example & Single-Repo Isolation Purity Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run zero-example & single-repo isolation purity gate
+        run: node scripts/check_domain_purity.mjs
+
+  security-supply-chain:
+    name: Supply-Chain Audit & Secret Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Audit Node production dependencies across all 9 repos
+        run: |
+          for repo in MeowCore MeowRAG MeowWiki MeowFlow MeowHarness MeowGate MeowVoice MeowHub MeowConsole; do
+            if [ ! -f "${repo}/package.json" ] || [ ! -f "${repo}/package-lock.json" ]; then
+              echo "[FAIL] Missing package.json or package-lock.json in ${repo}" >&2
+              exit 1
+            fi
+            echo "==> npm audit --omit=dev (${repo})"
+            (cd "${repo}" && npm audit --omit=dev --audit-level=high)
+          done
+
+  eval-gate:
+    name: Domain-Agnostic Golden Eval-Gate (pass@1 & pass^k)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install & build MeowCore
+        working-directory: MeowCore
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Run GoldenEvalRunner + Four Verifier Probes CI Gate
+        run: node scripts/run_eval_gate.mjs
+
+  optional-peers-smoke:
+    name: Optional Peers Smoke Probe (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: MeowCore
+            peers: "ioredis @opentelemetry/api @opentelemetry/resources @opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http"
+          - repo: MeowRAG
+            peers: "pg ioredis pdf-parse mammoth graphology"
+          - repo: MeowWiki
+            peers: "pg ioredis"
+          - repo: MeowFlow
+            peers: "pg ioredis"
+          - repo: MeowVoice
+            peers: "ioredis"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build MeowCore dependency first
+        if: matrix.repo != 'MeowCore'
+        working-directory: MeowCore
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Install repo and optional peer dependencies
+        working-directory: ${{ matrix.repo }}
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund ${{ matrix.peers }}
+      - name: Verify typecheck and tests with optional peers installed
+        working-directory: ${{ matrix.repo }}
+        run: |
+          npm run typecheck
+          npm test
+
+  node-ts-suite:
+    name: TypeScript CI (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - MeowCore
+          - MeowRAG
+          - MeowWiki
+          - MeowFlow
+          - MeowHarness
+          - MeowGate
+          - MeowVoice
+          - MeowHub
+          - MeowConsole
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build MeowCore dependency first
+        if: matrix.repo != 'MeowCore'
+        working-directory: MeowCore
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Run repo CI
+        run: |
+          if [ ! -f "${{ matrix.repo }}/package.json" ]; then
+            echo "[FAIL] Missing required repository manifest: ${{ matrix.repo }}/package.json" >&2
+            exit 1
+          fi
+          cd "${{ matrix.repo }}"
+          npm install --no-audit --no-fund
+          npm run ci

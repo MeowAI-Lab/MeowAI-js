@@ -1,0 +1,308 @@
+/**
+ * Dual-Track Voice HITL Governance:
+ * 1. Tool-free `VoiceConsentVerifier` (Ch13 §13.2): distinguishes genuine consent vs counter-offers,
+ *    hesitation, or rhetorical questions before L1/L2 actions.
+ * 2. Cryptographic L2/L3 Approval Bridge to `MeowConsole` (HMAC-SHA256 UI challenge over JCS RFC 8785
+ *    + immutable `plan_hash` / `action_digest` + optional Ed25519 receipt verification), so high-risk
+ *    voice writes pause with `bridge.status='approval'` while supervisors approve cryptographically.
+ */
+
+import crypto, { type KeyObject } from "node:crypto";
+import {
+  b64urlDecode,
+  canonicalizeJcs,
+  issueHmacUiChallenge,
+  sha256JcsHex as sha256CanonicalHex,
+  timingSafeEqualStr,
+  verifyHmacUiChallenge,
+} from "@meowai/core";
+
+import {
+  ConsentVerdict,
+  type PendingApprovalRequest,
+  type RiskTier,
+  type VoiceConsentResult,
+} from "../models.js";
+
+export { canonicalizeJcs, sha256CanonicalHex };
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+function toEd25519PublicKey(key: KeyObject | Uint8Array | Buffer): KeyObject {
+  if (key instanceof Uint8Array) {
+    if (key.byteLength === 32) {
+      return crypto.createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(key)]),
+        format: "der",
+        type: "spki",
+      });
+    }
+    return crypto.createPublicKey({
+      key: Buffer.from(key),
+      format: "der",
+      type: "spki",
+    });
+  }
+  return key;
+}
+
+/**
+ * Independent tool-free consent verifier (Ch13 §13.2).
+ *
+ * NEVER possesses tool execution rights; strictly classifies whether a spoken utterance is an
+ * unconditional confirmation vs a counter-offer, hesitation, question, or refusal.
+ */
+export class VoiceConsentVerifier {
+  public static readonly COUNTEROFFER_OR_REFUSAL_MARKERS: readonly string[] = [
+    "先等等",
+    "等一下",
+    "先问问",
+    "多少钱",
+    "能便宜",
+    "便宜点",
+    "打折",
+    "再想想",
+    "先别",
+    "不要",
+    "不用",
+    "取消",
+    "算了",
+    "不太确定",
+    "商量",
+    "wait",
+    "cancel",
+    "how much",
+    "discount",
+    "hold on",
+    "not yet",
+  ];
+
+  public static readonly EXPLICIT_CONFIRM_MARKERS: readonly string[] = [
+    "确认",
+    "同意",
+    "立刻发",
+    "马上发",
+    "就这样办",
+    "提交吧",
+    "批准",
+    "没问题请执行",
+    "好的确认",
+    "是的确认",
+    "yes confirm",
+    "go ahead",
+    "approved",
+  ];
+
+  /** Fail-closed consent classification: any question/counter-offer MUST reject execution. */
+  public verify(
+    utterance: string,
+    options: { echo_brief_read_back?: boolean } = {},
+  ): VoiceConsentResult {
+    const echoBriefReadBack = options.echo_brief_read_back ?? true;
+    const text = utterance.trim();
+    const lower = text.toLowerCase();
+
+    if (!text) {
+      return {
+        verdict: ConsentVerdict.AMBIGUOUS_NEED_CLARIFICATION,
+        reason: "Empty utterance cannot grant consent",
+        quoted_utterance: text,
+        requires_echo_brief: !echoBriefReadBack,
+        verified_without_tools: true,
+      };
+    }
+
+    if (
+      text.includes("?") ||
+      text.includes("？") ||
+      VoiceConsentVerifier.COUNTEROFFER_OR_REFUSAL_MARKERS.some((m) => lower.includes(m))
+    ) {
+      return {
+        verdict: ConsentVerdict.REJECTED_OR_COUNTEROFFER,
+        reason: "Utterance contains counter-offer, question, hesitation, or refusal; action blocked",
+        quoted_utterance: text,
+        requires_echo_brief: true,
+        verified_without_tools: true,
+      };
+    }
+
+    if (!echoBriefReadBack) {
+      return {
+        verdict: ConsentVerdict.AMBIGUOUS_NEED_CLARIFICATION,
+        reason: "Echo Brief read-back must occur before accepting spoken consent",
+        quoted_utterance: text,
+        requires_echo_brief: true,
+        verified_without_tools: true,
+      };
+    }
+
+    if (VoiceConsentVerifier.EXPLICIT_CONFIRM_MARKERS.some((m) => lower.includes(m))) {
+      return {
+        verdict: ConsentVerdict.CONFIRMED_CONSENT,
+        reason: "Explicit unconditional spoken consent verified after Echo Brief",
+        quoted_utterance: text,
+        requires_echo_brief: false,
+        verified_without_tools: true,
+      };
+    }
+
+    return {
+      verdict: ConsentVerdict.AMBIGUOUS_NEED_CLARIFICATION,
+      reason: "Weak or ambiguous reply (fail-closed); ask for explicit '确认执行'",
+      quoted_utterance: text,
+      requires_echo_brief: true,
+      verified_without_tools: true,
+    };
+  }
+}
+
+/**
+ * Issues & re-verifies MeowConsole-compatible HMAC-SHA256 / Ed25519 L2/L3 approval tickets.
+ */
+export class CryptoApprovalBridge {
+  private readonly _hmac_secret: string;
+  private readonly _tickets = new Map<string, PendingApprovalRequest>();
+  private readonly _pinned_approver_pubkeys = new Map<string, KeyObject>();
+
+  public constructor(hmacSecret: string) {
+    this._hmac_secret = hmacSecret;
+  }
+
+  public registerPinnedApproverPubkey(
+    keyId: string,
+    publicKey: KeyObject | Uint8Array | Buffer,
+  ): void {
+    this._pinned_approver_pubkeys.set(keyId, toEd25519PublicKey(publicKey));
+  }
+
+  public createApprovalTicket(input: {
+    session_id: string;
+    tenant_id: string;
+    tool_call_id: string;
+    tool_name: string;
+    risk_tier: RiskTier;
+    args: Record<string, unknown>;
+    voice_prompt: string;
+    ttl_seconds?: number;
+  }): PendingApprovalRequest {
+    const ttlSeconds = input.ttl_seconds ?? 900;
+    const ticketId = `apr_${crypto.randomBytes(6).toString("hex")}`;
+    const actionDigest = sha256CanonicalHex({ tool_name: input.tool_name, args: input.args });
+    const planHash = sha256CanonicalHex({
+      session_id: input.session_id,
+      tool_call_id: input.tool_call_id,
+      action_digest: actionDigest,
+    });
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    const challengePayload: Record<string, unknown> = {
+      ticketId,
+      tenantId: input.tenant_id,
+      actionDigest,
+      expectedVersion: 1,
+      policyVersion: "v1",
+      expiresAt,
+      nonce: crypto.randomBytes(8).toString("hex"),
+    };
+    const challengeStr = issueHmacUiChallenge(challengePayload, this._hmac_secret);
+    const ticket: PendingApprovalRequest = {
+      ticket_id: ticketId,
+      session_id: input.session_id,
+      tenant_id: input.tenant_id,
+      tool_call_id: input.tool_call_id,
+      tool_name: input.tool_name,
+      risk_tier: input.risk_tier,
+      args: { ...input.args },
+      plan_hash: planHash,
+      action_digest: actionDigest,
+      expected_version: 1,
+      policy_version: "v1",
+      hmac_challenge: challengeStr,
+      expires_at: expiresAt,
+      voice_prompt: input.voice_prompt,
+      status: "pending",
+    };
+    this._tickets.set(ticketId, ticket);
+    return ticket;
+  }
+
+  /** Verify HMAC challenge, TTL, plan_hash immutability lock, and optional Ed25519 signature. */
+  public verifyAndResolve(input: {
+    ticket_id: string;
+    decision: string;
+    hmac_challenge: string;
+    expected_plan_hash?: string | null;
+    approver_key_id?: string | null;
+    ed25519_signature_b64url?: string | null;
+    now_utc?: Date | null;
+  }): [boolean, string, PendingApprovalRequest | null] {
+    const ticket = this._tickets.get(input.ticket_id) ?? null;
+    if (!ticket) {
+      return [false, "APPROVAL_TICKET_NOT_FOUND", null];
+    }
+    if (ticket.status !== "pending") {
+      return [false, "APPROVAL_TICKET_ALREADY_RESOLVED", ticket];
+    }
+
+    if (
+      input.expected_plan_hash != null &&
+      !timingSafeEqualStr(input.expected_plan_hash, ticket.plan_hash)
+    ) {
+      return [false, "PLAN_HASH_TAMPERED", ticket];
+    }
+
+    const now = input.now_utc ?? new Date();
+    const [okHmac, hmacCode] = verifyHmacUiChallenge(input.hmac_challenge, this._hmac_secret, {
+      expectedTicketId: ticket.ticket_id,
+      expectedTenantId: ticket.tenant_id,
+      expectedActionDigest: ticket.action_digest,
+      now,
+    });
+    if (!okHmac) {
+      if (hmacCode === "TICKET_EXPIRED_FAIL_CLOSED") {
+        ticket.status = "expired";
+      }
+      return [false, hmacCode, ticket];
+    }
+
+    if (input.approver_key_id != null || input.ed25519_signature_b64url != null) {
+      if (!input.approver_key_id || !input.ed25519_signature_b64url) {
+        return [false, "ED25519_INCOMPLETE_RECEIPT", ticket];
+      }
+      const pubkey = this._pinned_approver_pubkeys.get(input.approver_key_id);
+      if (!pubkey) {
+        return [false, "UNPINNED_APPROVER_KEY", ticket];
+      }
+      const signedMsg = Buffer.from(
+        canonicalizeJcs({
+          ticket_id: ticket.ticket_id,
+          plan_hash: ticket.plan_hash,
+          action_digest: ticket.action_digest,
+          decision: input.decision,
+        }),
+        "utf8",
+      );
+      try {
+        const sigBytes = b64urlDecode(input.ed25519_signature_b64url);
+        const verified = crypto.verify(null, signedMsg, pubkey, sigBytes);
+        if (!verified) {
+          return [false, "ED25519_SIGNATURE_INVALID", ticket];
+        }
+      } catch {
+        return [false, "ED25519_SIGNATURE_INVALID", ticket];
+      }
+    }
+
+    if (input.decision === "approved") {
+      ticket.status = "approved";
+      return [true, "APPROVED", ticket];
+    }
+    ticket.status = "rejected";
+    return [true, "REJECTED", ticket];
+  }
+
+  public listPending(sessionId?: string | null): PendingApprovalRequest[] {
+    return Array.from(this._tickets.values()).filter(
+      (t) => t.status === "pending" && (sessionId == null || t.session_id === sessionId),
+    );
+  }
+}

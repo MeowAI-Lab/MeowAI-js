@@ -1,0 +1,26 @@
+name: MeowWiki CI
+
+on:
+  push:
+    paths:
+      - "MeowCore/**"
+      - "MeowWiki/**"
+  pull_request:
+    paths:
+      - "MeowCore/**"
+      - "MeowWiki/**"
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build MeowCore
+        working-directory: MeowCore
+        run: npm install --no-audit --no-fund && npm run build
+      - name: Install & CI MeowWiki
+        working-directory: MeowWiki
+        run: npm install --no-audit --no-fund && npm run ci

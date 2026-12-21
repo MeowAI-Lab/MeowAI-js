@@ -1,0 +1,737 @@
+/**
+ * Engine 5B: 5-slot isolation, Dual-Bucket RPM+TPM Limiter, Rational 5-Window Budget & Immutable Cross-Provider Fallback.
+ */
+
+import { Rational } from "@meowai/core";
+
+import {
+  BudgetExceededError,
+  CircuitOpenError,
+  ModelRefusalError,
+  PolicyDeniedError,
+  TerminalBusinessError,
+  TransientInfraError,
+  UnpricedModelError,
+} from "../../domain/errors.js";
+import {
+  ModelSlot,
+  type NormalizedUsage,
+  type ProviderName,
+  type RawModelResponse,
+  ServiceTier,
+  StopReason,
+  createNormalizedUsage,
+} from "../../domain/models.js";
+import { type ClockPort, type RngPort, SystemClock, SystemRng } from "../../domain/ports.js";
+import type { ModelGatewayProtocol } from "../../domain/protocols.js";
+import { ExactContentHashCache, PromptCachePolicyManager } from "./caching.js";
+
+const GENERATIVE_ONLY_KEYWORDS = ["deepseek-r1", "o1", "o3", "o4", "claude", "gpt-5", "qwq"];
+
+export class ModelSlotRegistry {
+  private readonly slots = new Map<ModelSlot, [ProviderName, string]>();
+
+  public register(slot: ModelSlot, provider: ProviderName, modelId: string): void {
+    const low = modelId.toLowerCase();
+    if (slot === ModelSlot.EMBEDDING && GENERATIVE_ONLY_KEYWORDS.some((k) => low.includes(k))) {
+      throw new PolicyDeniedError(
+        `Generative reasoning model '${modelId}' is FORBIDDEN in EMBEDDING slot.`,
+        { ruleId: "INVALID_EMBEDDING_SLOT" },
+      );
+    }
+    this.slots.set(slot, [provider, modelId]);
+  }
+
+  public resolve(slot: ModelSlot): [ProviderName, string] {
+    const pair = this.slots.get(slot);
+    if (!pair) {
+      throw new TerminalBusinessError(`Model slot '${slot}' not configured.`, {
+        errorCode: "UNCONFIGURED_SLOT",
+      });
+    }
+    return pair;
+  }
+}
+
+export class ModelPriceCard {
+  public readonly model_id: string;
+  public readonly input_per_1m_usd: Rational;
+  public readonly cache_read_per_1m_usd: Rational;
+  public readonly cache_write_per_1m_usd: Rational;
+  public readonly output_per_1m_usd: Rational;
+  public readonly batch_discount_factor: Rational;
+
+  public constructor(options: {
+    modelId: string;
+    inputPer1mUsd: Rational;
+    cacheReadPer1mUsd: Rational;
+    cacheWritePer1mUsd: Rational;
+    outputPer1mUsd: Rational;
+    batchDiscountFactor?: Rational;
+  }) {
+    this.model_id = options.modelId;
+    this.input_per_1m_usd = options.inputPer1mUsd;
+    this.cache_read_per_1m_usd = options.cacheReadPer1mUsd;
+    this.cache_write_per_1m_usd = options.cacheWritePer1mUsd;
+    this.output_per_1m_usd = options.outputPer1mUsd;
+    this.batch_discount_factor = options.batchDiscountFactor ?? Rational.of(1, 2);
+  }
+
+  public worstCaseUsd(options: {
+    inputTokens: number;
+    maxOutputTokens: number;
+    tier: ServiceTier;
+  }): Rational {
+    let maxInRate = this.input_per_1m_usd;
+    if (this.cache_read_per_1m_usd.gt(maxInRate)) maxInRate = this.cache_read_per_1m_usd;
+    if (this.cache_write_per_1m_usd.gt(maxInRate)) maxInRate = this.cache_write_per_1m_usd;
+
+    const raw = Rational.of(options.inputTokens, 1_000_000)
+      .mul(maxInRate)
+      .add(Rational.of(options.maxOutputTokens, 1_000_000).mul(this.output_per_1m_usd));
+    return options.tier === ServiceTier.BATCH || options.tier === ServiceTier.FLEX
+      ? raw.mul(this.batch_discount_factor)
+      : raw;
+  }
+
+  public exactUsageUsd(usage: NormalizedUsage, options: { tier: ServiceTier }): Rational {
+    const billableIn = usage.input_uncached_tokens + usage.discarded_retry_input_tokens;
+    const billableOut = usage.output_tokens + usage.discarded_retry_output_tokens;
+    const raw = Rational.of(billableIn, 1_000_000)
+      .mul(this.input_per_1m_usd)
+      .add(Rational.of(usage.cache_read_tokens, 1_000_000).mul(this.cache_read_per_1m_usd))
+      .add(Rational.of(usage.cache_write_tokens, 1_000_000).mul(this.cache_write_per_1m_usd))
+      .add(Rational.of(billableOut, 1_000_000).mul(this.output_per_1m_usd));
+    return options.tier === ServiceTier.BATCH || options.tier === ServiceTier.FLEX
+      ? raw.mul(this.batch_discount_factor)
+      : raw;
+  }
+}
+
+export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Object.freeze({
+  "system1-fast": new ModelPriceCard({
+    modelId: "system1-fast",
+    inputPer1mUsd: Rational.of(42, 1000),
+    cacheReadPer1mUsd: Rational.of(1, 100),
+    cacheWritePer1mUsd: Rational.of(42, 1000),
+    outputPer1mUsd: Rational.ZERO,
+  }),
+  "fast-mini": new ModelPriceCard({
+    modelId: "fast-mini",
+    inputPer1mUsd: Rational.of(25, 100),
+    cacheReadPer1mUsd: Rational.of(25, 1000),
+    cacheWritePer1mUsd: Rational.of(3125, 10000),
+    outputPer1mUsd: Rational.of(1, 1),
+  }),
+  "balanced-sonnet": new ModelPriceCard({
+    modelId: "balanced-sonnet",
+    inputPer1mUsd: Rational.of(3, 1),
+    cacheReadPer1mUsd: Rational.of(3, 10),
+    cacheWritePer1mUsd: Rational.of(375, 100),
+    outputPer1mUsd: Rational.of(15, 1),
+  }),
+  "frontier-strong": new ModelPriceCard({
+    modelId: "frontier-strong",
+    inputPer1mUsd: Rational.of(5, 1),
+    cacheReadPer1mUsd: Rational.of(5, 10),
+    cacheWritePer1mUsd: Rational.of(625, 100),
+    outputPer1mUsd: Rational.of(25, 1),
+  }),
+});
+
+interface Reservation {
+  reservationId: string;
+  modelId: string;
+  tier: ServiceTier;
+  amountUsd: Rational;
+}
+
+export class FiveWindowFractionBudget {
+  private readonly prices: Map<string, ModelPriceCard>;
+  private readonly caps: Record<string, Rational>;
+  private readonly spent: Record<string, Rational>;
+  private readonly pending = new Map<string, Reservation>();
+  private seq = 0;
+  public blocked = false;
+
+  public constructor(
+    options: {
+      priceCards?: Record<string, ModelPriceCard> | null;
+      runCapUsd?: Rational;
+      batchCapUsd?: Rational;
+      tenantDayCapUsd?: Rational;
+      tenantMonthCapUsd?: Rational;
+      globalCapUsd?: Rational;
+    } = {},
+  ) {
+    this.prices = new Map(Object.entries(options.priceCards ?? DEFAULT_PRICE_CARDS));
+    this.caps = {
+      run: options.runCapUsd ?? Rational.of(1, 1),
+      batch: options.batchCapUsd ?? Rational.of(10, 1),
+      tenant_day: options.tenantDayCapUsd ?? Rational.of(50, 1),
+      tenant_month: options.tenantMonthCapUsd ?? Rational.of(500, 1),
+      global: options.globalCapUsd ?? Rational.of(5000, 1),
+    };
+    this.spent = {
+      run: Rational.ZERO,
+      batch: Rational.ZERO,
+      tenant_day: Rational.ZERO,
+      tenant_month: Rational.ZERO,
+      global: Rational.ZERO,
+    };
+  }
+
+  public priceCard(modelId: string): ModelPriceCard {
+    const card = this.prices.get(modelId);
+    if (!card) {
+      throw new UnpricedModelError(modelId);
+    }
+    return card;
+  }
+
+  public get reserved_usd(): Rational {
+    let acc = Rational.ZERO;
+    for (const r of this.pending.values()) {
+      acc = acc.add(r.amountUsd);
+    }
+    return acc;
+  }
+
+  public get settled_run_usd(): Rational {
+    return this.spent["run"]!;
+  }
+
+  public reserve(options: {
+    modelId: string;
+    inputTokens: number;
+    maxOutputTokens: number;
+    tier?: ServiceTier;
+  }): string {
+    if (this.blocked) {
+      throw new BudgetExceededError(
+        "Budget controller permanently blocked after Fail-Closed fault.",
+        { window: "blocked" },
+      );
+    }
+    const tier = options.tier ?? ServiceTier.STANDARD;
+    const card = this.priceCard(options.modelId);
+    const worst = card.worstCaseUsd({
+      inputTokens: options.inputTokens,
+      maxOutputTokens: options.maxOutputTokens,
+      tier,
+    });
+    const held = this.reserved_usd;
+    for (const [win, cap] of Object.entries(this.caps)) {
+      if (this.spent[win]!.add(held).add(worst).gt(cap)) {
+        throw new BudgetExceededError(
+          `Pre-call worst-case reservation (${worst.toString()}) exceeds '${win}' cap (${cap.toString()}).`,
+          { window: win },
+        );
+      }
+    }
+    this.seq += 1;
+    const rid = `res_${String(this.seq).padStart(6, "0")}`;
+    this.pending.set(rid, {
+      reservationId: rid,
+      modelId: options.modelId,
+      tier,
+      amountUsd: worst,
+    });
+    return rid;
+  }
+
+  public settle(
+    reservationId: string,
+    options: { usage: NormalizedUsage; completed?: boolean },
+  ): Rational {
+    const res = this.pending.get(reservationId);
+    if (!res) {
+      throw new TerminalBusinessError(`Unknown reservation_id '${reservationId}'`, {
+        errorCode: "UNKNOWN_RESERVATION",
+      });
+    }
+    if (options.completed === false) {
+      this.blocked = true;
+      return res.amountUsd;
+    }
+    const card = this.priceCard(res.modelId);
+    const actual = card.exactUsageUsd(options.usage, { tier: res.tier });
+    this.pending.delete(reservationId);
+    for (const win of Object.keys(this.spent)) {
+      this.spent[win] = this.spent[win]!.add(actual);
+    }
+    return actual;
+  }
+
+  public blockOnUncertainty(): void {
+    this.blocked = true;
+  }
+}
+
+class AsyncSemaphore {
+  private permits: number;
+  private readonly waiters: Array<() => void> = [];
+
+  public constructor(permits: number) {
+    this.permits = Math.max(1, permits);
+  }
+
+  public async acquire(): Promise<void> {
+    if (this.permits > 0) {
+      this.permits -= 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  public release(): void {
+    const next = this.waiters.shift();
+    if (next) {
+      next();
+    } else {
+      this.permits += 1;
+    }
+  }
+}
+
+export class DualBucketRateLimiter {
+  public readonly rpm_limit: number;
+  public readonly tpm_limit: number;
+  private readonly clock: ClockPort;
+  private readonly sem: AsyncSemaphore;
+  private reqTokens: number;
+  private tokTokens: number;
+  private lastRefill: number;
+  public in_flight = 0;
+  public wait_events = 0;
+
+  public constructor(
+    options: {
+      rpmLimit?: number;
+      tpmLimit?: number;
+      maxConcurrency?: number;
+      clock?: ClockPort | null;
+    } = {},
+  ) {
+    this.rpm_limit = Math.max(1, options.rpmLimit ?? 120);
+    this.tpm_limit = Math.max(1, options.tpmLimit ?? 200_000);
+    this.clock = options.clock ?? new SystemClock();
+    this.sem = new AsyncSemaphore(Math.max(1, options.maxConcurrency ?? 16));
+    this.reqTokens = this.rpm_limit;
+    this.tokTokens = this.tpm_limit;
+    this.lastRefill = this.clock.monotonicSeconds();
+  }
+
+  private refill(): void {
+    const now = this.clock.monotonicSeconds();
+    const elapsed = Math.max(0.0, now - this.lastRefill);
+    if (elapsed > 0.0) {
+      this.reqTokens = Math.min(this.rpm_limit, this.reqTokens + elapsed * (this.rpm_limit / 60.0));
+      this.tokTokens = Math.min(this.tpm_limit, this.tokTokens + elapsed * (this.tpm_limit / 60.0));
+      this.lastRefill = now;
+    }
+  }
+
+  public async acquire(options: { estimatedTokens: number }): Promise<number> {
+    await this.sem.acquire();
+    this.in_flight += 1;
+    try {
+      this.refill();
+      const needed = Math.max(1, options.estimatedTokens);
+      if (this.reqTokens < 1.0 || this.tokTokens < needed) {
+        this.wait_events += 1;
+        throw new TransientInfraError(
+          `Local dual-bucket rate limit hit (rpm_avail=${this.reqTokens.toFixed(1)}, tpm_avail=${Math.trunc(this.tokTokens)})`,
+          { statusCode: 429, retryAfterSeconds: 0.05, errorCode: "RATE_LIMIT_LOCAL" },
+        );
+      }
+      this.reqTokens -= 1.0;
+      this.tokTokens -= needed;
+      return needed;
+    } catch (err) {
+      this.in_flight -= 1;
+      this.sem.release();
+      throw err;
+    }
+  }
+
+  public releaseAndReconcile(options: { reservedTokens: number; actualTokens: number }): void {
+    try {
+      this.refill();
+      const delta = options.reservedTokens - Math.max(0, options.actualTokens);
+      if (delta > 0) {
+        this.tokTokens = Math.min(this.tpm_limit, this.tokTokens + delta);
+      }
+    } finally {
+      this.in_flight = Math.max(0, this.in_flight - 1);
+      this.sem.release();
+    }
+  }
+}
+
+export enum BreakerState {
+  CLOSED = "closed",
+  OPEN = "open",
+  HALF_OPEN = "half_open",
+}
+
+export class ThreeStateCircuitBreaker {
+  public readonly failure_threshold: number;
+  public readonly cooldown_seconds: number;
+  private readonly clock: ClockPort;
+  private readonly failures = new Map<string, number>();
+  private readonly openUntil = new Map<string, number>();
+
+  public constructor(
+    options: {
+      failureThreshold?: number;
+      cooldownSeconds?: number;
+      clock?: ClockPort | null;
+    } = {},
+  ) {
+    this.failure_threshold = Math.max(1, options.failureThreshold ?? 3);
+    this.cooldown_seconds = options.cooldownSeconds ?? 30.0;
+    this.clock = options.clock ?? new SystemClock();
+  }
+
+  public state(target: string): BreakerState {
+    const until = this.openUntil.get(target);
+    if (until === undefined) {
+      return BreakerState.CLOSED;
+    }
+    if (this.clock.monotonicSeconds() < until) {
+      return BreakerState.OPEN;
+    }
+    return BreakerState.HALF_OPEN;
+  }
+
+  public assertAllowed(target: string): void {
+    if (this.state(target) === BreakerState.OPEN) {
+      throw new CircuitOpenError(target);
+    }
+  }
+
+  public recordSuccess(target: string): void {
+    this.failures.set(target, 0);
+    this.openUntil.delete(target);
+  }
+
+  public recordFailure(target: string): BreakerState {
+    const fails = (this.failures.get(target) ?? 0) + 1;
+    this.failures.set(target, fails);
+    if (fails >= this.failure_threshold) {
+      this.openUntil.set(target, this.clock.monotonicSeconds() + this.cooldown_seconds);
+      return BreakerState.OPEN;
+    }
+    return BreakerState.CLOSED;
+  }
+}
+
+export interface TimeoutPolicy {
+  readonly connect_seconds: number;
+  readonly ttft_seconds: number;
+  readonly chunk_idle_seconds: number;
+  readonly total_deadline_seconds: number;
+}
+
+export const DEFAULT_TIMEOUT_POLICY: TimeoutPolicy = Object.freeze({
+  connect_seconds: 3.0,
+  ttft_seconds: 15.0,
+  chunk_idle_seconds: 15.0,
+  total_deadline_seconds: 45.0,
+});
+
+export interface FallbackTarget {
+  readonly provider: ProviderName;
+  readonly model: string;
+}
+
+const PRIVATE_VENDOR_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "cache_control",
+  "cache_breakpoints",
+  "prompt_cache_key",
+  "prompt_cache_retention",
+  "bedrock_tool_node_cache_point",
+  "thinking_signature",
+  "encrypted_reasoning",
+  "qwen_filler_block",
+]);
+
+export function cleanOptionsForFallback(
+  options?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const cleaned = structuredClone(options ?? {});
+  for (const k of PRIVATE_VENDOR_OPTION_KEYS) {
+    delete cleaned[k];
+  }
+  cleaned["sdk_max_retries"] = 0;
+  return cleaned;
+}
+
+async function withTimeout<T>(promise: Promise<T>, seconds: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("__GATEWAY_TIMEOUT__"));
+        }, Math.max(1, seconds * 1000));
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export class ResilientSystem1Gateway implements ModelGatewayProtocol {
+  public readonly transport: ModelGatewayProtocol;
+  public readonly budget: FiveWindowFractionBudget;
+  public readonly l1_cache: ExactContentHashCache;
+  public readonly prompt_cache: PromptCachePolicyManager;
+  public readonly rate_limiter: DualBucketRateLimiter;
+  public readonly breaker: ThreeStateCircuitBreaker;
+  public readonly fallback_chain: readonly FallbackTarget[];
+  public readonly refusal_fallback: FallbackTarget | null;
+  public readonly max_retries: number;
+  public readonly base_backoff_seconds: number;
+  public readonly timeouts: TimeoutPolicy;
+  public readonly rng: RngPort;
+
+  public constructor(options: {
+    transport: ModelGatewayProtocol;
+    budget?: FiveWindowFractionBudget;
+    l1Cache?: ExactContentHashCache;
+    promptCache?: PromptCachePolicyManager;
+    rateLimiter?: DualBucketRateLimiter;
+    breaker?: ThreeStateCircuitBreaker;
+    fallbackChain?: readonly FallbackTarget[];
+    refusalFallback?: FallbackTarget | null;
+    maxRetries?: number;
+    baseBackoffSeconds?: number;
+    timeouts?: TimeoutPolicy;
+    rng?: RngPort;
+  }) {
+    this.transport = options.transport;
+    this.budget = options.budget ?? new FiveWindowFractionBudget();
+    this.l1_cache = options.l1Cache ?? new ExactContentHashCache();
+    this.prompt_cache = options.promptCache ?? new PromptCachePolicyManager();
+    this.rate_limiter = options.rateLimiter ?? new DualBucketRateLimiter();
+    this.breaker = options.breaker ?? new ThreeStateCircuitBreaker();
+    this.fallback_chain = Object.freeze([...(options.fallbackChain ?? [])]);
+    this.refusal_fallback = options.refusalFallback ?? null;
+    this.max_retries = options.maxRetries ?? 2;
+    this.base_backoff_seconds = options.baseBackoffSeconds ?? 0.0;
+    this.timeouts = options.timeouts ?? DEFAULT_TIMEOUT_POLICY;
+    this.rng = options.rng ?? new SystemRng();
+  }
+
+  public async invoke(options: {
+    provider: ProviderName;
+    model: string;
+    systemPrompt: string;
+    userPrompt: string;
+    jsonSchema?: Record<string, unknown> | null;
+    schemaName?: string | null;
+    strictSchema?: boolean;
+    temperature?: number | null;
+    maxTokens?: number;
+    reasoningEffort?: string;
+    serviceTier?: ServiceTier;
+    providerOptions?: Record<string, unknown> | null;
+    requestLogprobs?: boolean;
+    toolFree?: boolean;
+    tenantId?: string;
+    promptVersion?: string;
+    useL1Cache?: boolean;
+  }): Promise<RawModelResponse> {
+    const temperature = options.temperature !== undefined ? options.temperature : 0.0;
+    const maxTokens = options.maxTokens ?? 512;
+    const reasoningEffort = options.reasoningEffort ?? "none";
+    const serviceTier = options.serviceTier ?? ServiceTier.STANDARD;
+    const requestLogprobs = options.requestLogprobs ?? false;
+    const toolFree = options.toolFree ?? true;
+    const tenantId = options.tenantId ?? "default";
+    const promptVersion = options.promptVersion ?? "v1";
+    const useL1Cache = options.useL1Cache ?? true;
+
+    const cacheKey = ExactContentHashCache.buildKey({
+      tenantId,
+      modelId: `${options.provider}:${options.model}`,
+      promptVersion,
+      schemaHash: options.jsonSchema ? JSON.stringify(options.jsonSchema) : "",
+      normalizedInput: {
+        sys: options.systemPrompt,
+        usr: options.userPrompt,
+        logprobs: requestLogprobs,
+      },
+      decodingParams: { temp: temperature, max_tokens: maxTokens, effort: reasoningEffort },
+    });
+
+    if (useL1Cache) {
+      const cached = this.l1_cache.get<RawModelResponse>(cacheKey);
+      if (cached !== null) {
+        return cached;
+      }
+    }
+
+    const candidates: FallbackTarget[] = [
+      { provider: options.provider, model: options.model },
+      ...this.fallback_chain,
+    ];
+    let lastErr: unknown = null;
+
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const target = candidates[idx]!;
+      const targetKey = `${target.provider}:${target.model}`;
+      const baseOpts =
+        idx > 0
+          ? cleanOptionsForFallback(options.providerOptions)
+          : { ...structuredClone(options.providerOptions ?? {}), sdk_max_retries: 0 };
+
+      let attempts = 0;
+      let streak529 = 0;
+
+      for (;;) {
+        try {
+          this.breaker.assertAllowed(targetKey);
+        } catch (err) {
+          if (err instanceof CircuitOpenError) {
+            lastErr = err;
+            break;
+          }
+          throw err;
+        }
+
+        const estIn = Math.max(
+          1,
+          Math.floor((options.systemPrompt.length + options.userPrompt.length) / 3),
+        );
+        const resId = this.budget.reserve({
+          modelId: target.model,
+          inputTokens: estIn,
+          maxOutputTokens: maxTokens,
+          tier: serviceTier,
+        });
+        const reservedTok = await this.rate_limiter.acquire({
+          estimatedTokens: estIn + maxTokens,
+        });
+        let actualTok = 0;
+
+        try {
+          const resp = await withTimeout(
+            this.transport.invoke({
+              provider: target.provider,
+              model: target.model,
+              systemPrompt: options.systemPrompt,
+              userPrompt: options.userPrompt,
+              jsonSchema: options.jsonSchema ? structuredClone(options.jsonSchema) : null,
+              schemaName: options.schemaName ?? null,
+              strictSchema: options.strictSchema ?? true,
+              temperature,
+              maxTokens,
+              reasoningEffort,
+              serviceTier,
+              providerOptions: structuredClone(baseOpts),
+              requestLogprobs,
+              toolFree,
+            }),
+            this.timeouts.total_deadline_seconds,
+          );
+
+          actualTok = resp.usage.full_input_tokens + resp.usage.output_tokens;
+          this.budget.settle(resId, { usage: resp.usage, completed: true });
+          this.breaker.recordSuccess(targetKey);
+
+          if (
+            (resp.stop_reason === StopReason.REFUSAL ||
+              resp.stop_reason === StopReason.CONTENT_FILTER) &&
+            this.refusal_fallback !== null &&
+            (target.provider !== this.refusal_fallback.provider ||
+              target.model !== this.refusal_fallback.model)
+          ) {
+            const fb = this.refusal_fallback;
+            const fbRes = await this.invoke({
+              provider: fb.provider,
+              model: fb.model,
+              systemPrompt: options.systemPrompt,
+              userPrompt: options.userPrompt,
+              jsonSchema: options.jsonSchema ?? null,
+              schemaName: options.schemaName ?? null,
+              strictSchema: options.strictSchema ?? true,
+              temperature,
+              maxTokens,
+              reasoningEffort,
+              serviceTier,
+              providerOptions: cleanOptionsForFallback(options.providerOptions),
+              requestLogprobs,
+              toolFree,
+              tenantId,
+              promptVersion,
+              useL1Cache: false,
+            });
+            return Object.freeze({
+              ...fbRes,
+              iterations: resp.iterations + fbRes.iterations,
+            });
+          }
+
+          this.prompt_cache.auditTurn({
+            systemPrefix: options.systemPrompt,
+            usage: resp.usage,
+          });
+          if (useL1Cache && resp.stop_reason === StopReason.COMPLETED) {
+            this.l1_cache.set(cacheKey, resp);
+          }
+          return resp;
+        } catch (err) {
+          if (err instanceof Error && err.message === "__GATEWAY_TIMEOUT__") {
+            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: false });
+            this.breaker.recordFailure(targetKey);
+            throw new TransientInfraError(
+              `Gateway deadline (${this.timeouts.total_deadline_seconds}s) exceeded for ${targetKey}`,
+              { statusCode: 408, errorCode: "GATEWAY_TIMEOUT" },
+            );
+          }
+          if (err instanceof TransientInfraError) {
+            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+            this.breaker.recordFailure(targetKey);
+            lastErr = err;
+            attempts += 1;
+            streak529 = err.status_code === 529 ? streak529 + 1 : 0;
+            if (streak529 >= 2 || attempts > this.max_retries) {
+              break;
+            }
+            const delay =
+              err.retry_after_seconds !== null
+                ? Math.min(err.retry_after_seconds, 32.0)
+                : Math.min(this.base_backoff_seconds * 2 ** (attempts - 1), 32.0) *
+                  this.rng.random();
+            if (delay > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delay * 1000));
+            }
+            continue;
+          }
+          if (
+            err instanceof TerminalBusinessError ||
+            err instanceof PolicyDeniedError ||
+            err instanceof ModelRefusalError
+          ) {
+            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+            throw err;
+          }
+          throw err;
+        } finally {
+          this.rate_limiter.releaseAndReconcile({
+            reservedTokens: reservedTok,
+            actualTokens: actualTok,
+          });
+        }
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error("Gateway failed without captured error");
+  }
+}

@@ -1,0 +1,21 @@
+name: MeowRAG CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  offline-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build MeowCore
+        run: |
+          cd MeowCore && npm install --no-audit --no-fund && npm run build
+      - name: Install & Verify MeowRAG
+        run: |
+          cd MeowRAG && npm install --no-audit --no-fund && npm run ci

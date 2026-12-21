@@ -1,0 +1,41 @@
+{
+  "name": "@meowai/hub",
+  "version": "0.1.0",
+  "description": "Enterprise Multi-Harness Unified Hosting Gateway (HarnessV1/ACP, Zero-Credential Sandbox & Egress Proxy, 5-Tier OPA/FIDES/SCIM, Team FinOps Billing & Audit)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "meowhub": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.json",
+    "ci": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@meowai/core": "file:../MeowCore",
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "fastify": "^5.4.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.24.0",
+    "@types/node": "^22.15.0",
+    "eslint": "^9.24.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.30.0",
+    "vitest": "^3.2.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

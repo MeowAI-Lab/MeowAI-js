@@ -1,0 +1,509 @@
+/**
+ * Stateless REST + SSE/JSONL Streaming + OAuth RFC 9728/8707 + A2A v1.0 Agent Card API.
+ */
+
+import {
+  BearerAuthError,
+  KillSwitchPayloadSchema,
+  StandardKillSwitchLevel,
+  issueSignedBearerToken,
+  makeBearerAdminPreHandler,
+  normalizeKillSwitchLevel,
+  validateProductionSecret,
+  verifySignedBearerToken,
+} from "@meowai/core";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { ZodError, z } from "zod";
+
+import { MeowGateError } from "../domain/errors.js";
+import {
+  FailMode,
+  type Principal,
+  ProviderName,
+  RiskTier,
+  createBatchItemRequest,
+  createPrincipal,
+} from "../domain/models.js";
+import { MEOWGATE_VERSION } from "../version.js";
+import type { MeowGateSidecar } from "./sidecar-sdk.js";
+
+export const DEFAULT_DEV_GATE_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!";
+export const DEFAULT_DEV_GATE_ADMIN_TOKEN = "meowgate-dev-admin-token";
+
+const RouteApiRequestSchema = z
+  .object({
+    text: z.string(),
+    mime_type: z.string().optional().default("text/plain"),
+  })
+  .strict();
+
+const ComplianceApiRequestSchema = z
+  .object({
+    document_text: z.string(),
+    mime_type: z.string().optional().default("text/plain"),
+  })
+  .strict();
+
+const GuardIngressApiRequestSchema = z
+  .object({
+    text: z.string(),
+    fail_mode: z.nativeEnum(FailMode).optional().default(FailMode.CLOSED),
+  })
+  .strict();
+
+const GuardActionApiRequestSchema = z
+  .object({
+    trusted_user_intent: z.string(),
+    proposed_action: z.string(),
+    proposed_args: z.record(z.unknown()).optional().default({}),
+    risk_tier: z.nativeEnum(RiskTier).nullable().optional().default(null),
+    fail_mode: z.nativeEnum(FailMode).optional().default(FailMode.CLOSED),
+  })
+  .strict();
+
+const JudgeApiRequestSchema = z
+  .object({
+    rubric: z.string(),
+    candidate_output: z.string(),
+    expected_reference: z.string().nullable().optional().default(null),
+    trailing_cache_prefix: z.string().nullable().optional().default(null),
+    stop_gate: z.boolean().optional().default(false),
+  })
+  .strict();
+
+const BatchItemInputSchema = z
+  .object({
+    item_id: z.string(),
+    payload: z.record(z.unknown()),
+    priority: z.number().int().min(0).max(2).optional().default(2),
+    idempotency_key: z.string().nullable().optional().default(null),
+  })
+  .strict();
+
+const SubmitBatchApiRequestSchema = z
+  .object({
+    batch_id: z.string(),
+    provider: z.nativeEnum(ProviderName).optional().default(ProviderName.OPENAI),
+    model: z.string().optional().default("fast-mini"),
+    system_prompt: z
+      .string()
+      .optional()
+      .default("Classify each enterprise ticket into strict JSON."),
+    items: z.array(BatchItemInputSchema),
+  })
+  .strict();
+
+export function issueGateBearerToken(
+  options: {
+    secret?: string;
+    tenantId?: string;
+    userId?: string;
+    roles?: readonly string[];
+    scopes?: readonly string[];
+    audience?: string;
+    ttlSeconds?: number;
+  } = {},
+): string {
+  return issueSignedBearerToken({
+    secret: options.secret ?? DEFAULT_DEV_GATE_HMAC_SECRET,
+    tenantId: options.tenantId ?? "tenant_default",
+    userId: options.userId ?? "usr_default",
+    roles: options.roles ?? ["engineer"],
+    scopes: options.scopes ?? ["read", "write"],
+    audience: options.audience ?? "meowgate",
+    ttlSeconds: options.ttlSeconds ?? 3600,
+  });
+}
+
+export class HttpAuthRejection extends Error {
+  public readonly statusCode: number;
+  public readonly detail: string;
+
+  public constructor(statusCode: number, detail: string) {
+    super(detail);
+    this.name = "HttpAuthRejection";
+    this.statusCode = statusCode;
+    this.detail = detail;
+  }
+}
+
+export function buildBearerVerifier(
+  options: {
+    hmacSecret?: string;
+    expectedAudience?: string;
+  } = {},
+): (authorization: string | null | undefined, xAudience?: string | null) => Principal {
+  const secret = options.hmacSecret ?? DEFAULT_DEV_GATE_HMAC_SECRET;
+  const expectedAudience = options.expectedAudience ?? "meowgate";
+
+  return (authorization: string | null | undefined, xAudience?: string | null): Principal => {
+    if (xAudience !== undefined && xAudience !== null && xAudience !== expectedAudience) {
+      throw new HttpAuthRejection(
+        403,
+        "RFC 8707 audience mismatch; token passthrough forbidden.",
+      );
+    }
+    try {
+      const claims = verifySignedBearerToken(authorization, {
+        secret,
+        expectedAudience,
+      });
+      return createPrincipal({
+        tenant_id: claims.tenant_id,
+        user_id: claims.user_id,
+        roles: claims.roles,
+        scopes: claims.scopes,
+      });
+    } catch (err) {
+      if (err instanceof BearerAuthError) {
+        throw new HttpAuthRejection(err.statusCode, err.code);
+      }
+      throw new HttpAuthRejection(401, "AUTH_INVALID");
+    }
+  };
+}
+
+export function verifyBearerPrincipal(
+  authorization: string | null | undefined,
+  xAudience?: string | null,
+): Principal {
+  const secret = process.env["MEOWGATE_HMAC_SECRET"] || DEFAULT_DEV_GATE_HMAC_SECRET;
+  return buildBearerVerifier({ hmacSecret: secret })(authorization, xAudience);
+}
+
+function headerStr(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | null {
+  const raw = headers[name.toLowerCase()];
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw) && raw.length > 0) return raw[0] ?? null;
+  return null;
+}
+
+export function registerGateRestRoutes(
+  app: FastifyInstance,
+  sidecar: MeowGateSidecar,
+  options: {
+    maxBodyBytes?: number;
+    authHmacSecret?: string | null;
+    adminBearerToken?: string | null;
+    environment?: string | null;
+  } = {},
+): void {
+  const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
+  const resolvedEnv =
+    options.environment ??
+    process.env["MEOWGATE_ENVIRONMENT"] ??
+    process.env["MEOWGATE_ENV"] ??
+    process.env["MEOW_ENVIRONMENT"] ??
+    process.env["MEOW_ENV"] ??
+    "dev";
+  const resolvedSecret =
+    options.authHmacSecret ?? process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
+  const resolvedAdminToken =
+    options.adminBearerToken ??
+    process.env["MEOWGATE_ADMIN_TOKEN"] ??
+    DEFAULT_DEV_GATE_ADMIN_TOKEN;
+
+  validateProductionSecret(resolvedSecret, {
+    fieldName: "MEOWGATE_HMAC_SECRET",
+    environment: resolvedEnv,
+  });
+  validateProductionSecret(resolvedAdminToken, {
+    fieldName: "MEOWGATE_ADMIN_TOKEN",
+    environment: resolvedEnv,
+    minLength: 24,
+  });
+
+  const verifyAuth = buildBearerVerifier({ hmacSecret: resolvedSecret });
+  const adminPreHandler = makeBearerAdminPreHandler({
+    adminToken: resolvedAdminToken,
+    hmacSecret: resolvedSecret,
+    expectedAudience: "meowgate",
+  });
+
+  const authenticate = (request: FastifyRequest): Principal =>
+    verifyAuth(
+      headerStr(request.headers, "authorization"),
+      headerStr(request.headers, "x-audience"),
+    );
+
+  const checkBodyLimit = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    const rawLen = headerStr(request.headers, "content-length");
+    if (rawLen !== null && /^\d+$/.test(rawLen) && Number(rawLen) > maxBodyBytes) {
+      void reply.code(413).send({
+        detail: `Payload exceeds Pre-Body limit (${maxBodyBytes} bytes).`,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const healthHandler = async (): Promise<Record<string, unknown>> => {
+    const ksLevel = sidecar.kill_switch.global_kill
+      ? "global_kill"
+      : sidecar.kill_switch.shed_lanes.size > 0
+        ? "tool_shedding"
+        : "normal";
+    return {
+      status: "ok",
+      service: "MeowGate",
+      kill_switch: ksLevel,
+      kill_switch_level: ksLevel,
+      kill_switch_detail: {
+        level: ksLevel,
+        global_kill: sidecar.kill_switch.global_kill,
+        shed_lanes: [...sidecar.kill_switch.shed_lanes].sort(),
+        force_human_fallback: sidecar.kill_switch.force_human_fallback,
+      },
+    };
+  };
+
+  app.get("/healthz", healthHandler);
+  app.get("/v1/health", healthHandler);
+
+  app.get("/readyz", async () => {
+    const ksLevel = sidecar.kill_switch.global_kill
+      ? "global_kill"
+      : sidecar.kill_switch.shed_lanes.size > 0
+        ? "tool_shedding"
+        : "normal";
+    return {
+      status: "ready",
+      ready: true,
+      service: "MeowGate",
+      kill_switch: ksLevel,
+    };
+  });
+
+  app.post(
+    "/v1/admin/kill-switch",
+    { preHandler: [adminPreHandler] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const parsed = KillSwitchPayloadSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      const body = parsed.data;
+      let resolved: StandardKillSwitchLevel;
+      try {
+        resolved = normalizeKillSwitchLevel({ level: body.level, active: body.active });
+      } catch (err) {
+        return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
+      }
+      if (resolved === StandardKillSwitchLevel.NORMAL) {
+        sidecar.kill_switch.global_kill = false;
+        sidecar.kill_switch.shed_lanes.clear();
+        sidecar.kill_switch.force_human_fallback = false;
+      } else if (resolved === StandardKillSwitchLevel.GLOBAL_KILL) {
+        sidecar.kill_switch.global_kill = true;
+      } else if (resolved === StandardKillSwitchLevel.TOOL_SHEDDING) {
+        sidecar.kill_switch.global_kill = false;
+        sidecar.kill_switch.shed_lanes = new Set(
+          body.shed_lanes && body.shed_lanes.length > 0 ? body.shed_lanes : ["batch", "extraction"],
+        );
+      } else if (resolved === StandardKillSwitchLevel.DEGRADED_READ_ONLY) {
+        sidecar.kill_switch.global_kill = false;
+        sidecar.kill_switch.force_human_fallback = true;
+      }
+      return {
+        ok: true,
+        service: "MeowGate",
+        level: resolved,
+        active: resolved !== StandardKillSwitchLevel.NORMAL,
+        reason: body.reason || `set_${resolved}`,
+        global_kill: sidecar.kill_switch.global_kill,
+        shed_lanes: [...sidecar.kill_switch.shed_lanes].sort(),
+        force_human_fallback: sidecar.kill_switch.force_human_fallback,
+      };
+    },
+  );
+
+  app.get("/.well-known/oauth-protected-resource", async () => ({
+    resource: "meowgate",
+    authorization_servers: ["https://auth.internal.example"],
+    scopes_supported: ["read", "write", "batch", "judge"],
+    token_passthrough_allowed: false,
+  }));
+
+  app.get("/.well-known/agent-card.json", async () => ({
+    name: "MeowGate",
+    version: MEOWGATE_VERSION,
+    protocol: "a2a/1.0",
+    capabilities: [
+      "pre_router",
+      "structured_extraction",
+      "zero_llm_compliance",
+      "blind_gatekeeper",
+      "cheap_judge",
+      "batch_50pct",
+    ],
+    authentication: { schemes: ["Bearer"], credentials_location: "header_only" },
+  }));
+
+  app.post("/v1/route", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = RouteApiRequestSchema.parse(request.body);
+    try {
+      const [dec, childTp] = await sidecar.preRoute({
+        text: body.text,
+        principal,
+        mimeType: body.mime_type,
+        traceparent: headerStr(request.headers, "traceparent"),
+      });
+      reply.header("traceparent", childTp);
+      return dec;
+    } catch (err) {
+      if (err instanceof MeowGateError) {
+        return reply.code(err.status_code ?? 400).send({ detail: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post("/v1/extract/compliance", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = ComplianceApiRequestSchema.parse(request.body);
+    try {
+      const [out, childTp] = await sidecar.extractAndCheckCompliance({
+        documentText: body.document_text,
+        principal,
+        mimeType: body.mime_type,
+        traceparent: headerStr(request.headers, "traceparent"),
+      });
+      reply.header("traceparent", childTp);
+      return out;
+    } catch (err) {
+      if (err instanceof MeowGateError) {
+        return reply.code(err.status_code ?? 400).send({ detail: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post("/v1/guard/ingress", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = GuardIngressApiRequestSchema.parse(request.body);
+    const [verdict, childTp] = await sidecar.guardIngress({
+      text: body.text,
+      principal,
+      failMode: body.fail_mode,
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    reply.header("traceparent", childTp);
+    return verdict;
+  });
+
+  app.post("/v1/guard/action", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = GuardActionApiRequestSchema.parse(request.body);
+    const [verdict, childTp] = await sidecar.guardActionBlind({
+      trustedUserIntent: body.trusted_user_intent,
+      proposedAction: body.proposed_action,
+      proposedArgs: body.proposed_args,
+      principal,
+      riskTier: body.risk_tier,
+      failMode: body.fail_mode,
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    reply.header("traceparent", childTp);
+    return verdict;
+  });
+
+  app.post("/v1/judge", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = JudgeApiRequestSchema.parse(request.body);
+    const [verdict, childTp] = await sidecar.judgeOutput({
+      rubric: body.rubric,
+      candidateOutput: body.candidate_output,
+      principal,
+      expectedReference: body.expected_reference,
+      trailingCachePrefix: body.trailing_cache_prefix,
+      stopGate: body.stop_gate,
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    reply.header("traceparent", childTp);
+    return verdict;
+  });
+
+  app.post("/v1/batches", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    authenticate(request);
+    const body = SubmitBatchApiRequestSchema.parse(request.body);
+    const items = body.items.map((it) => createBatchItemRequest(it));
+    const rec = await sidecar.submitOfflineBatch({
+      provider: body.provider,
+      batchId: body.batch_id,
+      model: body.model,
+      items,
+      systemPrompt: body.system_prompt,
+    });
+    return reply.code(202).send(rec);
+  });
+
+  app.get<{ Params: { provider: string; batch_id: string } }>(
+    "/v1/batches/:provider/:batch_id/stream",
+    async (request, reply) => {
+      authenticate(request);
+      const parsedProv = z.nativeEnum(ProviderName).safeParse(request.params.provider);
+      if (!parsedProv.success) {
+        return reply.code(422).send({ detail: `Invalid provider '${request.params.provider}'.` });
+      }
+      const batchId = request.params.batch_id;
+      let results;
+      try {
+        results = await sidecar.batch_engine.getOfflineBatchResults({
+          provider: parsedProv.data,
+          batchId,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Unknown batch_id")) {
+          return reply.code(404).send({ detail: `Batch '${batchId}' not found.` });
+        }
+        throw err;
+      }
+      const ndjson = results.map((item) => `${JSON.stringify(item)}\n`).join("");
+      return reply
+        .header("X-Accel-Buffering", "no")
+        .header("Cache-Control", "no-cache")
+        .type("application/x-ndjson")
+        .send(ndjson);
+    },
+  );
+
+  app.get("/v1/metrics", async () => ({
+    unit_economics: sidecar.telemetry.unitEconomicsSnapshot(),
+    l1_cache: {
+      hits: sidecar.gateway.l1_cache.hits,
+      misses: sidecar.gateway.l1_cache.misses,
+    },
+  }));
+
+  app.setErrorHandler((err: unknown, _request: FastifyRequest, reply: FastifyReply) => {
+    if (err instanceof HttpAuthRejection) {
+      return reply.code(err.statusCode).send({ detail: err.detail });
+    }
+    if (err instanceof MeowGateError) {
+      return reply.code(err.status_code ?? 400).send({ detail: err.message });
+    }
+    if (err instanceof ZodError) {
+      return reply.code(422).send({ detail: err.issues });
+    }
+    const fErr = err as { statusCode?: number; code?: string; message?: string };
+    if (fErr?.code === "FST_ERR_CTP_BODY_TOO_LARGE" || fErr?.statusCode === 413) {
+      return reply.code(413).send({
+        detail: `Payload exceeds Pre-Body limit (${maxBodyBytes} bytes).`,
+      });
+    }
+    if (typeof fErr?.statusCode === "number" && fErr.statusCode >= 400 && fErr.statusCode < 500) {
+      return reply.code(fErr.statusCode).send({ detail: fErr.message ?? "Bad request." });
+    }
+    return reply.code(500).send({ detail: "Internal server error." });
+  });
+}
