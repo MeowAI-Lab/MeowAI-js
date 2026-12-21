@@ -23,7 +23,8 @@ ENV NODE_ENV=production \
     MEOWHUB_EGRESS_PROXY_HOST=0.0.0.0 \
     MEOWHUB_EGRESS_PROXY_PORT=8041
 
-RUN groupadd -g 10001 meowhub && useradd -u 10001 -g 10001 -m meowhub
+RUN groupadd -g 10001 meowhub && useradd -u 10001 -g 10001 -m meowhub \
+    && mkdir -p /data && chown -R 10001:10001 /data
 
 WORKDIR /workspace/MeowHub
 COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json

@@ -4,7 +4,8 @@
 FROM node:24-slim AS builder
 
 WORKDIR /workspace
-COPY MeowCore /workspace/MeowCore
+COPY MeowCore/package.json MeowCore/package-lock.json MeowCore/tsconfig.json /workspace/MeowCore/
+COPY MeowCore/src /workspace/MeowCore/src
 COPY MeowRAG/package.json MeowRAG/package-lock.json MeowRAG/tsconfig.json /workspace/MeowRAG/
 COPY MeowRAG/src /workspace/MeowRAG/src
 
@@ -20,7 +21,9 @@ RUN groupadd -g 10001 meowrag && useradd -u 10001 -g 10001 -m meowrag \
  && mkdir -p /data && chown -R 10001:10001 /data
 
 WORKDIR /workspace/MeowRAG
-COPY --from=builder /workspace/MeowCore /workspace/MeowCore
+COPY --from=builder /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
 COPY --from=builder /workspace/MeowRAG/package.json ./
 COPY --from=builder /workspace/MeowRAG/node_modules ./node_modules
 COPY --from=builder /workspace/MeowRAG/dist ./dist

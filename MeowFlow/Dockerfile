@@ -5,7 +5,8 @@ FROM node:24-slim AS builder
 
 WORKDIR /workspace
 
-COPY MeowCore /workspace/MeowCore
+COPY MeowCore/package.json MeowCore/package-lock.json MeowCore/tsconfig.json /workspace/MeowCore/
+COPY MeowCore/src /workspace/MeowCore/src
 WORKDIR /workspace/MeowCore
 RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
 
@@ -16,7 +17,7 @@ COPY MeowFlow/.agents ./.agents
 RUN npm ci --no-audit --no-fund \
     && npm run build \
     && npm prune --omit=dev \
-    && npm install --no-save --no-audit --no-fund pg ioredis
+    && npm install --no-save --omit=dev --no-audit --no-fund pg ioredis
 
 FROM node:24-slim AS runtime
 
@@ -25,7 +26,9 @@ ENV NODE_ENV=production
 RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow
 
 WORKDIR /workspace/MeowFlow
-COPY --from=builder /workspace/MeowCore /workspace/MeowCore
+COPY --from=builder /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
 COPY --from=builder /workspace/MeowFlow/package.json ./
 COPY --from=builder /workspace/MeowFlow/node_modules ./node_modules
 COPY --from=builder /workspace/MeowFlow/dist ./dist

@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help bootstrap bootstrap-clean verify verify-all verify-core verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e eval-gate up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
+.PHONY: help bootstrap bootstrap-clean verify verify-all verify-core verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e eval-gate smoke-live up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
 
 help:
 	@echo "MeowAI-js Enterprise AI Template Suite (TypeScript / Node.js 24+) — Root Commands"
@@ -16,6 +16,7 @@ help:
 	@echo "  make verify-hub       Verify Platform Hub Kit only (Core + Hub + Harness + Console)"
 	@echo "  make verify-e2e       Run full 9-repo CI + live Playwright E2E in MeowConsole"
 	@echo "  make eval-gate        Run domain-agnostic GoldenEvalRunner + Four Verifier Probes CI gate"
+	@echo "  make smoke-live       Boot all 9 services locally, run live cross-process HTTP/SSE/MCP/Kill-Switch smoke, then tear down"
 	@echo "  make up-kb            Start Knowledge Kit (MeowRAG :8000 + MeowWiki :8020 + MeowConsole :3000)"
 	@echo "  make up-sop           Start SOP Kit (Gate :8095 + Flow :8010 + RAG :8000 + Wiki :8020 + Console :3000)"
 	@echo "  make up-gate          Start System-1 Kit (MeowGate :8095 + MeowConsole :3000)"
@@ -65,6 +66,9 @@ verify-e2e:
 
 eval-gate:
 	@node scripts/run_eval_gate.mjs
+
+smoke-live:
+	@node scripts/smoke_live.mjs
 
 up-kb:
 	@./scripts/dev_up.sh kb

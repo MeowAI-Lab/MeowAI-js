@@ -5,7 +5,7 @@
 所有模板均遵循以下核心架构原则：
 - **全栈同构 TypeScript Strict → 标准 ESM JS**：全部 9 仓统一采用 TypeScript 严格模式（`strict: true`, `noUncheckedIndexedAccess: true`）编译产出标准 Node ESM `.js` + `.d.ts`；HTTP / SSE / WebSocket 服务端统一采用 **Fastify v5**（+ `@fastify/websocket` / `ws`）；MCP 统一采用官方 **`@modelcontextprotocol/sdk`**；零 Docker 本地持久化统一采用 **Node.js 24+ 内置 `node:sqlite` (`DatabaseSync` WAL + FTS5)**，生产一键切换 PostgreSQL 16 (`pgvector` + FTS + RLS) + Redis 8 + MinIO。
 - **单仓独立可用（ADR-001）**：全部 9 个目录均保持独立 `package.json` + `package-lock.json`；7 个后端服务仅通过 `"@meowai/core": "file:../MeowCore"` 引用 Layer-0 共享底座，严禁任何跨兄弟包静态/动态 `import` 或 `require`（由 `scripts/check_domain_purity.mjs` 在 CI 强制校验）。
-- **跨语言密码学与协议字节级对齐**：`MeowAI-js/MeowCore`、`MeowConsole` 与 `MeowAI-python/MeowCore` 共享同一份 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json)，RFC 8785 UTF-16 JCS、SHA-256、无状态 HMAC-SHA256 UI Challenge 与 Ed25519 双权威回执逐字节完全一致；全部 7 个后端统一暴露 `GET /healthz`、`GET /readyz`、`GET /metrics`、`POST /v1/admin/kill-switch` 与 Bearer 保护的 `/mcp`。
+- **跨语言密码学与协议字节级对齐**：`MeowAI-js/MeowCore`、`MeowConsole` 与 `MeowAI-python/MeowCore` 共享同一份 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json)，RFC 8785 UTF-16 JCS、SHA-256、无状态 HMAC-SHA256 UI Challenge 与 Ed25519 双权威回执逐字节完全一致；全部 7 个后端统一暴露 `GET /healthz`、`GET /readyz`、`GET /metrics`、`POST /v1/admin/kill-switch` 与 Bearer 保护的 `/mcp`。JS 原生工程演进与设计取舍详见 [JS_NATIVE_ARCHITECTURE_AND_DIFFS.md](docs/JS_NATIVE_ARCHITECTURE_AND_DIFFS.md)。
 
 ---
 
