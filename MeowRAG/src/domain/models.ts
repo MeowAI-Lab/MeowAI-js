@@ -421,7 +421,7 @@ export const QueryRequestSchema = z
     mode: z.enum(["auto", "fast", "deep"]).default("auto"),
     top_k: z.number().int().min(1).max(20).default(6),
     category_filter: z.string().nullable().optional().default(null),
-    metadata_filter: z.record(z.unknown()).nullable().optional().default(null),
+    metadata_filter: z.record(z.string(), z.unknown()).nullable().optional().default(null),
   })
   .strict();
 

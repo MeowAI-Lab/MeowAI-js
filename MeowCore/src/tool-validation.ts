@@ -10,7 +10,43 @@
  */
 
 const FENCE_RE = /^\s*```(?:json)?\s*\n?([\s\S]*?)\n?\s*```\s*$/i;
-const TRAILING_COMMA_RE = /,\s*([}\]])/g;
+
+/** Strip trailing commas before `}` or `]` strictly outside JSON string literals. */
+function stripTrailingCommasOutsideStrings(raw: string): string {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  const n = raw.length;
+  for (let i = 0; i < n; i += 1) {
+    const ch = raw[i]!;
+    if (esc) {
+      out += ch;
+      esc = false;
+      continue;
+    }
+    if (ch === "\\" && inStr) {
+      out += ch;
+      esc = true;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+      out += ch;
+      continue;
+    }
+    if (!inStr && ch === ",") {
+      let j = i + 1;
+      while (j < n && (raw[j] === " " || raw[j] === "\t" || raw[j] === "\r" || raw[j] === "\n")) {
+        j += 1;
+      }
+      if (j < n && (raw[j] === "}" || raw[j] === "]")) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
 
 export function hasUnterminatedJsonString(raw: string): boolean {
   let inString = false;
@@ -71,10 +107,9 @@ export function repairToolJsonBounded(
     if (m && m[1] !== undefined) {
       candidate = m[1].trim();
     }
-    candidate = candidate.replace(TRAILING_COMMA_RE, "$1");
+    candidate = stripTrailingCommasOutsideStrings(candidate);
 
-    let openBraces = 0;
-    let openBrackets = 0;
+    const openStack: Array<"{" | "["> = [];
     let inStr = false;
     let esc = false;
     for (let i = 0; i < candidate.length; i += 1) {
@@ -92,14 +127,18 @@ export function repairToolJsonBounded(
         continue;
       }
       if (!inStr) {
-        if (ch === "{") openBraces += 1;
-        else if (ch === "}") openBraces -= 1;
-        else if (ch === "[") openBrackets += 1;
-        else if (ch === "]") openBrackets -= 1;
+        if (ch === "{" || ch === "[") {
+          openStack.push(ch);
+        } else if (ch === "}" && openStack[openStack.length - 1] === "{") {
+          openStack.pop();
+        } else if (ch === "]" && openStack[openStack.length - 1] === "[") {
+          openStack.pop();
+        }
       }
     }
-    if (openBrackets > 0) candidate += "]".repeat(openBrackets);
-    if (openBraces > 0) candidate += "}".repeat(openBraces);
+    for (let k = openStack.length - 1; k >= 0; k -= 1) {
+      candidate += openStack[k] === "{" ? "}" : "]";
+    }
 
     try {
       const loaded: unknown = JSON.parse(candidate);

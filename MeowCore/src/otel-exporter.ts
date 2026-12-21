@@ -111,6 +111,7 @@ export class OtlpHttpSpanExporter {
     const encodedSpans = spans.map((sp) => {
       const safeAttrs = redactByokTelemetryCopy({ ...sp.attributes });
       const startNs = isoToUnixNanos(sp.started_at);
+      const endNs = isoToUnixNanos(sp.ended_at || sp.started_at);
       const sortedKeys = Object.keys(safeAttrs).sort();
       return {
         traceId: hexId(sp.trace_id, 32),
@@ -118,7 +119,7 @@ export class OtlpHttpSpanExporter {
         name: sp.name,
         kind: SPAN_KIND_TO_OTLP[sp.kind] ?? 1,
         startTimeUnixNano: startNs,
-        endTimeUnixNano: startNs,
+        endTimeUnixNano: BigInt(endNs) >= BigInt(startNs) ? endNs : startNs,
         attributes: sortedKeys.map((k) => encodeOtlpAttr(k, safeAttrs[k])),
         status: { code: STATUS_TO_OTLP[sp.status] ?? 0 },
       };
@@ -167,6 +168,10 @@ export class OtlpHttpSpanExporter {
       const errText = await resp.text();
       throw new Error(`OTLP_EXPORT_FAILED: HTTP ${resp.status} (${errText.slice(0, 200)})`);
     }
+    // Always consume/cancel body on 2xx to prevent undici keep-alive socket leaks
+    if (resp.body) {
+      await resp.body.cancel().catch(() => undefined);
+    }
     return { exported: spans.length, status_code: resp.status, endpoint: url };
   }
 }
@@ -201,11 +206,16 @@ export async function buildNativeOtelTracerProvider(options: {
       resource,
       spanProcessors: [new BatchSpanProcessor(exporter)],
     });
-  } catch {
-    throw new Error(
-      "OpenTelemetry SDK is not installed. Install optional peer packages " +
-        "`@opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http @opentelemetry/resources` " +
-        "or use `OtlpHttpSpanExporter` for zero-extra OTLP/HTTP JSON export.",
-    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code ?? "";
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === "ERR_MODULE_NOT_FOUND" || msg.includes("Cannot find package")) {
+      throw new Error(
+        "OpenTelemetry SDK is not installed. Install optional peer packages " +
+          "`@opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http @opentelemetry/resources` " +
+          "or use `OtlpHttpSpanExporter` for zero-extra OTLP/HTTP JSON export.",
+      );
+    }
+    throw err;
   }
 }

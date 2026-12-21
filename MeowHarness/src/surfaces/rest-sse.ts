@@ -15,7 +15,7 @@ const StartBodySchema = z
   .object({
     prompt: z.string(),
     session_id: z.string().nullable().optional(),
-    mode: z.nativeEnum(PermissionMode).optional().default(PermissionMode.PLAN),
+    mode: z.enum(PermissionMode).optional().default(PermissionMode.PLAN),
   })
   .strict();
 

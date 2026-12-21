@@ -6,11 +6,13 @@
  * - `installStandardHttpGovernance`, `makeTenantRateLimitPreHandler`, `registerMcpBearerAuthHook`, `mountMetricsRoute`
  */
 
-import crypto from "node:crypto";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { AtomicBoundedRateLimiter, type RateLimitVerdict } from "./billing.js";
+import { isDevEnvironment } from "./config-base.js";
 import { timingSafeEqualStr, utcNowIso } from "./crypto.js";
 import {
   EightEncodingStreamRedactor,
@@ -18,6 +20,28 @@ import {
   scrubUrlsForLogs,
 } from "./security.js";
 import { containsPlaintextCredential } from "./tombstone-store.js";
+
+const DEFAULT_PII_REDACTOR = new FailClosedPiiRedactor();
+const DEFAULT_SECRET_REDACTOR = new EightEncodingStreamRedactor();
+
+const RESERVED_LOG_KEYS: ReadonlySet<string> = new Set([
+  "timestamp",
+  "level",
+  "service",
+  "logger",
+  "message",
+]);
+
+const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
 
 export const PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -234,8 +258,8 @@ export function redactLogText(
     secretRedactor?: EightEncodingStreamRedactor;
   } = {},
 ): string {
-  const pii = options.piiRedactor ?? new FailClosedPiiRedactor();
-  const sec = options.secretRedactor ?? new EightEncodingStreamRedactor();
+  const pii = options.piiRedactor ?? DEFAULT_PII_REDACTOR;
+  const sec = options.secretRedactor ?? DEFAULT_SECRET_REDACTOR;
   let cleaned = scrubUrlsForLogs(text);
   cleaned = cleaned.replace(BEARER_INLINE_RE, "Bearer [REDACTED_TOKEN]");
   [cleaned] = sec.redactText(cleaned);
@@ -251,7 +275,7 @@ function redactExtraValue(
   value: unknown,
   pii: FailClosedPiiRedactor,
   sec: EightEncodingStreamRedactor,
-  seen: WeakSet<object> = new WeakSet(),
+  activeStack: WeakSet<object> = new WeakSet(),
 ): unknown {
   if (SENSITIVE_LOG_KEYS.has(key.trim().toLowerCase())) {
     return "[REDACTED]";
@@ -260,18 +284,22 @@ function redactExtraValue(
     return redactLogText(value, { piiRedactor: pii, secretRedactor: sec });
   }
   if (value !== null && typeof value === "object") {
-    if (seen.has(value)) {
+    if (activeStack.has(value)) {
       return "[Circular]";
     }
-    seen.add(value);
-    if (Array.isArray(value)) {
-      return value.map((item) => redactExtraValue(key, item, pii, sec, seen));
+    activeStack.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => redactExtraValue(key, item, pii, sec, activeStack));
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = redactExtraValue(k, v, pii, sec, activeStack);
+      }
+      return out;
+    } finally {
+      activeStack.delete(value);
     }
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactExtraValue(k, v, pii, sec, seen);
-    }
-    return out;
   }
   return value;
 }
@@ -290,16 +318,20 @@ export interface LogSink {
 }
 
 function safeJsonStringify(value: unknown): string {
-  const seen = new WeakSet<object>();
-  return JSON.stringify(value, (_key, val: unknown) => {
+  const ancestors: object[] = [];
+  return JSON.stringify(value, function (_key, val: unknown) {
     if (typeof val === "bigint") {
       return val.toString();
     }
     if (val !== null && typeof val === "object") {
-      if (seen.has(val)) {
+      const parent = this as object;
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== parent) {
+        ancestors.pop();
+      }
+      if (ancestors.includes(val)) {
         return "[Circular]";
       }
-      seen.add(val);
+      ancestors.push(val);
     }
     return val;
   });
@@ -342,7 +374,7 @@ export class RedactingJsonLogger {
     const seen = new WeakSet<object>();
     seen.add(extra);
     for (const [k, v] of Object.entries(extra)) {
-      if (k.startsWith("_")) continue;
+      if (k.startsWith("_") || RESERVED_LOG_KEYS.has(k)) continue;
       entry[k] = redactExtraValue(k, v, this.pii, this.secret, seen);
     }
     return safeJsonStringify(entry);
@@ -403,6 +435,9 @@ return {current, ttl}
 
 export interface AsyncRedisEvalLike {
   eval(script: string, numKeys: number, key: string, ttl: number): Promise<unknown>;
+  quit?(): Promise<unknown>;
+  disconnect?(): void;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export class TenantRateLimiter {
@@ -410,8 +445,9 @@ export class TenantRateLimiter {
   private readonly local: AtomicBoundedRateLimiter;
   private readonly keyPrefix: string;
   private redisClient: AsyncRedisEvalLike | null;
+  private readonly ownsRedisClient: boolean;
   private readonly redisUrl: string | null;
-  private redisInitAttempted = false;
+  private redisInitPromise: Promise<AsyncRedisEvalLike | null> | null = null;
 
   public constructor(options: {
     maxRequestsPerMinute?: number;
@@ -427,6 +463,7 @@ export class TenantRateLimiter {
     });
     this.keyPrefix = options.keyPrefix ?? "meow:rl";
     this.redisClient = options.redisClient ?? null;
+    this.ownsRedisClient = options.redisClient == null && Boolean(options.redisUrl);
     this.redisUrl = options.redisUrl ?? null;
   }
 
@@ -436,25 +473,52 @@ export class TenantRateLimiter {
 
   private async resolveRedisClient(): Promise<AsyncRedisEvalLike | null> {
     if (this.redisClient !== null) return this.redisClient;
-    if (!this.redisUrl || this.redisInitAttempted) return null;
-    this.redisInitAttempted = true;
-    try {
-      const modName = "ioredis";
-      const mod = (await import(modName)) as {
-        default?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
-        Redis?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
-      };
-      const RedisCtor = mod.default ?? mod.Redis;
-      if (RedisCtor) {
-        this.redisClient = new RedisCtor(this.redisUrl, {
-          lazyConnect: true,
-          maxRetriesPerRequest: 1,
-        });
-      }
-    } catch {
-      this.redisClient = null;
+    if (!this.redisUrl) return null;
+    if (!this.redisInitPromise) {
+      this.redisInitPromise = (async () => {
+        try {
+          const modName = "ioredis";
+          const mod = (await import(modName)) as {
+            default?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
+            Redis?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
+          };
+          const RedisCtor = mod.default ?? mod.Redis;
+          if (RedisCtor) {
+            const client = new RedisCtor(this.redisUrl!, {
+              lazyConnect: true,
+              maxRetriesPerRequest: 1,
+            });
+            // Attach error handler so transient Redis outages never emit unhandled EventEmitter errors
+            client.on?.("error", () => undefined);
+            this.redisClient = client;
+          }
+        } catch {
+          this.redisClient = null;
+        }
+        return this.redisClient;
+      })();
     }
-    return this.redisClient;
+    return this.redisInitPromise;
+  }
+
+  public async close(): Promise<void> {
+    if (this.ownsRedisClient && this.redisClient) {
+      const client = this.redisClient;
+      this.redisClient = null;
+      try {
+        if (typeof client.quit === "function") {
+          await client.quit();
+        } else {
+          client.disconnect?.();
+        }
+      } catch {
+        client.disconnect?.();
+      }
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async check(
@@ -466,10 +530,10 @@ export class TenantRateLimiter {
     const normTenant = (tenantId || "anonymous").trim().toLowerCase() || "anonymous";
     const normRoute = normalizeRouteBucket(route);
     const bucketKey = `${normTenant}:${method.toUpperCase()}:${normRoute}`;
+    const nowSec = options.nowTs ?? Date.now() / 1000;
 
     const client = await this.resolveRedisClient();
     if (client !== null) {
-      const nowSec = options.nowTs ?? Date.now() / 1000;
       const minuteSlot = Math.floor(nowSec / 60);
       const redisKey = `${this.keyPrefix}:${bucketKey}:${minuteSlot}`;
       try {
@@ -497,30 +561,28 @@ export class TenantRateLimiter {
           reason: "OK",
         };
       } catch {
-        // Fail-closed fallback onto bounded local limiter
-        return this.local.checkAndConsume(bucketKey, { nowTs: options.nowTs });
+        // Fail-closed fallback onto bounded local limiter (using unified epoch clock)
+        return this.local.checkAndConsume(bucketKey, { nowTs: nowSec });
       }
     }
 
-    return this.local.checkAndConsume(bucketKey, { nowTs: options.nowTs });
+    return this.local.checkAndConsume(bucketKey, { nowTs: nowSec });
   }
 }
 
 export function extractRateLimitTenant(
   headers: Record<string, string | string[] | undefined>,
   clientHost?: string | null,
+  options: { trustTenantHeader?: boolean } = {},
 ): string {
   const lower: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
     if (typeof v === "string") lower[k.toLowerCase()] = v;
     else if (Array.isArray(v) && v.length > 0) lower[k.toLowerCase()] = v[0] ?? "";
   }
-  const explicit = (lower["x-tenant-id"] || lower["x-org-id"] || "").trim();
-  if (explicit) return explicit.slice(0, 128);
-  const auth = (lower["authorization"] || "").trim();
-  if (auth) {
-    const digest = crypto.createHash("sha256").update(auth, "utf8").digest("hex").slice(0, 16);
-    return `bearer:${digest}`;
+  if (options.trustTenantHeader) {
+    const explicit = (lower["x-tenant-id"] || lower["x-org-id"] || "").trim();
+    if (explicit) return explicit.slice(0, 128);
   }
   return `ip:${(clientHost || "local").trim()}`;
 }
@@ -549,12 +611,21 @@ export function getAppRateLimiter(app: FastifyInstance): TenantRateLimiter | und
   return APP_GOV_STATE.get(app)?.rateLimiter;
 }
 
+const MCP_AUTH_PRINCIPALS = new WeakMap<FastifyRequest, unknown>();
+
+/** Retrieve the verified principal attached by `registerMcpBearerAuthHook` for the current request. */
+export function getMcpAuthPrincipal<T = unknown>(request: FastifyRequest): T | undefined {
+  return MCP_AUTH_PRINCIPALS.get(request) as T | undefined;
+}
+
 export function makeTenantRateLimitPreHandler(options: {
   limiter?: TenantRateLimiter;
   maxRequestsPerMinute?: number;
   redisClient?: AsyncRedisEvalLike | null;
   metrics?: MeowMetricsRegistry;
   serviceName?: string;
+  tenantExtractor?: (request: FastifyRequest) => string;
+  trustTenantHeader?: boolean;
 } = {}): (request: FastifyRequest, reply: FastifyReply) => Promise<void> {
   const resolvedLimiter =
     options.limiter ??
@@ -565,9 +636,15 @@ export function makeTenantRateLimitPreHandler(options: {
   const serviceName = options.serviceName ?? "meow-service";
 
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const tenantId = extractRateLimitTenant(request.headers, request.ip || "local");
-    const routePath = request.url.split("?")[0] ?? "/";
-    const routeBucket = normalizeRouteBucket(routePath);
+    const tenantId = options.tenantExtractor
+      ? options.tenantExtractor(request)
+      : extractRateLimitTenant(request.headers, request.ip || "local", {
+          trustTenantHeader: options.trustTenantHeader,
+        });
+    const matchedRoute = request.routeOptions?.url;
+    const routeBucket = matchedRoute
+      ? normalizeRouteBucket(matchedRoute)
+      : "__unmatched__";
     const verdict = await resolvedLimiter.check(tenantId, routeBucket, request.method);
     if (!verdict.allowed) {
       if (options.metrics) {
@@ -627,7 +704,10 @@ export function registerMcpBearerAuthHook(
     }
 
     try {
-      await options.verifier(authHeader);
+      const principal = await options.verifier(authHeader);
+      if (principal !== undefined) {
+        MCP_AUTH_PRINCIPALS.set(request, principal);
+      }
     } catch (err) {
       const errObj = err as { code?: string; error_code?: string; statusCode?: number; status_code?: number };
       const errCode = String(errObj.code ?? errObj.error_code ?? "AUTH_INVALID");
@@ -673,9 +753,19 @@ export function mountMetricsRoute(
     options.metricsBearerToken !== undefined && options.metricsBearerToken !== null
       ? options.metricsBearerToken
       : (process.env["MEOW_METRICS_BEARER_TOKEN"] ?? "").trim();
+  const runtimeEnv = (
+    process.env["MEOW_ENVIRONMENT"] ??
+    process.env["MEOW_ENV"] ??
+    process.env["NODE_ENV"] ??
+    "dev"
+  ).trim();
+  const requireAuthInProd = !isDevEnvironment(runtimeEnv);
 
   app.get("/metrics", async (request, reply) => {
-    if (expectedToken) {
+    if (expectedToken || requireAuthInProd) {
+      if (!expectedToken) {
+        return reply.code(401).send({ detail: "METRICS_BEARER_TOKEN_NOT_CONFIGURED_IN_PROD" });
+      }
       const auth =
         typeof request.headers["authorization"] === "string"
           ? request.headers["authorization"]
@@ -714,6 +804,7 @@ export function installStandardHttpGovernance(
     mountMetrics?: boolean;
     exemptPaths?: ReadonlySet<string>;
     deferWebsocketRateLimit?: boolean;
+    trustTenantHeader?: boolean;
   },
 ): [TenantRateLimiter, MeowMetricsRegistry] {
   let resolvedRpm: number;
@@ -743,11 +834,17 @@ export function installStandardHttpGovernance(
   state.metricsRegistry = registry;
   state.rateLimiter = limiter;
 
+  app.addHook("onClose", async () => {
+    await limiter.close();
+  });
+
   const exemptPaths = options.exemptPaths ?? DEFAULT_EXEMPT_OPS_PATHS;
+  const trustTenantHeader = options.trustTenantHeader ?? false;
 
   app.addHook("onRequest", async (request, reply) => {
     const reqPath = request.url.split("?")[0] ?? "/";
-    const routeBucket = normalizeRouteBucket(reqPath);
+    const matchedUrl = request.routeOptions?.url;
+    const routeBucket = matchedUrl ? normalizeRouteBucket(matchedUrl) : "__unmatched__";
     const upgradeHdr = request.headers["upgrade"];
     const isWsUpgrade =
       typeof upgradeHdr === "string" && upgradeHdr.trim().toLowerCase() === "websocket";
@@ -757,8 +854,10 @@ export function installStandardHttpGovernance(
     }
     const method = isWsUpgrade ? "WS" : request.method.toUpperCase();
     if (!exemptPaths.has(reqPath)) {
-      const tenantId = extractRateLimitTenant(request.headers, request.ip || "local");
-      const verdict = await limiter.check(tenantId, routeBucket, method);
+      const rateLimitKey = extractRateLimitTenant(request.headers, request.ip || "local", {
+        trustTenantHeader,
+      });
+      const verdict = await limiter.check(rateLimitKey, routeBucket, method);
       if (!verdict.allowed) {
         registry.inc("meow_rate_limit_rejected_total", 1, {
           labels: {
@@ -785,8 +884,8 @@ export function installStandardHttpGovernance(
   });
 
   app.addHook("onResponse", async (request, reply) => {
-    const reqPath = request.url.split("?")[0] ?? "/";
-    const routeBucket = normalizeRouteBucket(reqPath);
+    const matchedUrl = request.routeOptions?.url;
+    const routeBucket = matchedUrl ? normalizeRouteBucket(matchedUrl) : "__unmatched__";
     const method = request.method.toUpperCase();
     const statusStr = String(reply.statusCode);
     registry.inc("meow_http_requests_total", 1, {
@@ -828,7 +927,7 @@ export function installStandardHttpGovernance(
 
 /**
  * Normalize `Accept` header for `@modelcontextprotocol/sdk` Streamable HTTP transport.
- * Real clients (`curl`, `fetch`, `httpx`, browsers) send `Accept: *\/\*` or `application/json`,
+ * Real clients (`curl`, `fetch`, browsers) send `Accept: *\/\*` or `application/json`,
  * which otherwise triggers HTTP 406 from MCP SDK's dual-MIME negotiation check.
  */
 export function normalizeMcpStreamableAccept(headers: Headers): void {
@@ -842,11 +941,18 @@ export function normalizeMcpStreamableAccept(headers: Headers): void {
 
 /**
  * Convert a Fastify request into a clean Web Standard `Request` for MCP Streamable HTTP,
- * stripping stale `content-length`/`transfer-encoding` and normalizing `Accept`.
+ * stripping stale `content-length`/`transfer-encoding`, guarding malformed `Host`, and normalizing `Accept`.
  */
 export function buildWebRequestFromFastify(request: FastifyRequest): Request {
-  const host = request.headers.host ?? "127.0.0.1";
-  const url = `http://${host}${request.url}`;
+  const proto = request.protocol === "https" ? "https" : "http";
+  const rawHost = typeof request.headers.host === "string" ? request.headers.host.trim() : "";
+  const safePath = request.url.startsWith("/") ? request.url : `/${request.url}`;
+  let url: string;
+  try {
+    url = new URL(safePath, `${proto}://${rawHost || "127.0.0.1"}`).toString();
+  } catch {
+    url = new URL(safePath, `${proto}://127.0.0.1`).toString();
+  }
   const headers = new Headers();
   for (const [k, v] of Object.entries(request.headers)) {
     const lk = k.toLowerCase();
@@ -870,6 +976,7 @@ export function buildWebRequestFromFastify(request: FastifyRequest): Request {
 
 /**
  * Forward a Web Standard `Response` returned by `@modelcontextprotocol/sdk` onto Fastify `reply`.
+ * Streams `text/event-stream` bodies without buffering and strips hop-by-hop headers.
  */
 export async function writeWebResponseToFastify(
   reply: FastifyReply,
@@ -877,8 +984,16 @@ export async function writeWebResponseToFastify(
 ): Promise<FastifyReply> {
   reply.code(webResponse.status);
   webResponse.headers.forEach((value, key) => {
-    reply.header(key, value);
+    if (!HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+      reply.header(key, value);
+    }
   });
+  const ct = (webResponse.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.includes("text/event-stream") && webResponse.body) {
+    return reply.send(
+      Readable.fromWeb(webResponse.body as unknown as NodeWebReadableStream),
+    );
+  }
   const text = await webResponse.text();
   return reply.send(text);
 }

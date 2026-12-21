@@ -173,7 +173,7 @@ describe("MeowWiki HTTP security negative tests", () => {
 
   it("rate-limits unauthenticated /mcp floods with 429 and preserves rollback/reviews router semantics", async () => {
     const svc = await WikiService.createStandalone();
-    const app = createWikiOnlyApp(svc, { rateLimitRpm: 2 });
+    const app = createWikiOnlyApp(svc, { rateLimitRpm: 3 });
     const tok = issueDevJwt({
       tenantId: "tenant_r",
       userId: "u_r",
@@ -187,7 +187,7 @@ describe("MeowWiki HTTP security negative tests", () => {
 
     try {
       // Unauthenticated /mcp flood hits 429 before 401 once RPM is exceeded
-      for (let i = 0; i < 2; i += 1) {
+      for (let i = 0; i < 3; i += 1) {
         const res = await app.inject({
           method: "POST",
           url: "/mcp",

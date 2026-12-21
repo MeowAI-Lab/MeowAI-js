@@ -35,7 +35,11 @@ bootstrap_ts_repo() {
   (
     cd "${repo_dir}"
     if [[ ! -d node_modules || "${FORCE_RECREATE}" == "true" ]]; then
-      npm install --no-audit --no-fund
+      if [[ -f package-lock.json ]]; then
+        npm ci --no-audit --no-fund
+      else
+        npm install --no-audit --no-fund
+      fi
     fi
     if [[ "${name}" != "MeowConsole" ]]; then
       npm run build

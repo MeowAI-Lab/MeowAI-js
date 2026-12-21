@@ -1,6 +1,5 @@
 /**
  * Wave 4 P5 unit tests: OTLP/HTTP Span Exporter, SQLite WAL FinOps Store, Golden Eval Runner.
- * 1:1 port of `MeowAI-python/MeowCore/tests/test_wave4_p5_otel_billing_eval.py`.
  */
 
 import fs from "node:fs";

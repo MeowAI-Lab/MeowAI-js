@@ -136,7 +136,13 @@ const CHECK_EXTS = new Set([
   ".sh",
   ".txt",
   ".example",
+  ".conf",
+  ".html",
+  ".css",
+  ".toml",
 ]);
+
+const CHECK_BASENAMES = new Set(["Dockerfile", "Makefile", ".gitleaks.toml"]);
 
 const SIBLING_PACKAGES = {
   MeowRAG: "@meowai/rag",
@@ -174,10 +180,43 @@ function walkFiles(dir, onDir, onFile) {
 function checkSingleRepoIsolation() {
   const isoViolations = [];
   const allPkgs = new Set(Object.values(SIBLING_PACKAGES));
-  for (const [repoName, ownPkg] of Object.entries(SIBLING_PACKAGES)) {
-    const srcDir = path.join(ROOT, repoName, "src");
-    if (!fs.existsSync(srcDir)) continue;
+  const siblingRepoNames = Object.keys(SIBLING_PACKAGES);
+  const allRepoEntries = [
+    ...Object.entries(SIBLING_PACKAGES),
+    ["MeowCore", "@meowai/core"],
+    ["MeowConsole", "meowconsole"],
+  ];
+
+  const RELATIVE_SIBLING_RE =
+    /(?:from|import|require)\s*(?:\(\s*)?["'](?:\.\.\/)+(Meow(?:RAG|Wiki|Flow|Harness|Gate|Voice|Hub|Console))(\/[^"']*)?["']/g;
+
+  for (const [repoName, ownPkg] of allRepoEntries) {
+    const repoRoot = path.join(ROOT, repoName);
     const forbidden = new Set([...allPkgs].filter((p) => p !== ownPkg));
+
+    // Check package.json dependencies for illegal cross-sibling declarations
+    const pkgPath = path.join(repoRoot, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+        for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+          const deps = pkg[section];
+          if (!deps || typeof deps !== "object") continue;
+          for (const depName of Object.keys(deps)) {
+            if (forbidden.has(depName)) {
+              isoViolations.push(
+                `[CROSS_REPO_DEP:${depName}] ${repoName}/package.json (${section}) illegally declares sibling '${depName}'`,
+              );
+            }
+          }
+        }
+      } catch {
+        // ignore parse errors; verified by npm/tsc
+      }
+    }
+
+    const srcDir = path.join(repoRoot, "src");
+    if (!fs.existsSync(srcDir)) continue;
     walkFiles(srcDir, null, (filePath) => {
       const ext = path.extname(filePath);
       if (![".ts", ".tsx", ".js", ".mjs", ".cjs"].includes(ext)) return;
@@ -189,6 +228,16 @@ function checkSingleRepoIsolation() {
         if (pkg && forbidden.has(pkg)) {
           isoViolations.push(
             `[CROSS_REPO_IMPORT:${pkg}] ${path.relative(ROOT, filePath)} illegally imports sibling '${pkg}'`,
+          );
+        }
+      }
+      RELATIVE_SIBLING_RE.lastIndex = 0;
+      let rm;
+      while ((rm = RELATIVE_SIBLING_RE.exec(text)) !== null) {
+        const targetRepo = rm[1];
+        if (targetRepo && targetRepo !== repoName && siblingRepoNames.includes(targetRepo)) {
+          isoViolations.push(
+            `[CROSS_REPO_RELATIVE_IMPORT:${targetRepo}] ${path.relative(ROOT, filePath)} illegally imports sibling path '${targetRepo}'`,
           );
         }
       }
@@ -227,7 +276,7 @@ function main() {
         violations.push(`[FORBIDDEN_DATASET] ${relDisplay}`);
       }
 
-      if (!CHECK_EXTS.has(ext) && !base.startsWith(".env")) return;
+      if (!CHECK_EXTS.has(ext) && !CHECK_BASENAMES.has(base) && !base.startsWith(".env")) return;
       const text = fs.readFileSync(fullFile, "utf-8");
       const lines = text.split(/\r?\n/);
       for (let i = 0; i < lines.length; i += 1) {

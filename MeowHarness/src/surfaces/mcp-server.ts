@@ -51,7 +51,7 @@ export function buildMcpServer(
       description: "Trigger a PlanMode or governed harness run.",
       inputSchema: {
         prompt: z.string(),
-        mode: z.nativeEnum(PermissionMode).optional().default(PermissionMode.PLAN),
+        mode: z.enum(PermissionMode).optional().default(PermissionMode.PLAN),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },

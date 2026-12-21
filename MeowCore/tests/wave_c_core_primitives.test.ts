@@ -1,6 +1,5 @@
 /**
  * Wave C (C-01 & C-05) Core Tests: Shared CJK Compaction Summary & Schema Version Guards.
- * 1:1 port of `MeowAI-python/MeowCore/tests/test_wave_c_core_primitives.py`.
  */
 
 import fs from "node:fs";

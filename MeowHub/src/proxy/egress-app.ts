@@ -31,7 +31,7 @@ const RegisterBindingRequestSchema = z.object({
 const ForwardEgressRequestSchema = z.object({
   method: z.string().default("POST"),
   url: z.string(),
-  headers: z.record(z.string()).default({}),
+  headers: z.record(z.string(), z.string()).default({}),
   body_text: z.string().default(""),
   simulate_upstream_response: z.string().nullable().optional(),
   timeout_seconds: z.number().gt(0).lte(120).default(30.0),

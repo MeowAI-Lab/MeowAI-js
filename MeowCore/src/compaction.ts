@@ -113,28 +113,31 @@ export class StructuredCompactionSummary {
   }
 
   public renderXml(): string {
+    const esc = (raw: string): string =>
+      raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const safeGoal = esc(this.goal);
     const lines: string[] = [
-      `<original_question>${this.goal}</original_question>`,
+      `<original_question>${safeGoal}</original_question>`,
       '<compaction_summary read_only="true">',
-      `<goal>${this.goal}</goal>`,
+      `<goal>${safeGoal}</goal>`,
       "<hard_constraints>",
       ...(this.hard_constraints.length > 0
-        ? this.hard_constraints.map((item) => `- ${item}`)
+        ? this.hard_constraints.map((item) => `- ${esc(item)}`)
         : ["- (none)"]),
       "</hard_constraints>",
       "<decisions>",
       ...(this.decisions.length > 0
-        ? this.decisions.map((item) => `- ${item}`)
+        ? this.decisions.map((item) => `- ${esc(item)}`)
         : ["- (none)"]),
       "</decisions>",
       "<artifacts>",
       ...(this.artifacts.length > 0
-        ? this.artifacts.map((item) => `- ${item}`)
+        ? this.artifacts.map((item) => `- ${esc(item)}`)
         : ["- (none)"]),
       "</artifacts>",
       "<exact_ids>",
       ...(this.exact_ids.length > 0
-        ? this.exact_ids.map((item) => `- ${item}`)
+        ? this.exact_ids.map((item) => `- ${esc(item)}`)
         : ["- (none)"]),
       "</exact_ids>",
       "</compaction_summary>",

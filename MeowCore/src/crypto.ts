@@ -1,7 +1,7 @@
 /**
  * Shared Cryptographic Primitives: UTF-16 RFC 8785 JCS, HMAC-SHA256 UI Challenge & Array, Ed25519, AES-256-GCM.
  *
- * Guaranteed byte-for-byte parity with `MeowAI-python/MeowCore` and `MeowConsole`:
+ * Guaranteed byte-for-byte wire consistency between backend services and `MeowConsole`:
  * 1. `canonicalizeJcs`: UTF-16 code-unit key sort, rejects `NaN`/`Infinity`, normalizes `-0` -> `"0"`,
  *    exact ECMAScript ES2015 `Number::toString` per RFC 8785 §3.2.2.3.
  * 2. `issueHmacUiChallenge` / `verifyHmacUiChallenge`: exact stateless `<b64url(jcs)>.<hex_hmac>`.
@@ -170,12 +170,13 @@ export function verifyHmacUiChallenge(
   ) {
     return [false, "STALE_POLICY_VERSION", null];
   }
-  if (typeof expiresAtRaw === "string") {
-    const ts = options.now ?? new Date();
-    const exp = new Date(expiresAtRaw);
-    if (Number.isNaN(exp.getTime()) || ts.getTime() > exp.getTime()) {
-      return [false, "TICKET_EXPIRED_FAIL_CLOSED", null];
-    }
+  if (typeof expiresAtRaw !== "string" || !expiresAtRaw.trim()) {
+    return [false, "TICKET_EXPIRED_FAIL_CLOSED", null];
+  }
+  const ts = options.now ?? new Date();
+  const exp = new Date(expiresAtRaw);
+  if (Number.isNaN(exp.getTime()) || ts.getTime() > exp.getTime()) {
+    return [false, "TICKET_EXPIRED_FAIL_CLOSED", null];
   }
   return [true, "VERIFIED", parsed];
 }
@@ -231,7 +232,7 @@ export class Aes256GcmVaultCipher {
     }
     const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
-    // Wire-identical with Python cryptography AESGCM (ciphertext || 16-byte auth tag)
+    // Standard AES-256-GCM wire format: ciphertext || 16-byte authentication tag
     const combined = Buffer.concat([encrypted, tag]);
     return `v1.${b64urlEncode(nonce)}.${b64urlEncode(combined)}`;
   }
@@ -308,10 +309,18 @@ export class PinnedKeyRegistry {
     return entry.public_key;
   }
 
-  public getSigningPrivateKey(keyId: string, expectedRole: KeyRole): KeyObject {
+  public getSigningPrivateKey(
+    keyId: string,
+    expectedRole: KeyRole,
+    options: { now?: Date | null } = {},
+  ): KeyObject {
     const entry = this.keys.get(keyId);
     if (!entry || entry.role !== expectedRole || entry.revoked || !entry.private_key) {
       throw new Error(`UNPINNED_OR_REVOKED_KEY:${keyId}`);
+    }
+    const ts = options.now ?? new Date();
+    if (ts.getTime() > entry.expires_at.getTime()) {
+      throw new Error(`KEY_EXPIRED:${keyId}`);
     }
     return entry.private_key;
   }
@@ -430,6 +439,12 @@ export function verifyDualAuthorityReceipt(
     now?: Date | null;
   },
 ): [boolean, string] {
+  if (
+    receipt.receipt_type !== "human.approval.v1" &&
+    receipt.receipt_type !== "agent.action.v1"
+  ) {
+    return [false, "INVALID_RECEIPT_TYPE"];
+  }
   const role: KeyRole =
     receipt.receipt_type === "human.approval.v1" ? "human_approver" : "agent_executor";
   const ts = options.now ?? new Date();
@@ -467,6 +482,17 @@ export function verifyDualAuthorityReceipt(
     issued_at: receipt.issued_at,
     expires_at: receipt.expires_at,
   };
+
+  const expectedReceiptHash = sha256JcsHex({
+    ...unsigned,
+    signature_b64url: receipt.signature_b64url,
+  });
+  if (
+    typeof receipt.receipt_hash !== "string" ||
+    !timingSafeEqualStr(receipt.receipt_hash, expectedReceiptHash)
+  ) {
+    return [false, "RECEIPT_HASH_MISMATCH"];
+  }
 
   try {
     const sigBytes = b64urlDecode(receipt.signature_b64url);

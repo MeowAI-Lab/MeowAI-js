@@ -115,6 +115,10 @@ export class UnifiedModelRouter {
         .slice(0, 8);
       resolvedShard = Number.parseInt(hex8, 16) % 4;
     } else {
+      if (this.orgShardCounters.size >= 10_000 && !this.orgShardCounters.has(params.orgId)) {
+        const oldestKey = this.orgShardCounters.keys().next().value;
+        if (oldestKey !== undefined) this.orgShardCounters.delete(oldestKey);
+      }
       resolvedShard = this.orgShardCounters.get(params.orgId) ?? 0;
       this.orgShardCounters.set(params.orgId, (resolvedShard + 1) % 4);
     }

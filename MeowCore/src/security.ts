@@ -9,14 +9,27 @@
  * - Tool Rug-Pull Digest Pinning Guard
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import dns from "node:dns";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 
+import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
+
 import { sha256JcsHex } from "./crypto.js";
+import {
+  SandboxSecurityError,
+  resolveWithExistingRealpath,
+  rfc3986EncodeAll,
+} from "./node-utils.js";
+
+export { SandboxSecurityError };
+
+const execFileAsync = promisify(execFile);
 
 const BLOCKED_DOH_HOSTS = new Set([
   "dns.google",
@@ -32,7 +45,7 @@ const URL_QUERY_RE = /(https?|wss?):\/\/([^/\s]+)([^\s]*)/gi;
 const GENERIC_SECRET_RE =
   /(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/g;
 
-const WINDOWS_SFN_RE = /^(?:vscode|vs[0-9a-f]{4}|gemini|gem[0-9a-f]{3})~\d+/i;
+const WINDOWS_SFN_RE = /^[^/\\]*~\d+(?:\.[^/\\]{1,3})?$/i;
 const PROTECTED_METADATA_SEGMENTS = new Set([
   ".git",
   ".vscode",
@@ -74,20 +87,13 @@ const PII_RULES: ReadonlyArray<readonly [string, RegExp, string]> = [
     /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g,
     "[REDACTED_CN_ID]",
   ],
-  ["bank_card", /(?<!\d)(?:62|4|5[1-5])\d{14,17}(?!\d)/g, "[REDACTED_BANK_CARD]"],
+  ["bank_card", /(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)/g, "[REDACTED_BANK_CARD]"],
 ];
 
 export class SsrfBlockedError extends Error {
   public constructor(message: string) {
     super(message);
     this.name = "SsrfBlockedError";
-  }
-}
-
-export class SandboxSecurityError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = "SandboxSecurityError";
   }
 }
 
@@ -139,7 +145,7 @@ function parseNumericIpv4Obfuscation(host: string): number | null {
         const v = Number.parseInt(p, 8);
         return Number.isSafeInteger(v) ? v : null;
       }
-      // Reject invalid octal like "08" fail-closed (matches Python int("08", 8) -> ValueError)
+      // Reject invalid octal like "08" fail-closed (RFC 3986 / strict radix)
       return null;
     }
     if (/^\d+$/.test(p)) {
@@ -265,7 +271,7 @@ const IPV4_NON_GLOBAL_CIDRS: ReadonlyArray<readonly [number, number]> = [
 
 const IPV6_GLOBAL_UNICAST_NET = parseIpv6BigInt("2000::")!;
 
-// Non-global / reserved subnets inside 2000::/3 (matches Python ipaddress.IPv6Address.is_global)
+// Non-global / reserved subnets inside 2000::/3 (IANA IPv6 special-purpose registry)
 const IPV6_GLOBAL_EXCLUSION_CIDRS: ReadonlyArray<readonly [bigint, number]> = [
   [parseIpv6BigInt("2001::")!, 23], // IETF protocol assignments (includes Teredo 2001:0::/32, ORCHID/ORCHIDv2, benchmarking 2001:2::/48)
   [parseIpv6BigInt("2001:db8::")!, 32], // Documentation
@@ -452,10 +458,21 @@ export class DialTimeDnsPinningGuard {
       throw new SsrfBlockedError("MISSING_HOSTNAME");
     }
 
-    if (options.hostHeader) {
-      const hdrHost = (options.hostHeader.split(":")[0] ?? "").trim().toLowerCase().replace(/\.+$/, "");
-      if (hdrHost && hdrHost !== rawHost) {
-        throw new SsrfBlockedError(`HOST_AUTHORITY_MISMATCH:${hdrHost}!=${rawHost}`);
+    if (options.hostHeader !== undefined && options.hostHeader !== null) {
+      const cleanedHeader = options.hostHeader.trim();
+      let hdrHost = "";
+      if (cleanedHeader) {
+        try {
+          hdrHost = new URL(`http://${cleanedHeader}`).hostname
+            .toLowerCase()
+            .replace(/^\[|\]$/g, "")
+            .replace(/\.+$/, "");
+        } catch {
+          throw new SsrfBlockedError(`INVALID_HOST_HEADER:${cleanedHeader}`);
+        }
+      }
+      if (!hdrHost || hdrHost !== rawHost) {
+        throw new SsrfBlockedError(`HOST_AUTHORITY_MISMATCH:${hdrHost || "<empty>"}!=${rawHost}`);
       }
     }
 
@@ -562,7 +579,7 @@ export function stripCrossHostRedirectHeaders(params: {
     const redir = new URL(params.redirectUrl);
     sameOrigin = orig.origin.toLowerCase() === redir.origin.toLowerCase();
   } catch {
-    // Relative or malformed redirect target: fail-closed and strip sensitive headers (matches Python urlsplit)
+    // Relative or malformed redirect target: fail-closed and strip sensitive headers
     sameOrigin = false;
   }
   if (sameOrigin) {
@@ -575,12 +592,94 @@ export function stripCrossHostRedirectHeaders(params: {
       lk !== "authorization" &&
       lk !== "cookie" &&
       lk !== "proxy-authorization" &&
-      lk !== "x-api-key"
+      lk !== "x-api-key" &&
+      lk !== "x-goog-api-key" &&
+      lk !== "x-auth-token"
     ) {
       stripped[k] = v;
     }
   }
   return stripped;
+}
+
+/**
+ * Build a dial-time IP-pinned `undici.Agent` that forces TCP connection exclusively to
+ * `pinned.pinned_ip` while preserving TLS SNI (`servername: pinned.sni_host`).
+ * Eliminates DNS Rebinding TOCTOU between SSRF validation and actual HTTP dispatch.
+ */
+export function createPinnedUndiciAgent(
+  pinned: PinnedDialTarget,
+  options: {
+    connectTimeoutMs?: number;
+    headersTimeoutMs?: number;
+    bodyTimeoutMs?: number;
+  } = {},
+): Agent {
+  const family: 4 | 6 = net.isIPv6(pinned.pinned_ip) ? 6 : 4;
+  return new Agent({
+    connections: 4,
+    headersTimeout: options.headersTimeoutMs ?? 15_000,
+    bodyTimeout: options.bodyTimeoutMs ?? 30_000,
+    connect: {
+      timeout: options.connectTimeoutMs ?? 10_000,
+      servername: net.isIP(pinned.sni_host) === 0 ? pinned.sni_host : undefined,
+      lookup: (_hostname, _opts, callback) => {
+        callback(null, [{ address: pinned.pinned_ip, family }]);
+      },
+    },
+  });
+}
+
+/**
+ * Perform an SSRF-safe, dial-time IP-pinned HTTP request with redirects rejected (`redirect: "error"`
+ * or `"manual"`). Automatically closes the pinned agent after the response body is fully handled or
+ * returns the agent alongside the response when `keepOpen` is true.
+ */
+export async function pinnedFetch(
+  urlStr: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | Uint8Array;
+    timeoutMs?: number;
+    redirect?: "manual" | "error";
+    allowedHosts?: Iterable<string> | null;
+    resolver?: AsyncIpResolver | null;
+    pinnedTarget?: PinnedDialTarget | null;
+  } = {},
+): Promise<{ response: Response; pinned: PinnedDialTarget; close: () => Promise<void> }> {
+  const pinned =
+    options.pinnedTarget ??
+    (await validateUrlSsrfAsync(urlStr, {
+      allowedHosts: options.allowedHosts,
+      resolver: options.resolver,
+    }));
+  const agent = createPinnedUndiciAgent(pinned, {
+    connectTimeoutMs: options.timeoutMs ?? 10_000,
+    headersTimeoutMs: options.timeoutMs ?? 15_000,
+    bodyTimeoutMs: options.timeoutMs ?? 30_000,
+  });
+  try {
+    const reqInit: UndiciRequestInit = {
+      method: options.method ?? "GET",
+      headers: options.headers,
+      body: options.body,
+      redirect: options.redirect ?? "manual",
+      dispatcher: agent,
+      signal: options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
+    };
+    const resp = (await undiciFetch(urlStr, reqInit)) as unknown as Response;
+    return {
+      response: resp,
+      pinned,
+      close: async () => {
+        await agent.close();
+      },
+    };
+  } catch (err) {
+    await agent.close();
+    throw err;
+  }
 }
 
 export function validateUrlSsrf(
@@ -603,21 +702,26 @@ export function validateUrlSsrf(
   if (parsed.username || parsed.password) {
     throw new SsrfBlockedError("Credentials in URL are forbidden.");
   }
-  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const hostname = parsed.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (!hostname) {
     throw new SsrfBlockedError("URL hostname is empty.");
   }
   if (options.allowedHosts != null) {
-    const allowedSet = new Set([...options.allowedHosts].map((h) => h.toLowerCase()));
+    const allowedSet = new Set(
+      [...options.allowedHosts].map((h) => h.trim().toLowerCase().replace(/\.+$/, "")),
+    );
     if (!allowedSet.has(hostname)) {
       throw new SsrfBlockedError(`Hostname '${hostname}' not in SSRF allowlist.`);
     }
   }
-  if (BLOCKED_DOH_HOSTS.has(hostname)) {
-    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}`);
-  }
-
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  if (port === 853 || BLOCKED_DOH_HOSTS.has(hostname)) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}:${port}`);
+  }
   let resolvedIps: string[];
   const obf = parseNumericIpv4Obfuscation(hostname);
   if (obf !== null) {
@@ -678,21 +782,26 @@ export async function validateUrlSsrfAsync(
   if (parsed.username || parsed.password) {
     throw new SsrfBlockedError("Credentials in URL are forbidden.");
   }
-  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const hostname = parsed.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (!hostname) {
     throw new SsrfBlockedError("URL hostname is empty.");
   }
   if (options.allowedHosts != null) {
-    const allowedSet = new Set([...options.allowedHosts].map((h) => h.toLowerCase()));
+    const allowedSet = new Set(
+      [...options.allowedHosts].map((h) => h.trim().toLowerCase().replace(/\.+$/, "")),
+    );
     if (!allowedSet.has(hostname)) {
       throw new SsrfBlockedError(`Hostname '${hostname}' not in SSRF allowlist.`);
     }
   }
-  if (BLOCKED_DOH_HOSTS.has(hostname)) {
-    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}`);
-  }
-
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  if (port === 853 || BLOCKED_DOH_HOSTS.has(hostname)) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}:${port}`);
+  }
   let resolvedIps: string[];
   const obf = parseNumericIpv4Obfuscation(hostname);
   if (obf !== null) {
@@ -749,32 +858,59 @@ export function scrubUrlsForLogs(text: string): string {
   return text.replace(URL_QUERY_RE, (_m, scheme: string, host: string) => `${scheme}://${host}/***`);
 }
 
-export function redactByokTelemetryCopy(payload: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  const sensitiveKeys = new Set([
-    "byok",
-    "api_key",
-    "apikey",
-    "authorization",
-    "refresh_token",
-    "client_secret",
-  ]);
-  for (const [k, v] of Object.entries(payload)) {
-    if (sensitiveKeys.has(k.toLowerCase())) {
-      out[k] = "[redacted]";
-    } else if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = redactByokTelemetryCopy(v as Record<string, unknown>);
-    } else if (Array.isArray(v)) {
-      out[k] = v.map((item) =>
-        item !== null && typeof item === "object" && !Array.isArray(item)
-          ? redactByokTelemetryCopy(item as Record<string, unknown>)
-          : item,
-      );
-    } else {
-      out[k] = v;
-    }
+const SENSITIVE_TELEMETRY_KEYS: ReadonlySet<string> = new Set([
+  "byok",
+  "api_key",
+  "apikey",
+  "authorization",
+  "refresh_token",
+  "access_token",
+  "client_secret",
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "cookie",
+  "set-cookie",
+  "private_key",
+  "hmac_secret",
+  "prompt",
+  "completion",
+  "messages",
+  "gen_ai.prompt",
+  "gen_ai.completion",
+  "input_messages",
+  "output_messages",
+]);
+
+function redactTelemetryValue(value: unknown, activeStack: WeakSet<object>): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
   }
-  return out;
+  if (activeStack.has(value)) {
+    return "[Circular]";
+  }
+  activeStack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactTelemetryValue(item, activeStack));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_TELEMETRY_KEYS.has(k.trim().toLowerCase())) {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = redactTelemetryValue(v, activeStack);
+      }
+    }
+    return out;
+  } finally {
+    activeStack.delete(value);
+  }
+}
+
+export function redactByokTelemetryCopy(payload: Record<string, unknown>): Record<string, unknown> {
+  return redactTelemetryValue(payload, new WeakSet<object>()) as Record<string, unknown>;
 }
 
 function htmlEscape(s: string): string {
@@ -784,13 +920,6 @@ function htmlEscape(s: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#x27;");
-}
-
-function rfc3986EncodeAll(s: string): string {
-  return encodeURIComponent(s).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
 }
 
 function asciiJsonEscapeInner(s: string): string {
@@ -823,15 +952,31 @@ function eightEncodingVariants(secret: string): Set<string> {
     const padded = Buffer.concat([Buffer.alloc(offset, 0x58), raw]);
     for (const enc of [padded.toString("base64"), padded.toString("base64url")]) {
       const stripped = enc.replace(/=+$/, "");
-      const core = stripped.length > 10 ? stripped.slice(4, -2) : stripped;
-      if (core.length >= 8) {
-        variants.add(core);
+      if (offset === 0) {
+        if (stripped.length >= 6) {
+          variants.add(stripped);
+        }
+        if (stripped.length > 10) {
+          const core = stripped.slice(4, -2);
+          if (core.length >= 8) variants.add(core);
+        }
+      } else {
+        const core = stripped.length > 10 ? stripped.slice(4, -2) : stripped;
+        if (core.length >= 8) {
+          variants.add(core);
+        }
       }
     }
   }
-  variants.add(raw.toString("hex"));
-  variants.add(encodeURIComponent(secret));
-  variants.add(rfc3986EncodeAll(secret));
+  const hexLower = raw.toString("hex");
+  variants.add(hexLower);
+  variants.add(hexLower.toUpperCase());
+  const uriEnc = encodeURIComponent(secret);
+  const rfcEnc = rfc3986EncodeAll(secret);
+  variants.add(uriEnc);
+  variants.add(uriEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
+  variants.add(rfcEnc);
+  variants.add(rfcEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
   return new Set([...variants].filter((v) => v.length >= 6));
 }
 
@@ -876,12 +1021,32 @@ export class EightEncodingStreamRedactor {
   }
 
   public feedChunk(chunk: string): string {
-    const combined = this.tail + chunk;
-    const [redacted] = this.redactText(combined);
-    const keep = Math.min(redacted.length, this.maxVariantLen);
-    const emit = keep > 0 ? redacted.slice(0, redacted.length - keep) : redacted;
-    this.tail = keep > 0 ? redacted.slice(redacted.length - keep) : "";
-    return emit;
+    const combined = stripInvisibleUnicode(this.tail + chunk);
+    const minHoldback = Math.max(this.maxVariantLen, 64);
+    if (combined.length <= minHoldback) {
+      this.tail = combined;
+      return "";
+    }
+    let cut = combined.length - minHoldback;
+    // Never cut inside a token/key (walk back up to 256 chars to a non-token boundary)
+    let walked = 0;
+    while (cut > 0 && walked < 256 && /[A-Za-z0-9_+/-]/.test(combined[cut - 1]!)) {
+      cut -= 1;
+      walked += 1;
+    }
+    if (cut <= 0) {
+      // Single unbroken token longer than minHoldback + 256: fall back to minHoldback boundary
+      if (combined.length > minHoldback + 256) {
+        cut = combined.length - minHoldback;
+      } else {
+        this.tail = combined;
+        return "";
+      }
+    }
+    const prefix = combined.slice(0, cut);
+    this.tail = combined.slice(cut);
+    const [redacted] = this.redactText(prefix);
+    return redacted;
   }
 
   public flush(): string {
@@ -929,25 +1094,6 @@ export class FailClosedPiiRedactor {
 // 3. Filesystem Containment, Streaming ZIP Bomb, Bare-Git & Exception Hygiene
 // ---------------------------------------------------------------------------
 
-function resolveWithExistingRealpath(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const partsToReattach: string[] = [];
-  let cursor = abs;
-  while (!fs.existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    partsToReattach.unshift(path.basename(cursor));
-    cursor = parent;
-  }
-  let realBase: string;
-  try {
-    realBase = fs.realpathSync(cursor);
-  } catch {
-    realBase = cursor;
-  }
-  return partsToReattach.length > 0 ? path.join(realBase, ...partsToReattach) : realBase;
-}
-
 export function isPathRelativeTo(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
@@ -965,7 +1111,7 @@ export function resolveContainedPath(
     throw new SandboxSecurityError(`WINDOWS_DRIVE_OR_BACKSLASH_FORBIDDEN:${candidatePath}`);
   }
 
-  for (const seg of candidatePath.split("/")) {
+  const checkSegment = (seg: string): void => {
     const cleanedSeg = seg.replace(/[ .]+$/, "");
     if (seg.includes(":")) {
       throw new SandboxSecurityError(`NTFS_ADS_STREAM_FORBIDDEN:${seg}`);
@@ -976,6 +1122,10 @@ export function resolveContainedPath(
     if (!options.allowProtectedMetadata && PROTECTED_METADATA_SEGMENTS.has(cleanedSeg.toLowerCase())) {
       throw new SandboxSecurityError(`PROTECTED_METADATA_WRITE_FORBIDDEN:${cleanedSeg}`);
     }
+  };
+
+  for (const seg of candidatePath.split("/")) {
+    checkSegment(seg);
   }
 
   const rootReal = resolveWithExistingRealpath(workspaceRoot);
@@ -988,6 +1138,15 @@ export function resolveContainedPath(
     throw new SandboxSecurityError(
       `PATH_ESCAPE_BLOCKED:target=${resolved} not inside root=${rootReal}`,
     );
+  }
+
+  // Re-verify resolved relative path segments after symlink expansion to block internal
+  // symlink aliases pointing into `.git`, `.vscode`, `.claude`, etc.
+  const resolvedRel = path.relative(rootReal, resolved);
+  if (resolvedRel) {
+    for (const seg of resolvedRel.split(path.sep)) {
+      checkSegment(seg);
+    }
   }
   return resolved;
 }
@@ -1003,14 +1162,8 @@ interface ParsedZipEntry {
 }
 
 function zipCrc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc ^= buf[i]!;
-    for (let j = 0; j < 8; j += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  // Node.js 24+ native C++ zlib.crc32 (replaces slow JS bit-by-bit loop)
+  return zlib.crc32(buf) >>> 0;
 }
 
 function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
@@ -1190,69 +1343,164 @@ export function safeExtractZipStreaming(
   return extractedPaths;
 }
 
-export function readSandboxGitDiffSafely(sandboxRepoDir: string): Record<string, unknown> {
-  const repo = resolveWithExistingRealpath(sandboxRepoDir);
-  const gitDir = path.join(repo, ".git");
-  if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) {
-    return { has_git: false, status_lines: [], alternates_stripped: false };
+const SAFE_GIT_COPY_MAX_BYTES = 32 * 1024 * 1024;
+
+function copyGitPathNoSymlinks(
+  src: string,
+  dst: string,
+  budget: { remainingBytes: number },
+): void {
+  const st = fs.lstatSync(src);
+  if (st.isSymbolicLink()) {
+    throw new SandboxSecurityError(`GIT_METADATA_SYMLINK_FORBIDDEN:${src}`);
+  }
+  if (st.isDirectory()) {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const entry of fs.readdirSync(src)) {
+      copyGitPathNoSymlinks(path.join(src, entry), path.join(dst, entry), budget);
+    }
+    return;
+  }
+  if (!st.isFile()) {
+    throw new SandboxSecurityError(`GIT_METADATA_SPECIAL_FILE_FORBIDDEN:${src}`);
+  }
+  budget.remainingBytes -= st.size;
+  if (budget.remainingBytes < 0) {
+    throw new SandboxSecurityError("GIT_METADATA_COPY_BYTE_CAP_EXCEEDED");
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.copyFileSync(src, dst);
+}
+
+function prepareSafeBareGitDir(
+  repo: string,
+  gitDir: string,
+  tmpDir: string,
+): { safeGitDir: string; alternatesStripped: boolean; cleanEnv: NodeJS.ProcessEnv; gitArgs: string[] } {
+  const safeGitDir = path.join(tmpDir, "bare.git");
+  fs.mkdirSync(safeGitDir, { recursive: true });
+  const copyBudget = { remainingBytes: SAFE_GIT_COPY_MAX_BYTES };
+  for (const sub of ["HEAD", "index", "refs", "objects"]) {
+    const src = path.join(gitDir, sub);
+    const dst = path.join(safeGitDir, sub);
+    let exists = false;
+    try {
+      fs.lstatSync(src);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      copyGitPathNoSymlinks(src, dst, copyBudget);
+    }
   }
 
   let alternatesStripped = false;
+  const altFile = path.join(safeGitDir, "objects", "info", "alternates");
+  if (fs.existsSync(altFile)) {
+    fs.unlinkSync(altFile);
+    alternatesStripped = true;
+  }
+
+  fs.writeFileSync(
+    path.join(safeGitDir, "config"),
+    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" +
+      "\thooksPath = /dev/null\n\tfsmonitor = false\n" +
+      "[diff]\n\texternal = \n\ttextconv = \n",
+    "utf8",
+  );
+
+  const cleanEnv: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  const gitArgs = [
+    `--git-dir=${safeGitDir}`,
+    `--work-tree=${repo}`,
+    "-c",
+    "core.hooksPath=/dev/null",
+    "status",
+    "--porcelain",
+  ];
+  return { safeGitDir, alternatesStripped, cleanEnv, gitArgs };
+}
+
+export function readSandboxGitDiffSafely(sandboxRepoDir: string): Record<string, unknown> {
+  const repo = resolveWithExistingRealpath(sandboxRepoDir);
+  const gitDir = path.join(repo, ".git");
+  let gitLstat: fs.Stats | null = null;
+  try {
+    gitLstat = fs.lstatSync(gitDir);
+  } catch {
+    gitLstat = null;
+  }
+  if (!gitLstat || gitLstat.isSymbolicLink() || !gitLstat.isDirectory()) {
+    return { has_git: false, status_lines: [], alternates_stripped: false };
+  }
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowcore-bare-git-"));
   try {
-    const safeGitDir = path.join(tmpDir, "bare.git");
-    fs.mkdirSync(safeGitDir, { recursive: true });
-    for (const sub of ["HEAD", "index", "refs", "objects"]) {
-      const src = path.join(gitDir, sub);
-      const dst = path.join(safeGitDir, sub);
-      if (fs.existsSync(src)) {
-        fs.cpSync(src, dst, { recursive: true, dereference: true });
-      }
-    }
-
-    const altFile = path.join(safeGitDir, "objects", "info", "alternates");
-    if (fs.existsSync(altFile)) {
-      fs.unlinkSync(altFile);
-      alternatesStripped = true;
-    }
-
-    fs.writeFileSync(
-      path.join(safeGitDir, "config"),
-      "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" +
-        "\thooksPath = /dev/null\n\tfsmonitor = false\n" +
-        "[diff]\n\texternal = \n\ttextconv = \n",
-      "utf8",
-    );
-
-    const cleanEnv: NodeJS.ProcessEnv = {
-      PATH: process.env["PATH"] ?? "/usr/bin:/bin",
-      GIT_CONFIG_NOSYSTEM: "1",
-    };
-
+    const { alternatesStripped, cleanEnv, gitArgs } = prepareSafeBareGitDir(repo, gitDir, tmpDir);
     let stdout = "";
     let returncode = 0;
     try {
-      stdout = execFileSync(
-        "git",
-        [
-          `--git-dir=${safeGitDir}`,
-          `--work-tree=${repo}`,
-          "-c",
-          "core.hooksPath=/dev/null",
-          "status",
-          "--porcelain",
-        ],
-        { env: cleanEnv, timeout: 10_000, encoding: "utf8" },
-      );
+      stdout = execFileSync("git", gitArgs, { env: cleanEnv, timeout: 10_000, encoding: "utf8" });
     } catch (err) {
       const e = err as { status?: number; stdout?: string };
       returncode = typeof e.status === "number" ? e.status : 1;
       stdout = typeof e.stdout === "string" ? e.stdout : "";
     }
 
-    const lines = stdout
-      .split(/\r?\n/)
-      .filter((ln) => ln.trim().length > 0);
+    const lines = stdout.split(/\r?\n/).filter((ln) => ln.trim().length > 0);
+    return {
+      has_git: true,
+      returncode,
+      status_lines: lines,
+      alternates_stripped: alternatesStripped,
+      hooks_disabled: true,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Async non-blocking variant of `readSandboxGitDiffSafely` for Fastify/server paths. */
+export async function readSandboxGitDiffSafelyAsync(
+  sandboxRepoDir: string,
+): Promise<Record<string, unknown>> {
+  const repo = resolveWithExistingRealpath(sandboxRepoDir);
+  const gitDir = path.join(repo, ".git");
+  let gitLstat: fs.Stats | null = null;
+  try {
+    gitLstat = fs.lstatSync(gitDir);
+  } catch {
+    gitLstat = null;
+  }
+  if (!gitLstat || gitLstat.isSymbolicLink() || !gitLstat.isDirectory()) {
+    return { has_git: false, status_lines: [], alternates_stripped: false };
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowcore-bare-git-"));
+  try {
+    const { alternatesStripped, cleanEnv, gitArgs } = prepareSafeBareGitDir(repo, gitDir, tmpDir);
+    let stdout = "";
+    let returncode = 0;
+    try {
+      const res = await execFileAsync("git", gitArgs, {
+        env: cleanEnv,
+        timeout: 10_000,
+        encoding: "utf8",
+      });
+      stdout = res.stdout;
+    } catch (err) {
+      const e = err as { code?: number; stdout?: string };
+      returncode = typeof e.code === "number" ? e.code : 1;
+      stdout = typeof e.stdout === "string" ? e.stdout : "";
+    }
+
+    const lines = stdout.split(/\r?\n/).filter((ln) => ln.trim().length > 0);
     return {
       has_git: true,
       returncode,

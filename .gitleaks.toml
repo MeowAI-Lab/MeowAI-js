@@ -1,0 +1,25 @@
+# Gitleaks configuration for MeowAI-js
+# Extends built-in secret detection rules while explicitly allowlisting
+# documented local-dev default examples and synthetic DLP/security unit-test fixtures.
+
+title = "MeowAI-js Secret Hygiene Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic DLP/security test fixtures and documented local-dev example placeholders"
+paths = [
+  '''^\.env\.example$''',
+  '''^Meow[^/]+/\.env\.example$''',
+  '''^docker-compose\.yml$''',
+  '''^Meow[^/]+/docker-compose\.yml$''',
+  '''^Meow[^/]+/tests/''',
+  '''^MeowCore/contracts/jcs_hmac_golden_vectors\.json$''',
+  '''^scripts/smoke_live\.mjs$''',
+]
+regexes = [
+  '''meow[a-z]*-dev-[a-z0-9_-]*''',
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+]

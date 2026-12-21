@@ -1,6 +1,5 @@
 /**
  * Wave A unit tests for MeowCore: A-01 secrets, A-03 CJK search, A-04 guard, A-05 adapters/tools, A-06 store.
- * 1:1 port of `MeowAI-python/MeowCore/tests/test_wave_a_core.py`.
  */
 
 import fs from "node:fs";

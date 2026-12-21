@@ -1,6 +1,5 @@
 /**
  * Comprehensive test suite for MeowCore (`@meowai/core`) shared engineering foundation library.
- * 1:1 port of `MeowAI-python/MeowCore/tests/test_meowcore_full.py`.
  */
 
 import fs from "node:fs";
@@ -38,6 +37,7 @@ import {
   SandboxSecurityError,
   SsrfBlockedError,
   StandardKillSwitchLevel,
+  StructuredCompactionSummary,
   TeamFinOpsLedger,
   ToolArgumentValidator,
   ToolRugPullError,
@@ -52,11 +52,14 @@ import {
   configureRuntimeLogging,
   createBillingAttribution,
   createMeowErrorEnvelope,
+  createPinnedUndiciAgent,
   createTeamBudgetPolicy,
   exactPassAtK,
   exactPassHatK,
   fnmatch,
   formatAguiSse,
+  getMcpAuthPrincipal,
+  installStandardHttpGovernance,
   isForbiddenIp,
   isMainCliEntry,
   isPathRelativeTo,
@@ -70,6 +73,7 @@ import {
   parseTarEntriesSafe,
   raiseRedactedWithoutContext,
   registerMcpBearerAuthHook,
+  repairToolJsonBounded,
   resolveAllowedHosts,
   resolveContainedPath,
   resolveWithExistingRealpath,
@@ -665,7 +669,7 @@ describe("MeowCore full foundation suite", () => {
     }
   });
 
-  it("matches golden JCS & HMAC vectors byte-for-byte with MeowAI-python", () => {
+  it("matches golden JCS & HMAC vectors byte-for-byte", () => {
     const goldenPath = path.join(CONTRACTS_DIR, "jcs_hmac_golden_vectors.json");
     expect(fs.existsSync(goldenPath)).toBe(true);
     const data = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
@@ -905,7 +909,7 @@ describe("MeowCore full foundation suite", () => {
     expect(frame).toContain("data: ");
   });
 
-  it("enforces Wave J0/J1/J2 parity regressions (IPv6 SSRF whitelist, prototype keys, RFC 3986 DLP, Rational, receipt NaN, zip CRC)", async () => {
+  it("enforces security & native regressions (IPv6 SSRF whitelist, prototype keys, RFC 3986 DLP, Rational, receipt NaN, zip CRC)", async () => {
     // 1. IPv6 SSRF strict 2000::/3 whitelist + invalid octal fail-closed
     for (const badIp of [
       "::169.254.169.254",
@@ -1096,5 +1100,174 @@ describe("MeowCore full foundation suite", () => {
       expect(h.get("accept")).toBe("application/json, text/event-stream");
     }
     expect(typeof buildWebRequestFromFastify).toBe("function");
+  });
+
+  it("enforces Wave R1 hardening (symlink containment, PAX TAR, ReDoS-free fnmatch, pinned Agent, DLP, receipts, OPA, MCP principal)", async () => {
+    // 1. resolveContainedPath blocks dangling symlink escape AND internal symlink into .git
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "meowcore-r1-ws-"));
+    try {
+      fs.mkdirSync(path.join(tmpWs, ".git", "hooks"), { recursive: true });
+      fs.symlinkSync(
+        path.join(os.tmpdir(), "nonexistent-escape-target.txt"),
+        path.join(tmpWs, "dangling"),
+      );
+      fs.symlinkSync(path.join(tmpWs, ".git"), path.join(tmpWs, "git_alias"));
+
+      expect(() => resolveContainedPath(tmpWs, "dangling")).toThrow(/PATH_ESCAPE_BLOCKED/);
+      expect(() => resolveContainedPath(tmpWs, "git_alias/hooks/pre-commit")).toThrow(
+        /PROTECTED_METADATA_WRITE_FORBIDDEN/,
+      );
+    } finally {
+      fs.rmSync(tmpWs, { recursive: true, force: true });
+    }
+
+    // 2. ReDoS-free fnmatch & invalid range safety
+    const t0 = performance.now();
+    expect(fnmatch(`${"a".repeat(40)}c`, "*a*a*a*a*a*a*a*a*b")).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(fnmatch("m", "[z-a]")).toBe(false);
+
+    // 3. parseTarEntriesSafe rejects truncated <512B archive and enforces raw byte cap
+    expect(() => parseTarEntriesSafe(Buffer.from("short"), 1024)).toThrow(/TAR_TRUNCATED_ARCHIVE/);
+
+    // 4. SSRF trailing-dot DoH & DoT port 853 & IPv6 Host header & pinned undici Agent
+    expect(() => validateUrlSsrf("https://dns.google./resolve")).toThrow(/SSRF_BLOCKED_DOH_ENDPOINT/);
+    await expect(validateUrlSsrfAsync("https://dns.google./resolve")).rejects.toThrow(
+      /SSRF_BLOCKED_DOH_ENDPOINT/,
+    );
+    expect(() => validateUrlSsrf("https://93.184.216.34:853/dns-query")).toThrow(
+      /SSRF_BLOCKED_DOH_ENDPOINT/,
+    );
+    const guard = new DialTimeDnsPinningGuard({
+      resolverOverride: { "api.example.com": ["93.184.216.34"] },
+    });
+    const pinnedV6 = guard.validateAndPin("https://[2606:4700:4700::1111]:443/v1", {
+      hostHeader: "[2606:4700:4700::1111]:443",
+    });
+    expect(pinnedV6.pinned_ip).toBe("2606:4700:4700::1111");
+    expect(() =>
+      guard.validateAndPin("https://api.example.com/v1", { hostHeader: ":443" }),
+    ).toThrow(/INVALID_HOST_HEADER|HOST_AUTHORITY_MISMATCH/);
+    const agent = createPinnedUndiciAgent(pinnedV6);
+    await agent.close();
+
+    // 5. 8-encoding DLP covers 8-byte base64, uppercase hex, lowercase %xx, and chunk-split generic keys
+    const dlp = new EightEncodingStreamRedactor(["12345678"]);
+    const b64Short = Buffer.from("12345678", "utf8").toString("base64").replace(/=+$/, "");
+    expect(dlp.redactText(`leak=${b64Short}`)[0]).not.toContain(b64Short);
+    expect(
+      dlp.redactText(`hex=${Buffer.from("12345678").toString("hex").toUpperCase()}`)[0],
+    ).toContain("[REDACTED_SECRET]");
+    const chunkKey = ["sk", "proj", "AlphaBetaGammaDeltaEpsilonZetaXYZ"].join("-");
+    const out1 = dlp.feedChunk(`prefix ${chunkKey.slice(0, 26)}`);
+    const out2 = dlp.feedChunk(`${chunkKey.slice(26)} suffix`);
+    const out3 = dlp.flush();
+    const combined = out1 + out2 + out3;
+    expect(combined).toContain("[REDACTED_KEY]");
+    expect(combined).not.toContain("XYZ");
+
+    // 6. Dual-authority receipt hash integrity, unknown type rejection, missing expiresAt fail-closed
+    const reg = PinnedKeyRegistry.createDefaultDevRegistry();
+    const rcpt = signDualAuthorityReceipt(reg, {
+      receiptType: "human.approval.v1",
+      keyId: "approver-ed25519-k1",
+      ticketId: "tkt_r1",
+      orgId: "org-1",
+      policyVersion: "v1",
+      actionDigest: "a".repeat(64),
+      planHash: "b".repeat(64),
+      idempotencyKey: "idem_r1",
+      parentApprovalRef: null,
+      previousReceiptHash: "0".repeat(64),
+    });
+    const [hashOk, hashCode] = verifyDualAuthorityReceipt(
+      reg,
+      { ...rcpt, receipt_hash: "f".repeat(64) },
+      {
+        expectedActionDigest: "a".repeat(64),
+        expectedPlanHash: "b".repeat(64),
+        expectedPolicyVersion: "v1",
+      },
+    );
+    expect(hashOk).toBe(false);
+    expect(hashCode).toBe("RECEIPT_HASH_MISMATCH");
+
+    // 7. Rational exponent DoS guard & NaN check
+    expect(() => Rational.fromString("1e100000000")).toThrow(RangeError);
+    expect(() => Rational.of(Number.NaN)).toThrow(RangeError);
+
+    // 8. OPA case-insensitive write count, rm -fr detection, tier-priority filterVisibleTools
+    const opa = new FiveTierOpaPolicyEngine();
+    expect(
+      opa.evaluateToolCall({
+        responseTurnId: "t_rm",
+        toolName: "bash",
+        args: { cmd: "rm  -fr /tmp/x" },
+      }).decision,
+    ).toBe("denied");
+    expect(
+      opa.evaluateToolCall({ responseTurnId: "t_w", toolName: "WRITE", args: {} }).decision,
+    ).toBe("user_approval");
+    expect(
+      opa.evaluateToolCall({ responseTurnId: "t_w", toolName: "WRITE", args: {} }).decision,
+    ).toBe("user_approval");
+    expect(
+      opa.evaluateToolCall({ responseTurnId: "t_w", toolName: "WRITE", args: {} }).decision,
+    ).toBe("denied");
+    const opaTier = new FiveTierOpaPolicyEngine({
+      rules: [
+        new PolicyRule({
+          ruleId: "def_deny",
+          tier: PolicyTier.DEFAULT,
+          priority: 1,
+          toolPattern: "*",
+          decision: "denied",
+          reason: "default deny all",
+        }),
+        new PolicyRule({
+          ruleId: "adm_allow",
+          tier: PolicyTier.PLATFORM_ADMIN,
+          priority: 100,
+          toolPattern: "read",
+          decision: "approved",
+          reason: "admin explicitly allows read",
+        }),
+      ],
+    });
+    expect(opaTier.filterVisibleTools(["read", "bash"])).toEqual(["read"]);
+
+    // 9. Compaction XML escaping, string-safe JSON repair + LIFO closing, SSE injection guard
+    const xml = new StructuredCompactionSummary({
+      goal: "test </goal><injected>",
+    }).renderXml();
+    expect(xml).toContain("&lt;/goal&gt;&lt;injected&gt;");
+    expect(repairToolJsonBounded('{"msg": "a, ]", "items": [{"x": 1}')).toEqual([
+      { msg: "a, ]", items: [{ x: 1 }] },
+      true,
+    ]);
+    expect(() => formatAguiSse("bad\nevent", {})).toThrow(/INVALID_SSE_EVENT_TYPE/);
+    const safeSse = formatAguiSse("token_delta", { type: "spoofed", delta: "ok" });
+    expect(safeSse).toContain('"type":"token_delta"');
+
+    // 10. MCP auth hook attaches verified principal & Prometheus collapses 404 routes to __unmatched__
+    const app = Fastify();
+    const [, metrics] = installStandardHttpGovernance(app, { serviceName: "R1TestSvc" });
+    registerMcpBearerAuthHook(app, {
+      verifier: () => ({ tenant_id: "tenant_verified", roles: ["admin"] }),
+    });
+    app.post("/mcp", async (req) => ({ principal: getMcpAuthPrincipal(req) }));
+    const mcpRes = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: { authorization: "Bearer ok" },
+    });
+    expect(mcpRes.statusCode).toBe(200);
+    expect(mcpRes.json()["principal"]).toEqual({ tenant_id: "tenant_verified", roles: ["admin"] });
+    await app.inject({ method: "GET", url: "/random-404-path-xyz-1" });
+    await app.inject({ method: "GET", url: "/random-404-path-xyz-2" });
+    const prom = metrics.renderPrometheusText();
+    expect(prom).toContain('route="__unmatched__"');
+    expect(prom).not.toContain("random-404-path-xyz");
+    await app.close();
   });
 });

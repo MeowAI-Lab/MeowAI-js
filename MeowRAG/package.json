@@ -14,11 +14,18 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "config",
+    ".agents",
+    "src/storage/postgres/schema.sql",
+    "README.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/storage/postgres',{recursive:true});fs.copyFileSync('src/storage/postgres/schema.sql','dist/storage/postgres/schema.sql');\"",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "lint": "eslint src tests",
     "test": "vitest run",
@@ -28,24 +35,21 @@
   },
   "dependencies": {
     "@meowai/core": "file:../MeowCore",
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.27.1",
     "fastify": "^5.3.3",
-    "yaml": "^2.7.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "pg": "^8.15.0",
     "ioredis": "^5.6.0",
     "pdf-parse": "^1.1.1",
-    "mammoth": "^1.9.0",
-    "graphology": "^0.26.0"
+    "mammoth": "^1.9.0"
   },
   "peerDependenciesMeta": {
     "pg": { "optional": true },
     "ioredis": { "optional": true },
     "pdf-parse": { "optional": true },
-    "mammoth": { "optional": true },
-    "graphology": { "optional": true }
+    "mammoth": { "optional": true }
   },
   "devDependencies": {
     "@eslint/js": "^9.27.0",

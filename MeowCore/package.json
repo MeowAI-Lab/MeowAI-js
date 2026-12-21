@@ -9,6 +9,46 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "import": "./dist/crypto.js"
+    },
+    "./security": {
+      "types": "./dist/security.d.ts",
+      "import": "./dist/security.js"
+    },
+    "./rational": {
+      "types": "./dist/rational.d.ts",
+      "import": "./dist/rational.js"
+    },
+    "./http-ops": {
+      "types": "./dist/http-ops.d.ts",
+      "import": "./dist/http-ops.js"
+    },
+    "./governance": {
+      "types": "./dist/governance.d.ts",
+      "import": "./dist/governance.js"
+    },
+    "./node-utils": {
+      "types": "./dist/node-utils.d.ts",
+      "import": "./dist/node-utils.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js"
+    },
+    "./billing": {
+      "types": "./dist/billing.d.ts",
+      "import": "./dist/billing.js"
+    },
+    "./observability": {
+      "types": "./dist/observability.d.ts",
+      "import": "./dist/observability.js"
+    },
+    "./config-base": {
+      "types": "./dist/config-base.d.ts",
+      "import": "./dist/config-base.js"
     }
   },
   "files": [
@@ -31,15 +71,15 @@
   "dependencies": {
     "fastify": "^5.3.3",
     "undici": "^7.10.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "optionalDependencies": {},
   "peerDependencies": {
     "ioredis": "^5.6.0",
     "@opentelemetry/api": "^1.9.0",
-    "@opentelemetry/resources": "^2.0.0",
-    "@opentelemetry/sdk-trace-node": "^2.0.0",
-    "@opentelemetry/exporter-trace-otlp-http": "^0.200.0"
+    "@opentelemetry/resources": "^2.0.0 || ^3.0.0",
+    "@opentelemetry/sdk-trace-node": "^2.0.0 || ^3.0.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.200.0 || ^0.300.0"
   },
   "peerDependenciesMeta": {
     "ioredis": {

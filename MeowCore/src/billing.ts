@@ -1,7 +1,7 @@
 /**
  * Two-Phase Exact `Rational` FinOps Ledger, Atomic Bounded Rate Limiter & DRF Fair Scheduler (Ch15/Ch17).
  *
- * 1:1 port of Python `meowcore.billing`:
+ * Enterprise FinOps, Rate Limiting & Scheduling primitives:
  * 1. Two-phase pessimistic `reserveLlmBudget()` -> `commitLlmUsage()` / `lockReservationFailClosed()`
  *    using exact `BigInt` `Rational` arithmetic (zero IEEE-754 float drift).
  * 2. `UnpricedModelError` fail-closed on missing pricing.
@@ -170,15 +170,55 @@ export class TeamFinOpsLedger {
   public readonly pricing: Record<string, ModelPricing>;
   private readonly teamPolicies = new Map<string, TeamBudgetPolicy>();
   private readonly reservations = new Map<string, QuotaReservation>();
+  private readonly teamCommittedUsd = new Map<string, Rational>();
+  private readonly teamReservedUsd = new Map<string, Rational>();
   private readonly entries: LedgerEntry[] = [];
   private readonly dedupTokens = new Set<string>();
+  private readonly maxEntries: number;
+  private readonly maxDedupTokens: number;
 
-  public constructor(pricing?: Record<string, ModelPricing>) {
+  public constructor(
+    pricing?: Record<string, ModelPricing>,
+    options: { maxEntries?: number; maxDedupTokens?: number } = {},
+  ) {
     this.pricing = { ...(pricing ?? DEFAULT_MODEL_PRICING) };
+    this.maxEntries = Math.max(100, options.maxEntries ?? 100_000);
+    this.maxDedupTokens = Math.max(100, options.maxDedupTokens ?? 100_000);
   }
 
   private static teamKey(orgId: string, teamId: string): string {
     return `${orgId}\0${teamId}`;
+  }
+
+  private addTeamCommitted(orgId: string, teamId: string, delta: Rational): void {
+    const k = TeamFinOpsLedger.teamKey(orgId, teamId);
+    this.teamCommittedUsd.set(k, (this.teamCommittedUsd.get(k) ?? Rational.ZERO).add(delta));
+  }
+
+  private addTeamReserved(orgId: string, teamId: string, delta: Rational): void {
+    const k = TeamFinOpsLedger.teamKey(orgId, teamId);
+    const next = (this.teamReservedUsd.get(k) ?? Rational.ZERO).add(delta);
+    if (next.lte(Rational.ZERO)) {
+      this.teamReservedUsd.delete(k);
+    } else {
+      this.teamReservedUsd.set(k, next);
+    }
+  }
+
+  private pushEntry(entry: LedgerEntry): void {
+    this.entries.push(entry);
+    if (this.entries.length > this.maxEntries) {
+      this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
+    this.addTeamCommitted(entry.attribution.org_id, entry.attribution.team_id, entry.cost_usd);
+  }
+
+  private recordDedupToken(token: string): void {
+    this.dedupTokens.add(token);
+    if (this.dedupTokens.size > this.maxDedupTokens) {
+      const oldest = this.dedupTokens.values().next().value;
+      if (oldest !== undefined) this.dedupTokens.delete(oldest);
+    }
   }
 
   public setTeamBudget(policy: TeamBudgetPolicy): void {
@@ -186,22 +226,10 @@ export class TeamFinOpsLedger {
   }
 
   public effectiveCommittedAndReserved(orgId: string, teamId: string): Rational {
-    let total = Rational.ZERO;
-    for (const e of this.entries) {
-      if (e.attribution.org_id === orgId && e.attribution.team_id === teamId) {
-        total = total.add(e.cost_usd);
-      }
-    }
-    for (const r of this.reservations.values()) {
-      if (
-        r.attribution.org_id === orgId &&
-        r.attribution.team_id === teamId &&
-        (r.status === "RESERVED" || r.status === "LOCKED_FAIL_CLOSED")
-      ) {
-        total = total.add(r.reserved_usd);
-      }
-    }
-    return total;
+    const k = TeamFinOpsLedger.teamKey(orgId, teamId);
+    const committed = this.teamCommittedUsd.get(k) ?? Rational.ZERO;
+    const reserved = this.teamReservedUsd.get(k) ?? Rational.ZERO;
+    return committed.add(reserved);
   }
 
   private requirePricing(modelId: string): ModelPricing {
@@ -256,6 +284,11 @@ export class TeamFinOpsLedger {
       created_at: utcNowIso(),
     };
     this.reservations.set(res.reservation_id, res);
+    this.addTeamReserved(
+      params.attribution.org_id,
+      params.attribution.team_id,
+      worstCase,
+    );
     return [res, softWarn, downgradeTo];
   }
 
@@ -300,10 +333,18 @@ export class TeamFinOpsLedger {
       .add(Rational.of(Math.max(0, cacheReadTokens), 1_000_000).mul(price.cache_read_per_1m))
       .add(Rational.of(Math.max(0, outputTokens), 1_000_000).mul(price.output_per_1m));
 
+    const wasActiveHold = res.status === "RESERVED" || res.status === "LOCKED_FAIL_CLOSED";
     res.actual_usd = actual;
     res.status = "COMMITTED";
-    this.dedupTokens.add(res.dedup_token);
-    this.entries.push({
+    if (wasActiveHold) {
+      this.addTeamReserved(
+        res.attribution.org_id,
+        res.attribution.team_id,
+        Rational.ZERO.sub(res.reserved_usd),
+      );
+    }
+    this.recordDedupToken(res.dedup_token);
+    this.pushEntry({
       entry_id: `led_${crypto.randomBytes(5).toString("hex")}`,
       category: "llm_tokens",
       attribution: res.attribution,
@@ -357,7 +398,7 @@ export class TeamFinOpsLedger {
       .add(Rational.of(ramMs, 1000).mul(SANDBOX_RAM_GB_PER_SECOND_USD))
       .add(Rational.of(egressMb, 1024).mul(SANDBOX_EGRESS_PER_GB_USD));
 
-    this.entries.push({
+    this.pushEntry({
       entry_id: `sbx_${crypto.randomBytes(5).toString("hex")}`,
       category: "sandbox_tco",
       attribution: params.attribution,
@@ -398,7 +439,12 @@ export class TeamFinOpsLedger {
 
     let lockedCount = 0;
     for (const r of this.reservations.values()) {
-      if (r.status === "LOCKED_FAIL_CLOSED") lockedCount += 1;
+      if (
+        r.status === "LOCKED_FAIL_CLOSED" &&
+        (options.orgId == null || r.attribution.org_id === options.orgId)
+      ) {
+        lockedCount += 1;
+      }
     }
 
     return {
@@ -556,5 +602,8 @@ export class DrfFairScheduler {
     u.vcpus_used = Math.max(0, u.vcpus_used - (options.vcpus ?? 2.0));
     u.ram_gb_used = Math.max(0, u.ram_gb_used - (options.ramGb ?? 4.0));
     u.active_sessions = Math.max(0, u.active_sessions - 1);
+    if (u.vcpus_used === 0 && u.ram_gb_used === 0 && u.active_sessions === 0) {
+      this.usage.delete(tenantKey);
+    }
   }
 }

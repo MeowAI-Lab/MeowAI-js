@@ -30,7 +30,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 const ReverseToolSchema = z.object({
   resourceUri: z.string(),
   toolName: z.string(),
-  arguments: z.record(z.unknown()).default({}),
+  arguments: z.record(z.string(), z.unknown()).default({}),
   sessionId: z.string().default("sess_mcp_app"),
   runId: z.string().optional(),
 });

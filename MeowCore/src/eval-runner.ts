@@ -12,7 +12,7 @@ import { performance } from "node:perf_hooks";
 import { z } from "zod";
 
 import type { OpenAICompatibleChatAdapter } from "./adapters.js";
-import { DEFAULT_MODEL_PRICING, type ModelPricing } from "./billing.js";
+import { DEFAULT_MODEL_PRICING, type ModelPricing, UnpricedModelError } from "./billing.js";
 import { bernoulliPassPowK, exactPassAtK, exactPassHatK } from "./evaluation.js";
 import { Rational } from "./rational.js";
 
@@ -23,7 +23,7 @@ export const GoldenEvalCaseSchema = z.object({
   expected_substrings: z.array(z.string()).default([]),
   forbidden_substrings: z.array(z.string()).default([]),
   tags: z.array(z.string()).default([]),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 
 export type GoldenEvalCase = z.output<typeof GoldenEvalCaseSchema>;
@@ -144,8 +144,19 @@ export class GoldenEvalRunner {
 
   private computeTrialCost(outcome: EvalTrialOutcome): Rational {
     const modelId = outcome.model_id ?? "scripted-offline-v1";
-    const price = this.pricing[modelId] ?? this.pricing["scripted-offline-v1"];
-    if (!price) return Rational.ZERO;
+    const price = this.pricing[modelId];
+    if (!price) {
+      if (this.chatAdapter) {
+        throw new UnpricedModelError(`UNPRICED_LIVE_EVAL_MODEL:${modelId}`);
+      }
+      const fallback = this.pricing["scripted-offline-v1"];
+      if (!fallback) return Rational.ZERO;
+      return this.priceFromTokens(fallback, outcome);
+    }
+    return this.priceFromTokens(price, outcome);
+  }
+
+  private priceFromTokens(price: ModelPricing, outcome: EvalTrialOutcome): Rational {
     const promptTokens = outcome.prompt_tokens ?? 0;
     const cachedTokens = outcome.cached_tokens ?? 0;
     const completionTokens = outcome.completion_tokens ?? 0;
@@ -165,9 +176,16 @@ export class GoldenEvalRunner {
       maxTotalCostUsd?: Rational | null;
     } = {},
   ): Promise<GoldenEvalReport> {
-    const k = Math.max(1, Math.trunc(options.trialsPerCase ?? 3));
+    const rawK = options.trialsPerCase ?? 3;
+    if (!Number.isFinite(rawK) || rawK < 1) {
+      throw new RangeError(`INVALID_TRIALS_PER_CASE:${rawK}`);
+    }
+    const k = Math.max(1, Math.trunc(rawK));
     const minPassAt1 = options.minPassAt1 ?? 0.8;
     const minPassHatK = options.minPassHatK ?? 0.5;
+    if (!Number.isFinite(minPassAt1) || !Number.isFinite(minPassHatK)) {
+      throw new RangeError("INVALID_EVAL_PASS_THRESHOLD");
+    }
     const maxTotalCostUsd = options.maxTotalCostUsd ?? null;
 
     const summaries: GoldenEvalCaseSummary[] = [];

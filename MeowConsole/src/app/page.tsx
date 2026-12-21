@@ -5,6 +5,7 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   BookOpen,
   GitFork,
@@ -47,6 +48,7 @@ const BACKEND_OPTIONS: Array<{ kind: BackendKind; label: string; portHint: strin
 ];
 
 export default function WorkspacePage() {
+  const router = useRouter();
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
   const { theme, toggleTheme } = useTheme();
@@ -119,8 +121,60 @@ export default function WorkspacePage() {
   }, []);
 
   useEffect(() => {
-    void refreshMetadata();
-  }, [refreshMetadata]);
+    let active = true;
+    const run = async () => {
+      const [authRes, sessRes, provRes, aprRes, opsRes] = await Promise.all([
+        fetch("/api/auth/persona"),
+        fetch("/api/sessions"),
+        fetch("/api/provenance"),
+        fetch("/api/approvals"),
+        fetch("/api/ops/health"),
+      ]);
+      if (!active) return;
+      if (authRes.ok) {
+        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+        }
+      }
+      if (sessRes.ok) {
+        const s = (await sessRes.json()) as { items: SessionSummary[] };
+        if (active) setSessions(s.items);
+      }
+      if (provRes.ok) {
+        const p = (await provRes.json()) as { conflicts: ConflictRecord[]; memories: MemoryItem[] };
+        if (active) {
+          setConflicts(p.conflicts);
+          setMemories(p.memories);
+        }
+      }
+      if (aprRes.ok) {
+        const ap = (await aprRes.json()) as { tickets: Array<{ status: string }> };
+        if (active) {
+          setPendingApprovals(
+            ap.tickets.filter(
+              (t) => t.status === "PENDING" || t.status === "INDETERMINATE_RECONCILE_REQUIRED",
+            ).length,
+          );
+        }
+      }
+      if (opsRes.ok) {
+        const op = (await opsRes.json()) as {
+          ops: { killSwitchLevel: string; totalServerCostMicroUsd: string };
+        };
+        if (active) {
+          setKillSwitchLevel(op.ops.killSwitchLevel);
+          setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+      abortCtrlRef.current?.abort();
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
     const res = await fetch("/api/auth/persona", {
@@ -545,8 +599,8 @@ export default function WorkspacePage() {
                             setSpillPreview(null);
                             setDrawerOpen(true);
                           }}
-                          onSelectWikilink={() => {
-                            window.location.href = "/wiki";
+                          onSelectWikilink={(slug) => {
+                            router.push(slug ? `/wiki?slug=${encodeURIComponent(slug)}` : "/wiki");
                           }}
                         />
                       );

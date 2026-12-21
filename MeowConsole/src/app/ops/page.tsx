@@ -57,8 +57,32 @@ export default function OpsControlPage() {
   }, []);
 
   useEffect(() => {
-    void loadAll(false);
-  }, [loadAll]);
+    let active = true;
+    const run = async () => {
+      const [authRes, opsRes] = await Promise.all([
+        fetch("/api/auth/persona"),
+        fetch("/api/ops/health"),
+      ]);
+      if (!active) return;
+      if (authRes.ok) {
+        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+        }
+      }
+      if (opsRes.ok) {
+        const d = (await opsRes.json()) as OpsHealthPayload;
+        if (active) {
+          setData(d);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
     const res = await fetch("/api/auth/persona", {

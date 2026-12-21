@@ -60,10 +60,10 @@ const CreateHostedSessionRequestSchema = z.object({
   org_id: z.string().default("org-default"),
   team_id: z.string().default("platform-team"),
   project_id: z.string().default("default-project"),
-  harness_kind: z.nativeEnum(HarnessKind).default(HarnessKind.CLAUDE_CODE),
-  permission_tier: z.nativeEnum(UnifiedPermissionTier).default(UnifiedPermissionTier.STRICT_ASK),
+  harness_kind: z.enum(HarnessKind).default(HarnessKind.CLAUDE_CODE),
+  permission_tier: z.enum(UnifiedPermissionTier).default(UnifiedPermissionTier.STRICT_ASK),
   model_id: z.string().default(""),
-  sandbox_backend: z.nativeEnum(SandboxBackendKind).default(SandboxBackendKind.LOCAL_ISOLATED),
+  sandbox_backend: z.enum(SandboxBackendKind).default(SandboxBackendKind.LOCAL_ISOLATED),
   prompt: z.string().nullable().optional(),
   query: z.string().nullable().optional(),
 });
@@ -77,7 +77,7 @@ const ApproveHitlRequestSchema = z.object({
   ticket_id: z.string(),
   decision: z.enum(["approved", "rejected"]),
   hmac_signature: z.string(),
-  presented_args: z.record(z.unknown()).nullable().optional(),
+  presented_args: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const BenchmarkRequestSchema = z.object({

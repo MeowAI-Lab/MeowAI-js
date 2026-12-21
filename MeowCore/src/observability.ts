@@ -37,6 +37,7 @@ export class MeowSpanRecord {
   public readonly status: SpanStatus;
   public readonly attributes: Record<string, unknown>;
   public readonly started_at: string;
+  public readonly ended_at: string;
 
   public constructor(params: {
     spanId: string;
@@ -46,6 +47,7 @@ export class MeowSpanRecord {
     status: SpanStatus;
     attributes: Record<string, unknown>;
     startedAt?: string;
+    endedAt?: string;
   }) {
     this.span_id = params.spanId;
     this.trace_id = params.traceId;
@@ -54,6 +56,7 @@ export class MeowSpanRecord {
     this.status = params.status;
     this.attributes = params.attributes;
     this.started_at = params.startedAt ?? utcNowIso();
+    this.ended_at = params.endedAt ?? this.started_at;
   }
 
   public get isError(): boolean {
@@ -69,17 +72,19 @@ export class MeowTelemetryCollector {
   public readonly privacyMode: string;
   public readonly attrPrefix: string;
   private readonly _spans: MeowSpanRecord[] = [];
+  private readonly maxSpans: number;
   private _traceStartsEmitted = 0;
 
   public constructor(
     privacyMode = "metadata_only",
-    options: { attrPrefix?: string } = {},
+    options: { attrPrefix?: string; maxSpans?: number } = {},
   ) {
     if (privacyMode !== "metadata_only") {
       throw new Error("MeowTelemetryCollector requires privacyMode='metadata_only'");
     }
     this.privacyMode = privacyMode;
     this.attrPrefix = options.attrPrefix ?? "meowcore";
+    this.maxSpans = Math.max(100, options.maxSpans ?? 20_000);
   }
 
   public static hashTracingApiKey(apiKey: string): string {
@@ -119,6 +124,8 @@ export class MeowTelemetryCollector {
     kind?: SpanKind;
     status?: SpanStatus;
     attributes?: Record<string, unknown> | null;
+    startedAt?: string;
+    endedAt?: string;
   }): MeowSpanRecord {
     const sanitized = redactByokTelemetryCopy({ ...(params.attributes ?? {}) });
     sanitized[`${this.attrPrefix}.privacy_mode`] = this.privacyMode;
@@ -129,9 +136,18 @@ export class MeowTelemetryCollector {
       kind: params.kind ?? "SERVER",
       status: params.status ?? "UNSET",
       attributes: sanitized,
+      startedAt: params.startedAt,
+      endedAt: params.endedAt,
     });
     this._spans.push(rec);
+    if (this._spans.length > this.maxSpans) {
+      this._spans.splice(0, this._spans.length - this.maxSpans);
+    }
     return rec;
+  }
+
+  public drainSpans(): MeowSpanRecord[] {
+    return this._spans.splice(0, this._spans.length);
   }
 
   public get traceStartsEmitted(): number {

@@ -208,20 +208,35 @@ interface PriorSiblingCall {
 }
 
 const PROTOTYPE_GUARD_NAMES = new Set(["constructor", "__proto__", "prototype", "toString"]);
-const WRITE_TOOL_NAMES = new Set(["write", "edit", "Write", "Edit"]);
+const WRITE_TOOL_NAMES = new Set(["write", "edit"]);
+const RM_RF_VARIANT_RE =
+  /\brm\s+(?:(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*)|(?:(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force))|(?:(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\s+(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)))\b/i;
 
 export class FiveTierOpaPolicyEngine {
   private readonly rules: PolicyRule[];
   public readonly shadowMode: boolean;
   private readonly turnTrackers = new Map<string, PriorSiblingCall[]>();
+  private readonly maxTrackedTurns: number;
+  private readonly maxShadowAuditLog: number;
   public readonly shadowAuditLog: Array<Record<string, unknown>> = [];
 
-  public constructor(options: { rules?: PolicyRule[]; shadowMode?: boolean } = {}) {
+  public constructor(options: {
+    rules?: PolicyRule[];
+    shadowMode?: boolean;
+    maxTrackedTurns?: number;
+    maxShadowAuditLog?: number;
+  } = {}) {
     this.rules =
       options.rules && options.rules.length > 0
         ? [...options.rules]
         : FiveTierOpaPolicyEngine.defaultEnterpriseRules();
     this.shadowMode = options.shadowMode ?? false;
+    this.maxTrackedTurns = Math.max(64, options.maxTrackedTurns ?? 10_000);
+    this.maxShadowAuditLog = Math.max(64, options.maxShadowAuditLog ?? 10_000);
+  }
+
+  public clearTurn(responseTurnId: string): void {
+    this.turnTrackers.delete(responseTurnId);
   }
 
   public static defaultEnterpriseRules(): PolicyRule[] {
@@ -268,17 +283,20 @@ export class FiveTierOpaPolicyEngine {
   }
 
   public filterVisibleTools(toolNames: readonly string[]): string[] {
+    const ordered = [...this.rules].sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      return b.priority - a.priority;
+    });
     const allowed: string[] = [];
     for (const name of toolNames) {
       if (PROTOTYPE_GUARD_NAMES.has(name)) continue;
-      const unconditionallyDenied = this.rules.some(
+      const topUnconditional = ordered.find(
         (r) =>
-          r.decision === "denied" &&
           r.arg_substring_match === null &&
           r.max_writes_per_turn === null &&
           FiveTierOpaPolicyEngine.matchesTool(r.tool_pattern, name),
       );
-      if (!unconditionallyDenied) {
+      if (topUnconditional?.decision !== "denied") {
         allowed.push(name);
       }
     }
@@ -302,7 +320,15 @@ export class FiveTierOpaPolicyEngine {
 
     let priorCalls = this.turnTrackers.get(params.responseTurnId);
     if (!priorCalls) {
+      if (this.turnTrackers.size >= this.maxTrackedTurns) {
+        const oldestKey = this.turnTrackers.keys().next().value;
+        if (oldestKey !== undefined) this.turnTrackers.delete(oldestKey);
+      }
       priorCalls = [];
+      this.turnTrackers.set(params.responseTurnId, priorCalls);
+    } else {
+      // Refresh LRU position
+      this.turnTrackers.delete(params.responseTurnId);
       this.turnTrackers.set(params.responseTurnId, priorCalls);
     }
 
@@ -345,6 +371,9 @@ export class FiveTierOpaPolicyEngine {
         would_decide: result.decision,
         reason: result.reason,
       });
+      if (this.shadowAuditLog.length > this.maxShadowAuditLog) {
+        this.shadowAuditLog.splice(0, this.shadowAuditLog.length - this.maxShadowAuditLog);
+      }
       return {
         decision: "approved",
         matched_rule_id: result.matched_rule_id,
@@ -371,14 +400,20 @@ export class FiveTierOpaPolicyEngine {
       if (!FiveTierOpaPolicyEngine.matchesTool(rule.tool_pattern, toolName)) {
         continue;
       }
-      if (
-        rule.arg_substring_match !== null &&
-        !argsFlat.includes(rule.arg_substring_match.toLowerCase())
-      ) {
-        continue;
+      if (rule.arg_substring_match !== null) {
+        const needle = rule.arg_substring_match.toLowerCase();
+        const normalizedFlat = argsFlat.replace(/\s+/g, " ");
+        const matchedArg =
+          normalizedFlat.includes(needle) ||
+          (needle === "rm -rf" && RM_RF_VARIANT_RE.test(argsFlat));
+        if (!matchedArg) {
+          continue;
+        }
       }
       if (rule.max_writes_per_turn !== null) {
-        const priorWrites = priorSiblings.filter((s) => WRITE_TOOL_NAMES.has(s.tool_name)).length;
+        const priorWrites = priorSiblings.filter((s) =>
+          WRITE_TOOL_NAMES.has(s.tool_name.toLowerCase()),
+        ).length;
         if (priorWrites + 1 > rule.max_writes_per_turn) {
           return {
             decision: "denied",
@@ -444,6 +479,11 @@ export interface ToolEffectRecord {
 
 export class CrashSafeToolEffectLedger {
   private readonly records = new Map<string, ToolEffectRecord>();
+  private readonly maxRecords: number;
+
+  public constructor(options: { maxRecords?: number } = {}) {
+    this.maxRecords = Math.max(100, options.maxRecords ?? 50_000);
+  }
 
   public recordStarted(params: {
     toolCallId: string;
@@ -451,6 +491,10 @@ export class CrashSafeToolEffectLedger {
     toolName: string;
     idempotencyKey: string;
   }): ToolEffectRecord {
+    if (this.records.size >= this.maxRecords && !this.records.has(params.toolCallId)) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey !== undefined) this.records.delete(oldestKey);
+    }
     const rec: ToolEffectRecord = {
       tool_call_id: params.toolCallId,
       session_id: params.sessionId,

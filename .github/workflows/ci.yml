@@ -59,7 +59,7 @@ jobs:
       - name: Install & build MeowCore
         working-directory: MeowCore
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run build
       - name: Run GoldenEvalRunner + Four Verifier Probes CI Gate
         run: node scripts/run_eval_gate.mjs
@@ -72,15 +72,15 @@ jobs:
       matrix:
         include:
           - repo: MeowCore
-            peers: "ioredis @opentelemetry/api @opentelemetry/resources @opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http"
+            peers: "ioredis@^5.6.0 @opentelemetry/api@^1.9.0 @opentelemetry/resources@^2.0.0 @opentelemetry/sdk-trace-node@^2.0.0 @opentelemetry/exporter-trace-otlp-http@^0.200.0"
           - repo: MeowRAG
-            peers: "pg ioredis pdf-parse mammoth graphology"
+            peers: "pg@^8.15.0 ioredis@^5.6.0 pdf-parse@^1.1.1 mammoth@^1.9.0"
           - repo: MeowWiki
-            peers: "pg ioredis"
+            peers: "pg@^8.14.0 ioredis@^5.6.0"
           - repo: MeowFlow
-            peers: "pg ioredis"
+            peers: "pg@^8.15.0 ioredis@^5.6.0"
           - repo: MeowVoice
-            peers: "ioredis"
+            peers: "ioredis@^5.6.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -90,12 +90,12 @@ jobs:
         if: matrix.repo != 'MeowCore'
         working-directory: MeowCore
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run build
       - name: Install repo and optional peer dependencies
         working-directory: ${{ matrix.repo }}
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm install --no-save --no-audit --no-fund ${{ matrix.peers }}
       - name: Verify typecheck and tests with optional peers installed
         working-directory: ${{ matrix.repo }}
@@ -128,7 +128,7 @@ jobs:
         if: matrix.repo != 'MeowCore'
         working-directory: MeowCore
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run build
       - name: Run repo CI
         run: |
@@ -137,5 +137,5 @@ jobs:
             exit 1
           fi
           cd "${{ matrix.repo }}"
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run ci

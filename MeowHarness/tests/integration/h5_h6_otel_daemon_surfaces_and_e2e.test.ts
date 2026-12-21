@@ -422,7 +422,7 @@ describe("H5 & H6 OTel invariants, Daemon, REST/SSE/ACP/MCP, Browser, Eval Flywh
         });
         expect(badModeRes.isError).toBe(true);
         const badContent = badModeRes.content as Array<{ type: string; text: string }>;
-        expect(badContent[0]!.text).toContain("Invalid enum value");
+        expect(badContent[0]!.text).toMatch(/Invalid (enum value|option)/);
         const afterSessionsRes = await mcpClient.callTool({
           name: "harness_list_sessions",
           arguments: {},

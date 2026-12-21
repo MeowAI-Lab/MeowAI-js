@@ -1,7 +1,7 @@
 # MeowWiki 实施计划活文档（ExecPlans）
 
 ## 架构基线
-`@meowai/wiki` 是从 `MeowAI-python/MeowWiki` 1:1 严格迁移至 TypeScript Strict / Node.js 24+ 的独立企业级 LLM Wiki 服务模板（`:8020`）：
+`@meowai/wiki` 是基于 TypeScript Strict / Node.js 24+ 构建的独立企业级 LLM Wiki 服务模板（`:8020`）：
 - **核心引擎**：`node:sqlite` WAL+FTS5 / PG16+Redis 8 + Obsidian 双向 Vault + 3 层防缩水合并 + WeKnora 表格行/质量守卫 + SurfSense 绝对尺度混合融合 + QMD 0-LLM `/probe` & `BEGIN EXCLUSIVE` 锁 + `IngestCommitCoordinator` + 游标分批 2 阶 Lint + 五视图/Mermaid 修复编译 + `SKILL.md` ZIP 反向导出 + Codex `thread_polluted` 门禁。
 - **跨模板契约**：零共享库表、零进程内兄弟包依赖（仅依赖 `@meowai/core`）、零 Token Passthrough、W3C `traceparent` 透传、独立 `aud` 服务凭证。
 

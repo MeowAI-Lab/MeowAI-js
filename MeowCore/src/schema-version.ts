@@ -188,6 +188,7 @@ export async function ensurePostgresSchemaVersion(
       `
       INSERT INTO meow_schema_versions (component, version, description, applied_at)
       VALUES ($1, $2, $3, NOW())
+      ON CONFLICT (component) DO NOTHING
       `,
       [component, Math.trunc(expectedVersion), description],
     );

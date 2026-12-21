@@ -10,7 +10,7 @@
  * - Obsidian bidirectional sync status & 1-click `SKILL.md` Export Download
  */
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   BookMarked,
   CheckCircle2,
@@ -34,25 +34,33 @@ export default function WikiWorkbenchPage() {
   const [viewTab, setViewTab] = useState<ViewTab>("page");
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    const [authRes, wikiRes] = await Promise.all([
-      fetch("/api/auth/persona"),
-      fetch("/api/wiki"),
-    ]);
-    if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(a.principal);
-      setCsrfToken(a.csrfToken);
-    }
-    if (wikiRes.ok) {
-      const w = (await wikiRes.json()) as WikiWorkbenchSnapshot;
-      setData(w);
-    }
-  }, []);
-
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    let active = true;
+    const run = async () => {
+      const [authRes, wikiRes] = await Promise.all([
+        fetch("/api/auth/persona"),
+        fetch("/api/wiki"),
+      ]);
+      if (!active) return;
+      if (authRes.ok) {
+        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+        }
+      }
+      if (wikiRes.ok) {
+        const w = (await wikiRes.json()) as WikiWorkbenchSnapshot;
+        if (active) {
+          setData(w);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
     const res = await fetch("/api/auth/persona", {

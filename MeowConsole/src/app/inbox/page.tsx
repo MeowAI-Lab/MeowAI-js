@@ -42,8 +42,38 @@ export default function ApprovalInboxPage() {
   }, []);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    let active = true;
+    const run = async () => {
+      const [authRes, aprRes] = await Promise.all([
+        fetch("/api/auth/persona"),
+        fetch("/api/approvals"),
+      ]);
+      if (!active) return;
+      if (authRes.ok) {
+        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+        }
+      }
+      if (aprRes.ok) {
+        const d = (await aprRes.json()) as {
+          tickets: ApprovalTicketView[];
+          auditReceipts: DualAuthorityReceipt[];
+          ops: { killSwitchLevel: string };
+        };
+        if (active) {
+          setTickets(d.tickets);
+          setReceipts(d.auditReceipts);
+          setKillSwitchLevel(d.ops.killSwitchLevel);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
     const res = await fetch("/api/auth/persona", {

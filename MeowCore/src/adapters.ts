@@ -329,11 +329,19 @@ class PooledHttpAdapter {
     return resp as unknown as Response;
   }
 
-  public async aclose(): Promise<void> {
+  public async close(): Promise<void> {
     if (this._client && !this._client.isClosed) {
       await this._client.close();
     }
     this._client = null;
+  }
+
+  public async aclose(): Promise<void> {
+    await this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }
 
@@ -362,8 +370,8 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
     if (options.maxTokens != null) payload["max_tokens"] = options.maxTokens;
     if (options.extraBody) Object.assign(payload, options.extraBody);
 
-    // Do NOT cap streaming requests with wall-clock AbortSignal.timeout; undici Agent bodyTimeout enforces idle chunk read timeout
-    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: false });
+    // Non-streaming completion enforces wall-clock timeout via AbortSignal.timeout
+    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: true });
     if (resp.status >= 400) {
       const txt = await resp.text();
       throw new ModelAdapterError(`Chat completion HTTP ${resp.status}: ${txt.slice(0, 300)}`, {
@@ -508,8 +516,8 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
     };
     if (options.maxTokens != null) payload["max_tokens"] = options.maxTokens;
 
-    // Do NOT cap streaming requests with wall-clock AbortSignal.timeout; undici Agent bodyTimeout enforces idle chunk read timeout
-    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: false });
+    // Non-streaming completion enforces wall-clock timeout via AbortSignal.timeout
+    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: true });
     if (resp.status >= 400) {
       const txt = await resp.text();
       throw new ModelAdapterError(`Streaming chat HTTP ${resp.status}: ${txt.slice(0, 300)}`, {
@@ -532,10 +540,14 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let finishedNaturally = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          finishedNaturally = true;
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         let nlIdx = buffer.indexOf("\n");
         while (nlIdx >= 0) {
@@ -548,6 +560,7 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
           yield JSON.parse(rawData) as Record<string, unknown>;
         }
       }
+      buffer += decoder.decode();
       if (buffer.trim().startsWith("data:")) {
         const rawData = buffer.trim().slice(5).trim();
         if (rawData && rawData !== "[DONE]") {
@@ -555,6 +568,9 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
         }
       }
     } finally {
+      if (!finishedNaturally) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
   }

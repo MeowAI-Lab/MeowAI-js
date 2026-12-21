@@ -1,7 +1,7 @@
 /**
  * Exact Arbitrary-Precision Rational Arithmetic (`BigInt` numerator/denominator).
  *
- * 1:1 equivalent of Python `fractions.Fraction` for zero-drift USD FinOps accounting.
+ * Guarantees zero floating-point drift for USD FinOps accounting and evaluation math.
  * Invariant: denominator > 0n and gcd(|numerator|, denominator) === 1n.
  */
 
@@ -45,14 +45,14 @@ export class Rational {
   }
 
   public static of(numerator: bigint | number, denominator: bigint | number = 1n): Rational {
-    const num = typeof numerator === "bigint" ? numerator : BigInt(Math.trunc(numerator));
-    const den = typeof denominator === "bigint" ? denominator : BigInt(Math.trunc(denominator));
     if (typeof numerator === "number" && !Number.isInteger(numerator)) {
       throw new RangeError(`Rational.of expects integer numerator, got ${numerator}`);
     }
     if (typeof denominator === "number" && !Number.isInteger(denominator)) {
       throw new RangeError(`Rational.of expects integer denominator, got ${denominator}`);
     }
+    const num = typeof numerator === "bigint" ? numerator : BigInt(numerator);
+    const den = typeof denominator === "bigint" ? denominator : BigInt(denominator);
     return new Rational(num, den);
   }
 
@@ -68,7 +68,7 @@ export class Rational {
       }
       return new Rational(BigInt(parts[0]!.trim()), BigInt(parts[1]!.trim()));
     }
-    // Support integer, decimal, and scientific notation (e.g. "1e-6", "-2.5E+3") matching Python Fraction
+    // Support integer, decimal, and bounded scientific notation (e.g. "1e-6", "-2.5E+3")
     const match = /^([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?$/.exec(cleaned);
     if (!match) {
       throw new SyntaxError(`Invalid Rational string: ${raw}`);
@@ -87,6 +87,9 @@ export class Rational {
       fracLen = 0;
     }
     const netExp = exp - fracLen;
+    if (!Number.isSafeInteger(netExp) || Math.abs(netExp) > 10_000) {
+      throw new RangeError(`RATIONAL_EXPONENT_OVERFLOW:${raw}`);
+    }
     const digits = BigInt(digitsStr || "0") * sign;
     if (netExp >= 0) {
       return new Rational(digits * 10n ** BigInt(netExp), 1n);
@@ -166,7 +169,7 @@ export class Rational {
     return sign * Number(q) * 2 ** -shift;
   }
 
-  /** Exact BigInt round-half-to-even (banker's rounding) matching Python `round(Fraction, decimals)`. */
+  /** Exact BigInt round-half-to-even (banker's rounding). */
   public static roundHalfToEvenInt(num: bigint, den: bigint): bigint {
     if (den <= 0n) {
       throw new RangeError("RATIONAL_DIVISION_BY_ZERO");
@@ -189,7 +192,7 @@ export class Rational {
     return Number(scaledInt) / Number(scale);
   }
 
-  /** Matches Python `str(Fraction)` exactly: `"0"`, `"3"`, or `"3/50"`. */
+  /** Canonical exact rational string: `"0"`, `"3"`, or `"3/50"`. */
   public toString(): string {
     if (this.denominator === 1n) {
       return this.numerator.toString();

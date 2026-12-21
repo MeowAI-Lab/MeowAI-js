@@ -277,13 +277,15 @@ export class MeowHubRuntime {
 
     const bGh = this.broker.registerBinding({
       binding_id: `gh_${sid}`,
-      real_secret: `ghp_RealEnterpriseScopedToken_${sid}`,
+      real_secret:
+        process.env["MEOWHUB_UPSTREAM_GITHUB_TOKEN"] || `meowhub-dev-scoped-gh-${sid}`,
       allowed_host: "api.github.com",
       allowed_path_prefix: "/repos/org-default/",
     });
     const bLlm = this.broker.registerBinding({
       binding_id: `llm_${sid}`,
-      real_secret: `sk-ant-RealEnterpriseUpstreamKey_${sid}`,
+      real_secret:
+        process.env["MEOWHUB_UPSTREAM_LLM_KEY"] || `meowhub-dev-upstream-llm-${sid}`,
       allowed_host: "api.anthropic.com",
       allowed_path_prefix: "/v1/",
     });

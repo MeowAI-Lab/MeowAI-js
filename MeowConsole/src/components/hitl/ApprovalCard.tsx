@@ -65,9 +65,11 @@ export function ApprovalCard({
     Math.max(0, Math.floor((Date.parse(initialTicket.expiresAt) - Date.now()) / 1000)),
   );
 
-  useEffect(() => {
+  const [prevInitialTicket, setPrevInitialTicket] = useState(initialTicket);
+  if (prevInitialTicket !== initialTicket) {
+    setPrevInitialTicket(initialTicket);
     setTicket(initialTicket);
-  }, [initialTicket]);
+  }
 
   useEffect(() => {
     if (ticket.status !== "PENDING") return;

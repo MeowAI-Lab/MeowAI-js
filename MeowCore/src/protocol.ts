@@ -82,6 +82,11 @@ export function verifySignedBearerToken(
     nowTs?: number | null;
   },
 ): SignedBearerClaims {
+  if (!options.secret || !options.secret.trim()) {
+    throw new BearerAuthError("INVALID_SECRET_CONFIG", "Signing secret must be non-empty", {
+      statusCode: 500,
+    });
+  }
   if (!authorization || !authorization.startsWith("Bearer ")) {
     throw new BearerAuthError("MISSING_BEARER_TOKEN", "Missing Bearer Authorization header", {
       statusCode: 401,
@@ -119,8 +124,10 @@ export function verifySignedBearerToken(
   }
 
   const now = options.nowTs ?? Math.floor(Date.now() / 1000);
-  if (claims.exp != null && now >= claims.exp) {
-    throw new BearerAuthError("TOKEN_EXPIRED", "Bearer token has expired", { statusCode: 401 });
+  if (claims.exp == null || !Number.isFinite(claims.exp) || now >= claims.exp) {
+    throw new BearerAuthError("TOKEN_EXPIRED", "Bearer token has expired or lacks exp", {
+      statusCode: 401,
+    });
   }
   if (options.expectedAudience != null && claims.audience !== options.expectedAudience) {
     throw new BearerAuthError(
@@ -184,7 +191,7 @@ export const MeowErrorEnvelopeSchema = z.object({
   request_id: z.string().nullable().default(null),
   retryable: z.boolean().default(false),
   trace_id: z.string().nullable().default(null),
-  details: z.record(z.unknown()).default({}),
+  details: z.record(z.string(), z.unknown()).default({}),
 });
 
 export type MeowErrorEnvelopeInput = z.input<typeof MeowErrorEnvelopeSchema>;
@@ -209,10 +216,13 @@ export function formatAguiSse(
   payload: Record<string, unknown>,
   options: { seq?: number | null } = {},
 ): string {
+  if (!eventType || /[\r\n]/.test(eventType)) {
+    throw new Error("INVALID_SSE_EVENT_TYPE");
+  }
   const frame: Record<string, unknown> = {
+    ...payload,
     type: eventType,
     timestamp: utcNowIso(),
-    ...payload,
   };
   if (options.seq != null) {
     frame["seq"] = options.seq;
@@ -258,6 +268,7 @@ export function mountStandardOpsRoutes(
     adminPreHandler?: FastifyPreHandler | null;
     adminBearerToken?: string | null;
     adminHmacSecret?: string | null;
+    adminExpectedAudience?: string | null;
     extraHealthProvider?: (() => Record<string, unknown>) | null;
     readinessProbe?: (() => boolean) | null;
   },
@@ -304,6 +315,7 @@ export function mountStandardOpsRoutes(
       makeBearerAdminPreHandler({
         adminToken: options.adminBearerToken,
         hmacSecret: options.adminHmacSecret,
+        expectedAudience: options.adminExpectedAudience,
       });
 
     app.post(

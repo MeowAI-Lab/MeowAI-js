@@ -60,7 +60,7 @@ export const ApprovalTicketViewSchema = z.object({
   summaryRedacted: z.string(),
   blastRadiusSummary: z.string(),
   /** Redacted structured args for display & optional schema-validated editing */
-  proposedArgsRedacted: z.record(z.unknown()),
+  proposedArgsRedacted: z.record(z.string(), z.unknown()),
   editableFields: z.array(z.string()).default([]),
   diffs: z.array(DiffHunkSchema).default([]),
   expectedVersion: z.number().int().nonnegative(),
@@ -84,7 +84,7 @@ export const ApprovalSubmitRequestSchema = z.object({
   ticketId: z.string(),
   decision: ApprovalDecisionSchema,
   hmacChallenge: z.string().min(16),
-  editedArgs: z.record(z.unknown()).optional(),
+  editedArgs: z.record(z.string(), z.unknown()).optional(),
   responseText: z.string().max(4000).optional(),
   reason: z.string().max(1000).default(""),
   expectedPlanHash: z.string().optional(),

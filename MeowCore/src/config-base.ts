@@ -9,6 +9,7 @@
  *    never suffer multiplicative retry storms (e.g. `3 x 5 = 15x`).
  */
 
+import cluster from "node:cluster";
 import { z } from "zod";
 
 export const DEFAULT_LOCAL_HOSTS: ReadonlySet<string> = new Set([
@@ -115,15 +116,13 @@ export function assertSingleWorkerForSqlite(options: {
   const env = options.env ?? process.env;
   let detected = workers ?? null;
   if (detected === null) {
-    const raw = (
-      env["WEB_CONCURRENCY"] ||
-      env["UVICORN_WORKERS"] ||
-      env["GUNICORN_WORKERS"] ||
-      env["NODE_WORKERS"] ||
-      "1"
-    ).trim();
-    const parsed = Number.parseInt(raw, 10);
-    detected = Number.isNaN(parsed) ? 1 : parsed;
+    if (cluster.isWorker) {
+      detected = 2;
+    } else {
+      const raw = (env["WEB_CONCURRENCY"] || env["NODE_WORKERS"] || "1").trim();
+      const parsed = Number.parseInt(raw, 10);
+      detected = Number.isNaN(parsed) ? 1 : parsed;
+    }
   }
   if (detected > 1) {
     throw new Error(
@@ -192,7 +191,7 @@ export const MeowBaseSettingsSchema = z
   .superRefine((val, ctx) => {
     if (val.telemetry_privacy_mode !== "metadata_only") {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message:
           `FAIL_CLOSED_PRIVACY_VIOLATION: telemetry_privacy_mode must be 'metadata_only', ` +
           `got '${val.telemetry_privacy_mode}'`,
@@ -201,9 +200,9 @@ export const MeowBaseSettingsSchema = z
     }
     if (val.cors_allow_credentials && val.cors_allowed_origins.includes("*")) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message:
-          "FAIL_CLOSED_CORS_VIOLATION: wildcard '*' origin cannot be combined with allow_credentials=True",
+          "FAIL_CLOSED_CORS_VIOLATION: wildcard '*' origin cannot be combined with allow_credentials=true",
         path: ["cors_allowed_origins"],
       });
     }
@@ -215,7 +214,7 @@ export const MeowBaseSettingsSchema = z
       });
     } catch (err) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: err instanceof Error ? err.message : String(err),
         path: ["hmac_secret"],
       });
@@ -291,7 +290,11 @@ export function loadPrefixedBaseSettingsEnv(
   if (svc !== undefined) out.service_name = svc;
 
   const environment = pick("ENVIRONMENT", "ENV");
-  if (environment !== undefined) out.environment = environment;
+  if (environment !== undefined) {
+    out.environment = environment;
+  } else if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
+    out.environment = "production";
+  }
 
   const privacy = pick("TELEMETRY_PRIVACY_MODE");
   if (privacy !== undefined) out.telemetry_privacy_mode = privacy;

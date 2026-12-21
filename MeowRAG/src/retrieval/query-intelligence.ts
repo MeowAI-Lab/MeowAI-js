@@ -177,7 +177,7 @@ export interface FilterGroup {
   groups: FilterGroup[];
 }
 
-export const FilterGroupSchema: z.ZodType<FilterGroup, z.ZodTypeDef, unknown> = z.lazy(() =>
+export const FilterGroupSchema: z.ZodType<FilterGroup> = z.lazy(() =>
   z
     .object({
       logic: z.enum(["AND", "OR"]).default("AND"),

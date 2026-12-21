@@ -21,6 +21,7 @@ import {
 } from "./billing.js";
 import { utcNowIso } from "./crypto.js";
 import { Rational } from "./rational.js";
+import { ensureSqliteSchemaVersion } from "./schema-version.js";
 
 interface RawPolicyRow {
   org_id: string;
@@ -68,6 +69,7 @@ export class SqliteTeamFinOpsStore {
       fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
     }
     this.db = new DatabaseSync(sqlitePath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (sqlitePath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
@@ -107,10 +109,19 @@ export class SqliteTeamFinOpsStore {
       CREATE INDEX IF NOT EXISTS idx_finops_org_team
           ON finops_ledger_entries(org_id, team_id);
     `);
+    ensureSqliteSchemaVersion(this.db, {
+      component: "meowcore_finops",
+      expectedVersion: 1,
+      description: "Team FinOps policies and exact Rational ledger entries",
+    });
   }
 
   public close(): void {
     this.db.close();
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   public setTeamBudget(policy: TeamBudgetPolicy): void {
@@ -200,84 +211,96 @@ export class SqliteTeamFinOpsStore {
       .add(Rational.of(Math.max(0, outputTokens), 1_000_000).mul(price.output_per_1m));
 
     const token = params.dedupToken || `ddp_${crypto.randomBytes(6).toString("hex")}`;
-    const existing = this.db
-      .prepare("SELECT * FROM finops_ledger_entries WHERE dedup_token = ?")
-      .get(token) as RawLedgerRow | undefined;
-    if (existing) {
-      return [SqliteTeamFinOpsStore.rowToEntry(existing), false, null];
-    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare("SELECT * FROM finops_ledger_entries WHERE dedup_token = ?")
+        .get(token) as RawLedgerRow | undefined;
+      if (existing) {
+        this.db.exec("COMMIT");
+        return [SqliteTeamFinOpsStore.rowToEntry(existing), false, null];
+      }
 
-    const polRow = this.db
-      .prepare("SELECT * FROM team_budget_policies WHERE org_id = ? AND team_id = ?")
-      .get(params.attribution.org_id, params.attribution.team_id) as RawPolicyRow | undefined;
+      const polRow = this.db
+        .prepare("SELECT * FROM team_budget_policies WHERE org_id = ? AND team_id = ?")
+        .get(params.attribution.org_id, params.attribution.team_id) as RawPolicyRow | undefined;
 
-    let softWarn = false;
-    let downgradeTo: string | null = null;
-    if (polRow && (params.enforceBudget ?? true)) {
-      const cap = Rational.of(BigInt(polRow.cap_num), BigInt(polRow.cap_den));
-      const warnRatio = Rational.of(BigInt(polRow.warn_num), BigInt(polRow.warn_den));
-      const current = this.getTeamSpend(params.attribution.org_id, params.attribution.team_id);
-      const projected = current.add(cost);
-      if (projected.gt(cap)) {
-        throw new BudgetExceededError(
-          `TEAM_BUDGET_100PCT_BLOCKED:${params.attribution.org_id}/${params.attribution.team_id} ` +
-            `projected=$${projected.toNumber().toFixed(4)} > cap=$${cap.toNumber().toFixed(4)}`,
+      let softWarn = false;
+      let downgradeTo: string | null = null;
+      if (polRow && (params.enforceBudget ?? true)) {
+        const cap = Rational.of(BigInt(polRow.cap_num), BigInt(polRow.cap_den));
+        const warnRatio = Rational.of(BigInt(polRow.warn_num), BigInt(polRow.warn_den));
+        const current = this.getTeamSpend(params.attribution.org_id, params.attribution.team_id);
+        const projected = current.add(cost);
+        if (projected.gt(cap)) {
+          throw new BudgetExceededError(
+            `TEAM_BUDGET_100PCT_BLOCKED:${params.attribution.org_id}/${params.attribution.team_id} ` +
+              `projected=$${projected.toNumber().toFixed(4)} > cap=$${cap.toNumber().toFixed(4)}`,
+          );
+        }
+        if (projected.gte(cap.mul(warnRatio))) {
+          softWarn = true;
+          downgradeTo = String(polRow.downgrade_model_id);
+        }
+      }
+
+      const entry: LedgerEntry = {
+        entry_id: `led_${crypto.randomBytes(5).toString("hex")}`,
+        category: "llm_tokens",
+        attribution: params.attribution,
+        cost_usd: cost,
+        input_tokens: params.inputUncachedTokens,
+        cache_read_tokens: cacheReadTokens,
+        cache_write_tokens: cacheWriteTokens,
+        output_tokens: outputTokens,
+        reasoning_tokens: reasoningTokens,
+        sandbox_vcpu_seconds: 0,
+        sandbox_ram_gb_seconds: 0,
+        recorded_at: utcNowIso(),
+      };
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO finops_ledger_entries (
+              entry_id, dedup_token, category, org_id, cost_center, team_id,
+              project_id, user_id, harness_id, model_id, cost_num, cost_den,
+              input_tokens, cache_read_tokens, cache_write_tokens,
+              output_tokens, reasoning_tokens, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+        )
+        .run(
+          entry.entry_id,
+          token,
+          entry.category,
+          params.attribution.org_id,
+          params.attribution.cost_center,
+          params.attribution.team_id,
+          params.attribution.project_id,
+          params.attribution.user_id,
+          params.attribution.harness_id,
+          params.attribution.model_id,
+          cost.numerator.toString(),
+          cost.denominator.toString(),
+          params.inputUncachedTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
+          reasoningTokens,
+          entry.recorded_at,
         );
+
+      this.db.exec("COMMIT");
+      return [entry, softWarn, downgradeTo];
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error if transaction already aborted
       }
-      if (projected.gte(cap.mul(warnRatio))) {
-        softWarn = true;
-        downgradeTo = String(polRow.downgrade_model_id);
-      }
+      throw err;
     }
-
-    const entry: LedgerEntry = {
-      entry_id: `led_${crypto.randomBytes(5).toString("hex")}`,
-      category: "llm_tokens",
-      attribution: params.attribution,
-      cost_usd: cost,
-      input_tokens: params.inputUncachedTokens,
-      cache_read_tokens: cacheReadTokens,
-      cache_write_tokens: cacheWriteTokens,
-      output_tokens: outputTokens,
-      reasoning_tokens: reasoningTokens,
-      sandbox_vcpu_seconds: 0,
-      sandbox_ram_gb_seconds: 0,
-      recorded_at: utcNowIso(),
-    };
-
-    this.db
-      .prepare(
-        `
-        INSERT INTO finops_ledger_entries (
-            entry_id, dedup_token, category, org_id, cost_center, team_id,
-            project_id, user_id, harness_id, model_id, cost_num, cost_den,
-            input_tokens, cache_read_tokens, cache_write_tokens,
-            output_tokens, reasoning_tokens, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-      )
-      .run(
-        entry.entry_id,
-        token,
-        entry.category,
-        params.attribution.org_id,
-        params.attribution.cost_center,
-        params.attribution.team_id,
-        params.attribution.project_id,
-        params.attribution.user_id,
-        params.attribution.harness_id,
-        params.attribution.model_id,
-        cost.numerator.toString(),
-        cost.denominator.toString(),
-        params.inputUncachedTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        outputTokens,
-        reasoningTokens,
-        entry.recorded_at,
-      );
-
-    return [entry, softWarn, downgradeTo];
   }
 
   public chargebackReport(options: { orgId?: string | null } = {}): Record<string, unknown> {

@@ -70,8 +70,8 @@ import { buildMcpServer } from "./mcp-server.js";
 const CreateSessionRequestSchema = z.object({
   tenant_id: z.string().default("org-default"),
   direction: z.enum(["inbound", "outbound", "webrtc"]).default("webrtc"),
-  engine_mode: z.nativeEnum(EngineMode).nullable().optional(),
-  codec: z.nativeEnum(AudioCodec).nullable().optional(),
+  engine_mode: z.enum(EngineMode).nullable().optional(),
+  codec: z.enum(AudioCodec).nullable().optional(),
   sample_rate_hz: z.number().int().positive().nullable().optional(),
   prompt: z.string().nullable().optional(),
   query: z.string().nullable().optional(),
@@ -101,7 +101,7 @@ const ApproveRequestSchema = z.object({
 const WebRtcOfferRequestSchema = z.object({
   session_id: z.string(),
   sdp: z.string(),
-  preferred_codec: z.nativeEnum(AudioCodec).default(AudioCodec.OPUS_FRAME),
+  preferred_codec: z.enum(AudioCodec).default(AudioCodec.OPUS_FRAME),
 });
 
 const EvalRunRequestSchema = z.object({

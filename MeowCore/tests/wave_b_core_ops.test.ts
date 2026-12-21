@@ -1,7 +1,6 @@
 /**
  * Wave B Core Tests: B-01 Connection Pooling, B-02 Tenant Rate Limiting (Local + Redis),
  * B-04 JSON Redacting Logs & Prometheus `/metrics`.
- * 1:1 port of `MeowAI-python/MeowCore/tests/test_wave_b_core_ops.py`.
  */
 
 import Fastify from "fastify";
@@ -161,12 +160,21 @@ describe("Wave B Core HTTP Ops, Pooling, Rate Limiting & Metrics", () => {
     expect(Number(r3.headers["retry-after"])).toBeGreaterThanOrEqual(1);
     expect(r3.json()["code"]).toBe("RATE_LIMIT_EXCEEDED");
 
-    const rb = await app.inject({
+    // Spoofing x-tenant-id from the same IP CANNOT bypass pre-auth IP rate limiting
+    const rbSameIp = await app.inject({
       method: "POST",
       url: "/v1/work",
       headers: { "x-tenant-id": "tenant-beta" },
     });
-    expect(rb.statusCode).toBe(200);
+    expect(rbSameIp.statusCode).toBe(429);
+
+    // Distinct client IP gets its own independent pre-auth bucket
+    const rbOtherIp = await app.inject({
+      method: "POST",
+      url: "/v1/work",
+      remoteAddress: "10.0.0.99",
+    });
+    expect(rbOtherIp.statusCode).toBe(200);
 
     expect(
       (

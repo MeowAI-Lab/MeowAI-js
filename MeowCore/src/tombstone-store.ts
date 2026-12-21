@@ -64,6 +64,7 @@ export class SqliteTombstoneRecordStore {
       fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
     }
     this.db = new DatabaseSync(sqlitePath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (sqlitePath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
@@ -108,6 +109,10 @@ export class SqliteTombstoneRecordStore {
 
   public close(): void {
     this.db.close();
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   public getRecord(recordId: string): StoredRecordRow | null {
@@ -163,16 +168,17 @@ export class SqliteTombstoneRecordStore {
     ownerId: string;
     recordId: string;
   }): boolean {
-    const row = this.db
-      .prepare("SELECT tenant_id, owner_id, content_hash FROM scoped_records WHERE record_id = ?")
-      .get(params.recordId) as
-      | { tenant_id: string; owner_id: string; content_hash: string }
-      | undefined;
-    if (!row || row.tenant_id !== params.tenantId || row.owner_id !== params.ownerId) {
-      return false;
-    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const row = this.db
+        .prepare("SELECT tenant_id, owner_id, content_hash FROM scoped_records WHERE record_id = ?")
+        .get(params.recordId) as
+        | { tenant_id: string; owner_id: string; content_hash: string }
+        | undefined;
+      if (!row || row.tenant_id !== params.tenantId || row.owner_id !== params.ownerId) {
+        this.db.exec("COMMIT");
+        return false;
+      }
       this.db
         .prepare(
           "INSERT OR IGNORE INTO record_tombstones (tenant_id, owner_id, content_hash) VALUES (?, ?, ?)",
@@ -180,11 +186,15 @@ export class SqliteTombstoneRecordStore {
         .run(params.tenantId, params.ownerId, row.content_hash);
       this.db.prepare("DELETE FROM scoped_records WHERE record_id = ?").run(params.recordId);
       this.db.exec("COMMIT");
+      return true;
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
       throw err;
     }
-    return true;
   }
 
   public isTombstoned(params: {

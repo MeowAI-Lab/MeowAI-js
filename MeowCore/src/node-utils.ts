@@ -11,7 +11,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-import { SandboxSecurityError } from "./security.js";
+export class SandboxSecurityError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "SandboxSecurityError";
+  }
+}
 
 /**
  * Split lines consistently without producing a phantom trailing empty line when input
@@ -75,45 +80,92 @@ export function isMainCliEntry(
   }
 }
 
-/**
- * POSIX fnmatch with dotAll (`s`) semantics so embedded `\n` in file paths can NEVER
- * bypass protected-path globs (e.g. `*.pem`, `.env.*`), and leading `^` in `[...]` is
- * treated literally rather than negated (POSIX uses `!` for negation).
- */
-export function fnmatch(text: string, pattern: string): boolean {
-  let i = 0;
+function matchCharClass(pattern: string, startIdx: number, ch: string): [boolean, number] {
   const n = pattern.length;
-  let regexStr = "^";
-  while (i < n) {
-    const c = pattern[i]!;
-    i += 1;
-    if (c === "*") {
-      regexStr += ".*";
-    } else if (c === "?") {
-      regexStr += ".";
-    } else if (c === "[") {
-      let j = i;
-      if (j < n && pattern[j] === "!") j += 1;
-      if (j < n && pattern[j] === "]") j += 1;
-      while (j < n && pattern[j] !== "]") j += 1;
-      if (j >= n) {
-        regexStr += "\\[";
-      } else {
-        let stuff = pattern.slice(i, j).replaceAll("\\", "\\\\");
-        if (stuff.startsWith("!")) {
-          stuff = `^${stuff.slice(1)}`;
-        } else if (stuff.startsWith("^")) {
-          stuff = `\\^${stuff.slice(1)}`;
-        }
-        regexStr += `[${stuff}]`;
-        i = j + 1;
+  let j = startIdx;
+  let negate = false;
+  if (j < n && pattern[j] === "!") {
+    negate = true;
+    j += 1;
+  }
+  const classStart = j;
+  if (j < n && pattern[j] === "]") {
+    j += 1;
+  }
+  while (j < n && pattern[j] !== "]") {
+    j += 1;
+  }
+  if (j >= n) {
+    // Unclosed '[' is treated as literal '['
+    return [ch === "[", startIdx];
+  }
+  const body = pattern.slice(classStart, j);
+  const code = ch.charCodeAt(0);
+  let matched = false;
+  for (let k = 0; k < body.length; k += 1) {
+    if (k + 2 < body.length && body[k + 1] === "-") {
+      const lo = body.charCodeAt(k);
+      const hi = body.charCodeAt(k + 2);
+      if (lo <= hi && code >= lo && code <= hi) {
+        matched = true;
       }
-    } else {
-      regexStr += c.replace(/[.+^${}()|\\]/g, "\\$&");
+      k += 2;
+    } else if (body.charCodeAt(k) === code) {
+      matched = true;
     }
   }
-  regexStr += "$";
-  return new RegExp(regexStr, "s").test(text);
+  return [negate ? !matched : matched, j + 1];
+}
+
+/**
+ * POSIX fnmatch with dotAll semantics (matches `\n` so embedded newlines in file paths
+ * can NEVER bypass protected-path globs) and leading `^` in `[...]` treated literally.
+ * Implemented via an iterative two-pointer algorithm (zero `RegExp`, immune to ReDoS
+ * and malformed character-range `SyntaxError`).
+ */
+export function fnmatch(text: string, pattern: string): boolean {
+  let ti = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starTi = 0;
+  const tLen = text.length;
+  const pLen = pattern.length;
+
+  while (ti < tLen) {
+    if (pi < pLen && pattern[pi] === "*") {
+      while (pi < pLen && pattern[pi] === "*") pi += 1;
+      starPi = pi;
+      starTi = ti;
+      continue;
+    }
+    if (pi < pLen && pattern[pi] === "?") {
+      pi += 1;
+      ti += 1;
+      continue;
+    }
+    if (pi < pLen && pattern[pi] === "[") {
+      const [clsOk, nextPi] = matchCharClass(pattern, pi + 1, text[ti]!);
+      if (clsOk) {
+        pi = nextPi;
+        ti += 1;
+        continue;
+      }
+    } else if (pi < pLen && pattern[pi] === text[ti]) {
+      pi += 1;
+      ti += 1;
+      continue;
+    }
+    if (starPi !== -1) {
+      pi = starPi;
+      starTi += 1;
+      ti = starTi;
+      continue;
+    }
+    return false;
+  }
+
+  while (pi < pLen && pattern[pi] === "*") pi += 1;
+  return pi === pLen;
 }
 
 /**
@@ -195,12 +247,13 @@ export interface ParsedTarEntry {
 }
 
 function parsePaxRecordsBytes(buf: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   let idx = 0;
   while (idx < buf.length) {
     const sp = buf.indexOf(0x20, idx);
     if (sp < 0) break;
     const lenStr = buf.subarray(idx, sp).toString("ascii");
+    if (!/^\d+$/.test(lenStr)) break;
     const recLen = Number.parseInt(lenStr, 10);
     if (!Number.isSafeInteger(recLen) || recLen <= sp - idx + 1 || idx + recLen > buf.length) {
       break;
@@ -286,9 +339,10 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
     throw new SandboxSecurityError("TAR_UNSUPPORTED_COMPRESSION:xz");
   }
 
+  const hardCap = Math.max(0, Math.trunc(maxUncompressedBytes));
   let data = raw;
   if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-    const gzipCap = Math.max(1024, maxUncompressedBytes + 1024 * 1024);
+    const gzipCap = Math.max(1024, hardCap + 1024 * 1024);
     try {
       data = zlib.gunzipSync(raw, { maxOutputLength: gzipCap });
     } catch (err) {
@@ -299,16 +353,23 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
         msg.includes("maxOutputLength") ||
         msg.includes("Cannot create a Buffer")
       ) {
-        throw new SandboxSecurityError(`TAR_GZIP_BOMB_EXCEEDS_CAP:>${maxUncompressedBytes}`);
+        throw new SandboxSecurityError(`TAR_GZIP_BOMB_EXCEEDS_CAP:>${hardCap}`);
       }
       throw new SandboxSecurityError(`TAR_CORRUPT_GZIP:${msg}`);
     }
+  } else if (data.length > Math.max(1024 * 1024, hardCap + 1024 * 1024)) {
+    throw new SandboxSecurityError(`TAR_RAW_ARCHIVE_EXCEEDS_CAP:${data.length}>${hardCap}`);
+  }
+
+  if (data.length < 512) {
+    throw new SandboxSecurityError(`TAR_TRUNCATED_ARCHIVE:${data.length}`);
   }
 
   const entries: ParsedTarEntry[] = [];
   let offset = 0;
-  let globalPax: Record<string, string> = {};
-  let nextPax: Record<string, string> = {};
+  let cumulativeBytes = 0;
+  let globalPax = Object.create(null) as Record<string, string>;
+  let nextPax = Object.create(null) as Record<string, string>;
   let nextLongName: string | null = null;
   let nextLongLink: string | null = null;
 
@@ -326,43 +387,63 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
     const prefixField = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
     const linkField = header.subarray(157, 257).toString("utf8").replace(/\0.*$/, "");
     const typeflag = String.fromCharCode(header[156] || 0x30);
-    const size = parseTarSizeField(header.subarray(124, 136));
-
+    const headerSize = parseTarSizeField(header.subarray(124, 136));
     const dataStart = offset + 512;
-    const dataEnd = dataStart + size;
+
+    if (typeflag === "g" || typeflag === "x" || typeflag === "L" || typeflag === "K") {
+      const metaEnd = dataStart + headerSize;
+      if (metaEnd > data.length) {
+        throw new SandboxSecurityError(`TAR_TRUNCATED_ENTRY:offset=${offset}`);
+      }
+      const payload = data.subarray(dataStart, metaEnd);
+      offset = dataStart + Math.ceil(headerSize / 512) * 512;
+      if (typeflag === "g") {
+        globalPax = Object.assign(Object.create(null), globalPax, parsePaxRecordsBytes(payload));
+      } else if (typeflag === "x") {
+        nextPax = Object.assign(Object.create(null), nextPax, parsePaxRecordsBytes(payload));
+      } else if (typeflag === "L") {
+        nextLongName = payload.toString("utf8").replace(/\0.*$/, "");
+      } else {
+        nextLongLink = payload.toString("utf8").replace(/\0.*$/, "");
+      }
+      continue;
+    }
+
+    const effectivePax = Object.assign(Object.create(null), globalPax, nextPax) as Record<
+      string,
+      string
+    >;
+    const rawPaxSize = effectivePax["size"];
+    let effectiveSize: number;
+    if (rawPaxSize !== undefined) {
+      const cleanedPaxSize = rawPaxSize.trim();
+      if (!/^\d+$/.test(cleanedPaxSize)) {
+        throw new SandboxSecurityError(`TAR_INVALID_PAX_SIZE:${rawPaxSize}`);
+      }
+      effectiveSize = Number.parseInt(cleanedPaxSize, 10);
+      if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0) {
+        throw new SandboxSecurityError(`TAR_INVALID_PAX_SIZE:${rawPaxSize}`);
+      }
+    } else {
+      effectiveSize = headerSize;
+    }
+
+    cumulativeBytes += effectiveSize;
+    if (cumulativeBytes > hardCap) {
+      throw new SandboxSecurityError(
+        `TAR_UNCOMPRESSED_BYTE_CAP_EXCEEDED:${cumulativeBytes}>${hardCap}`,
+      );
+    }
+
+    const dataEnd = dataStart + effectiveSize;
     if (dataEnd > data.length) {
       throw new SandboxSecurityError(`TAR_TRUNCATED_ENTRY:offset=${offset}`);
     }
-    const paddedSize = Math.ceil(size / 512) * 512;
-    const payload = data.subarray(dataStart, dataEnd);
-    offset = dataStart + paddedSize;
+    offset = dataStart + Math.ceil(effectiveSize / 512) * 512;
 
-    if (typeflag === "g") {
-      globalPax = { ...globalPax, ...parsePaxRecordsBytes(payload) };
-      continue;
-    }
-    if (typeflag === "x") {
-      nextPax = { ...nextPax, ...parsePaxRecordsBytes(payload) };
-      continue;
-    }
-    if (typeflag === "L") {
-      nextLongName = payload.toString("utf8").replace(/\0.*$/, "");
-      continue;
-    }
-    if (typeflag === "K") {
-      nextLongLink = payload.toString("utf8").replace(/\0.*$/, "");
-      continue;
-    }
-
-    const effectivePax = { ...globalPax, ...nextPax };
     const defaultName = prefixField ? `${prefixField}/${nameField}` : nameField;
     const name = effectivePax["path"] ?? nextLongName ?? defaultName;
     const linkname = effectivePax["linkpath"] ?? nextLongLink ?? linkField;
-    const effectiveSize =
-      effectivePax["size"] !== undefined ? Number.parseInt(effectivePax["size"], 10) : size;
-    if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0) {
-      throw new SandboxSecurityError(`TAR_INVALID_PAX_SIZE:${effectivePax["size"]}`);
-    }
 
     entries.push({
       name,
@@ -370,7 +451,7 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
       size: effectiveSize,
       linkname,
     });
-    nextPax = {};
+    nextPax = Object.create(null) as Record<string, string>;
     nextLongName = null;
     nextLongLink = null;
   }

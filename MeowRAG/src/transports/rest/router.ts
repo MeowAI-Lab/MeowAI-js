@@ -24,7 +24,7 @@ const RESTQueryPayloadSchema = z
     mode: z.enum(["auto", "fast", "deep"]).default("auto"),
     top_k: z.number().int().min(1).max(20).default(6),
     category_filter: z.string().nullable().optional().default(null),
-    metadata_filter: z.record(z.unknown()).nullable().optional().default(null),
+    metadata_filter: z.record(z.string(), z.unknown()).nullable().optional().default(null),
     session_id: z.string().nullable().optional().default(null),
   })
   .strict();
@@ -84,7 +84,7 @@ const SessionsQuerySchema = z.object({
       const trimmed = val.trim();
       if (!/^\d+$/.test(trimmed)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           message: "limit must be a non-negative integer.",
         });
         return z.NEVER;
@@ -92,7 +92,7 @@ const SessionsQuerySchema = z.object({
       const parsed = Number.parseInt(trimmed, 10);
       if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 200) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           message: "limit must be between 0 and 200.",
         });
         return z.NEVER;
@@ -107,7 +107,7 @@ const SessionsQuerySchema = z.object({
       const trimmed = val.trim();
       if (!/^\d+$/.test(trimmed)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           message: "offset must be a non-negative integer.",
         });
         return z.NEVER;
@@ -115,7 +115,7 @@ const SessionsQuerySchema = z.object({
       const parsed = Number.parseInt(trimmed, 10);
       if (!Number.isSafeInteger(parsed) || parsed < 0) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           message: "offset must be a non-negative integer.",
         });
         return z.NEVER;

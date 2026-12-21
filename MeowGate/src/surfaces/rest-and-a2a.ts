@@ -47,7 +47,7 @@ const ComplianceApiRequestSchema = z
 const GuardIngressApiRequestSchema = z
   .object({
     text: z.string(),
-    fail_mode: z.nativeEnum(FailMode).optional().default(FailMode.CLOSED),
+    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
   })
   .strict();
 
@@ -55,9 +55,9 @@ const GuardActionApiRequestSchema = z
   .object({
     trusted_user_intent: z.string(),
     proposed_action: z.string(),
-    proposed_args: z.record(z.unknown()).optional().default({}),
-    risk_tier: z.nativeEnum(RiskTier).nullable().optional().default(null),
-    fail_mode: z.nativeEnum(FailMode).optional().default(FailMode.CLOSED),
+    proposed_args: z.record(z.string(), z.unknown()).optional().default({}),
+    risk_tier: z.enum(RiskTier).nullable().optional().default(null),
+    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
   })
   .strict();
 
@@ -74,7 +74,7 @@ const JudgeApiRequestSchema = z
 const BatchItemInputSchema = z
   .object({
     item_id: z.string(),
-    payload: z.record(z.unknown()),
+    payload: z.record(z.string(), z.unknown()),
     priority: z.number().int().min(0).max(2).optional().default(2),
     idempotency_key: z.string().nullable().optional().default(null),
   })
@@ -83,7 +83,7 @@ const BatchItemInputSchema = z
 const SubmitBatchApiRequestSchema = z
   .object({
     batch_id: z.string(),
-    provider: z.nativeEnum(ProviderName).optional().default(ProviderName.OPENAI),
+    provider: z.enum(ProviderName).optional().default(ProviderName.OPENAI),
     model: z.string().optional().default("fast-mini"),
     system_prompt: z
       .string()
@@ -451,7 +451,7 @@ export function registerGateRestRoutes(
     "/v1/batches/:provider/:batch_id/stream",
     async (request, reply) => {
       authenticate(request);
-      const parsedProv = z.nativeEnum(ProviderName).safeParse(request.params.provider);
+      const parsedProv = z.enum(ProviderName).safeParse(request.params.provider);
       if (!parsedProv.success) {
         return reply.code(422).send({ detail: `Invalid provider '${request.params.provider}'.` });
       }
