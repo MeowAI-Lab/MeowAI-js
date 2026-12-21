@@ -6,10 +6,13 @@
  * Connect to standalone `MeowWiki` (`:8020`) via `--wiki-url http://127.0.0.1:8020`.
  */
 
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-import { assertSingleWorkerForSqlite, configureRuntimeLogging } from "@meowai/core";
+import {
+  assertSingleWorkerForSqlite,
+  configureRuntimeLogging,
+  isMainCliEntry,
+} from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { RAGSettings } from "./config.js";
@@ -19,76 +22,102 @@ import { buildMcpServer } from "./transports/mcp/server.js";
 import { MEOWRAG_VERSION } from "./version.js";
 
 export interface ParsedCliArgs {
-  command: "version" | "serve" | "mcp-stdio";
+  command: "version" | "help" | "serve" | "mcp-stdio";
   host: string;
   port: number;
   sqlitePath: string | null;
   wikiUrl: string | null;
 }
 
+const CLI_USAGE = [
+  "Usage: meowrag <command> [options]",
+  "",
+  "Commands:",
+  "  serve [host] [port]   Run unified HTTP REST + SSE + MCP server",
+  "  mcp-stdio             Run standard MCP Stdio server (logs to stderr only)",
+  "  version               Print MeowRAG version",
+  "",
+  "Options:",
+  "  --host <host>         Bind host for `serve` (default: 127.0.0.1)",
+  "  --port <port>         Bind port for `serve` (default: 8000)",
+  "  --sqlite-path <path>  SQLite WAL persistence path",
+  "  --wiki-url <url>      Optional external MeowWiki base URL",
+  "  -v, --version         Print MeowRAG version",
+  "  -h, --help            Show this help message",
+].join("\n");
+
+function parsePortValue(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid port value: ${JSON.stringify(raw)}. Expected integer 0..65535.`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid port value: ${JSON.stringify(raw)}. Expected integer 0..65535.`);
+  }
+  return parsed;
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
-  const args = [...argv];
-  const first = args[0];
-  if (!first || first === "version" || first === "--version" || first === "-v") {
+  const { values, positionals } = parseArgs({
+    args: [...argv],
+    strict: true,
+    allowPositionals: true,
+    options: {
+      host: { type: "string" },
+      port: { type: "string" },
+      "sqlite-path": { type: "string" },
+      "wiki-url": { type: "string" },
+      version: { type: "boolean", short: "v" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+
+  if (values.help || positionals[0] === "help") {
+    return { command: "help", host: "127.0.0.1", port: 8000, sqlitePath: null, wikiUrl: null };
+  }
+
+  const first = positionals[0];
+  if (values.version || first === "version" || argv.length === 0) {
     return { command: "version", host: "127.0.0.1", port: 8000, sqlitePath: null, wikiUrl: null };
   }
 
-  let command: "version" | "serve" | "mcp-stdio";
-  if (first === "serve" || first === "mcp-stdio") {
-    command = first;
-    args.shift();
-  } else {
+  if (first !== "serve" && first !== "mcp-stdio") {
     throw new Error(
       `Unknown subcommand: ${JSON.stringify(first)}. Expected one of: serve, mcp-stdio, version.`,
     );
   }
 
-  let host: string | null = null;
-  let port: number | null = null;
-  let sqlitePath: string | null = null;
-  let wikiUrl: string | null = null;
-  const positional: string[] = [];
+  const command: "serve" | "mcp-stdio" = first;
+  const subPositionals = positionals.slice(1);
 
-  for (let i = 0; i < args.length; i += 1) {
-    const rawTok = args[i]!;
-    const eqIdx = rawTok.startsWith("--") ? rawTok.indexOf("=") : -1;
-    const flag = eqIdx > 2 ? rawTok.slice(0, eqIdx) : rawTok;
-    const eqVal = eqIdx > 2 ? rawTok.slice(eqIdx + 1) : null;
-    const takeVal = (): string | undefined => (eqVal !== null ? eqVal : args[++i]);
-
-    if (flag === "--host") {
-      const val = takeVal();
-      if (val !== undefined) host = val;
-    } else if (flag === "--port") {
-      const val = takeVal();
-      if (val !== undefined) port = Number.parseInt(val, 10);
-    } else if (flag === "--sqlite-path") {
-      const val = takeVal();
-      if (val !== undefined) sqlitePath = val;
-    } else if (flag === "--wiki-url") {
-      const val = takeVal();
-      if (val !== undefined) wikiUrl = val;
-    } else if (!rawTok.startsWith("-")) {
-      positional.push(rawTok);
+  if (command === "mcp-stdio") {
+    if (values.host !== undefined || values.port !== undefined) {
+      throw new Error("Options --host and --port are only supported for the 'serve' subcommand.");
     }
+    return {
+      command,
+      host: "127.0.0.1",
+      port: 8000,
+      sqlitePath: values["sqlite-path"] ?? null,
+      wikiUrl: values["wiki-url"] ?? null,
+    };
   }
 
+  const resolvedHost = values.host ?? subPositionals[0] ?? "127.0.0.1";
   let resolvedPort = 8000;
-  if (port !== null && !Number.isNaN(port)) {
-    resolvedPort = port;
-  } else if (positional[1] !== undefined) {
-    const posPort = Number.parseInt(positional[1], 10);
-    if (!Number.isNaN(posPort)) {
-      resolvedPort = posPort;
-    }
+  if (values.port !== undefined) {
+    resolvedPort = parsePortValue(values.port);
+  } else if (subPositionals[1] !== undefined) {
+    resolvedPort = parsePortValue(subPositionals[1]);
   }
 
   return {
     command,
-    host: host ?? positional[0] ?? "127.0.0.1",
+    host: resolvedHost,
     port: resolvedPort,
-    sqlitePath,
-    wikiUrl,
+    sqlitePath: values["sqlite-path"] ?? null,
+    wikiUrl: values["wiki-url"] ?? null,
   };
 }
 
@@ -158,6 +187,10 @@ async function runMcpStdio(parsed: ParsedCliArgs): Promise<void> {
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   const parsed = parseCliArgs(argv);
+  if (parsed.command === "help") {
+    process.stdout.write(`${CLI_USAGE}\n`);
+    return;
+  }
   if (parsed.command === "version") {
     process.stdout.write(`meowrag ${MEOWRAG_VERSION}\n`);
     return;
@@ -171,17 +204,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 }
 
-let isDirectRun = false;
-if (process.argv[1]) {
-  try {
-    isDirectRun =
-      fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    isDirectRun = false;
-  }
-}
-
-if (isDirectRun) {
+if (isMainCliEntry(import.meta.url)) {
   main().catch((err) => {
     process.stderr.write(`MeowRAG fatal error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);

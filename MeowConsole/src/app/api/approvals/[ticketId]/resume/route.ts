@@ -49,6 +49,11 @@ export async function POST(
   const ops = runtimeSvc.getOpsSnapshot();
   const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
 
+  const preResumeDispatchCtx = runtimeSvc.approvals.getDispatchContext(
+    parsed.data.ticketId,
+    principal.tenantId,
+  );
+
   const result = runtimeSvc.approvals.resumeApproval({
     request: parsed.data,
     approver: {
@@ -62,6 +67,10 @@ export async function POST(
   if (!result.ok) {
     return NextResponse.json(result, { status: result.status });
   }
+
+  const postResumeDispatchCtx =
+    runtimeSvc.approvals.getDispatchContext(result.ticket.ticketId, principal.tenantId) ??
+    preResumeDispatchCtx;
 
   // W1-10: Use ticket's true originating backend & forward signed decision to the real backend!
   const ticketBackend: BackendKind = VALID_BACKENDS.has(result.ticket.backend)
@@ -84,7 +93,20 @@ export async function POST(
     hmacChallenge: parsed.data.hmacChallenge,
     reason: parsed.data.reason,
     responseText: parsed.data.responseText,
-    expectedPlanHash: parsed.data.expectedPlanHash,
+    expectedPlanHash: parsed.data.expectedPlanHash ?? postResumeDispatchCtx?.planHash,
+    remoteHmacChallenge: postResumeDispatchCtx?.remoteHmacChallenge,
+    remoteHmacSignature: postResumeDispatchCtx?.remoteHmacSignature,
+    tenantId: postResumeDispatchCtx?.remoteTenantId ?? result.ticket.tenantId,
+    toolName: result.ticket.toolName,
+    toolCallId: postResumeDispatchCtx?.remoteToolCallId,
+    args: postResumeDispatchCtx?.rawProposedArgs,
+    inputDigest: postResumeDispatchCtx?.remoteInputDigest,
+    actionDigest: postResumeDispatchCtx?.remoteActionDigest,
+    expectedVersion: postResumeDispatchCtx?.expectedVersion,
+    policyVersion: postResumeDispatchCtx?.remotePolicyVersion,
+    assignmentVersion:
+      preResumeDispatchCtx?.assignmentVersion ?? postResumeDispatchCtx?.assignmentVersion,
+    expiresAt: postResumeDispatchCtx?.expiresAt,
   });
 
   let backendDispatch: {

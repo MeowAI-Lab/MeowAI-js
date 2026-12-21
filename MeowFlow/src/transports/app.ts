@@ -3,9 +3,11 @@
  */
 
 import {
+  buildWebRequestFromFastify,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
   resolveAllowedHosts,
+  writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -36,34 +38,9 @@ async function handleStatelessFlowMcp(
   });
   await perReqServer.connect(transport);
   try {
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(request.headers)) {
-      if (typeof v === "string") {
-        headers.set(k, v);
-      } else if (Array.isArray(v)) {
-        headers.set(k, v.join(", "));
-      }
-    }
-    if (!headers.has("accept")) {
-      headers.set("accept", "application/json, text/event-stream");
-    }
-    const host = String(request.headers["host"] ?? "127.0.0.1");
-    const url = new URL(request.url, `http://${host}`);
-    const method = request.method.toUpperCase();
-    const hasBody = method !== "GET" && method !== "HEAD" && request.body !== undefined;
-    const bodyStr = hasBody
-      ? typeof request.body === "string"
-        ? request.body
-        : JSON.stringify(request.body)
-      : undefined;
-    const webReq = new Request(url, { method, headers, body: bodyStr });
+    const webReq = buildWebRequestFromFastify(request);
     const webResp = await transport.handleRequest(webReq);
-    reply.code(webResp.status);
-    webResp.headers.forEach((value, key) => {
-      reply.header(key, value);
-    });
-    const respText = await webResp.text();
-    return reply.send(respText);
+    return await writeWebResponseToFastify(reply, webResp);
   } finally {
     await transport.close();
     await perReqServer.close();

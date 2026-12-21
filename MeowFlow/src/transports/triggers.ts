@@ -14,6 +14,28 @@ export interface SyncRedisSetNxLike {
   set(key: string, value: string, options: { nx: boolean; ex: number }): unknown;
 }
 
+export type AsyncRedisSetNxLike =
+  | {
+      set(
+        key: string,
+        value: string,
+        exFlag: "EX",
+        ttlSeconds: number,
+        nxFlag: "NX",
+      ): Promise<unknown>;
+    }
+  | {
+      set(key: string, value: string, options: { nx: boolean; ex: number }): Promise<unknown>;
+    };
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    "then" in value
+  );
+}
+
 function timingSafeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -29,7 +51,7 @@ export class WebhookHmacVerifier {
   private readonly dedupTtlSeconds: number;
   private readonly seenKeys = new Set<string>();
   private readonly sqliteStore: SqliteTombstoneRecordStore | null;
-  private readonly redisClient: SyncRedisSetNxLike | null;
+  private readonly redisClient: SyncRedisSetNxLike | AsyncRedisSetNxLike | null;
 
   public constructor(options: {
     secret: string;
@@ -37,7 +59,7 @@ export class WebhookHmacVerifier {
     clock?: ClockPort | null;
     requireTimestamp?: boolean;
     sqlitePath?: string | null;
-    redisClient?: SyncRedisSetNxLike | null;
+    redisClient?: SyncRedisSetNxLike | AsyncRedisSetNxLike | null;
     dedupTtlSeconds?: number;
   }) {
     this.secret = Buffer.from(options.secret, "utf8");
@@ -68,36 +90,11 @@ export class WebhookHmacVerifier {
     return crypto.createHmac("sha256", this.secret).update(payload).digest("hex");
   }
 
-  private claimDedupKey(turnId: string, callId: string): boolean {
-    const composite = `${turnId}:${callId}`;
-    if (this.redisClient !== null) {
-      const redisKey = `meowflow:webhook:dedup:${composite}`;
-      const acquired = this.redisClient.set(redisKey, "1", {
-        nx: true,
-        ex: this.dedupTtlSeconds,
-      });
-      return Boolean(acquired);
-    }
-    if (this.sqliteStore !== null) {
-      return this.sqliteStore.markDedupOnce({
-        namespace: "webhook_dedup",
-        markerId: composite,
-      });
-    }
-    if (this.seenKeys.has(composite)) {
-      return false;
-    }
-    this.seenKeys.add(composite);
-    return true;
-  }
-
-  public verifyAndDedup(options: {
+  private verifyTimestampAndSignature(options: {
     rawBody: Uint8Array | string;
     signatureHex: string;
-    turnId: string;
-    callId: string;
     timestamp?: number | null;
-  }): boolean {
+  }): void {
     if (options.timestamp == null) {
       if (this.requireTimestamp) {
         throw new PolicyDeniedError(
@@ -121,7 +118,90 @@ export class WebhookHmacVerifier {
         ruleId: "WEBHOOK_HMAC_INVALID",
       });
     }
+  }
+
+  private claimLocalDedupKey(composite: string): boolean {
+    if (this.sqliteStore !== null) {
+      return this.sqliteStore.markDedupOnce({
+        namespace: "webhook_dedup",
+        markerId: composite,
+      });
+    }
+    if (this.seenKeys.has(composite)) {
+      return false;
+    }
+    this.seenKeys.add(composite);
+    return true;
+  }
+
+  private claimDedupKey(turnId: string, callId: string): boolean {
+    const composite = `${turnId}:${callId}`;
+    if (this.redisClient !== null) {
+      const redisKey = `meowflow:webhook:dedup:${composite}`;
+      const setFn = this.redisClient.set as (
+        key: string,
+        value: string,
+        options: { nx: boolean; ex: number },
+      ) => unknown;
+      const acquired = setFn.call(this.redisClient, redisKey, "1", {
+        nx: true,
+        ex: this.dedupTtlSeconds,
+      });
+      if (isThenable(acquired)) {
+        if (typeof (acquired as { then?: unknown }).then === "function") {
+          void Promise.resolve(acquired).catch(() => {});
+        }
+        throw new Error("ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync");
+      }
+      return Boolean(acquired);
+    }
+    return this.claimLocalDedupKey(composite);
+  }
+
+  private async claimDedupKeyAsync(turnId: string, callId: string): Promise<boolean> {
+    const composite = `${turnId}:${callId}`;
+    if (this.redisClient !== null) {
+      const redisKey = `meowflow:webhook:dedup:${composite}`;
+      const rawSet = this.redisClient.set as (...args: unknown[]) => unknown;
+      const acquired =
+        rawSet.length === 3
+          ? await rawSet.call(this.redisClient, redisKey, "1", {
+              nx: true,
+              ex: this.dedupTtlSeconds,
+            })
+          : await rawSet.call(
+              this.redisClient,
+              redisKey,
+              "1",
+              "EX",
+              this.dedupTtlSeconds,
+              "NX",
+            );
+      return Boolean(acquired);
+    }
+    return this.claimLocalDedupKey(composite);
+  }
+
+  public verifyAndDedup(options: {
+    rawBody: Uint8Array | string;
+    signatureHex: string;
+    turnId: string;
+    callId: string;
+    timestamp?: number | null;
+  }): boolean {
+    this.verifyTimestampAndSignature(options);
     return this.claimDedupKey(options.turnId, options.callId);
+  }
+
+  public async verifyAndDedupAsync(options: {
+    rawBody: Uint8Array | string;
+    signatureHex: string;
+    turnId: string;
+    callId: string;
+    timestamp?: number | null;
+  }): Promise<boolean> {
+    this.verifyTimestampAndSignature(options);
+    return await this.claimDedupKeyAsync(options.turnId, options.callId);
   }
 }
 

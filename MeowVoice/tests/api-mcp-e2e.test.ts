@@ -292,4 +292,63 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
     expect(evalReport.pass_hat_k["walk"]).toBe(1.0);
     expect(evalReport.pass_hat_k["run"]).toBe(1.0);
   });
+
+  it("POST /mcp accepts Accept: */* and returns HTTP 200 JSON-RPC (no 406)", async () => {
+    const settings = new VoiceSettings({ auth_bearer_token: "test-mcp-accept-token" });
+    const app = createApp(new MeowVoiceRuntime(settings));
+    try {
+      const initResp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: "Bearer test-mcp-accept-token",
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "curl-like-client", version: "1.0.0" },
+          },
+        },
+      });
+      expect(initResp.statusCode).toBe(200);
+      const initBody = initResp.json() as Record<string, unknown>;
+      expect(initBody["jsonrpc"]).toBe("2.0");
+      expect(initBody["id"]).toBe(1);
+      expect(initBody["result"]).toBeTruthy();
+
+      const listResp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: "Bearer test-mcp-accept-token",
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/list",
+          params: {},
+        },
+      });
+      expect(listResp.statusCode).toBe(200);
+      const listBody = listResp.json() as {
+        jsonrpc?: string;
+        id?: number;
+        result?: { tools?: Array<{ name: string }> };
+      };
+      expect(listBody.jsonrpc).toBe("2.0");
+      const names = new Set((listBody.result?.tools ?? []).map((t) => t.name));
+      expect(names.has("voice_list_sessions")).toBe(true);
+      expect(names.has("voice_get_sla_status")).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
 });

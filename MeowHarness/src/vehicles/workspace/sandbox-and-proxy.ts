@@ -2,14 +2,21 @@
  * Vehicle 1B: 5-Tier Zero-Secret Sandboxes, Bus-Gated PTC, DNS-Pinning SSRF, Egress Proxy & Archive Guard.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
+import dns from "node:dns";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import zlib from "node:zlib";
+import { promisify } from "node:util";
 
-import { isForbiddenIp } from "@meowai/core";
+import {
+  type ParsedTarEntry,
+  SandboxSecurityError,
+  isForbiddenIp,
+  parseTarEntriesSafe,
+  resolveWithExistingRealpath,
+} from "@meowai/core";
 
 import { PolicyDeniedError } from "../../domain/errors.js";
 import {
@@ -23,6 +30,8 @@ import type {
   SandboxRuntimeProtocol,
   ToolProtocol,
 } from "../../domain/protocols.js";
+
+const execFileAsync = promisify(execFile);
 
 export type SandboxExecRunner = (
   argv: readonly string[],
@@ -242,25 +251,6 @@ export class NoSandboxBackend implements SandboxRuntimeProtocol {
   }
 }
 
-function resolveExistingRealpath(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const tail: string[] = [];
-  let cursor = abs;
-  for (;;) {
-    try {
-      const realBase = fs.realpathSync(cursor);
-      return tail.length > 0 ? path.join(realBase, ...tail) : realBase;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return tail.length > 0 ? path.join(cursor, ...tail) : cursor;
-      }
-      tail.unshift(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
 /**
  * L1: Native OS sandbox (Seatbelt / Bubblewrap+Landlock) with Fail-Closed startup probe.
  */
@@ -281,7 +271,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
     runner?: SandboxExecRunner | null;
     allowUnsandboxedDev?: boolean;
   }) {
-    this.rootDir = resolveExistingRealpath(options.workspaceRoot);
+    this.rootDir = resolveWithExistingRealpath(options.workspaceRoot);
     this.probeFn = options.probeFn ?? null;
     this.runner = options.runner ?? null;
     this.allowUnsandboxedDev = options.allowUnsandboxedDev ?? false;
@@ -295,7 +285,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
   }
 
   public buildSeatbeltProfile(): string {
-    const normalizedRoot = resolveExistingRealpath(this.rootDir)
+    const normalizedRoot = resolveWithExistingRealpath(this.rootDir)
       .replace(/\\/g, "\\\\")
       .replace(/"/g, '\\"');
     return (
@@ -442,7 +432,7 @@ export class DockerCliSandboxRunner {
     if (res.timedOut) {
       if (containerName !== null) {
         try {
-          execFileSync(resolved, ["rm", "-f", containerName], { stdio: "ignore", timeout: 5000 });
+          await execFileAsync(resolved, ["rm", "-f", containerName], { timeout: 5000 });
         } catch {
           // ignore cleanup failure
         }
@@ -491,7 +481,7 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
     this.sandbox_id = options.sandboxId;
     this.image = options.image ?? "meowharness-sandbox:0.1.0";
     this.workspace_mount = options.workspaceMount
-      ? resolveExistingRealpath(options.workspaceMount)
+      ? resolveWithExistingRealpath(options.workspaceMount)
       : null;
     this.journal = options.journal ?? null;
     this.runner =
@@ -729,39 +719,28 @@ export function isIpBlocked(ipText: string): boolean {
 }
 
 export type ResolverFn = (host: string, port: number) => string[];
-
-function defaultResolver(host: string, _port: number): string[] {
-  const script =
-    "const dns=require('node:dns');dns.lookup(process.argv[1],{all:true},(e,a)=>{if(e){process.exit(1);}console.log(JSON.stringify(a.map(x=>x.address)));});";
-  try {
-    const out = execFileSync(process.execPath, ["-e", script, host], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim();
-    const parsed = JSON.parse(out) as string[];
-    return [...new Set(parsed)].sort();
-  } catch {
-    return [];
-  }
-}
+export type AsyncResolverFn = (host: string, port: number) => Promise<string[]> | string[];
 
 export class DnsPinningSsrfGuard {
   public readonly allowed_domains: ReadonlySet<string> | null;
-  private readonly resolver: ResolverFn;
+  private readonly resolver: ResolverFn | null;
+  private readonly asyncResolver: AsyncResolverFn | null;
 
   public constructor(
     options: {
       allowedDomains?: Iterable<string> | null;
       resolver?: ResolverFn | null;
+      asyncResolver?: AsyncResolverFn | null;
     } = {},
   ) {
     this.allowed_domains = options.allowedDomains
       ? new Set(Array.from(options.allowedDomains, (d) => d.toLowerCase()))
       : null;
-    this.resolver = options.resolver ?? defaultResolver;
+    this.resolver = options.resolver ?? null;
+    this.asyncResolver = options.asyncResolver ?? null;
   }
 
-  public validateAndPin(url: string): readonly [string, string, number] {
+  private preValidateUrl(url: string): { host: string; port: number; literalIp: string | null } {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -786,17 +765,60 @@ export class DnsPinningSsrfGuard {
       if (isIpBlocked(host)) {
         throw new PolicyDeniedError(`Blocked IP '${host}'.`, { ruleId: "SSRF_BLOCKED_IP" });
       }
-      return [host, host, port];
+      return { host, port, literalIp: host };
     } catch (err) {
       if (err instanceof PolicyDeniedError) throw err;
     }
-    const ips = this.resolver(host, port);
-    if (ips.length === 0 || ips.some((ip) => isIpBlocked(ip))) {
+    return { host, port, literalIp: null };
+  }
+
+  private verifyResolvedIps(
+    host: string,
+    port: number,
+    ips: readonly string[],
+  ): readonly [string, string, number] {
+    if (ips.length === 0 || ips.some((ip) => isForbiddenIp(ip)[0])) {
       throw new PolicyDeniedError(`Host '${host}' resolved to blocked internal/IMDS IP.`, {
         ruleId: "SSRF_BLOCKED_IP",
       });
     }
     return [host, ips[0]!, port];
+  }
+
+  public validateAndPin(url: string): readonly [string, string, number] {
+    const { host, port, literalIp } = this.preValidateUrl(url);
+    if (literalIp !== null) {
+      return [host, literalIp, port];
+    }
+    if (this.resolver === null) {
+      throw new PolicyDeniedError(
+        `Synchronous DNS resolution unavailable for hostname '${host}'; provide a sync resolver or call validateAndPinAsync().`,
+        { ruleId: "SSRF_SYNC_DNS_UNAVAILABLE" },
+      );
+    }
+    const ips = this.resolver(host, port);
+    return this.verifyResolvedIps(host, port, ips);
+  }
+
+  public async validateAndPinAsync(url: string): Promise<readonly [string, string, number]> {
+    const { host, port, literalIp } = this.preValidateUrl(url);
+    if (literalIp !== null) {
+      return [host, literalIp, port];
+    }
+    let ips: string[];
+    if (this.asyncResolver !== null) {
+      ips = await this.asyncResolver(host, port);
+    } else if (this.resolver !== null) {
+      ips = this.resolver(host, port);
+    } else {
+      try {
+        const records = await dns.promises.lookup(host, { all: true });
+        ips = [...new Set(records.map((r) => r.address))].sort();
+      } catch {
+        ips = [];
+      }
+    }
+    return this.verifyResolvedIps(host, port, ips);
   }
 }
 
@@ -841,6 +863,19 @@ export class ZeroCredentialEgressProxy {
       throw new PolicyDeniedError("Invalid tunnel token.", { ruleId: "TUNNEL_AUTH_DENY" });
     }
     const [host, pinnedIp] = this.ssrf_guard.validateAndPin(options.url);
+    return [pinnedIp, { ...(this.creds.get(host) ?? {}) }];
+  }
+
+  public async prepareRequestAsync(options: {
+    jobId: string;
+    tunnelToken: string;
+    url: string;
+  }): Promise<readonly [string, Record<string, string>]> {
+    const expected = this.tokens.get(options.jobId);
+    if (expected === undefined || !timingSafeEqualString(expected, options.tunnelToken)) {
+      throw new PolicyDeniedError("Invalid tunnel token.", { ruleId: "TUNNEL_AUTH_DENY" });
+    }
+    const [host, pinnedIp] = await this.ssrf_guard.validateAndPinAsync(options.url);
     return [pinnedIp, { ...(this.creds.get(host) ?? {}) }];
   }
 }
@@ -888,271 +923,15 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
   return entries;
 }
 
-interface ParsedTarEntry {
-  name: string;
-  size: number;
-  typeflag: string;
-}
-
-function hasUnsupportedCompressionMagic(raw: Buffer): boolean {
-  if (raw.length >= 3 && raw[0] === 0x42 && raw[1] === 0x5a && raw[2] === 0x68) return true; // bzip2
-  if (
-    raw.length >= 6 &&
-    raw[0] === 0xfd &&
-    raw[1] === 0x37 &&
-    raw[2] === 0x7a &&
-    raw[3] === 0x58 &&
-    raw[4] === 0x5a &&
-    raw[5] === 0x00
-  ) {
-    return true; // xz
+function mapTarSecurityError(err: SandboxSecurityError): PolicyDeniedError {
+  const msg = err.message;
+  if (msg.startsWith("TAR_UNSUPPORTED_COMPRESSION")) {
+    return new PolicyDeniedError(msg, { ruleId: "TAR_UNSUPPORTED_COMPRESSION" });
   }
-  if (
-    raw.length >= 4 &&
-    raw[0] === 0x28 &&
-    raw[1] === 0xb5 &&
-    raw[2] === 0x2f &&
-    raw[3] === 0xfd
-  ) {
-    return true; // zstd
+  if (msg.startsWith("TAR_GZIP_BOMB") || msg.startsWith("TAR_SIZE_OVERFLOW")) {
+    return new PolicyDeniedError(msg, { ruleId: "TAR_BOMB_DENY" });
   }
-  if (
-    raw.length >= 4 &&
-    raw[0] === 0x04 &&
-    raw[1] === 0x22 &&
-    raw[2] === 0x4d &&
-    raw[3] === 0x18
-  ) {
-    return true; // lz4
-  }
-  if (raw.length >= 2 && raw[0] === 0x1f && (raw[1] === 0x9d || raw[1] === 0xa0)) {
-    return true; // compress / lzh
-  }
-  if (
-    raw.length >= 4 &&
-    raw[0] === 0x50 &&
-    raw[1] === 0x4b &&
-    raw[2] === 0x03 &&
-    raw[3] === 0x04
-  ) {
-    return true; // zip passed as tar
-  }
-  return false;
-}
-
-function parsePaxRecords(data: Buffer): Record<string, string> {
-  const out = Object.create(null) as Record<string, string>;
-  let pos = 0;
-  while (pos < data.length) {
-    const spaceIdx = data.indexOf(0x20, pos);
-    if (spaceIdx === -1) {
-      throw new PolicyDeniedError("Malformed PAX extended header record.", {
-        ruleId: "TAR_MALFORMED_DENY",
-      });
-    }
-    const lenStr = data.subarray(pos, spaceIdx).toString("ascii");
-    if (!/^\d+$/.test(lenStr)) {
-      throw new PolicyDeniedError(`Malformed PAX record length '${lenStr}'.`, {
-        ruleId: "TAR_MALFORMED_DENY",
-      });
-    }
-    const recLen = Number.parseInt(lenStr, 10);
-    if (
-      !Number.isSafeInteger(recLen) ||
-      recLen <= spaceIdx - pos + 1 ||
-      pos + recLen > data.length
-    ) {
-      throw new PolicyDeniedError("Invalid PAX record byte length.", {
-        ruleId: "TAR_MALFORMED_DENY",
-      });
-    }
-    const recBuf = data.subarray(spaceIdx + 1, pos + recLen);
-    const eqIdx = recBuf.indexOf(0x3d);
-    if (eqIdx !== -1) {
-      const key = recBuf.subarray(0, eqIdx).toString("utf8");
-      let valBuf = recBuf.subarray(eqIdx + 1);
-      if (valBuf.length > 0 && valBuf[valBuf.length - 1] === 0x0a) {
-        valBuf = valBuf.subarray(0, valBuf.length - 1);
-      }
-      out[key] = valBuf.toString("utf8");
-    }
-    pos += recLen;
-  }
-  return out;
-}
-
-function verifyTarHeaderChecksum(header: Buffer): void {
-  const chksumStr = header.subarray(148, 156).toString("ascii").replace(/\0.*$/, "").trim();
-  if (!/^[0-7]+$/.test(chksumStr)) {
-    throw new PolicyDeniedError("Malformed TAR header checksum.", {
-      ruleId: "TAR_MALFORMED_DENY",
-    });
-  }
-  const stored = Number.parseInt(chksumStr, 8);
-  let unsignedSum = 0;
-  let signedSum = 0;
-  for (let i = 0; i < 512; i += 1) {
-    const b = i >= 148 && i < 156 ? 0x20 : header[i]!;
-    unsignedSum += b;
-    signedSum += b < 128 ? b : b - 256;
-  }
-  if (stored !== unsignedSum && stored !== signedSum) {
-    throw new PolicyDeniedError(
-      `Invalid TAR header checksum (expected ${unsignedSum}, got ${stored}).`,
-      { ruleId: "TAR_MALFORMED_DENY" },
-    );
-  }
-}
-
-function parseTarHeaderSize(header: Buffer, maxUncompressedBytes: number): number {
-  const firstByte = header[124]!;
-  if (firstByte === 0x80) {
-    let val = 0n;
-    for (let i = 125; i < 136; i += 1) {
-      val = (val << 8n) | BigInt(header[i]!);
-    }
-    if (val > BigInt(maxUncompressedBytes)) {
-      throw new PolicyDeniedError("TAR byte cap exceeded", { ruleId: "TAR_BOMB_DENY" });
-    }
-    return Number(val);
-  }
-  if ((firstByte & 0x80) !== 0) {
-    throw new PolicyDeniedError("Malformed TAR base-256 size field.", {
-      ruleId: "TAR_MALFORMED_DENY",
-    });
-  }
-  const sizeOct = header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim();
-  if (sizeOct.length === 0) {
-    return 0;
-  }
-  if (!/^[0-7]+$/.test(sizeOct)) {
-    throw new PolicyDeniedError(`Malformed TAR octal size '${sizeOct}'.`, {
-      ruleId: "TAR_MALFORMED_DENY",
-    });
-  }
-  const parsed = Number.parseInt(sizeOct, 8);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new PolicyDeniedError(`Invalid TAR octal size '${sizeOct}'.`, {
-      ruleId: "TAR_MALFORMED_DENY",
-    });
-  }
-  return parsed;
-}
-
-function parseTarEntries(raw: Buffer, maxUncompressedBytes: number): ParsedTarEntry[] {
-  if (hasUnsupportedCompressionMagic(raw)) {
-    throw new PolicyDeniedError("Unsupported TAR compression format (fail-closed).", {
-      ruleId: "TAR_UNSUPPORTED_COMPRESSION",
-    });
-  }
-
-  let buf: Buffer;
-  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-    try {
-      buf = zlib.gunzipSync(raw, {
-        maxOutputLength: maxUncompressedBytes + 1024 * 1024,
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code ?? "";
-      const msg = err instanceof Error ? err.message : "";
-      if (
-        err instanceof RangeError ||
-        code === "ERR_BUFFER_TOO_LARGE" ||
-        msg.includes("maxOutputLength") ||
-        msg.includes("Cannot create a Buffer")
-      ) {
-        throw new PolicyDeniedError("TAR gzip bomb / decompression cap exceeded", {
-          ruleId: "TAR_BOMB_DENY",
-        });
-      }
-      throw new PolicyDeniedError("Malformed gzip TAR archive.", {
-        ruleId: "TAR_MALFORMED_DENY",
-      });
-    }
-  } else {
-    buf = raw;
-  }
-
-  if (buf.length > 0 && buf.length < 512) {
-    throw new PolicyDeniedError("Malformed TAR archive: truncated header.", {
-      ruleId: "TAR_MALFORMED_DENY",
-    });
-  }
-
-  const entries: ParsedTarEntry[] = [];
-  let offset = 0;
-  let globalPax: Record<string, string> = Object.create(null) as Record<string, string>;
-  let nextPax: Record<string, string> = Object.create(null) as Record<string, string>;
-  let gnuLongName: string | null = null;
-
-  while (offset + 512 <= buf.length) {
-    const header = buf.subarray(offset, offset + 512);
-    if (header.every((b) => b === 0)) break;
-
-    verifyTarHeaderChecksum(header);
-    const size = parseTarHeaderSize(header, maxUncompressedBytes);
-    if (size > maxUncompressedBytes) {
-      throw new PolicyDeniedError("TAR byte cap exceeded", { ruleId: "TAR_BOMB_DENY" });
-    }
-
-    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
-    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
-    const typeflag = String.fromCharCode(header[156]!);
-    offset += 512;
-
-    if (offset + size > buf.length) {
-      throw new PolicyDeniedError("Malformed TAR archive: entry size exceeds archive length.", {
-        ruleId: "TAR_MALFORMED_DENY",
-      });
-    }
-    const dataSlice = buf.subarray(offset, offset + size);
-    const paddedSize = Math.ceil(size / 512) * 512;
-    offset += paddedSize;
-
-    if (typeflag === "g") {
-      globalPax = Object.assign(Object.create(null), globalPax, parsePaxRecords(dataSlice));
-      continue;
-    }
-    if (typeflag === "x") {
-      nextPax = Object.assign(Object.create(null), nextPax, parsePaxRecords(dataSlice));
-      continue;
-    }
-    if (typeflag === "L") {
-      gnuLongName = dataSlice.toString("utf8").replace(/\0.*$/, "");
-      continue;
-    }
-
-    const mergedPax = Object.assign(
-      Object.create(null) as Record<string, string>,
-      globalPax,
-      nextPax,
-    );
-    const combinedName =
-      mergedPax["path"] ?? gnuLongName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
-    let effectiveSize = size;
-    if (mergedPax["size"] !== undefined) {
-      if (!/^\d+$/.test(mergedPax["size"])) {
-        throw new PolicyDeniedError(`Malformed PAX size '${mergedPax["size"]}'.`, {
-          ruleId: "TAR_MALFORMED_DENY",
-        });
-      }
-      const parsedPaxSize = Number.parseInt(mergedPax["size"], 10);
-      if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
-        throw new PolicyDeniedError(`Invalid PAX size '${mergedPax["size"]}'.`, {
-          ruleId: "TAR_MALFORMED_DENY",
-        });
-      }
-      effectiveSize = parsedPaxSize;
-    }
-    nextPax = Object.create(null) as Record<string, string>;
-    gnuLongName = null;
-    entries.push({
-      name: combinedName,
-      size: effectiveSize,
-      typeflag,
-    });
-  }
-  return entries;
+  return new PolicyDeniedError(msg, { ruleId: "TAR_MALFORMED_DENY" });
 }
 
 export class SafeArchiveGuard {
@@ -1203,9 +982,17 @@ export class SafeArchiveGuard {
 
   public validateTarBytes(rawTar: Uint8Array): string[] {
     const buf = Buffer.from(rawTar);
+    let members: readonly ParsedTarEntry[];
+    try {
+      members = parseTarEntriesSafe(buf, this.max_uncompressed_bytes);
+    } catch (err) {
+      if (err instanceof SandboxSecurityError) {
+        throw mapTarSecurityError(err);
+      }
+      throw err;
+    }
     const names: string[] = [];
     let total = 0;
-    const members = parseTarEntries(buf, this.max_uncompressed_bytes);
     for (const m of members) {
       if (m.name.startsWith("/") || m.name.split("/").includes("..")) {
         throw new PolicyDeniedError(`TAR traversal blocked: ${m.name}`, {

@@ -9,6 +9,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  type AsyncRedisSetNxLike,
   FrozenClock,
   PolicyDeniedError,
   type SyncRedisSetNxLike,
@@ -173,6 +174,122 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
         rawBody: body,
         signatureHex: sig,
         turnId: "t1",
+        callId: "c1",
+        timestamp: nowTs,
+      }),
+    ).toBe(false);
+  });
+
+  it("supports verifyAndDedupAsync with ioredis-style SET EX NX and fails closed on Promise in sync verifyAndDedup", async () => {
+    const store = new Map<string, [string, number]>();
+    const recordedCalls: Array<[string, string, string, number, string]> = [];
+    const fakeIoRedis: AsyncRedisSetNxLike = {
+      async set(key, value, exFlag, ttlSeconds, nxFlag) {
+        recordedCalls.push([key, value, exFlag, ttlSeconds, nxFlag]);
+        if (nxFlag === "NX" && store.has(key)) return null;
+        store.set(key, [value, ttlSeconds]);
+        return "OK";
+      },
+    };
+    const baseTime = new Date("2026-06-01T12:00:00Z");
+    const nowTs = Math.floor(baseTime.getTime() / 1000);
+    const verifier = new WebhookHmacVerifier({
+      secret: "webhook-async-redis-secret-1234567890",
+      clock: new FrozenClock({ initialUtc: baseTime }),
+      redisClient: fakeIoRedis,
+      dedupTtlSeconds: 600,
+    });
+    const body = Buffer.from('{"event":"payment.settled"}');
+    const sig = verifier.sign(body, { timestamp: nowTs });
+
+    // Async path awaits ioredis SET key "1" "EX" ttl "NX"
+    expect(
+      await verifier.verifyAndDedupAsync({
+        rawBody: body,
+        signatureHex: sig,
+        turnId: "turn_async",
+        callId: "call_async",
+        timestamp: nowTs,
+      }),
+    ).toBe(true);
+    expect(
+      await verifier.verifyAndDedupAsync({
+        rawBody: body,
+        signatureHex: sig,
+        turnId: "turn_async",
+        callId: "call_async",
+        timestamp: nowTs,
+      }),
+    ).toBe(false);
+    expect(recordedCalls[0]).toEqual([
+      "meowflow:webhook:dedup:turn_async:call_async",
+      "1",
+      "EX",
+      600,
+      "NX",
+    ]);
+
+    // Sync verifyAndDedup MUST fail closed instead of Boolean(Promise) === true
+    expect(() =>
+      verifier.verifyAndDedup({
+        rawBody: body,
+        signatureHex: sig,
+        turnId: "turn_async",
+        callId: "call_async",
+        timestamp: nowTs,
+      }),
+    ).toThrow(/ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync/);
+
+    // Options-object async Redis client returning Promise.resolve(null) also fails closed in sync path
+    const asyncOptsRedis: AsyncRedisSetNxLike = {
+      async set(_key: string, _value: string, _opts: { nx: boolean; ex: number }) {
+        return null;
+      },
+    };
+    const optsVerifier = new WebhookHmacVerifier({
+      secret: "webhook-async-redis-secret-1234567890",
+      clock: new FrozenClock({ initialUtc: baseTime }),
+      redisClient: asyncOptsRedis,
+    });
+    expect(() =>
+      optsVerifier.verifyAndDedup({
+        rawBody: body,
+        signatureHex: sig,
+        turnId: "t_opt",
+        callId: "c_opt",
+        timestamp: nowTs,
+      }),
+    ).toThrow(/ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync/);
+    expect(
+      await optsVerifier.verifyAndDedupAsync({
+        rawBody: body,
+        signatureHex: sig,
+        turnId: "t_opt",
+        callId: "c_opt",
+        timestamp: nowTs,
+      }),
+    ).toBe(false);
+
+    // verifyAndDedupAsync fallback to memory when no Redis/SQLite configured
+    const memVerifier = new WebhookHmacVerifier({
+      secret: "webhook-mem-secret-1234567890",
+      clock: new FrozenClock({ initialUtc: baseTime }),
+    });
+    const memSig = memVerifier.sign(body, { timestamp: nowTs });
+    expect(
+      await memVerifier.verifyAndDedupAsync({
+        rawBody: body,
+        signatureHex: memSig,
+        turnId: "m1",
+        callId: "c1",
+        timestamp: nowTs,
+      }),
+    ).toBe(true);
+    expect(
+      await memVerifier.verifyAndDedupAsync({
+        rawBody: body,
+        signatureHex: memSig,
+        turnId: "m1",
         callId: "c1",
         timestamp: nowTs,
       }),

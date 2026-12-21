@@ -360,4 +360,150 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
       "http://127.0.0.1:8030/v1/sessions/vs_hitl_1/abort",
     ]);
   });
+
+  it("N1-4: captures upstream MeowVoice hmac_challenge & MeowHub hmac_signature from SSE and forwards them on resume", async () => {
+    const capturedVoiceChal = "eyJ0aWNrZXRJZCI6InRrdF92b2ljZV9uMTQifQ." + "c".repeat(64);
+    const capturedVoicePlanHash = "d".repeat(64);
+    const capturedHubSig = "e".repeat(64);
+    const capturedHubPlanHash = "f".repeat(64);
+
+    const approveCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith(":8030/v1/sessions") && method === "POST") {
+        return new Response(
+          JSON.stringify({ run_id: "vs_n14_1", stream_url: "/v1/sessions/vs_n14_1/stream" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith(":8030/v1/sessions/vs_n14_1/stream?once=true") && method === "GET") {
+        const sse = sseStreamFromChunks([
+          `event: approval_required\ndata: ${JSON.stringify({
+            seq: 1,
+            session_id: "vs_n14_1",
+            event_type: "approval_required",
+            payload: {
+              ticket_id: "tkt_voice_n14",
+              tool_name: "submit_l2_action",
+              plan_hash: capturedVoicePlanHash,
+              hmac_challenge: capturedVoiceChal,
+              args: { utterance: "approve action", tenant_id: "org-default" },
+            },
+          })}\n\n`,
+        ]);
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      if (url.endsWith(":8040/v1/sessions") && method === "POST") {
+        return new Response(
+          JSON.stringify({ run_id: "mhs_n14_1", stream_url: "/v1/sessions/mhs_n14_1/stream" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith(":8040/v1/sessions/mhs_n14_1/stream") && method === "GET") {
+        const sse = sseStreamFromChunks([
+          `event: approval_required\ndata: ${JSON.stringify({
+            seq: 1,
+            run_id: "mhs_n14_1",
+            event_type: "approval_required",
+            payload: {
+              ticket_id: "tkt_hub_n14",
+              tool_name: "deploy_prod_release",
+              plan_hash: capturedHubPlanHash,
+              hmac_signature: capturedHubSig,
+              args: { release: "v1.0.0" },
+            },
+          })}\n\n`,
+        ]);
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      if (url.includes("/approve") && method === "POST") {
+        approveCalls.push({
+          url,
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    // 1. Trigger MeowVoice SSE approval_required & resume
+    const voiceStartRes = await startRunPost(
+      makeSignedRequest(
+        "http://localhost:3000/api/stream/runs",
+        { backend: "meowvoice", input: "Trigger L2 approval" },
+        "engineer",
+      ),
+    );
+    const voiceStartBody = (await voiceStartRes.json()) as { runId: string };
+    await waitForEvents(voiceStartBody.runId, (evs) =>
+      evs.some((e) => e.type === "approval_required"),
+    );
+    const voiceTicket = getConsoleRuntime().approvals.getTicket("tkt_voice_n14", "tenant_default");
+    expect(voiceTicket).not.toBeNull();
+    expect("remoteHmacChallenge" in (voiceTicket ?? {})).toBe(false);
+
+    const voiceResumeRes = await resumeApprovalPost(
+      makeSignedRequest(
+        "http://localhost:3000/api/approvals/tkt_voice_n14/resume",
+        { decision: "approve", hmacChallenge: voiceTicket!.hmacChallenge, reason: "approved" },
+        "approver",
+      ),
+      { params: Promise.resolve({ ticketId: "tkt_voice_n14" }) },
+    );
+    expect(voiceResumeRes.status).toBe(200);
+
+    // 2. Trigger MeowHub SSE approval_required & resume
+    const hubStartRes = await startRunPost(
+      makeSignedRequest(
+        "http://localhost:3000/api/stream/runs",
+        { backend: "meowhub", input: "Deploy prod release" },
+        "engineer",
+      ),
+    );
+    const hubStartBody = (await hubStartRes.json()) as { runId: string };
+    await waitForEvents(hubStartBody.runId, (evs) =>
+      evs.some((e) => e.type === "approval_required"),
+    );
+    const hubTicket = getConsoleRuntime().approvals.getTicket("tkt_hub_n14", "tenant_default");
+    expect(hubTicket).not.toBeNull();
+    expect("remoteHmacSignature" in (hubTicket ?? {})).toBe(false);
+
+    const hubResumeRes = await resumeApprovalPost(
+      makeSignedRequest(
+        "http://localhost:3000/api/approvals/tkt_hub_n14/resume",
+        { decision: "approve", hmacChallenge: hubTicket!.hmacChallenge, reason: "approved" },
+        "approver",
+      ),
+      { params: Promise.resolve({ ticketId: "tkt_hub_n14" }) },
+    );
+    expect(hubResumeRes.status).toBe(200);
+
+    expect(approveCalls).toEqual([
+      {
+        url: "http://127.0.0.1:8030/v1/sessions/vs_n14_1/approve",
+        body: {
+          ticket_id: "tkt_voice_n14",
+          decision: "approved",
+          hmac_challenge: capturedVoiceChal,
+          expected_plan_hash: capturedVoicePlanHash,
+        },
+      },
+      {
+        url: "http://127.0.0.1:8040/v1/sessions/mhs_n14_1/approve",
+        body: {
+          ticket_id: "tkt_hub_n14",
+          decision: "approved",
+          hmac_signature: capturedHubSig,
+        },
+      },
+    ]);
+  });
 });

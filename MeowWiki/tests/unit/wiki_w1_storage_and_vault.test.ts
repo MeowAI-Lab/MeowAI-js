@@ -54,6 +54,7 @@ describe("W1 Wiki storage, YAML/path guards & Obsidian Vault", () => {
         ".env.local",
         "secrets/prod.env",
         "certs/server.pem",
+        "secrets/line1\nline2.pem",
         ".git/config",
         "id_rsa.pub",
       ]) {
@@ -82,6 +83,9 @@ describe("W1 Wiki storage, YAML/path guards & Obsidian Vault", () => {
       expect(() => resolveWithinRoot(vaultRoot, "dangling_escape/sub/file.md")).toThrow(
         RawPathSecurityError,
       );
+      fs.symlinkSync("loop_b", path.join(vaultRoot, "loop_a"));
+      fs.symlinkSync("loop_a", path.join(vaultRoot, "loop_b"));
+      expect(() => resolveWithinRoot(vaultRoot, "loop_a")).toThrow(RawPathSecurityError);
 
       // Valid filename starting with ".." (e.g. `..notes.md`) is allowed inside root
       const validDotDotName = resolveWithinRoot(vaultRoot, "..notes.md");

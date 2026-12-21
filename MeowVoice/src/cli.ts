@@ -3,9 +3,8 @@
  * MeowVoice CLI: `meowvoice serve | eval | info | mcp`.
  */
 
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
-import { configureRuntimeLogging } from "@meowai/core";
+import { parseArgs } from "node:util";
+import { configureRuntimeLogging, isMainCliEntry } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { createApp } from "./api/app.js";
@@ -15,22 +14,37 @@ import { VoiceEvalHarness } from "./evaluation/runner.js";
 import { VERSION } from "./version.js";
 
 export function parseFlagValue(args: readonly string[], flag: string): string | null {
-  const prefix = `${flag}=`;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    if (arg === flag && i + 1 < args.length) {
-      return args[i + 1] ?? null;
-    }
-    if (arg.startsWith(prefix)) {
-      return arg.slice(prefix.length);
-    }
-  }
-  return null;
+  const isLong = flag.startsWith("--");
+  const name = flag.replace(/^-+/, "");
+  if (!name) return null;
+  const { values } = parseArgs({
+    args: [...args],
+    options: {
+      [name]: isLong || name.length !== 1 ? { type: "string" } : { type: "string", short: name },
+    },
+    allowPositionals: true,
+    strict: false,
+  });
+  const value = values[name];
+  return typeof value === "string" ? value : null;
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
-  const command = argv[0];
-  if (!command || command === "-h" || command === "--help") {
+  const { values, positionals } = parseArgs({
+    args: [...argv],
+    options: {
+      help: { type: "boolean", short: "h" },
+      runs: { type: "string" },
+      host: { type: "string" },
+      port: { type: "string" },
+    },
+    allowPositionals: true,
+    strict: false,
+  });
+
+  const helpRequested = values.help === true;
+  const command = positionals[0];
+  if (helpRequested || !command) {
     process.stdout.write(
       "Usage: meowvoice <command> [options]\n\n" +
         "Commands:\n" +
@@ -39,7 +53,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         "  serve [--host H] [--port P]  Run Fastify + WebSocket + WebRTC + SIP gateway (:8030)\n" +
         "  mcp                          Run MCP voice control plane server over stdio\n",
     );
-    return command ? 0 : 1;
+    return helpRequested ? 0 : 1;
   }
 
   const settings = new VoiceSettings();
@@ -74,7 +88,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (command === "eval") {
-    const runsRaw = parseFlagValue(argv, "--runs");
+    const runsRaw = typeof values.runs === "string" ? values.runs : null;
     const runs = runsRaw ? Math.max(1, Number.parseInt(runsRaw, 10) || 3) : 3;
     const report = await new VoiceEvalHarness(settings).runFullSuite(runs);
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -83,9 +97,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   if (command === "serve") {
     const logger = configureRuntimeLogging("MeowVoice");
-    const host = parseFlagValue(argv, "--host") ?? settings.host;
-    const portRaw = parseFlagValue(argv, "--port");
-    const port = portRaw ? Number.parseInt(portRaw, 10) : settings.port;
+    const host = typeof values.host === "string" ? values.host : settings.host;
+    const portRaw = typeof values.port === "string" ? values.port : null;
+    const parsedPort = portRaw ? Number.parseInt(portRaw, 10) : Number.NaN;
+    const port = Number.isFinite(parsedPort) ? parsedPort : settings.port;
     const app = createApp();
     await app.listen({ host, port });
     logger.info(`MeowVoice gateway listening on http://${host}:${port}`);
@@ -104,18 +119,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   return 1;
 }
 
-function isMainModule(): boolean {
-  if (typeof process === "undefined" || !process.argv[1]) {
-    return false;
-  }
-  try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isMainModule()) {
+if (isMainCliEntry(import.meta.url)) {
   main().then(
     (code) => {
       if (code !== 0) process.exitCode = code;

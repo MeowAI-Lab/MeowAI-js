@@ -3,9 +3,8 @@
  * MeowHub CLI: `meowhub serve | serve-proxy | eval | info | mcp`.
  */
 
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
-import { configureRuntimeLogging } from "@meowai/core";
+import { parseArgs } from "node:util";
+import { configureRuntimeLogging, isMainCliEntry } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { createControlApp } from "./api/control-app.js";
@@ -16,33 +15,85 @@ import { HarnessKind, SandboxBackendKind } from "./models.js";
 import { createEgressProxyApp } from "./proxy/egress-app.js";
 import { VERSION } from "./version.js";
 
+const USAGE_TEXT =
+  "Usage: meowhub <command> [options]\n\n" +
+  "Commands:\n" +
+  "  info                               Print gateway config, Managed Hard Locks & sibling URLs\n" +
+  "  eval [--trials <n>]                Run cross-(Model, Harness) pass^k benchmark gate\n" +
+  "  serve [--host H] [--port P]        Run MeowHub Control Plane (:8040)\n" +
+  "  serve-proxy [--host H] [--port P]  Run MeowHub Zero-Credential Egress Proxy (:8041)\n" +
+  "  mcp                                Run MCP platform control plane over stdio\n";
+
+export interface ParsedHubCliArgs {
+  command: string | null;
+  help: boolean;
+  trials?: string;
+  host?: string;
+  port?: string;
+}
+
 export function parseFlagValue(args: readonly string[], flag: string): string | null {
-  const eqPrefix = `${flag}=`;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    if (arg === flag && i + 1 < args.length) {
-      return args[i + 1] ?? null;
-    }
-    if (arg.startsWith(eqPrefix)) {
-      return arg.slice(eqPrefix.length);
-    }
+  const optName = flag.replace(/^-+/, "");
+  if (!optName) return null;
+  const { values } = parseArgs({
+    args: [...args],
+    strict: false,
+    allowPositionals: true,
+    options: {
+      [optName]: { type: "string" },
+    },
+  });
+  const val = values[optName];
+  return typeof val === "string" ? val : null;
+}
+
+export function parseCliArgs(argv: readonly string[]): ParsedHubCliArgs {
+  const { values, positionals } = parseArgs({
+    args: [...argv],
+    options: {
+      help: { type: "boolean", short: "h" },
+      trials: { type: "string" },
+      host: { type: "string" },
+      port: { type: "string" },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  return {
+    command: positionals[0] ?? null,
+    help: Boolean(values.help),
+    trials: values.trials,
+    host: values.host,
+    port: values.port,
+  };
+}
+
+function parsePortOption(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --port value: ${raw}`);
   }
-  return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid --port range (0-65535): ${raw}`);
+  }
+  return parsed;
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
-  const command = argv[0];
-  if (!command || command === "-h" || command === "--help") {
-    process.stdout.write(
-      "Usage: meowhub <command> [options]\n\n" +
-        "Commands:\n" +
-        "  info                               Print gateway config, Managed Hard Locks & sibling URLs\n" +
-        "  eval [--trials <n>]                Run cross-(Model, Harness) pass^k benchmark gate\n" +
-        "  serve [--host H] [--port P]        Run MeowHub Control Plane (:8040)\n" +
-        "  serve-proxy [--host H] [--port P]  Run MeowHub Zero-Credential Egress Proxy (:8041)\n" +
-        "  mcp                                Run MCP platform control plane over stdio\n",
-    );
-    return command ? 0 : 1;
+  let parsed: ParsedHubCliArgs;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
+  const { command, help } = parsed;
+  if (help || !command) {
+    process.stdout.write(USAGE_TEXT);
+    return help ? 0 : 1;
   }
 
   const settings = new HubSettings();
@@ -66,7 +117,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (command === "eval") {
-    const trialsRaw = parseFlagValue(argv, "--trials");
+    const trialsRaw = parsed.trials;
     const trials = trialsRaw ? Math.max(1, Number.parseInt(trialsRaw, 10) || 3) : 3;
     const report = await new CrossHarnessBenchmarkRunner(settings).runMatrix({ trials });
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -74,10 +125,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (command === "serve") {
+    let port: number;
+    try {
+      port = parsePortOption(parsed.port, settings.control_port);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
     const logger = configureRuntimeLogging("MeowHub");
-    const host = parseFlagValue(argv, "--host") ?? settings.control_host;
-    const portRaw = parseFlagValue(argv, "--port");
-    const port = portRaw ? Number.parseInt(portRaw, 10) : settings.control_port;
+    const host = parsed.host ?? settings.control_host;
     const app = createControlApp();
     await app.listen({ host, port });
     logger.info(`MeowHub control plane listening on http://${host}:${port}`);
@@ -85,10 +141,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (command === "serve-proxy") {
+    let port: number;
+    try {
+      port = parsePortOption(parsed.port, settings.egress_proxy_port);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
     const logger = configureRuntimeLogging("MeowHubProxy");
-    const host = parseFlagValue(argv, "--host") ?? settings.egress_proxy_host;
-    const portRaw = parseFlagValue(argv, "--port");
-    const port = portRaw ? Number.parseInt(portRaw, 10) : settings.egress_proxy_port;
+    const host = parsed.host ?? settings.egress_proxy_host;
     const app = createEgressProxyApp();
     await app.listen({ host, port });
     logger.info(`MeowHub egress proxy listening on http://${host}:${port}`);
@@ -107,18 +168,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   return 1;
 }
 
-function isMainEntry(): boolean {
-  if (typeof process === "undefined" || !process.argv[1]) {
-    return false;
-  }
-  try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isMainEntry()) {
+if (isMainCliEntry(import.meta.url)) {
   main().then(
     (code) => {
       if (code !== 0) process.exitCode = code;

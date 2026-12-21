@@ -2,6 +2,8 @@
  * UTF-8 safe line truncation helper (binary-search exact byte ceiling, zero multi-byte CJK splitting).
  */
 
+import { truncateUtf8Safe } from "@meowai/core";
+
 export function utf8TruncateLines(
   lines: readonly string[],
   options: { startLineNo: number; maxBytes: number },
@@ -18,25 +20,8 @@ export function utf8TruncateLines(
       return [out.join("\n"), lineNo];
     }
     if (out.length === 0 && encodedLen > maxBytes) {
-      let lo = 0;
-      let hi = formatted.length;
-      while (lo < hi) {
-        const mid = Math.floor((lo + hi + 1) / 2);
-        if (Buffer.byteLength(formatted.slice(0, mid), "utf8") <= maxBytes) {
-          lo = mid;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      while (lo > 0) {
-        const code = formatted.charCodeAt(lo - 1);
-        if (code >= 0xd800 && code <= 0xdbff) {
-          lo -= 1;
-        } else {
-          break;
-        }
-      }
-      out.push(formatted.slice(0, lo));
+      const [truncated] = truncateUtf8Safe(formatted, maxBytes);
+      out.push(truncated);
       return [out.join("\n"), offset + 1 < lines.length ? lineNo + 1 : null];
     }
     out.push(formatted);

@@ -6,6 +6,7 @@
 
 import crypto from "node:crypto";
 
+import { splitLines } from "@meowai/core";
 import YAML from "yaml";
 import { z } from "zod";
 
@@ -70,12 +71,7 @@ export class HumanLockedBlockViolationError extends MeowWikiError {
   }
 }
 
-export function splitLines(text: string): string[] {
-  if (text.length === 0) {
-    return [];
-  }
-  return text.replace(/\r?\n$/, "").split(/\r?\n/);
-}
+export { splitLines };
 
 export function extractWikilinks(markdown: string): string[] {
   const lines = markdown.split(/\r?\n/);

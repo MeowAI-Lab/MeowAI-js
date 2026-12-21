@@ -4,11 +4,13 @@
 FROM node:24-slim AS builder
 
 WORKDIR /workspace
-COPY MeowCore /workspace/MeowCore
-COPY MeowGate /workspace/MeowGate
+COPY MeowCore/package.json MeowCore/package-lock.json MeowCore/tsconfig.json /workspace/MeowCore/
+COPY MeowCore/src /workspace/MeowCore/src
+COPY MeowGate/package.json MeowGate/package-lock.json MeowGate/tsconfig.json /workspace/MeowGate/
+COPY MeowGate/src /workspace/MeowGate/src
 
-RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build \
-    && cd /workspace/MeowGate && npm ci --no-audit --no-fund && npm run build
+RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+    && cd /workspace/MeowGate && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
 
 FROM node:24-slim AS runtime
 
@@ -17,8 +19,12 @@ RUN groupadd -g 10001 meowgate && useradd -u 10001 -g 10001 -m meowgate \
     && mkdir -p /data && chown -R 10001:10001 /data
 
 WORKDIR /workspace/MeowGate
-COPY --from=builder --chown=10001:10001 /workspace/MeowCore /workspace/MeowCore
-COPY --from=builder --chown=10001:10001 /workspace/MeowGate /workspace/MeowGate
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowGate/package.json /workspace/MeowGate/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowGate/dist /workspace/MeowGate/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowGate/node_modules /workspace/MeowGate/node_modules
 
 USER 10001:10001
 EXPOSE 8095

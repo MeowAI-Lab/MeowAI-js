@@ -237,4 +237,64 @@ describe("Codecs, VideoFrameSampler, VAD, PlaybackTracker, MutePrivacy & MediaWo
       worker.close();
     }
   });
+
+  it("IsolatedMediaWorker with useWorkerThread=true transcodes PCM16 <-> u-law/A-law off-thread, recycles & closes cleanly", async () => {
+    const worker = new IsolatedMediaWorker({
+      useWorkerThread: true,
+      maxInflightPackets: 8,
+      maxInflightBytes: 64 * 1024,
+    });
+    try {
+      const pcm24Fmt = new AudioFormat({ codec: AudioCodec.PCM16, sample_rate_hz: 24000 });
+      const pcm8Fmt = new AudioFormat({ codec: AudioCodec.PCM16, sample_rate_hz: 8000 });
+      const ulaw8Fmt = new AudioFormat({ codec: AudioCodec.G711_ULAW, sample_rate_hz: 8000 });
+      const alaw8Fmt = new AudioFormat({ codec: AudioCodec.G711_ALAW, sample_rate_hz: 8000 });
+
+      const pcm24k = synthesizeSinePcm16(40.0, {
+        sampleRateHz: 24000,
+        freqHz: 440.0,
+        amplitude: 0.4,
+      });
+
+      const resUlaw = await worker.transcode(pcm24k, pcm24Fmt, ulaw8Fmt);
+      const expectedUlaw = convertAudioBytes(pcm24k, pcm24Fmt, ulaw8Fmt);
+      expect(resUlaw.data).toEqual(expectedUlaw);
+      expect(resUlaw.rms_level).toBe(pcm16RmsLevel(ulawToPcm16(expectedUlaw)));
+      expect(resUlaw.rms_level).toBeGreaterThan(0.2);
+      expect(resUlaw.worker_rss_mb).toBeGreaterThan(0);
+
+      const firstThreadId = worker.worker_thread_id;
+      expect(firstThreadId).not.toBeNull();
+      expect(firstThreadId!).toBeGreaterThan(0);
+      expect(worker.stats["worker_thread_enabled"]).toBe(1);
+      expect(worker.stats["worker_thread_active"]).toBe(1);
+      expect(worker.stats["worker_spawn_count"]).toBe(1);
+
+      const resPcm = await worker.transcode(resUlaw.data, ulaw8Fmt, pcm8Fmt);
+      const expectedPcm = ulawToPcm16(resUlaw.data);
+      expect(resPcm.data).toEqual(expectedPcm);
+      expect(resPcm.rms_level).toBe(pcm16RmsLevel(expectedPcm));
+
+      const resAlaw = await worker.transcode(pcm24k, pcm24Fmt, alaw8Fmt);
+      expect(resAlaw.data).toEqual(convertAudioBytes(pcm24k, pcm24Fmt, alaw8Fmt));
+
+      // Genuine worker termination & handle reset on idle recycle
+      expect(worker.recycleIfIdle()).toBe(true);
+      expect(worker.worker_thread_id).toBeNull();
+      expect(worker.stats["worker_thread_active"]).toBe(0);
+      expect(worker.stats["recycled_count"]).toBe(1);
+
+      // Subsequent transcode spawns a fresh worker thread
+      const resAfterRecycle = await worker.transcode(pcm24k, pcm24Fmt, ulaw8Fmt);
+      expect(resAfterRecycle.data).toEqual(expectedUlaw);
+      expect(resAfterRecycle.rms_level).toBe(resUlaw.rms_level);
+      expect(worker.stats["worker_spawn_count"]).toBe(2);
+      expect(worker.worker_thread_id).not.toBeNull();
+      expect(worker.worker_thread_id).not.toBe(firstThreadId);
+    } finally {
+      worker.close();
+      expect(worker.worker_thread_id).toBeNull();
+      expect(worker.stats["worker_thread_active"]).toBe(0);
+    }
+  });
 });

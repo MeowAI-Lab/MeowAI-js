@@ -5,8 +5,10 @@
 import {
   KillSwitchPayloadSchema,
   StandardKillSwitchLevel,
+  buildWebRequestFromFastify,
   installStandardHttpGovernance,
   normalizeKillSwitchLevel,
+  writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -96,31 +98,7 @@ async function handleStatelessWikiMcp(
     });
     await perReqServer.connect(transport);
     try {
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(request.headers)) {
-        if (typeof v === "string") {
-          headers.set(k, v);
-        } else if (Array.isArray(v)) {
-          headers.set(k, v.join(", "));
-        }
-      }
-      if (!headers.has("accept")) {
-        headers.set("accept", "application/json, text/event-stream");
-      }
-      const host = String(request.headers["host"] ?? "127.0.0.1");
-      const url = new URL(request.url, `http://${host}`);
-      const method = request.method.toUpperCase();
-      const hasBody = method !== "GET" && method !== "HEAD" && request.body !== undefined;
-      const bodyStr = hasBody
-        ? typeof request.body === "string"
-          ? request.body
-          : JSON.stringify(request.body)
-        : undefined;
-      const webReq = new Request(url, {
-        method,
-        headers,
-        body: bodyStr,
-      });
+      const webReq = buildWebRequestFromFastify(request);
       return await transport.handleRequest(webReq);
     } finally {
       await transport.close();
@@ -132,13 +110,8 @@ async function handleStatelessWikiMcp(
     ? await runWithRequestContext(verifiedCtx, execMcp)
     : await execMcp();
 
-  reply.code(webResp.status);
-  webResp.headers.forEach((value, key) => {
-    reply.header(key, value);
-  });
   reply.header("Cache-Control", "private, no-store");
-  const respText = await webResp.text();
-  return reply.send(respText);
+  return await writeWebResponseToFastify(reply, webResp);
 }
 
 export function createWikiOnlyApp(

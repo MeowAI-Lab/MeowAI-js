@@ -22,5 +22,6 @@ export * from "./text-search.js";
 export * from "./compaction.js";
 export * from "./schema-version.js";
 export * from "./tombstone-store.js";
+export * from "./node-utils.js";
 export * from "./evaluation.js";
 export * from "./eval-runner.js";

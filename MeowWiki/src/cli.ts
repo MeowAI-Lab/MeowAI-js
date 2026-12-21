@@ -3,10 +3,13 @@
  * MeowWiki CLI: info, version, serve (:8020) & zero-stdout-pollution mcp-stdio.
  */
 
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-import { assertSingleWorkerForSqlite, configureRuntimeLogging } from "@meowai/core";
+import {
+  assertSingleWorkerForSqlite,
+  configureRuntimeLogging,
+  isMainCliEntry,
+} from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { createWikiOnlyApp } from "./transports/app.js";
@@ -33,62 +36,77 @@ export function parseCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
 ): CliParseResult {
-  const cmd = argv[0] ?? "";
+  let values: {
+    host?: string;
+    port?: string;
+    "allow-wiki-write"?: boolean;
+    "sqlite-path"?: string;
+    version?: boolean;
+  };
+  let positionals: string[];
+
+  try {
+    const parsed = parseArgs({
+      args: [...argv],
+      strict: true,
+      allowPositionals: true,
+      options: {
+        host: { type: "string" },
+        port: { type: "string" },
+        "allow-wiki-write": { type: "boolean", default: false },
+        "sqlite-path": { type: "string" },
+        version: { type: "boolean", short: "v", default: false },
+      },
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (positionals.length > 1) {
+    return { ok: false, error: `Unknown argument: ${positionals[1]}` };
+  }
+
+  if (values.version && positionals.length > 0) {
+    return { ok: false, error: "Flag --version cannot be combined with a subcommand." };
+  }
+
+  const cmd = values.version ? "version" : (positionals[0] ?? "");
   let host = "127.0.0.1";
   let port = 8020;
-  let allowWikiWrite = false;
+  const allowWikiWrite = Boolean(values["allow-wiki-write"]);
   let sqlitePath = env["MEOWWIKI_SQLITE_PATH"]?.trim() || ":memory:";
 
-  for (let i = 1; i < argv.length; i += 1) {
-    const rawArg = argv[i] ?? "";
-    const eqIdx = rawArg.indexOf("=");
-    const flag = eqIdx >= 0 ? rawArg.slice(0, eqIdx) : rawArg;
-    const inlineVal = eqIdx >= 0 ? rawArg.slice(eqIdx + 1) : null;
-
-    const takeValue = (): string | null => {
-      if (inlineVal !== null) {
-        return inlineVal;
-      }
-      if (i + 1 < argv.length) {
-        i += 1;
-        return argv[i]!;
-      }
-      return null;
-    };
-
-    if (flag === "--host") {
-      const val = takeValue();
-      if (val === null || !val.trim()) {
-        return { ok: false, error: "Missing value for --host." };
-      }
-      host = val.trim();
-    } else if (flag === "--port") {
-      const val = takeValue();
-      if (val === null || !/^\d+$/.test(val.trim())) {
-        return { ok: false, error: `Invalid --port value: ${JSON.stringify(val)}` };
-      }
-      const parsedPort = Number.parseInt(val.trim(), 10);
-      if (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-        return {
-          ok: false,
-          error: `Invalid --port value (must be 0..65535): ${JSON.stringify(val)}`,
-        };
-      }
-      port = parsedPort;
-    } else if (flag === "--allow-wiki-write") {
-      if (inlineVal !== null) {
-        return { ok: false, error: `Flag --allow-wiki-write does not take a value: ${rawArg}` };
-      }
-      allowWikiWrite = true;
-    } else if (flag === "--sqlite-path") {
-      const val = takeValue();
-      if (val === null || !val.trim()) {
-        return { ok: false, error: "Missing value for --sqlite-path." };
-      }
-      sqlitePath = val.trim();
-    } else {
-      return { ok: false, error: `Unknown argument: ${rawArg}` };
+  if (values.host !== undefined) {
+    const trimmed = values.host.trim();
+    if (!trimmed) {
+      return { ok: false, error: "Missing value for --host." };
     }
+    host = trimmed;
+  }
+
+  if (values.port !== undefined) {
+    const trimmed = values.port.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, error: `Invalid --port value: ${JSON.stringify(values.port)}` };
+    }
+    const parsedPort = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      return {
+        ok: false,
+        error: `Invalid --port value (must be 0..65535): ${JSON.stringify(values.port)}`,
+      };
+    }
+    port = parsedPort;
+  }
+
+  if (values["sqlite-path"] !== undefined) {
+    const trimmed = values["sqlite-path"].trim();
+    if (!trimmed) {
+      return { ok: false, error: "Missing value for --sqlite-path." };
+    }
+    sqlitePath = trimmed;
   }
 
   return { ok: true, args: { cmd, host, port, allowWikiWrite, sqlitePath } };
@@ -161,18 +179,7 @@ export async function runCli(
   return 1;
 }
 
-function checkIsDirectEntry(): boolean {
-  if (typeof process === "undefined" || !process.argv[1]) {
-    return false;
-  }
-  try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (checkIsDirectEntry()) {
+if (isMainCliEntry(import.meta.url)) {
   runCli()
     .then((code) => {
       if (code !== 0) {

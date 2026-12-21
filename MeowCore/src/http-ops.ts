@@ -821,3 +821,64 @@ export function installStandardHttpGovernance(
 
   return [limiter, registry];
 }
+
+// ---------------------------------------------------------------------------
+// Unified Fastify <-> Web Standard MCP Streamable HTTP Bridge Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize `Accept` header for `@modelcontextprotocol/sdk` Streamable HTTP transport.
+ * Real clients (`curl`, `fetch`, `httpx`, browsers) send `Accept: *\/\*` or `application/json`,
+ * which otherwise triggers HTTP 406 from MCP SDK's dual-MIME negotiation check.
+ */
+export function normalizeMcpStreamableAccept(headers: Headers): void {
+  const raw = (headers.get("accept") ?? "").toLowerCase();
+  const hasJson = raw.includes("application/json");
+  const hasSse = raw.includes("text/event-stream");
+  if (!raw || raw.includes("*/*") || !hasJson || !hasSse) {
+    headers.set("accept", "application/json, text/event-stream");
+  }
+}
+
+/**
+ * Convert a Fastify request into a clean Web Standard `Request` for MCP Streamable HTTP,
+ * stripping stale `content-length`/`transfer-encoding` and normalizing `Accept`.
+ */
+export function buildWebRequestFromFastify(request: FastifyRequest): Request {
+  const host = request.headers.host ?? "127.0.0.1";
+  const url = `http://${host}${request.url}`;
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(request.headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "content-length" || lk === "transfer-encoding") continue;
+    if (typeof v === "string") headers.set(k, v);
+    else if (Array.isArray(v)) headers.set(k, v.join(", "));
+  }
+  normalizeMcpStreamableAccept(headers);
+
+  const method = request.method.toUpperCase();
+  const hasBody = method !== "GET" && method !== "HEAD" && request.body !== undefined;
+  let body: string | undefined;
+  if (hasBody) {
+    body = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
+    if (!headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+  }
+  return new Request(url, { method, headers, body });
+}
+
+/**
+ * Forward a Web Standard `Response` returned by `@modelcontextprotocol/sdk` onto Fastify `reply`.
+ */
+export async function writeWebResponseToFastify(
+  reply: FastifyReply,
+  webResponse: Response,
+): Promise<FastifyReply> {
+  reply.code(webResponse.status);
+  webResponse.headers.forEach((value, key) => {
+    reply.header(key, value);
+  });
+  const text = await webResponse.text();
+  return reply.send(text);
+}

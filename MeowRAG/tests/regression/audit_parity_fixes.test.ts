@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { splitLines as coreSplitLines } from "@meowai/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
@@ -528,7 +529,7 @@ describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () =
     expect(() => parseCliArgs(["unknown-cmd"])).toThrow(/Unknown subcommand/);
   });
 
-  it("verifies HybridDocumentParser, RedisEventStore variadic xadd, splitLines, passAtK, router Unicode \\b, symlink guard, taint fail-closed & tool NaN strikes", async () => {
+  it("verifies HybridDocumentParser, RedisEventStore variadic xadd, splitLines, passAtK, router CJK+ASCII boundaries, symlink guard, taint fail-closed & tool NaN strikes", async () => {
     const parser = new HybridDocumentParser();
     const [htmlMd] = await parser.parseBytes(
       Buffer.from("<p>&amp;lt;tag&amp;gt; &#65; &#x1F600;</p>", "utf8"),
@@ -608,11 +609,19 @@ describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () =
     expect(largePass).toBeGreaterThan(0.99);
     expect(largePass).toBeLessThanOrEqual(1.0);
 
-    // System1Router Unicode word boundaries on CJK+ASCII
+    // System1Router ASCII word boundaries allow CJK+ASCII error-code queries while blocking ASCII identifier substrings
     const router = new System1Router();
     const rCtx = new RequestContext({ tenant_id: "t1", user_id: "u1" });
     expect(router.route(rCtx, "ERR-SYS-402 怎么排查？").route).toBe("fast_grep_rag");
-    expect(router.route(rCtx, "排查ERR-SYS-402故障").reason).not.toBe("exact_error_code_rule");
+    const cjkDecision = router.route(rCtx, "查询ERR-SYS-402的原因");
+    expect(cjkDecision.route).toBe("fast_grep_rag");
+    expect(cjkDecision.reason).toBe("exact_error_code_rule");
+    const cjkWrapped = router.route(rCtx, "排查ERR-SYS-402故障");
+    expect(cjkWrapped.route).toBe("fast_grep_rag");
+    expect(cjkWrapped.reason).toBe("exact_error_code_rule");
+    expect(router.route(rCtx, "FOOERR-SYS-402").reason).not.toBe("exact_error_code_rule");
+    expect(router.route(rCtx, "ERR-SYS-402_EXTRA").reason).not.toBe("exact_error_code_rule");
+    expect(splitLines).toBe(coreSplitLines);
 
     // LocalFileBlobSpillStore blocks symlink escape
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowrag-blob-"));
@@ -687,5 +696,102 @@ describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () =
     const wikiHits = await wikiClient.retrieve(rCtx, "q");
     expect(wikiHits).toHaveLength(1);
     expect(wikiHits[0]!.chunk.content).toBe("Body fallback text");
+  });
+
+  it("normalizes POST /mcp Accept: */* and Accept: application/json to 200 (not 406)", async () => {
+    const container = await ServiceContainer.createLocalOffline({
+      initialDocuments: buildMinimalSampleDocuments(),
+      storageMode: "memory",
+    });
+    const app = createApp(container);
+    const token = issueDevJwt({
+      tenantId: DEFAULT_TENANT_ID,
+      userId: "mcp_accept_user",
+      aclRoles: ["public", "engineer"],
+    });
+
+    try {
+      for (const acceptHeader of ["*/*", "application/json"]) {
+        const resp = await app.inject({
+          method: "POST",
+          url: "/mcp",
+          headers: {
+            host: "localhost",
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+            accept: acceptHeader,
+          },
+          payload: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list",
+            params: {},
+          },
+        });
+        expect(resp.statusCode).toBe(200);
+        expect(String(resp.headers["cache-control"] ?? "")).toContain("private");
+        expect(resp.body).toContain("kb_search");
+        expect(resp.body).toContain("kb_ask");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("parses CLI args strictly with Node 24 native parseArgs across version/help/serve/mcp-stdio", () => {
+    expect(parseCliArgs([]).command).toBe("version");
+    expect(parseCliArgs(["version"]).command).toBe("version");
+    expect(parseCliArgs(["-v"]).command).toBe("version");
+    expect(parseCliArgs(["--version"]).command).toBe("version");
+    expect(parseCliArgs(["-h"]).command).toBe("help");
+    expect(parseCliArgs(["--help"]).command).toBe("help");
+    expect(parseCliArgs(["serve", "--help"]).command).toBe("help");
+    expect(parseCliArgs(["mcp-stdio", "-h"]).command).toBe("help");
+
+    const posServe = parseCliArgs(["serve", "0.0.0.0", "9090"]);
+    expect(posServe).toEqual({
+      command: "serve",
+      host: "0.0.0.0",
+      port: 9090,
+      sqlitePath: null,
+      wikiUrl: null,
+    });
+
+    const flagServe = parseCliArgs([
+      "serve",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "--sqlite-path=/tmp/rag.db",
+      "--wiki-url=http://127.0.0.1:8020",
+    ]);
+    expect(flagServe).toEqual({
+      command: "serve",
+      host: "127.0.0.1",
+      port: 0,
+      sqlitePath: "/tmp/rag.db",
+      wikiUrl: "http://127.0.0.1:8020",
+    });
+
+    const mcpStdio = parseCliArgs([
+      "mcp-stdio",
+      "--sqlite-path",
+      "/tmp/stdio.db",
+      "--wiki-url",
+      "http://127.0.0.1:8020",
+    ]);
+    expect(mcpStdio).toEqual({
+      command: "mcp-stdio",
+      host: "127.0.0.1",
+      port: 8000,
+      sqlitePath: "/tmp/stdio.db",
+      wikiUrl: "http://127.0.0.1:8020",
+    });
+
+    expect(() => parseCliArgs(["serve", "--unknown-flag"])).toThrow();
+    expect(() => parseCliArgs(["serve", "--port", "not-a-port"])).toThrow(/Invalid port/);
+    expect(() => parseCliArgs(["mcp-stdio", "--host", "0.0.0.0"])).toThrow(/serve/);
+    expect(() => parseCliArgs(["unknown-cmd"])).toThrow(/Unknown subcommand/);
   });
 });

@@ -124,6 +124,35 @@ describe("HTTP security negative tests", () => {
         payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
       });
       expect(wrongAud.statusCode).toBe(403);
+
+      // Wave N1: Authorized POST /mcp with Accept: */* or application/json succeeds (200, not 406)
+      const wildcardAccept = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: "Bearer dev-sales-token",
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+        payload: { jsonrpc: "2.0", id: 10, method: "tools/list", params: {} },
+      });
+      expect(wildcardAccept.statusCode).toBe(200);
+      const mcpJson = wildcardAccept.json() as {
+        result?: { tools?: Array<{ name: string }> };
+      };
+      expect(mcpJson.result?.tools?.some((t) => t.name === "flow_list_sessions")).toBe(true);
+
+      const jsonOnlyAccept = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: "Bearer dev-sales-token",
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        payload: { jsonrpc: "2.0", id: 11, method: "tools/list", params: {} },
+      });
+      expect(jsonOnlyAccept.statusCode).toBe(200);
     } finally {
       await app.close();
     }

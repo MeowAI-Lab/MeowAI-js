@@ -15,7 +15,7 @@ export type RouteDecisionType =
   | "agentic_rag";
 
 const ENTITY_CODE_RE = /[A-Z]{2,}(?:-[A-Z0-9]+)+/g;
-const ERROR_CODE_RE = /(?<![\p{L}\p{N}_])ERR-[A-Z0-9]+-\d+(?![\p{L}\p{N}_])/u;
+const ERROR_CODE_RE = /(?<![A-Za-z0-9_])ERR-[A-Z0-9]+-\d+(?![A-Za-z0-9_])/;
 const SQL_KEYWORDS_RE = /(?:价格|多少钱|标价|库存|现货|剩余数量|有货吗|单价|list_price|stock)/;
 
 export interface FAQCacheEntry {

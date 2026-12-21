@@ -4,13 +4,21 @@
 FROM node:24-slim AS builder
 
 WORKDIR /workspace
-COPY MeowCore /workspace/MeowCore
-COPY MeowWiki /workspace/MeowWiki
+COPY MeowCore/package.json MeowCore/package-lock.json MeowCore/tsconfig.json /workspace/MeowCore/
+COPY MeowCore/src /workspace/MeowCore/src
+COPY MeowWiki/package.json MeowWiki/package-lock.json MeowWiki/tsconfig.json /workspace/MeowWiki/
+COPY MeowWiki/src /workspace/MeowWiki/src
+COPY MeowWiki/.agents /workspace/MeowWiki/.agents
 
-RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build \
-    && cd /workspace/MeowWiki && npm ci --no-audit --no-fund \
-    && npm install --no-save --no-audit --no-fund pg ioredis \
-    && npm run build
+RUN cd /workspace/MeowCore \
+    && npm ci --no-audit --no-fund \
+    && npm run build \
+    && npm prune --omit=dev \
+    && cd /workspace/MeowWiki \
+    && npm ci --no-audit --no-fund \
+    && npm run build \
+    && npm prune --omit=dev \
+    && npm install --no-save --omit=dev --no-audit --no-fund pg ioredis
 
 FROM node:24-slim AS runtime
 
@@ -19,8 +27,14 @@ RUN groupadd -g 10001 meowwiki && useradd -u 10001 -g 10001 -m meowwiki \
     && mkdir -p /data && chown 10001:10001 /data
 
 WORKDIR /workspace/MeowWiki
-COPY --from=builder --chown=10001:10001 /workspace/MeowCore /workspace/MeowCore
-COPY --from=builder --chown=10001:10001 /workspace/MeowWiki /workspace/MeowWiki
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/package.json /workspace/MeowWiki/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/dist /workspace/MeowWiki/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/node_modules /workspace/MeowWiki/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/.agents /workspace/MeowWiki/.agents
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/src/wiki/pg_schema.sql /workspace/MeowWiki/src/wiki/pg_schema.sql
 
 USER 10001:10001
 EXPOSE 8020

@@ -11,6 +11,7 @@
 import {
   createHmac,
   generateKeyPairSync,
+  randomBytes,
   randomUUID,
   sign as cryptoSign,
   timingSafeEqual,
@@ -109,9 +110,132 @@ export interface HmacChallengePayload {
   readonly nonce: string;
 }
 
+export const DEFAULT_MEOWVOICE_HITL_HMAC_SECRET = "meowconsole-dev-hmac-secret-change-in-prod";
+export const DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET = "meowconsole-dev-hmac-secret-change-in-prod";
+export const DEFAULT_MEOWHUB_APPROVAL_DOMAIN_TAG = "meowhub-tool-approval-v2";
+
+export function getMeowVoiceHitlHmacSecret(): string {
+  return (
+    (process.env.MEOWVOICE_HITL_HMAC_SECRET ?? "").trim() ||
+    DEFAULT_MEOWVOICE_HITL_HMAC_SECRET
+  );
+}
+
+export function getMeowHubHmacSigningSecret(): string {
+  return (
+    (process.env.MEOWHUB_HMAC_SIGNING_SECRET ?? "").trim() ||
+    DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET
+  );
+}
+
+export interface ApprovalHmacArrayParams {
+  readonly hmacSecret: string;
+  readonly approvalId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly inputDigest: string;
+  readonly planHash: string;
+  readonly domainTag?: string;
+}
+
+/**
+ * Injective JSON-array HMAC-SHA256 hex signature matching `MeowHub` / `@meowai/core`
+ * `signApprovalHmacArray` (`canonicalizeJcs([domainTag, approvalId, toolCallId, toolName, inputDigest, planHash])`).
+ */
+export function signApprovalHmacArray(params: ApprovalHmacArrayParams): string {
+  const payload = canonicalizeJcs([
+    params.domainTag ?? DEFAULT_MEOWHUB_APPROVAL_DOMAIN_TAG,
+    params.approvalId,
+    params.toolCallId,
+    params.toolName,
+    params.inputDigest,
+    params.planHash,
+  ]);
+  return createHmac("sha256", Buffer.from(params.hmacSecret, "utf8"))
+    .update(payload, "utf8")
+    .digest("hex");
+}
+
+/**
+ * Mint a JCS HMAC-SHA256 UI challenge wire-compatible with `MeowVoice` `CryptoApprovalBridge.verifyAndResolve`.
+ */
+export function mintMeowVoiceApprovalChallenge(params: {
+  readonly ticketId: string;
+  readonly tenantId: string;
+  readonly toolName: string;
+  readonly args?: Record<string, unknown>;
+  readonly actionDigest?: string;
+  readonly expectedVersion?: number;
+  readonly policyVersion?: string;
+  readonly expiresAt?: string;
+  readonly nonce?: string;
+  readonly hmacSecret?: string;
+}): string {
+  const secret = params.hmacSecret ?? getMeowVoiceHitlHmacSecret();
+  const actionDigest =
+    params.actionDigest ??
+    sha256CanonicalHex({ tool_name: params.toolName, args: params.args ?? {} });
+  const expiresAt = params.expiresAt ?? new Date(Date.now() + 900 * 1000).toISOString();
+  const nonce = params.nonce ?? randomBytes(8).toString("hex");
+  return issueHmacUiChallenge(
+    {
+      ticketId: params.ticketId,
+      tenantId: params.tenantId,
+      actionDigest,
+      expectedVersion: params.expectedVersion ?? 1,
+      policyVersion: params.policyVersion ?? "v1",
+      expiresAt,
+      nonce,
+    },
+    secret,
+  );
+}
+
+/**
+ * Mint an injective JSON-array HMAC-SHA256 hex signature wire-compatible with
+ * `MeowHub` `ServerAuthoritativeHitlEngine.claimAndSettleApproval`.
+ */
+export function mintMeowHubApprovalSignature(params: {
+  readonly ticketId: string;
+  readonly sessionId: string;
+  readonly toolCallId?: string;
+  readonly toolName: string;
+  readonly args?: Record<string, unknown>;
+  readonly inputDigest?: string;
+  readonly actionDigest?: string;
+  readonly planHash?: string;
+  readonly assignmentVersion?: number;
+  readonly hmacSecret?: string;
+}): string {
+  const secret = params.hmacSecret ?? getMeowHubHmacSigningSecret();
+  const args = params.args ?? {};
+  const toolCallId = params.toolCallId ?? params.ticketId;
+  const inputDigest = params.inputDigest ?? sha256CanonicalHex(args);
+  const actionDigest =
+    params.actionDigest ?? sha256CanonicalHex({ tool_name: params.toolName, args });
+  const planHash =
+    params.planHash ??
+    sha256CanonicalHex({
+      session_id: params.sessionId,
+      tool_call_id: toolCallId,
+      action_digest: actionDigest,
+      assignment_version: params.assignmentVersion ?? 1,
+    });
+  return signApprovalHmacArray({
+    hmacSecret: secret,
+    approvalId: params.ticketId,
+    toolCallId,
+    toolName: params.toolName,
+    inputDigest,
+    planHash,
+  });
+}
+
 export function issueHmacUiChallenge(payload: HmacChallengePayload, hmacSecret: string): string {
   const encoded = toBase64UrlUnpadded(canonicalizeJcs(payload));
-  const mac = createHmac("sha256", hmacSecret).update(encoded).digest("hex");
+  const mac = createHmac("sha256", Buffer.from(hmacSecret, "utf8"))
+    .update(encoded, "utf8")
+    .digest("hex");
   return `${encoded}.${mac}`;
 }
 
@@ -313,6 +437,33 @@ export interface InternalApprovalTicket extends ApprovalTicketView {
   readonly rawProposedArgs: Record<string, unknown>;
   readonly currentResourceVersion: number;
   readonly simulateIndeterminateCommit?: boolean;
+  readonly remoteHmacChallenge?: string;
+  readonly remoteHmacSignature?: string;
+  readonly remoteToolCallId?: string;
+  readonly remoteInputDigest?: string;
+  readonly remoteActionDigest?: string;
+  readonly remoteTenantId?: string;
+  readonly remotePolicyVersion?: string;
+}
+
+/** Server-only context used by BFF approval dispatchers (never serialized to browser clients). */
+export interface UpstreamApprovalDispatchContext {
+  readonly ticketId: string;
+  readonly tenantId: string;
+  readonly toolName: string;
+  readonly rawProposedArgs: Record<string, unknown>;
+  readonly expectedVersion: number;
+  readonly policyVersion: string;
+  readonly assignmentVersion: number;
+  readonly expiresAt: string;
+  readonly planHash?: string;
+  readonly remoteHmacChallenge?: string;
+  readonly remoteHmacSignature?: string;
+  readonly remoteToolCallId?: string;
+  readonly remoteInputDigest?: string;
+  readonly remoteActionDigest?: string;
+  readonly remoteTenantId?: string;
+  readonly remotePolicyVersion?: string;
 }
 
 export interface OpsControlSnapshot {
@@ -370,6 +521,13 @@ export class ApprovalControlPlane {
     readonly ttlSeconds?: number;
     readonly slaTier?: ApprovalTicketView["slaTier"];
     readonly simulateIndeterminateCommit?: boolean;
+    readonly remoteHmacChallenge?: string;
+    readonly remoteHmacSignature?: string;
+    readonly remoteToolCallId?: string;
+    readonly remoteInputDigest?: string;
+    readonly remoteActionDigest?: string;
+    readonly remoteTenantId?: string;
+    readonly remotePolicyVersion?: string;
   }): ApprovalTicketView {
     const ticketId = input.ticketId ?? `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const now = new Date();
@@ -437,6 +595,13 @@ export class ApprovalControlPlane {
       slaTier: input.slaTier ?? "sync",
       rawProposedArgs: input.rawProposedArgs,
       simulateIndeterminateCommit: input.simulateIndeterminateCommit,
+      remoteHmacChallenge: input.remoteHmacChallenge,
+      remoteHmacSignature: input.remoteHmacSignature,
+      remoteToolCallId: input.remoteToolCallId,
+      remoteInputDigest: input.remoteInputDigest,
+      remoteActionDigest: input.remoteActionDigest,
+      remoteTenantId: input.remoteTenantId,
+      remotePolicyVersion: input.remotePolicyVersion,
     };
     this.tickets.set(ticketId, internal);
     return this.toPublicView(internal);
@@ -487,6 +652,29 @@ export class ApprovalControlPlane {
     const t = this.tickets.get(ticketId);
     if (!t || t.tenantId !== tenantId) return null;
     return this.toPublicView(t);
+  }
+
+  getDispatchContext(ticketId: string, tenantId: string): UpstreamApprovalDispatchContext | null {
+    const t = this.tickets.get(ticketId);
+    if (!t || t.tenantId !== tenantId) return null;
+    return {
+      ticketId: t.ticketId,
+      tenantId: t.tenantId,
+      toolName: t.toolName,
+      rawProposedArgs: t.rawProposedArgs,
+      expectedVersion: t.expectedVersion,
+      policyVersion: t.policyVersion,
+      assignmentVersion: t.assignmentVersion,
+      expiresAt: t.expiresAt,
+      planHash: t.planHash,
+      remoteHmacChallenge: t.remoteHmacChallenge,
+      remoteHmacSignature: t.remoteHmacSignature,
+      remoteToolCallId: t.remoteToolCallId,
+      remoteInputDigest: t.remoteInputDigest,
+      remoteActionDigest: t.remoteActionDigest,
+      remoteTenantId: t.remoteTenantId,
+      remotePolicyVersion: t.remotePolicyVersion,
+    };
   }
 
   getAuditReceipts(): DualAuthorityReceipt[] {
@@ -859,6 +1047,13 @@ export class ApprovalControlPlane {
       rawProposedArgs: _raw,
       currentResourceVersion: _ver,
       simulateIndeterminateCommit: _sim,
+      remoteHmacChallenge: _remoteChal,
+      remoteHmacSignature: _remoteSig,
+      remoteToolCallId: _remoteTcId,
+      remoteInputDigest: _remoteInDigest,
+      remoteActionDigest: _remoteActDigest,
+      remoteTenantId: _remoteTenant,
+      remotePolicyVersion: _remotePolicyVer,
       ...view
     } = t;
     return view;

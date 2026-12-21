@@ -12,6 +12,7 @@
 
 import crypto from "node:crypto";
 
+import { truncateUtf8Safe } from "@meowai/core";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ErrorCode, McpError, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -40,27 +41,7 @@ export function truncateUtf8Bytes(
   text: string,
   options: { maxBytes?: number } = {},
 ): [string, boolean] {
-  const maxBytes = options.maxBytes ?? 32768;
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
-    return [text, false];
-  }
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi + 1) / 2);
-    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  if (lo > 0) {
-    const prevCode = text.charCodeAt(lo - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      lo -= 1;
-    }
-  }
-  return [text.slice(0, lo), true];
+  return truncateUtf8Safe(text, options.maxBytes ?? 32768);
 }
 
 async function raceWithTimeout<T>(

@@ -516,6 +516,29 @@ describe("W3 Standalone REST API, Skill ZIP Export & Standard MCP Server", () =>
       });
       expect(mcpHttp.statusCode).toBe(200);
       expect(mcpHttp.body).toContain("wiki_map");
+      expect(mcpHttp.headers["cache-control"]).toBe("private, no-store");
+
+      // Wave N1: `Accept: */*` and `Accept: application/json` must return 200 (not 406)
+      for (const acceptHeader of ["*/*", "application/json"]) {
+        const mcpCompat = await app.inject({
+          method: "POST",
+          url: "/mcp",
+          headers: {
+            host: "localhost",
+            authorization: `Bearer ${jwt}`,
+            accept: acceptHeader,
+            "content-type": "application/json",
+          },
+          payload: {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/list",
+          },
+        });
+        expect(mcpCompat.statusCode).toBe(200);
+        expect(mcpCompat.body).toContain("wiki_map");
+        expect(mcpCompat.headers["cache-control"]).toBe("private, no-store");
+      }
       await app.close();
     } finally {
       await wiki.shutdown();

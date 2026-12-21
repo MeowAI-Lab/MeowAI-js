@@ -187,8 +187,22 @@ describe("Wave 1 MeowHarness loop isolation, paired tool errors & real loop serv
     expect(parsedEq.optPort).toBe(8092);
     expect(parsedEq.sqlitePath).toBe("/tmp/eq=db.sqlite");
     expect(parseCliArgs(["run", "--prompt=a=b", "--output-format=text"]).prompt).toBe("a=b");
+    expect(parseCliArgs(["info"]).command).toBe("info");
+    expect(
+      parseCliArgs(["mcp-stdio", "--sqlite-path=/tmp/mcp.db"]).sqlitePath,
+    ).toBe("/tmp/mcp.db");
+    const parsedRunShort = parseCliArgs([
+      "run",
+      "-p",
+      "short prompt",
+      "--permission-mode",
+      "plan",
+    ]);
+    expect(parsedRunShort.prompt).toBe("short prompt");
+    expect(parsedRunShort.permissionMode).toBe("plan");
     expect(() => parseCliArgs(["serve", "--host"])).toThrow(/Missing value/);
     expect(() => parseCliArgs(["serve", "0.0.0.0", "notaport"])).toThrow(/Invalid port/);
+    expect(() => parseCliArgs(["run", "--bogus-flag"])).toThrow(/Unknown run option/);
 
     // Hallucinated prototype tool name ("toString") must return paired UNKNOWN_TOOL without crashing
     const protoLlm = new ScriptedLLM([

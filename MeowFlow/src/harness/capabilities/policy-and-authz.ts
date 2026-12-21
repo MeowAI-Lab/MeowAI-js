@@ -6,6 +6,8 @@ import crypto, { type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { fnmatch } from "@meowai/core";
+
 import {
   ApprovalRequiredError,
   PolicyDeniedError,
@@ -188,45 +190,7 @@ const READONLY_VERBS = new Set([
   "grep",
 ]);
 
-export function fnmatch(text: string, pattern: string): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]!;
-    if (ch === "*") {
-      regexStr += ".*";
-    } else if (ch === "?") {
-      regexStr += ".";
-    } else if (ch === "[") {
-      let j = i + 1;
-      if (j < pattern.length && pattern[j] === "!") j += 1;
-      if (j < pattern.length && pattern[j] === "]") j += 1;
-      while (j < pattern.length && pattern[j] !== "]") j += 1;
-      if (j >= pattern.length) {
-        regexStr += "\\[";
-      } else {
-        let cls = pattern.slice(i + 1, j);
-        const negated = cls.startsWith("!");
-        if (negated) {
-          cls = cls.slice(1);
-        }
-        cls = cls.replace(/\\/g, "\\\\").replace(/\[/g, "\\[");
-        if (negated) {
-          cls = `^${cls}`;
-        } else if (cls.startsWith("^")) {
-          cls = `\\^${cls.slice(1)}`;
-        }
-        regexStr += `[${cls}]`;
-        i = j;
-      }
-    } else if (/[.+^${}()|\\[\]]/.test(ch)) {
-      regexStr += `\\${ch}`;
-    } else {
-      regexStr += ch;
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, "s").test(text);
-}
+export { fnmatch };
 
 function resolveCanonicalPath(target: string): string {
   const abs = path.resolve(target);

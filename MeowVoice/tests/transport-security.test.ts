@@ -4,9 +4,9 @@
 
 import crypto from "node:crypto";
 import { verifySignedBearerToken } from "@meowai/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { parseFlagValue } from "../src/cli.js";
+import { main, parseFlagValue } from "../src/cli.js";
 import { EngineMode, RuntimeProfile, VoiceSettings } from "../src/config.js";
 import { OutboundHybridFunnel } from "../src/engines/outbound-funnel.js";
 import { ConcurrentToolSlotPool } from "../src/governance/tool-slots.js";
@@ -363,7 +363,21 @@ describe("Transport & Security Boundaries", () => {
       expect(parseFlagValue(["serve", "--host=0.0.0.0", "--port=8039"], "--host")).toBe("0.0.0.0");
       expect(parseFlagValue(["serve", "--host=0.0.0.0", "--port=8039"], "--port")).toBe("8039");
       expect(parseFlagValue(["serve", "--port", "8040"], "--port")).toBe("8040");
+      expect(parseFlagValue(["eval", "--runs=2"], "--runs")).toBe("2");
       expect(parseFlagValue(["serve"], "--port")).toBeNull();
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        stdoutChunks.push(String(chunk));
+        return true;
+      });
+      try {
+        expect(await main(["-h"])).toBe(0);
+        expect(await main(["--help"])).toBe(0);
+        expect(await main([])).toBe(1);
+        expect(stdoutChunks.join("")).toContain("Usage: meowvoice");
+      } finally {
+        stdoutSpy.mockRestore();
+      }
 
       // Empty session_id & empty Buffer user_audio fallbacks
       const rt = new MeowVoiceRuntime(new VoiceSettings());

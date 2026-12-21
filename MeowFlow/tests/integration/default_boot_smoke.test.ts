@@ -65,8 +65,13 @@ describe("Default boot smoke test", () => {
     ]);
     expect(eqParsed).toEqual({ host: "127.0.0.1", port: 9000, sqlitePath: "/tmp/eq.db" });
     expect(() => parseServeArgs(["--unknown-flag"])).toThrow(/Unknown CLI flag/);
+    expect(() => parseServeArgs(["--port"])).toThrow(/Missing or invalid CLI flag/);
     expect(() => parseServeArgs(["--port", "notanint"])).toThrow(/Invalid --port/);
     expect(() => parseServeArgs(["--port=70000"])).toThrow(/Invalid --port/);
+    expect(() => parseServeArgs(["0.0.0.0", "8010", "extra"])).toThrow(
+      /Unexpected positional arguments/,
+    );
+    expect(parseServeArgs(["0.0.0.0", "9090"])).toMatchObject({ host: "0.0.0.0", port: 9090 });
 
     const prevSqlite = process.env["MEOWFLOW_SQLITE_PATH"];
     try {

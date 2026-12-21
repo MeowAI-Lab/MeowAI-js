@@ -2,16 +2,21 @@
  * Zero-Credential Control Plane: DNS-Pinning SSRF Guard, Egress Credential Proxy & Safe Archive Guard.
  */
 
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import dns from "node:dns";
 import net from "node:net";
-import zlib from "node:zlib";
 
-import { isForbiddenIp } from "@meowai/core";
+import {
+  type ParsedTarEntry,
+  SandboxSecurityError,
+  isForbiddenIp,
+  parseTarEntriesSafe,
+} from "@meowai/core";
 
 import { PolicyDeniedError } from "../domain/errors.js";
 
 export type ResolverFn = (host: string, port: number) => string[];
+export type AsyncResolverFn = (host: string, port: number) => Promise<string[]>;
 
 function intToIpv4(val: number): string {
   return `${(val >>> 24) & 0xff}.${(val >>> 16) & 0xff}.${(val >>> 8) & 0xff}.${val & 0xff}`;
@@ -22,21 +27,6 @@ export function isIpBlocked(ipText: string): boolean {
   return blocked;
 }
 
-function defaultResolver(host: string, _port: number): string[] {
-  const script =
-    "const dns=require('node:dns');dns.lookup(process.argv[1],{all:true},(e,a)=>{if(e){process.exit(1);}console.log(JSON.stringify(a.map(x=>x.address)));});";
-  try {
-    const out = execFileSync(process.execPath, ["-e", script, host], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim();
-    const parsed = JSON.parse(out) as string[];
-    return [...new Set(parsed)].sort();
-  } catch {
-    return [];
-  }
-}
-
 export interface PinnedEndpoint {
   readonly scheme: string;
   readonly host: string;
@@ -45,23 +35,33 @@ export interface PinnedEndpoint {
   readonly path: string;
 }
 
+interface ParsedUrlTarget {
+  readonly scheme: string;
+  readonly host: string;
+  readonly port: number;
+  readonly path: string;
+}
+
 export class DnsPinningSsrfGuard {
   public readonly allowed_domains: ReadonlySet<string> | null;
-  private readonly resolver: ResolverFn;
+  private readonly resolver: ResolverFn | null;
+  private readonly asyncResolver: AsyncResolverFn | null;
 
   public constructor(
     options: {
       allowedDomains?: Iterable<string> | null;
       resolver?: ResolverFn | null;
+      asyncResolver?: AsyncResolverFn | null;
     } = {},
   ) {
     this.allowed_domains = options.allowedDomains
       ? new Set(Array.from(options.allowedDomains, (d) => d.toLowerCase()))
       : null;
-    this.resolver = options.resolver ?? defaultResolver;
+    this.resolver = options.resolver ?? null;
+    this.asyncResolver = options.asyncResolver ?? null;
   }
 
-  public validateAndPin(url: string): PinnedEndpoint {
+  private preValidateUrl(url: string): ParsedUrlTarget {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -85,43 +85,86 @@ export class DnsPinningSsrfGuard {
       });
     }
     const port = parsed.port ? Number(parsed.port) : scheme === "https" ? 443 : 80;
+    return { scheme, host, port, path: parsed.pathname || "/" };
+  }
 
-    if (net.isIP(host) !== 0) {
-      if (isIpBlocked(host)) {
-        throw new PolicyDeniedError(`Blocked private/loopback/IMDS literal IP '${host}'.`, {
-          ruleId: "SSRF_BLOCKED_IP",
-        });
-      }
-      return Object.freeze({
-        scheme,
-        host,
-        pinned_ip: host,
-        port,
-        path: parsed.pathname || "/",
+  private tryPinLiteral(target: ParsedUrlTarget): PinnedEndpoint | null {
+    if (net.isIP(target.host) === 0) {
+      return null;
+    }
+    if (isIpBlocked(target.host)) {
+      throw new PolicyDeniedError(`Blocked private/loopback/IMDS literal IP '${target.host}'.`, {
+        ruleId: "SSRF_BLOCKED_IP",
       });
     }
+    return Object.freeze({
+      scheme: target.scheme,
+      host: target.host,
+      pinned_ip: target.host,
+      port: target.port,
+      path: target.path,
+    });
+  }
 
-    const resolvedIps = this.resolver(host, port);
+  private finalizePin(target: ParsedUrlTarget, resolvedIps: readonly string[]): PinnedEndpoint {
     if (resolvedIps.length === 0) {
-      throw new PolicyDeniedError(`DNS resolution returned no IPs for '${host}'.`, {
+      throw new PolicyDeniedError(`DNS resolution returned no IPs for '${target.host}'.`, {
         ruleId: "SSRF_DNS_EMPTY",
       });
     }
     for (const ipText of resolvedIps) {
       if (isIpBlocked(ipText)) {
         throw new PolicyDeniedError(
-          `Host '${host}' resolved to blocked internal/IMDS IP '${ipText}'.`,
+          `Host '${target.host}' resolved to blocked internal/IMDS IP '${ipText}'.`,
           { ruleId: "SSRF_BLOCKED_IP" },
         );
       }
     }
     return Object.freeze({
-      scheme,
-      host,
+      scheme: target.scheme,
+      host: target.host,
       pinned_ip: resolvedIps[0]!,
-      port,
-      path: parsed.pathname || "/",
+      port: target.port,
+      path: target.path,
     });
+  }
+
+  public validateAndPin(url: string): PinnedEndpoint {
+    const target = this.preValidateUrl(url);
+    const literal = this.tryPinLiteral(target);
+    if (literal !== null) {
+      return literal;
+    }
+    if (this.resolver === null) {
+      throw new PolicyDeniedError(
+        `Synchronous live DNS resolution is not supported for '${target.host}'; use validateAndPinAsync() or supply an explicit sync resolver.`,
+        { ruleId: "SSRF_ASYNC_DNS_REQUIRED" },
+      );
+    }
+    const resolvedIps = this.resolver(target.host, target.port);
+    return this.finalizePin(target, resolvedIps);
+  }
+
+  public async validateAndPinAsync(url: string): Promise<PinnedEndpoint> {
+    const target = this.preValidateUrl(url);
+    const literal = this.tryPinLiteral(target);
+    if (literal !== null) {
+      return literal;
+    }
+    let resolvedIps: string[];
+    if (this.asyncResolver !== null) {
+      resolvedIps = await this.asyncResolver(target.host, target.port);
+    } else if (this.resolver !== null) {
+      resolvedIps = this.resolver(target.host, target.port);
+    } else {
+      try {
+        const records = await dns.promises.lookup(target.host, { all: true });
+        resolvedIps = [...new Set(records.map((r) => r.address))].sort();
+      } catch {
+        resolvedIps = [];
+      }
+    }
+    return this.finalizePin(target, resolvedIps);
   }
 }
 
@@ -197,25 +240,47 @@ export class ZeroCredentialEgressProxy {
     this.activeTunnels.delete(jobId);
   }
 
+  private assertTunnelSession(jobId: string, tunnelToken: string): void {
+    const session = this.activeTunnels.get(jobId);
+    if (!session || !timingSafeEqualString(session.ephemeral_token, tunnelToken)) {
+      throw new PolicyDeniedError("Invalid or expired zero-credential tunnel token.", {
+        ruleId: "TUNNEL_AUTH_DENY",
+      });
+    }
+  }
+
+  private mergeHostCredentials(
+    pinned: PinnedEndpoint,
+    callerHeaders?: Record<string, string> | null,
+  ): readonly [PinnedEndpoint, Record<string, string>] {
+    const merged: Record<string, string> = { ...(callerHeaders ?? {}) };
+    const injected = this.hostCredentials.get(pinned.host);
+    if (injected) {
+      Object.assign(merged, injected);
+    }
+    return [pinned, merged];
+  }
+
   public prepareOutboundRequest(options: {
     jobId: string;
     tunnelToken: string;
     url: string;
     callerHeaders?: Record<string, string> | null;
   }): readonly [PinnedEndpoint, Record<string, string>] {
-    const session = this.activeTunnels.get(options.jobId);
-    if (!session || !timingSafeEqualString(session.ephemeral_token, options.tunnelToken)) {
-      throw new PolicyDeniedError("Invalid or expired zero-credential tunnel token.", {
-        ruleId: "TUNNEL_AUTH_DENY",
-      });
-    }
+    this.assertTunnelSession(options.jobId, options.tunnelToken);
     const pinned = this.ssrf_guard.validateAndPin(options.url);
-    const merged: Record<string, string> = { ...(options.callerHeaders ?? {}) };
-    const injected = this.hostCredentials.get(pinned.host);
-    if (injected) {
-      Object.assign(merged, injected);
-    }
-    return [pinned, merged];
+    return this.mergeHostCredentials(pinned, options.callerHeaders);
+  }
+
+  public async prepareOutboundRequestAsync(options: {
+    jobId: string;
+    tunnelToken: string;
+    url: string;
+    callerHeaders?: Record<string, string> | null;
+  }): Promise<readonly [PinnedEndpoint, Record<string, string>]> {
+    this.assertTunnelSession(options.jobId, options.tunnelToken);
+    const pinned = await this.ssrf_guard.validateAndPinAsync(options.url);
+    return this.mergeHostCredentials(pinned, options.callerHeaders);
   }
 }
 
@@ -263,244 +328,36 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
   return entries;
 }
 
-interface ParsedTarEntry {
-  name: string;
-  size: number;
-  typeflag: string;
-}
-
-function parsePaxRecords(data: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
-  let pos = 0;
-  while (pos < data.length) {
-    const spaceIdx = data.indexOf(0x20, pos);
-    if (spaceIdx === -1) {
-      throw new PolicyDeniedError("Malformed PAX extended header record (missing delimiter).", {
-        ruleId: "TAR_INVALID_PAX",
-      });
-    }
-    const lenStr = data.subarray(pos, spaceIdx).toString("latin1");
-    if (!/^\d+$/.test(lenStr)) {
-      throw new PolicyDeniedError(`Malformed PAX record length '${lenStr}'.`, {
-        ruleId: "TAR_INVALID_PAX",
-      });
-    }
-    const recLen = Number.parseInt(lenStr, 10);
-    if (
-      !Number.isSafeInteger(recLen) ||
-      recLen <= spaceIdx - pos + 1 ||
-      pos + recLen > data.length
+function mapTarSecurityError(err: unknown): never {
+  if (err instanceof PolicyDeniedError) {
+    throw err;
+  }
+  if (err instanceof SandboxSecurityError) {
+    const msg = err.message;
+    let ruleId = "TAR_INVALID_ARCHIVE";
+    if (msg.startsWith("TAR_UNSUPPORTED_COMPRESSION")) {
+      ruleId = "TAR_UNSUPPORTED_COMPRESSION";
+    } else if (msg.startsWith("TAR_GZIP_BOMB")) {
+      ruleId = "TAR_BOMB_BYTES";
+    } else if (msg.startsWith("TAR_INVALID_HEADER_CHECKSUM")) {
+      ruleId = "TAR_INVALID_CHECKSUM";
+    } else if (
+      msg.startsWith("TAR_INVALID_OCTAL_SIZE") ||
+      msg.startsWith("TAR_INVALID_SIZE") ||
+      msg.startsWith("TAR_INVALID_PAX_SIZE") ||
+      msg.startsWith("TAR_NEGATIVE_BINARY_SIZE") ||
+      msg.startsWith("TAR_SIZE_OVERFLOW")
     ) {
-      throw new PolicyDeniedError(`Invalid PAX record length ${recLen}.`, {
-        ruleId: "TAR_INVALID_PAX",
-      });
+      ruleId = "TAR_INVALID_SIZE";
+    } else if (msg.startsWith("TAR_TRUNCATED_ENTRY")) {
+      ruleId = "TAR_TRUNCATED_ENTRY";
     }
-    const recordBuf = data.subarray(spaceIdx + 1, pos + recLen);
-    if (recordBuf[recordBuf.length - 1] !== 0x0a) {
-      throw new PolicyDeniedError("Malformed PAX record (missing trailing newline).", {
-        ruleId: "TAR_INVALID_PAX",
-      });
-    }
-    const bodyBuf = recordBuf.subarray(0, recordBuf.length - 1);
-    const eqIdx = bodyBuf.indexOf(0x3d);
-    if (eqIdx === -1) {
-      throw new PolicyDeniedError("Malformed PAX record (missing '=').", {
-        ruleId: "TAR_INVALID_PAX",
-      });
-    }
-    const key = bodyBuf.subarray(0, eqIdx).toString("utf8");
-    const val = bodyBuf.subarray(eqIdx + 1).toString("utf8");
-    out[key] = val;
-    pos += recLen;
+    throw new PolicyDeniedError(msg, { ruleId });
   }
-  return out;
-}
-
-function verifyTarHeaderChecksum(header: Buffer): void {
-  const rawChksum = header.subarray(148, 156);
-  const nulIdx = rawChksum.indexOf(0);
-  const chksumSlice = nulIdx === -1 ? rawChksum : rawChksum.subarray(0, nulIdx);
-  for (let i = 0; i < chksumSlice.length; i += 1) {
-    if (chksumSlice[i]! >= 0x80) {
-      throw new PolicyDeniedError("Malformed TAR header checksum (non-ASCII).", {
-        ruleId: "TAR_INVALID_CHECKSUM",
-      });
-    }
-  }
-  const chksumStr = chksumSlice.toString("latin1").trim();
-  if (!/^[0-7]+$/.test(chksumStr)) {
-    throw new PolicyDeniedError("Malformed TAR header checksum (non-octal).", {
-      ruleId: "TAR_INVALID_CHECKSUM",
-    });
-  }
-  const stored = Number.parseInt(chksumStr, 8);
-  let unsignedSum = 0;
-  let signedSum = 0;
-  for (let i = 0; i < 512; i += 1) {
-    const b = i >= 148 && i < 156 ? 0x20 : header[i]!;
-    unsignedSum += b;
-    signedSum += b < 128 ? b : b - 256;
-  }
-  if (stored !== unsignedSum && stored !== signedSum) {
-    throw new PolicyDeniedError(
-      `TAR header checksum mismatch (stored=${stored}, computed=${unsignedSum}).`,
-      { ruleId: "TAR_INVALID_CHECKSUM" },
-    );
-  }
-}
-
-function parseTarOctalSize(field: Buffer): number {
-  const nulIdx = field.indexOf(0);
-  const slice = nulIdx === -1 ? field : field.subarray(0, nulIdx);
-  for (let i = 0; i < slice.length; i += 1) {
-    if (slice[i]! >= 0x80) {
-      throw new PolicyDeniedError("Malformed TAR header size (non-octal binary encoding).", {
-        ruleId: "TAR_INVALID_SIZE",
-      });
-    }
-  }
-  const sizeOct = slice.toString("latin1").trim();
-  if (sizeOct === "") {
-    return 0;
-  }
-  if (!/^[0-7]+$/.test(sizeOct)) {
-    throw new PolicyDeniedError(`Malformed TAR header size '${sizeOct}' (non-octal).`, {
-      ruleId: "TAR_INVALID_SIZE",
-    });
-  }
-  const size = Number.parseInt(sizeOct, 8);
-  if (!Number.isSafeInteger(size) || size < 0) {
-    throw new PolicyDeniedError(`Invalid TAR header size '${sizeOct}'.`, {
-      ruleId: "TAR_INVALID_SIZE",
-    });
-  }
-  return size;
-}
-
-function parseTarEntries(raw: Buffer, maxUncompressedBytes: number): ParsedTarEntry[] {
-  // Reject unknown/unsupported compressed TAR streams fail-closed.
-  if (raw.length >= 3 && raw[0] === 0x42 && raw[1] === 0x5a && raw[2] === 0x68) {
-    throw new PolicyDeniedError(
-      "Unsupported TAR compression magic (bzip2 'BZh') rejected fail-closed.",
-      { ruleId: "TAR_UNSUPPORTED_COMPRESSION" },
-    );
-  }
-  if (
-    raw.length >= 6 &&
-    raw[0] === 0xfd &&
-    raw[1] === 0x37 &&
-    raw[2] === 0x7a &&
-    raw[3] === 0x58 &&
-    raw[4] === 0x5a &&
-    raw[5] === 0x00
-  ) {
-    throw new PolicyDeniedError(
-      "Unsupported TAR compression magic (xz) rejected fail-closed.",
-      { ruleId: "TAR_UNSUPPORTED_COMPRESSION" },
-    );
-  }
-
-  let buf: Buffer;
-  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
-    try {
-      buf = zlib.gunzipSync(raw, {
-        maxOutputLength: maxUncompressedBytes + 1024 * 1024,
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "ERR_BUFFER_TOO_LARGE" || code === "ERR_OUT_OF_RANGE") {
-        throw new PolicyDeniedError(
-          "Gzip TAR uncompressed byte cap exceeded (Gzip Bomb blocked).",
-          { ruleId: "TAR_BOMB_BYTES" },
-        );
-      }
-      throw new PolicyDeniedError(
-        `Invalid gzip TAR archive: ${err instanceof Error ? err.message : String(err)}`,
-        { ruleId: "TAR_INVALID_ARCHIVE" },
-      );
-    }
-  } else {
-    buf = raw;
-  }
-
-  if (buf.length > 0 && buf.length < 512) {
-    throw new PolicyDeniedError("Truncated TAR archive header (< 512 bytes).", {
-      ruleId: "TAR_INVALID_HEADER",
-    });
-  }
-
-  const entries: ParsedTarEntry[] = [];
-  let offset = 0;
-  let globalPax: Record<string, string> = {};
-  let localPax: Record<string, string> = {};
-  let gnuLongName: string | null = null;
-
-  while (offset + 512 <= buf.length) {
-    const header = buf.subarray(offset, offset + 512);
-    if (header.every((b) => b === 0)) {
-      break;
-    }
-    verifyTarHeaderChecksum(header);
-    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
-    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
-    const size = parseTarOctalSize(header.subarray(124, 136));
-    const typeflag = String.fromCharCode(header[156]!);
-    offset += 512;
-
-    if (offset + size > buf.length) {
-      throw new PolicyDeniedError("Truncated TAR entry payload exceeds archive bounds.", {
-        ruleId: "TAR_TRUNCATED_ENTRY",
-      });
-    }
-    const dataSlice = buf.subarray(offset, offset + size);
-    const paddedSize = Math.ceil(size / 512) * 512;
-    offset += paddedSize;
-
-    if (typeflag === "g") {
-      globalPax = { ...globalPax, ...parsePaxRecords(dataSlice) };
-      continue;
-    }
-    if (typeflag === "x") {
-      localPax = { ...localPax, ...parsePaxRecords(dataSlice) };
-      continue;
-    }
-    if (typeflag === "L") {
-      gnuLongName = dataSlice.toString("utf8").replace(/\0.*$/, "");
-      continue;
-    }
-
-    const effectivePax = { ...globalPax, ...localPax };
-    const combinedName =
-      effectivePax["path"] ??
-      gnuLongName ??
-      (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
-
-    let effectiveSize = size;
-    if (effectivePax["size"] !== undefined) {
-      const paxSizeStr = effectivePax["size"].trim();
-      if (!/^\d+$/.test(paxSizeStr)) {
-        throw new PolicyDeniedError(`Malformed PAX size '${paxSizeStr}'.`, {
-          ruleId: "TAR_INVALID_SIZE",
-        });
-      }
-      effectiveSize = Number.parseInt(paxSizeStr, 10);
-      if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0) {
-        throw new PolicyDeniedError(`Invalid PAX size '${paxSizeStr}'.`, {
-          ruleId: "TAR_INVALID_SIZE",
-        });
-      }
-    }
-
-    localPax = {};
-    gnuLongName = null;
-
-    entries.push({
-      name: combinedName,
-      size: effectiveSize,
-      typeflag,
-    });
-  }
-  return entries;
+  throw new PolicyDeniedError(
+    `Invalid TAR archive: ${err instanceof Error ? err.message : String(err)}`,
+    { ruleId: "TAR_INVALID_ARCHIVE" },
+  );
 }
 
 export class SafeArchiveGuard {
@@ -566,7 +423,27 @@ export class SafeArchiveGuard {
     const buf = Buffer.from(rawTar);
     let totalBytes = 0;
     const names: string[] = [];
-    const members = parseTarEntries(buf, this.max_uncompressed_bytes);
+    const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+    const isBzip2 = buf.length >= 3 && buf[0] === 0x42 && buf[1] === 0x5a && buf[2] === 0x68;
+    const isXz =
+      buf.length >= 6 &&
+      buf[0] === 0xfd &&
+      buf[1] === 0x37 &&
+      buf[2] === 0x7a &&
+      buf[3] === 0x58 &&
+      buf[4] === 0x5a &&
+      buf[5] === 0x00;
+    if (!isGzip && !isBzip2 && !isXz && buf.length > 0 && buf.length < 512) {
+      throw new PolicyDeniedError("Truncated TAR archive header (< 512 bytes).", {
+        ruleId: "TAR_INVALID_HEADER",
+      });
+    }
+    let members: ParsedTarEntry[];
+    try {
+      members = parseTarEntriesSafe(buf, this.max_uncompressed_bytes);
+    } catch (err) {
+      mapTarSecurityError(err);
+    }
 
     if (members.length > this.max_entries) {
       throw new PolicyDeniedError(

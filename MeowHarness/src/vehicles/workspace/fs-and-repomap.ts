@@ -2,13 +2,22 @@
  * Vehicle 1A: Controlled WorkspaceFS, Model-Aware Edit Router, AST PageRank RepoMap & Git Stash.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+
+import {
+  SandboxSecurityError,
+  resolveWithExistingRealpath,
+  splitLines,
+} from "@meowai/core";
 
 import { PolicyDeniedError, TerminalBusinessError } from "../../domain/errors.js";
 import { sha256Hex } from "../../domain/ports.js";
 import type { WorkspaceFilesystemProtocol } from "../../domain/protocols.js";
+
+const execFileAsync = promisify(execFile);
 
 const PROTECTED_GLOBS: readonly string[] = [
   ".env",
@@ -62,35 +71,27 @@ export function isProtectedPath(pathText: string): boolean {
   return `/${normalized}/`.includes("/.git/");
 }
 
-function resolveWithExistingAncestor(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const tail: string[] = [];
-  let cursor = abs;
-  for (;;) {
-    try {
-      const realBase = fs.realpathSync(cursor);
-      return tail.length > 0 ? path.join(realBase, ...tail) : realBase;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return tail.length > 0 ? path.join(cursor, ...tail) : cursor;
-      }
-      tail.unshift(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
 function isRelativeContained(rel: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 export function assertPathContained(root: string, candidate: string): string {
-  const rootResolved = resolveWithExistingAncestor(root);
-  const rawTarget = path.isAbsolute(candidate)
-    ? path.resolve(candidate)
-    : path.resolve(rootResolved, candidate);
-  const resolved = resolveWithExistingAncestor(rawTarget);
+  let rootResolved: string;
+  let resolved: string;
+  try {
+    rootResolved = resolveWithExistingRealpath(root);
+    const rawTarget = path.isAbsolute(candidate)
+      ? path.resolve(candidate)
+      : path.resolve(rootResolved, candidate);
+    resolved = resolveWithExistingRealpath(rawTarget);
+  } catch (err) {
+    if (err instanceof SandboxSecurityError) {
+      throw new PolicyDeniedError(`Symlink loop blocked: '${candidate}'.`, {
+        ruleId: "SYMLINK_DENY",
+      });
+    }
+    throw err;
+  }
   const rel = path.relative(rootResolved, resolved);
   if (!isRelativeContained(rel)) {
     throw new PolicyDeniedError(`Path traversal blocked: '${candidate}' escapes workspace root.`, {
@@ -318,7 +319,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     const [raw, mtimeMs] = this.readNofollowSync(target);
     this.read_tracker.markRead(rel, mtimeMs);
     const text = raw.toString("utf8");
-    const lines = raw.length === 0 ? [] : text.replace(/\r?\n$/, "").split(/\r?\n/);
+    const lines = splitLines(text);
     const offsetLine = options.offsetLine ?? 1;
     const limitLines = options.limitLines ?? 200;
     const start = Math.max(0, offsetLine - 1);
@@ -385,19 +386,10 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     }
 
     // Tier-2 Aider-style uniform trailing-whitespace normalized fallback
-    const origLines = text.split(/\r?\n/);
     const endsWithNewline = text.endsWith("\n");
-    if (endsWithNewline && origLines[origLines.length - 1] === "") {
-      origLines.pop();
-    }
-    const oldLines = oldText.split(/\r?\n/);
-    if (oldText.endsWith("\n") && oldLines[oldLines.length - 1] === "") {
-      oldLines.pop();
-    }
-    const newLines = newText.split(/\r?\n/);
-    if (newText.endsWith("\n") && newLines[newLines.length - 1] === "") {
-      newLines.pop();
-    }
+    const origLines = splitLines(text);
+    const oldLines = splitLines(oldText);
+    const newLines = splitLines(newText);
     const normLines = origLines.map((ln) => ln.replace(/\s+$/, ""));
     const normOld = oldLines.map((ln) => ln.replace(/\s+$/, ""));
     const matches: number[] = [];
@@ -485,7 +477,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
       }
       const rel = path.relative(this.rootDir, f).split(path.sep).join("/");
       if (isProtectedPath(rel)) continue;
-      const lines = fs.readFileSync(f, "utf8").split(/\r?\n/);
+      const lines = splitLines(fs.readFileSync(f, "utf8"));
       for (let i = 0; i < lines.length; i += 1) {
         const ln = lines[i]!;
         if (compiled.test(ln)) {
@@ -515,7 +507,7 @@ export class RepoMapBuilder {
     const text = fs.readFileSync(filePath, "utf8");
     const defs: string[] = [];
     const refs = new Set<string>();
-    const lines = text.split(/\r?\n/);
+    const lines = splitLines(text);
     const ext = path.extname(filePath).toLowerCase();
 
     for (let idx = 0; idx < lines.length; idx += 1) {
@@ -684,13 +676,13 @@ export class WorkspaceCheckpointer {
       const idxFile = path.join(gitDir, `mh_idx_${checkpointId}`);
       const env = { ...process.env, GIT_INDEX_FILE: idxFile };
       try {
-        execFileSync("git", ["add", "-A"], { cwd: this.rootDir, env, stdio: "pipe" });
-        const tree = execFileSync("git", ["write-tree"], {
+        await execFileAsync("git", ["add", "-A"], { cwd: this.rootDir, env });
+        const { stdout } = await execFileAsync("git", ["write-tree"], {
           cwd: this.rootDir,
           env,
           encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        }).trim();
+        });
+        const tree = stdout.trim();
         this.gitTrees.set(checkpointId, tree);
         return tree;
       } finally {
@@ -716,9 +708,8 @@ export class WorkspaceCheckpointer {
   public async restore(checkpointId: string): Promise<void> {
     const gitTree = this.gitTrees.get(checkpointId);
     if (gitTree !== undefined && fs.existsSync(path.join(this.rootDir, ".git"))) {
-      execFileSync("git", ["read-tree", "--reset", "-u", gitTree], {
+      await execFileAsync("git", ["read-tree", "--reset", "-u", gitTree], {
         cwd: this.rootDir,
-        stdio: "pipe",
       });
       return;
     }

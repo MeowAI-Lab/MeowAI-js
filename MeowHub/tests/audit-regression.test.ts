@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createControlApp } from "../src/api/control-app.js";
 import { createTeamBudgetPolicy } from "../src/billing/ledger.js";
-import { parseFlagValue } from "../src/cli.js";
+import { main as runHubCli, parseCliArgs, parseFlagValue } from "../src/cli.js";
 import { createManagedHardLocks, HubSettings, RuntimeProfile } from "../src/config.js";
 import { createBridgeAuthKeypair } from "../src/crypto/bridge-auth.js";
 import { AuthzDeniedError, EnterpriseIdentityAndScimManager } from "../src/governance/auth-scim.js";
@@ -458,5 +458,159 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
     expect(parseFlagValue(["serve", "--host=0.0.0.0", "--port=8040"], "--host")).toBe("0.0.0.0");
     expect(parseFlagValue(["serve", "--host=0.0.0.0", "--port=8040"], "--port")).toBe("8040");
     expect(parseFlagValue(["eval", "--trials", "5"], "--trials")).toBe("5");
+    expect(parseFlagValue(["eval", "--trials"], "--trials")).toBeNull();
+  });
+
+  it("8. Wave N1: POST /mcp with Accept: */* and application/json returns 200 instead of 406", async () => {
+    const settings = new HubSettings();
+    const rt = new MeowHubRuntime(settings);
+    const app = createControlApp(rt);
+    try {
+      const authHeader = `Bearer ${settings.admin_bearer_token}`;
+
+      const initResp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: authHeader,
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "wave-n1-test", version: "0.1.0" },
+          },
+        },
+      });
+      expect(initResp.statusCode).toBe(200);
+      const initBody = initResp.json() as { result?: { serverInfo?: { name?: string } } };
+      expect(initBody.result?.serverInfo?.name).toBe("meowhub-platform-gateway");
+
+      const listResp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: authHeader,
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/list",
+        },
+      });
+      expect(listResp.statusCode).toBe(200);
+      const listBody = listResp.json() as { result?: { tools?: Array<{ name: string }> } };
+      const toolNames = new Set((listBody.result?.tools ?? []).map((t) => t.name));
+      expect(toolNames.has("hub_list_sessions")).toBe(true);
+      expect(toolNames.has("hub_get_team_chargeback")).toBe(true);
+
+      const jsonOnlyAccept = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: authHeader,
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        payload: {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/list",
+        },
+      });
+      expect(jsonOnlyAccept.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("9. Wave N2: CLI parseCliArgs & main use node:util parseArgs cleanly across commands and flags", async () => {
+    expect(parseCliArgs(["serve", "--host=0.0.0.0", "--port=8040"])).toEqual({
+      command: "serve",
+      help: false,
+      host: "0.0.0.0",
+      port: "8040",
+      trials: undefined,
+    });
+    expect(parseCliArgs(["serve-proxy", "--host", "127.0.0.1", "--port", "8041"])).toEqual({
+      command: "serve-proxy",
+      help: false,
+      host: "127.0.0.1",
+      port: "8041",
+      trials: undefined,
+    });
+    expect(parseCliArgs(["eval", "--trials=4"])).toEqual({
+      command: "eval",
+      help: false,
+      host: undefined,
+      port: undefined,
+      trials: "4",
+    });
+    expect(parseCliArgs(["eval", "--trials", "5"])).toEqual({
+      command: "eval",
+      help: false,
+      host: undefined,
+      port: undefined,
+      trials: "5",
+    });
+    expect(parseCliArgs(["info"])).toEqual({
+      command: "info",
+      help: false,
+      host: undefined,
+      port: undefined,
+      trials: undefined,
+    });
+    expect(parseCliArgs(["mcp"])).toEqual({
+      command: "mcp",
+      help: false,
+      host: undefined,
+      port: undefined,
+      trials: undefined,
+    });
+    expect(parseCliArgs(["-h"]).help).toBe(true);
+    expect(parseCliArgs(["--help"]).help).toBe(true);
+    expect(parseCliArgs(["serve", "--help"])).toMatchObject({ command: "serve", help: true });
+    expect(() => parseCliArgs(["serve", "--unknown-flag"])).toThrow();
+
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      stdoutChunks.push(String(chunk));
+      return true;
+    });
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    });
+    try {
+      expect(await runHubCli(["--help"])).toBe(0);
+      expect(await runHubCli(["-h"])).toBe(0);
+      expect(await runHubCli([])).toBe(1);
+      expect(await runHubCli(["serve", "--unknown-flag"])).toBe(1);
+      expect(await runHubCli(["serve", "--port=notaport"])).toBe(1);
+      expect(await runHubCli(["unknown-cmd"])).toBe(1);
+
+      stdoutChunks.length = 0;
+      expect(await runHubCli(["info"])).toBe(0);
+      const infoJson = JSON.parse(stdoutChunks.join("")) as Record<string, unknown>;
+      expect(infoJson["service"]).toBe("meowhub");
+      expect(infoJson["control_port"]).toBe(8040);
+
+      stdoutChunks.length = 0;
+      expect(await runHubCli(["eval", "--trials=1"])).toBe(0);
+      const evalJson = JSON.parse(stdoutChunks.join("")) as Record<string, unknown>;
+      expect(evalJson["all_passed"]).toBe(true);
+    } finally {
+      stdoutSpy.mockRestore();
+      stderrSpy.mockRestore();
+    }
+    expect(stderrChunks.join("")).toContain("Unknown command: unknown-cmd");
   });
 });

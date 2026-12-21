@@ -10,6 +10,10 @@ import {
   buildBackendAuthHeaders,
   type SessionPrincipal,
 } from "@/server/auth/session";
+import {
+  mintMeowHubApprovalSignature,
+  mintMeowVoiceApprovalChallenge,
+} from "@/server/crypto/receipts";
 import type { DurableEventLog } from "@/server/streaming/event-log";
 
 export type RealBackendKind = Exclude<BackendKind, "agui_external">;
@@ -202,6 +206,18 @@ export function buildNormalizedApprovalResumeRequest(params: {
   readonly reason: string;
   readonly responseText?: string;
   readonly expectedPlanHash?: string;
+  readonly remoteHmacChallenge?: string;
+  readonly remoteHmacSignature?: string;
+  readonly tenantId?: string;
+  readonly toolName?: string;
+  readonly toolCallId?: string;
+  readonly args?: Record<string, unknown>;
+  readonly inputDigest?: string;
+  readonly actionDigest?: string;
+  readonly expectedVersion?: number;
+  readonly policyVersion?: string;
+  readonly assignmentVersion?: number;
+  readonly expiresAt?: string;
 }): { readonly backend: RealBackendKind; readonly url: string; readonly body: Record<string, unknown> } | null {
   const reg = getBackendRegistry();
   if (params.backend === "meowflow") {
@@ -236,25 +252,52 @@ export function buildNormalizedApprovalResumeRequest(params: {
   const safeBinaryDecision: "approved" | "rejected" =
     params.decision === "approved" ? "approved" : "rejected";
   if (params.backend === "meowvoice") {
+    const voiceHmacChallenge =
+      params.remoteHmacChallenge ??
+      mintMeowVoiceApprovalChallenge({
+        ticketId: params.ticketId,
+        tenantId: params.tenantId ?? "org-default",
+        toolName: params.toolName ?? "high_risk_action",
+        args: params.args,
+        actionDigest: params.actionDigest,
+        expectedVersion: params.expectedVersion ?? 1,
+        policyVersion: params.policyVersion ?? "v1",
+        expiresAt: params.expiresAt,
+      });
     return {
       backend: "meowvoice",
       url: `${reg.meowvoice.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
         decision: safeBinaryDecision,
-        hmac_challenge: params.hmacChallenge,
-        expected_plan_hash: params.expectedPlanHash,
+        hmac_challenge: voiceHmacChallenge,
+        ...(params.expectedPlanHash !== undefined
+          ? { expected_plan_hash: params.expectedPlanHash }
+          : {}),
       },
     };
   }
   if (params.backend === "meowhub") {
+    const hubHmacSignature =
+      params.remoteHmacSignature ??
+      mintMeowHubApprovalSignature({
+        ticketId: params.ticketId,
+        sessionId: params.remoteRunId,
+        toolCallId: params.toolCallId,
+        toolName: params.toolName ?? "high_risk_action",
+        args: params.args,
+        inputDigest: params.inputDigest,
+        actionDigest: params.actionDigest,
+        planHash: params.expectedPlanHash,
+        assignmentVersion: params.assignmentVersion ?? 1,
+      });
     return {
       backend: "meowhub",
       url: `${reg.meowhub.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
         decision: safeBinaryDecision,
-        hmac_signature: params.hmacChallenge,
+        hmac_signature: hubHmacSignature,
       },
     };
   }

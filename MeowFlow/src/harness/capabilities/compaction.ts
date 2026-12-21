@@ -5,6 +5,7 @@
 import {
   buildStructuredCompactionSummary,
   estimateMessagesTokensCjk,
+  splitLines,
 } from "@meowai/core";
 
 import { ToolResultEnvelope } from "../../domain/errors.js";
@@ -22,16 +23,6 @@ import type { ModelRequest, RunContext, ToolExecutionRequest } from "../context.
 
 function compareCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function splitLines(text: string): string[] {
-  if (text.length === 0) return [];
-  const trimmed = text.endsWith("\r\n")
-    ? text.slice(0, -2)
-    : text.endsWith("\n") || text.endsWith("\r")
-      ? text.slice(0, -1)
-      : text;
-  return trimmed.split(/\r\n|\n|\r/);
 }
 
 export function sliceUnicodeSafe(text: string, maxChars: number): string {

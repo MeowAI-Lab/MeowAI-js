@@ -2,12 +2,16 @@
  * Phase 4 unit & security tests: WorkspaceFilesystem, SSRF/Egress Proxy, Archives, 5-Tier Sandboxes & Bus-Gated PTC.
  */
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 
 import { describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
 
 import {
   ApprovalRequiredError,
@@ -505,6 +509,84 @@ describe("Phase 4 workspace, proxy, archives & 5-tier sandboxes", () => {
       expect(
         buildSandboxFromEnv({ workspaceRoot: tmpDir, mode: "", dockerImage: "" }).backend_name,
       ).toBe("no_sandbox");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces async DNS pinning, sync live-DNS guard, native fs.globSync filters & async git checkpoints", async () => {
+    // 1. Native async DNS pinning + sync literal IP & live-DNS fail-closed guidance
+    const defaultGuard = new DnsPinningSsrfGuard();
+    expect(defaultGuard.validateAndPin("https://93.184.216.34/v1/health").pinned_ip).toBe(
+      "93.184.216.34",
+    );
+    expect(() => defaultGuard.validateAndPin("http://127.0.0.1/admin")).toThrow(PolicyDeniedError);
+    expect(() => defaultGuard.validateAndPin("https://api.tenant.example/v1")).toThrow(
+      /validateAndPinAsync/,
+    );
+    await expect(defaultGuard.validateAndPinAsync("http://localhost/admin")).rejects.toThrow(
+      PolicyDeniedError,
+    );
+
+    const asyncGuard = new DnsPinningSsrfGuard({
+      allowedDomains: ["api.tenant.example", "imds.evil.example"],
+      asyncResolver: async (host) =>
+        host === "api.tenant.example" ? ["93.184.216.34"] : ["169.254.169.254"],
+    });
+    const asyncPinned = await asyncGuard.validateAndPinAsync("https://api.tenant.example/v1/items");
+    expect(asyncPinned.pinned_ip).toBe("93.184.216.34");
+    await expect(asyncGuard.validateAndPinAsync("https://imds.evil.example/meta")).rejects.toThrow(
+      /blocked internal\/IMDS/,
+    );
+
+    const asyncProxy = new ZeroCredentialEgressProxy({
+      ssrfGuard: asyncGuard,
+      hostCredentials: { "api.tenant.example": { "X-Api-Key": "async-host-secret" } },
+    });
+    const tunnel = asyncProxy.openTunnel("job_async");
+    const [ep, hdrs] = await asyncProxy.prepareOutboundRequestAsync({
+      jobId: "job_async",
+      tunnelToken: tunnel.ephemeral_token,
+      url: "https://api.tenant.example/v1/items",
+    });
+    expect(ep.pinned_ip).toBe("93.184.216.34");
+    expect(hdrs["X-Api-Key"]).toBe("async-host-secret");
+
+    // 2. Native fs.globSync symlink/protected/file-only filtering & deterministic sort
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowflow-n2-"));
+    try {
+      const wsDir = path.join(tmpDir, "ws");
+      fs.mkdirSync(path.join(wsDir, "sub"), { recursive: true });
+      fs.mkdirSync(path.join(wsDir, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(wsDir, "b.py"), "b\n", "utf8");
+      fs.writeFileSync(path.join(wsDir, "A.py"), "A\n", "utf8");
+      fs.writeFileSync(path.join(wsDir, "sub", "c.py"), "c\n", "utf8");
+      fs.writeFileSync(path.join(wsDir, ".env"), "SECRET=1\n", "utf8");
+      fs.writeFileSync(path.join(wsDir, "server.pem"), "KEY\n", "utf8");
+      fs.writeFileSync(path.join(wsDir, ".git", "config"), "[core]\n", "utf8");
+      fs.symlinkSync(path.join(wsDir, "b.py"), path.join(wsDir, "link.py"));
+      fs.symlinkSync(path.join(wsDir, "sub"), path.join(wsDir, "sub_link"));
+
+      const localFs = new LocalWorkspaceFilesystem(wsDir);
+      expect(await localFs.glob("**/*.py")).toEqual(["A.py", "b.py", "sub/c.py"]);
+      expect(await localFs.glob("sub_link/*.py")).toEqual([]);
+      expect(await localFs.glob("*")).toEqual(["A.py", "b.py"]);
+      expect(await localFs.glob(".env*")).toEqual([]);
+      await expect(localFs.glob("/etc/hosts")).rejects.toThrow(PolicyDeniedError);
+
+      // 3. Async git WorkspaceCheckpointer in a real git repo
+      const gitDir = path.join(tmpDir, "git_ws");
+      fs.mkdirSync(gitDir, { recursive: true });
+      await execFileAsync("git", ["init"], { cwd: gitDir });
+      fs.writeFileSync(path.join(gitDir, "app.ts"), "export const v = 1;\n", "utf8");
+
+      const gitCp = new WorkspaceCheckpointer(gitDir);
+      const treeHash = await gitCp.capture("cp_v1");
+      expect(treeHash).toMatch(/^[0-9a-f]{40}$/);
+
+      fs.writeFileSync(path.join(gitDir, "app.ts"), "export const v = 999;\n", "utf8");
+      await gitCp.restore("cp_v1");
+      expect(fs.readFileSync(path.join(gitDir, "app.ts"), "utf8")).toBe("export const v = 1;\n");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

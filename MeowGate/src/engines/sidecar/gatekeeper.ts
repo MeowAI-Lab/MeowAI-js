@@ -2,6 +2,8 @@
  * Engine 6A: Safety Gatekeeper Sidecar (8-Encoding Stream Scrub, Fail-Closed PII, Blind-to-Tool-Output Approval & Parallel Guard).
  */
 
+import { rfc3986EncodeAll } from "@meowai/core";
+
 import { PolicyDeniedError } from "../../domain/errors.js";
 import { FailMode, type GuardrailVerdict, RiskTier } from "../../domain/models.js";
 import { sha256Hex } from "../../domain/ports.js";
@@ -77,10 +79,7 @@ function secretVariants(secret: string): string[] {
   const singleEscaped = secret.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
   const reversed = [...secret].reverse().join("");
   const urlEncoded = encodeURIComponent(secret);
-  const rfc3986Encoded = urlEncoded.replace(
-    /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
+  const rfc3986Encoded = rfc3986EncodeAll(secret);
   const candidates = [
     secret,
     jsonEscaped,

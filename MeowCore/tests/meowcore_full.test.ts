@@ -46,6 +46,7 @@ import {
   UnpricedModelError,
   b64urlDecode,
   bernoulliPassPowK,
+  buildWebRequestFromFastify,
   canonicalizeJcs,
   cohensKappa,
   configureRuntimeLogging,
@@ -54,19 +55,25 @@ import {
   createTeamBudgetPolicy,
   exactPassAtK,
   exactPassHatK,
+  fnmatch,
   formatAguiSse,
   isForbiddenIp,
+  isMainCliEntry,
   isPathRelativeTo,
   issueHmacUiChallenge,
   issueSignedBearerToken,
   loadPrefixedBaseSettingsEnv,
   mountStandardOpsRoutes,
   normalizeKillSwitchLevel,
+  normalizeMcpStreamableAccept,
   parseOrgAndTraceHeaders,
+  parseTarEntriesSafe,
   raiseRedactedWithoutContext,
   registerMcpBearerAuthHook,
   resolveAllowedHosts,
   resolveContainedPath,
+  resolveWithExistingRealpath,
+  rfc3986EncodeAll,
   runFourVerifierProbes,
   safeExtractZipStreaming,
   sanitizeAuditText,
@@ -74,8 +81,10 @@ import {
   sha256JcsHex,
   signApprovalHmacArray,
   signDualAuthorityReceipt,
+  splitLines,
   stripCrossHostRedirectHeaders,
   stripInvisibleUnicode,
+  truncateUtf8Safe,
   validateUrlSsrf,
   validateUrlSsrfAsync,
   verifyApprovalHmacArray,
@@ -1045,5 +1054,47 @@ describe("MeowCore full foundation suite", () => {
     } finally {
       fs.rmSync(tmpZipDir, { recursive: true, force: true });
     }
+
+    // 13. Shared Node 24+ utilities (node-utils.ts & MCP Accept normalization)
+    expect(splitLines("")).toEqual([]);
+    expect(splitLines("a\nb\n")).toEqual(["a", "b"]);
+    expect(splitLines("a\r\nb\r\n")).toEqual(["a", "b"]);
+    expect(truncateUtf8Safe("a🚀", 4)).toEqual(["a", true]);
+    expect(truncateUtf8Safe("hello", 10)).toEqual(["hello", false]);
+    expect(fnmatch("dir/\nsecret.pem", "*.pem")).toBe(true);
+    expect(fnmatch("^", "[^a]")).toBe(true);
+    expect(fnmatch("b", "[^a]")).toBe(false);
+    expect(rfc3986EncodeAll("a!b*c(1)")).toBe("a%21b%2Ac%281%29");
+    expect(isMainCliEntry(import.meta.url, __filename)).toBe(true);
+    expect(isMainCliEntry(import.meta.url, "/nonexistent/other.js")).toBe(false);
+
+    // Dangling symlink resolution catches outside target
+    const tmpLinkDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowcore-dangling-"));
+    try {
+      const outside = path.join(os.tmpdir(), "meowcore-outside-nonexistent.txt");
+      const link = path.join(tmpLinkDir, "evil.md");
+      fs.symlinkSync(outside, link);
+      const resolved = resolveWithExistingRealpath(link);
+      expect(isPathRelativeTo(resolved, resolveWithExistingRealpath(tmpLinkDir))).toBe(false);
+    } finally {
+      fs.rmSync(tmpLinkDir, { recursive: true, force: true });
+    }
+
+    // Hardened TAR parser blocks bzip2 magic, bad checksum, and gzip bomb
+    expect(() => parseTarEntriesSafe(Buffer.from("BZh91AY&SY", "ascii"), 1024)).toThrow(
+      /TAR_UNSUPPORTED_COMPRESSION/,
+    );
+    expect(() => parseTarEntriesSafe(Buffer.alloc(512, 0x41), 1024)).toThrow(
+      /TAR_INVALID_HEADER_CHECKSUM/,
+    );
+
+    // MCP Streamable HTTP Accept normalization handles missing, */*, and JSON-only
+    for (const rawAccept of [null, "*/*", "application/json"]) {
+      const h = new Headers();
+      if (rawAccept !== null) h.set("accept", rawAccept);
+      normalizeMcpStreamableAccept(h);
+      expect(h.get("accept")).toBe("application/json, text/event-stream");
+    }
+    expect(typeof buildWebRequestFromFastify).toBe("function");
   });
 });

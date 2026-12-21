@@ -17,11 +17,14 @@ import {
   EightEncodingStreamScrubber,
   GateSettings,
   GeminiBatchHttpAdapter,
+  HttpAuthRejection,
   MimeAndPageCostRouter,
   OpenAIBatchHttpAdapter,
   type TypedSchemaContract,
   createApp,
   createBatchItemRequest,
+  issueGateBearerToken,
+  parseCliArgs,
   quantizeTwoDecimals,
   runCli,
   runParallelInputGuardrail,
@@ -29,6 +32,7 @@ import {
   safeJsonParseAndRepair,
   sha256Hex,
   validateTypedPayload,
+  verifyBearerPrincipal,
 } from "../../src/index.js";
 
 function withTempEnv(overrides: Record<string, string | undefined>, fn: () => void): void {
@@ -190,15 +194,48 @@ describe("Audited P1/P2 Parity & Security Regressions", () => {
     expect(mainAborted).toBe(true);
   });
 
-  it("enforces CLI exit codes, --flag=value syntax, and strict --port parsing", async () => {
+  it("enforces CLI exit codes, parseArgs strict flags, --flag=value syntax, and --port 0", async () => {
     expect(await runCli([])).toBe(2);
     expect(await runCli(["--help"])).toBe(0);
     expect(await runCli(["-h"])).toBe(0);
+    expect(await runCli(["serve", "--help"])).toBe(0);
+    expect(await runCli(["version"])).toBe(0);
     expect(await runCli(["nonexistent_cmd"])).toBe(2);
+    expect(await runCli(["--unknown-flag"])).toBe(2);
+    expect(await runCli(["serve", "--unknown"])).toBe(2);
     expect(await runCli(["serve", "--port", "abc"])).toBe(2);
     expect(await runCli(["serve", "--port=abc"])).toBe(2);
     expect(await runCli(["serve", "--port"])).toBe(2);
+    expect(await runCli(["serve", "--port", "-1"])).toBe(2);
+    expect(await runCli(["serve", "--port=70000"])).toBe(2);
+    expect(await runCli(["serve", "--tenant-id", "t1"])).toBe(2);
+    expect(await runCli(["route", "--port", "8095", "hello"])).toBe(2);
+    expect(await runCli(["route", "--tenant-id"])).toBe(2);
+    expect(await runCli(["route"])).toBe(2);
     expect(await runCli(["route", "--tenant-id=tenant_eq", "status inquiry"])).toBe(0);
+
+    // Verify parseCliArgs handles --port 0, --host, --sqlite-path, and mcp-stdio cleanly
+    expect(
+      parseCliArgs([
+        "serve",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "0",
+        "--sqlite-path",
+        "/tmp/gate_test.db",
+      ]),
+    ).toEqual({
+      kind: "serve",
+      host: "0.0.0.0",
+      port: 0,
+      sqlitePath: "/tmp/gate_test.db",
+    });
+    expect(parseCliArgs(["serve", "--port=0"])).toMatchObject({ kind: "serve", port: 0 });
+    expect(parseCliArgs(["mcp-stdio", "--sqlite-path=/tmp/mcp.db"])).toEqual({
+      kind: "mcp-stdio",
+      sqlitePath: "/tmp/mcp.db",
+    });
   });
 
   it("applies banker's rounding in quantizeTwoDecimals, rejects multi-dot amounts, and handles empty pageProbes", () => {
@@ -342,11 +379,53 @@ describe("Audited P1/P2 Parity & Security Regressions", () => {
     expect(gemRes[0]?.ok).toBe(true);
     expect(gemRes[0]?.data).toEqual({ v: 1 });
 
-    // Confirm Dockerfile pre-creates /data owned by 10001:10001
+    // Confirm Dockerfile tightens builder/runtime copies, prunes devDeps, and preserves /data ownership
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
     const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
     expect(dockerfile).toContain("mkdir -p /data");
     expect(dockerfile).toContain("10001:10001 /data");
+    expect(dockerfile).toContain("npm prune --omit=dev");
+    expect(dockerfile).toContain("COPY MeowCore/src /workspace/MeowCore/src");
+    expect(dockerfile).toContain("COPY MeowGate/src /workspace/MeowGate/src");
+    expect(dockerfile).not.toContain("COPY MeowCore /workspace/MeowCore");
+    expect(dockerfile).not.toContain("COPY MeowGate /workspace/MeowGate");
+    expect(dockerfile).not.toContain("tests");
     expect(createBatchItemRequest({ item_id: "x", payload: {} }).item_id).toBe("x");
+  });
+
+  it("accepts POST /mcp with Accept: */* via @meowai/core bridge and preserves empty MEOWGATE_HMAC_SECRET semantics", async () => {
+    const app = createApp();
+    const token = issueGateBearerToken({
+      tenantId: "tenant_mcp",
+      userId: "usr_mcp",
+      roles: ["engineer"],
+    });
+    try {
+      const resp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "*/*",
+          "content-type": "application/json",
+          "mcp-method": "tools/list",
+        },
+        payload: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      });
+      expect(resp.statusCode).toBe(200);
+      expect(resp.headers["x-observed-mcp-method"]).toBe("tools/list");
+      expect(resp.body).toContain("meowgate_route");
+    } finally {
+      await app.close();
+    }
+
+    // MEOWGATE_HMAC_SECRET="" must NOT silently fall back to DEFAULT_DEV_GATE_HMAC_SECRET
+    withTempEnv({ MEOWGATE_HMAC_SECRET: "" }, () => {
+      expect(() => verifyBearerPrincipal(`Bearer ${token}`)).toThrow(HttpAuthRejection);
+    });
+    withTempEnv({ MEOWGATE_HMAC_SECRET: undefined }, () => {
+      const principal = verifyBearerPrincipal(`Bearer ${token}`);
+      expect(principal.tenant_id).toBe("tenant_mcp");
+    });
   });
 });

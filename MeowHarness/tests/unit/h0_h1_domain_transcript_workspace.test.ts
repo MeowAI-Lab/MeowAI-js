@@ -2,11 +2,15 @@
  * H0 & H1 tests: zero-framework domain, event-sourced transcript, WorkspaceFS, RepoMap, Git Stash & PTC.
  */
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+const execFileAsync = promisify(execFile);
 
 import { describe, expect, it } from "vitest";
 
@@ -239,13 +243,25 @@ describe("H0 & H1 domain invariants, event-sourced transcript & workspace vehicl
       expect(rmap).toContain("core.py:");
       expect(rmap).toContain("clamp_arc_power");
 
-      // Checkpoint -> edit -> restore
+      // Checkpoint -> edit -> restore (non-git snapshot path)
       const cp = new WorkspaceCheckpointer(ws);
       await cp.capture("cp1");
       await localFs.editFile("core.py", "return min(255, x)", "return min(254, x)");
       expect(await localFs.readFile("core.py")).toContain("254");
       await cp.restore("cp1");
       expect(await localFs.readFile("core.py")).toContain("255");
+
+      // Async git WorkspaceCheckpointer path (promisify(execFile): git add/write-tree/read-tree)
+      const gitWs = path.join(tmpDir, "git_ws");
+      fs.mkdirSync(gitWs);
+      await execFileAsync("git", ["init"], { cwd: gitWs });
+      fs.writeFileSync(path.join(gitWs, "tracked.txt"), "v1\n", "utf8");
+      const gitCp = new WorkspaceCheckpointer(gitWs);
+      const treeHash = await gitCp.capture("git_cp1");
+      expect(treeHash).toMatch(/^[0-9a-f]{40}$/);
+      fs.writeFileSync(path.join(gitWs, "tracked.txt"), "v2_mutated\n", "utf8");
+      await gitCp.restore("git_cp1");
+      expect(fs.readFileSync(path.join(gitWs, "tracked.txt"), "utf8")).toBe("v1\n");
 
       // ReDoS blocked & ModelAwareEditRouter mutual exclusion
       await expect(localFs.grep("(a+)+$")).rejects.toThrow(/ReDoS/);
@@ -337,6 +353,34 @@ describe("H0 & H1 domain invariants, event-sourced transcript & workspace vehicl
       expect(ip).toBe("93.184.216.34");
       expect(hdrs["X-Key"]).toBe("host-only");
       expect(() => ssrf.validateAndPin("https://rebind.evil/meta")).toThrow(/internal\/IMDS/);
+      const [asyncIp, asyncHdrs] = await proxy.prepareRequestAsync({
+        jobId: "j1",
+        tunnelToken: tok,
+        url: "https://api.tenant.example/v1",
+      });
+      expect(asyncIp).toBe("93.184.216.34");
+      expect(asyncHdrs["X-Key"]).toBe("host-only");
+
+      // Without injected sync resolver: IP literals succeed, sync live hostnames fail closed, async uses native dns.promises.lookup
+      const liveSsrf = new DnsPinningSsrfGuard();
+      expect(liveSsrf.validateAndPin("https://93.184.216.34/ok")).toEqual([
+        "93.184.216.34",
+        "93.184.216.34",
+        443,
+      ]);
+      expect(() => liveSsrf.validateAndPin("https://example.com/")).toThrow(PolicyDeniedError);
+      await expect(liveSsrf.validateAndPinAsync("http://localhost/")).rejects.toThrow(
+        PolicyDeniedError,
+      );
+      const asyncResolverSsrf = new DnsPinningSsrfGuard({
+        allowedDomains: ["api.async.example"],
+        asyncResolver: async () => ["93.184.216.34"],
+      });
+      expect(await asyncResolverSsrf.validateAndPinAsync("https://api.async.example/ping")).toEqual([
+        "api.async.example",
+        "93.184.216.34",
+        443,
+      ]);
 
       const arch = new SafeArchiveGuard();
       const slipZip = buildZipBuffer([{ name: "../escape.txt", content: "bad" }]);

@@ -3,10 +3,9 @@
  * MeowHarness CLI: info, headless `-p`, unified HTTP server & pure-stderr MCP Stdio.
  */
 
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-import { assertSingleWorkerForSqlite } from "@meowai/core";
+import { assertSingleWorkerForSqlite, isMainCliEntry } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { PermissionMode, Principal } from "./domain/models.js";
@@ -29,26 +28,6 @@ export interface ParsedCliArgs {
 
 const VALID_MODES = new Set<string>(Object.values(PermissionMode));
 
-function expandEqualsTokens(tokens: readonly string[]): string[] {
-  const expanded: string[] = [];
-  for (const tok of tokens) {
-    if (tok.startsWith("--") && tok.includes("=")) {
-      const eqIdx = tok.indexOf("=");
-      expanded.push(tok.slice(0, eqIdx), tok.slice(eqIdx + 1));
-    } else {
-      expanded.push(tok);
-    }
-  }
-  return expanded;
-}
-
-function requireFlagValue(tokens: readonly string[], idx: number, flag: string): string {
-  if (idx >= tokens.length) {
-    throw new Error(`Missing value for ${flag}`);
-  }
-  return tokens[idx]!;
-}
-
 function parsePortStrict(raw: string, label: string): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
@@ -61,10 +40,32 @@ function parsePortStrict(raw: string, label: string): number {
   return n;
 }
 
+function normalizeParseArgsError(command: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" && msg.includes("argument missing")) {
+    return new Error(`Missing value for ${command} option (${msg})`);
+  }
+  return new Error(`Unknown ${command} option (${msg})`);
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
-  const [cmd, ...rawRest] = argv;
-  const rest = expandEqualsTokens(rawRest);
+  const [cmd, ...rest] = argv;
   if (cmd === "info") {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        options: {},
+        strict: true,
+        allowPositionals: true,
+      });
+    } catch (err) {
+      throw normalizeParseArgsError("info", err);
+    }
+    if (parsed.positionals.length > 0) {
+      throw new Error(`Unknown info option '${parsed.positionals[0]!}'`);
+    }
     return {
       command: "info",
       outputFormat: "json",
@@ -72,57 +73,79 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     };
   }
   if (cmd === "run") {
-    let prompt: string | undefined;
-    let outputFormat: "json" | "text" = "json";
-    let permissionMode: PermissionMode = PermissionMode.DONT_ASK;
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i]!;
-      if (tok === "-p" || tok === "--prompt") {
-        prompt = requireFlagValue(rest, ++i, tok);
-      } else if (tok === "--output-format") {
-        const val = requireFlagValue(rest, ++i, "--output-format");
-        if (val !== "json" && val !== "text") {
-          throw new Error(`Invalid --output-format '${val}'`);
-        }
-        outputFormat = val;
-      } else if (tok === "--permission-mode") {
-        const val = requireFlagValue(rest, ++i, "--permission-mode");
-        if (!VALID_MODES.has(val)) {
-          throw new Error(`Invalid --permission-mode '${val}'`);
-        }
-        permissionMode = val as PermissionMode;
-      } else {
-        throw new Error(`Unknown run option '${tok}'`);
-      }
+    let values: {
+      prompt?: string;
+      "output-format"?: string;
+      "permission-mode"?: string;
+    };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          prompt: { type: "string", short: "p" },
+          "output-format": { type: "string" },
+          "permission-mode": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("run", err);
     }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown run option '${positionals[0]!}'`);
+    }
+    const rawFormat = values["output-format"];
+    let outputFormat: "json" | "text" = "json";
+    if (rawFormat !== undefined) {
+      if (rawFormat !== "json" && rawFormat !== "text") {
+        throw new Error(`Invalid --output-format '${rawFormat}'`);
+      }
+      outputFormat = rawFormat;
+    }
+    const rawMode = values["permission-mode"];
+    let permissionMode: PermissionMode = PermissionMode.DONT_ASK;
+    if (rawMode !== undefined) {
+      if (!VALID_MODES.has(rawMode)) {
+        throw new Error(`Invalid --permission-mode '${rawMode}'`);
+      }
+      permissionMode = rawMode as PermissionMode;
+    }
+    const prompt = values.prompt;
     if (!prompt) {
       throw new Error("Missing required -p / --prompt argument");
     }
     return { command: "run", prompt, outputFormat, permissionMode };
   }
   if (cmd === "serve") {
-    let optHost: string | undefined;
-    let optPort: number | undefined;
-    let sqlitePath: string | undefined;
-    const positional: string[] = [];
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i]!;
-      if (tok === "--host") {
-        optHost = requireFlagValue(rest, ++i, "--host");
-      } else if (tok === "--port") {
-        const raw = requireFlagValue(rest, ++i, "--port");
-        optPort = parsePortStrict(raw, "--port");
-      } else if (tok === "--sqlite-path") {
-        sqlitePath = requireFlagValue(rest, ++i, "--sqlite-path");
-      } else if (tok.startsWith("-")) {
-        throw new Error(`Unknown serve option '${tok}'`);
-      } else {
-        positional.push(tok);
-      }
+    let values: {
+      host?: string;
+      port?: string;
+      "sqlite-path"?: string;
+    };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          host: { type: "string" },
+          port: { type: "string" },
+          "sqlite-path": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("serve", err);
     }
-    const posHost = positional[0];
+    const optHost = values.host;
+    const optPort =
+      values.port !== undefined ? parsePortStrict(values.port, "--port") : undefined;
+    const sqlitePath = values["sqlite-path"];
+    const posHost = positionals[0];
     const posPort =
-      positional[1] !== undefined ? parsePortStrict(positional[1], "port") : undefined;
+      positionals[1] !== undefined ? parsePortStrict(positionals[1], "port") : undefined;
     return {
       command: "serve",
       outputFormat: "json",
@@ -135,20 +158,28 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     };
   }
   if (cmd === "mcp-stdio") {
-    let sqlitePath: string | undefined;
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i]!;
-      if (tok === "--sqlite-path") {
-        sqlitePath = requireFlagValue(rest, ++i, "--sqlite-path");
-      } else {
-        throw new Error(`Unknown mcp-stdio option '${tok}'`);
-      }
+    let values: { "sqlite-path"?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          "sqlite-path": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("mcp-stdio", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown mcp-stdio option '${positionals[0]!}'`);
     }
     return {
       command: "mcp-stdio",
       outputFormat: "json",
       permissionMode: PermissionMode.DONT_ASK,
-      sqlitePath,
+      sqlitePath: values["sqlite-path"],
     };
   }
   throw new Error(`Unknown or missing command '${cmd ?? ""}'. Expected: info|run|serve|mcp-stdio`);
@@ -235,18 +266,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   return 1;
 }
 
-const isDirectEntry = (() => {
-  if (typeof process.argv[1] !== "string" || !process.argv[1]) {
-    return false;
-  }
-  try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-})();
-
-if (isDirectEntry) {
+if (isMainCliEntry(import.meta.url)) {
   runCli(process.argv.slice(2)).then(
     (code) => {
       if (code !== 0) process.exit(code);

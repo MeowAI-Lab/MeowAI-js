@@ -3,12 +3,12 @@
  * MeowFlow CLI: info, version, unified REST+MCP HTTP server & pure-stderr MCP Stdio.
  */
 
-import fs from "node:fs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 
 import {
   assertSingleWorkerForSqlite,
   configureRuntimeLogging,
+  isMainCliEntry,
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
@@ -34,49 +34,52 @@ export function parseServeArgs(args: readonly string[]): {
   port: number;
   sqlitePath: string;
 } {
-  let host: string | null = null;
-  let port: number | null = null;
-  let sqlitePath: string | null = null;
-  const positional: string[] = [];
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    if (arg === "--host") {
-      if (i + 1 >= args.length) throw new Error("Missing value for flag '--host'");
-      host = args[++i]!;
-    } else if (arg.startsWith("--host=")) {
-      host = arg.slice("--host=".length);
-    } else if (arg === "--port") {
-      if (i + 1 >= args.length) throw new Error("Missing value for flag '--port'");
-      port = parsePortStrict(args[++i]!);
-    } else if (arg.startsWith("--port=")) {
-      port = parsePortStrict(arg.slice("--port=".length));
-    } else if (arg === "--sqlite-path") {
-      if (i + 1 >= args.length) throw new Error("Missing value for flag '--sqlite-path'");
-      sqlitePath = args[++i]!;
-    } else if (arg.startsWith("--sqlite-path=")) {
-      sqlitePath = arg.slice("--sqlite-path=".length);
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown CLI flag: '${arg}'`);
-    } else {
-      positional.push(arg);
+  let values: {
+    host?: string;
+    port?: string;
+    "sqlite-path"?: string;
+  };
+  let positionals: string[];
+  try {
+    const parsed = parseArgs({
+      args: [...args],
+      strict: true,
+      allowPositionals: true,
+      options: {
+        host: { type: "string" },
+        port: { type: "string" },
+        "sqlite-path": { type: "string" },
+      },
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+      throw new Error(`Unknown CLI flag: ${msg}`);
     }
+    if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
+      throw new Error(`Missing or invalid CLI flag value: ${msg}`);
+    }
+    throw err;
   }
 
-  if (positional.length > 2) {
-    throw new Error(`Unexpected positional arguments: ${positional.slice(2).join(", ")}`);
+  if (positionals.length > 2) {
+    throw new Error(`Unexpected positional arguments: ${positionals.slice(2).join(", ")}`);
   }
 
-  const resolvedPort =
-    port ?? (positional[1] !== undefined ? parsePortStrict(positional[1]) : 8010);
+  const rawPort = values.port ?? positionals[1];
+  const resolvedPort = rawPort !== undefined ? parsePortStrict(rawPort) : 8010;
   const envSqlite = (process.env["MEOWFLOW_SQLITE_PATH"] ?? "").trim();
+  const rawSqlite = values["sqlite-path"];
   const resolvedSqlite =
-    sqlitePath !== null && sqlitePath.trim() !== ""
-      ? sqlitePath.trim()
+    rawSqlite !== undefined && rawSqlite.trim() !== ""
+      ? rawSqlite.trim()
       : envSqlite || ".meowflow_state.db";
 
   return {
-    host: host ?? positional[0] ?? "127.0.0.1",
+    host: values.host ?? positionals[0] ?? "127.0.0.1",
     port: resolvedPort,
     sqlitePath: resolvedSqlite,
   };
@@ -141,18 +144,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   return 1;
 }
 
-function checkIsEntrypoint(): boolean {
-  if (process.argv[1] === undefined) return false;
-  try {
-    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
-  } catch {
-    return import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-}
-
-const isEntrypoint = checkIsEntrypoint();
-
-if (isEntrypoint) {
+if (isMainCliEntry(import.meta.url)) {
   main().then(
     (code) => {
       if (code !== 0) process.exit(code);

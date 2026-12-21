@@ -453,7 +453,7 @@ describe("D1 + D2 Enterprise Upgrades & Cross-Template Contracts", () => {
       }
     }
 
-    // 3. CLI strict arg parsing: --flag=value, --port 0, empty MEOWWIKI_SQLITE_PATH fallback, unknown/invalid rejection
+    // 3. CLI strict arg parsing (node:util parseArgs): --flag=value, --port 0, empty MEOWWIKI_SQLITE_PATH fallback, unknown/invalid rejection
     const okParsed = parseCliArgs(
       ["serve", "--host=0.0.0.0", "--port=0", "--allow-wiki-write"],
       { MEOWWIKI_SQLITE_PATH: "" },
@@ -465,8 +465,32 @@ describe("D1 + D2 Enterprise Upgrades & Cross-Template Contracts", () => {
       expect(okParsed.args.allowWikiWrite).toBe(true);
       expect(okParsed.args.sqlitePath).toBe(":memory:");
     }
+    const spacePortAndPath = parseCliArgs([
+      "mcp-stdio",
+      "--port",
+      "0",
+      "--sqlite-path",
+      "/tmp/meowwiki-test.db",
+    ]);
+    expect(spacePortAndPath.ok).toBe(true);
+    if (spacePortAndPath.ok) {
+      expect(spacePortAndPath.args.cmd).toBe("mcp-stdio");
+      expect(spacePortAndPath.args.port).toBe(0);
+      expect(spacePortAndPath.args.sqlitePath).toBe("/tmp/meowwiki-test.db");
+    }
+    expect(parseCliArgs(["info"]).ok).toBe(true);
+    expect(parseCliArgs(["version"]).ok).toBe(true);
+    const shortVersion = parseCliArgs(["-v"]);
+    expect(shortVersion.ok && shortVersion.args.cmd === "version").toBe(true);
+    const longVersion = parseCliArgs(["--version"]);
+    expect(longVersion.ok && longVersion.args.cmd === "version").toBe(true);
+    expect(await runCli(["version"])).toBe(0);
+    expect(await runCli(["info"])).toBe(0);
     expect(await runCli(["serve", "--unknown-flag"])).toBe(1);
     expect(await runCli(["serve", "--port=abc"])).toBe(1);
     expect(await runCli(["serve", "--port", "99999"])).toBe(1);
+    expect(await runCli(["serve", "--allow-wiki-write=true"])).toBe(1);
+    expect(await runCli(["serve", "--host"])).toBe(1);
+    expect(await runCli(["serve", "unexpected-positional"])).toBe(1);
   });
 });

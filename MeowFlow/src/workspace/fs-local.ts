@@ -2,9 +2,12 @@
  * Bottom-layer controlled WorkspaceFilesystem (O_NOFOLLOW, Read-before-Write, Edit Router & Checkpoints).
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+
+import { splitLines } from "@meowai/core";
 
 import { PolicyDeniedError, TerminalBusinessError } from "../domain/errors.js";
 import { sha256Hex } from "../domain/ports.js";
@@ -14,18 +17,10 @@ import {
   isProtectedPath,
 } from "../harness/capabilities/policy-and-authz.js";
 
+const execFileAsync = promisify(execFile);
+
 function compareCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function splitLines(text: string): string[] {
-  if (text.length === 0) return [];
-  const trimmed = text.endsWith("\r\n")
-    ? text.slice(0, -2)
-    : text.endsWith("\n") || text.endsWith("\r")
-      ? text.slice(0, -1)
-      : text;
-  return trimmed.split(/\r\n|\n|\r/);
 }
 
 function matchGlobPath(relPath: string, pattern: string): boolean {
@@ -379,22 +374,76 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     return true;
   }
 
+  private isSafeRegularWorkspaceFile(rel: string): boolean {
+    if (!rel || rel === "." || path.isAbsolute(rel) || isProtectedPath(rel)) {
+      return false;
+    }
+    const parts = rel.split("/");
+    let walk = this._root;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      if (part === "" || part === "." || part === "..") {
+        return false;
+      }
+      walk = path.join(walk, part);
+      try {
+        const st = fs.lstatSync(walk);
+        if (st.isSymbolicLink()) {
+          return false;
+        }
+        if (i === parts.length - 1 && !st.isFile()) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    try {
+      assertPathContained(this._root, walk);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async glob(pattern: string): Promise<string[]> {
     if (pattern.includes("..")) {
       throw new PolicyDeniedError("Parent traversal forbidden in glob pattern", {
         ruleId: "GLOB_TRAVERSAL",
       });
     }
-    const allFiles = walkFilesRecursive(this._root);
-    const matches: string[] = [];
-    for (const full of allFiles) {
-      const rel = toPosixRelative(this._root, full);
-      if (isProtectedPath(rel)) continue;
-      if (matchGlobPath(rel, pattern)) {
-        matches.push(rel);
-      }
+    if (path.isAbsolute(pattern) || pattern.startsWith("/") || pattern.startsWith("\\")) {
+      throw new PolicyDeniedError("Absolute path forbidden in glob pattern", {
+        ruleId: "GLOB_TRAVERSAL",
+      });
     }
-    return matches.sort(compareCodePoint);
+    const normPattern = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (normPattern.length === 0) {
+      return [];
+    }
+
+    try {
+      const rawMatches = fs.globSync(normPattern, { cwd: this._root });
+      const safeMatches = new Set<string>();
+      for (const entry of rawMatches) {
+        const rel = entry.split(path.sep).join("/").replace(/^\.\//, "");
+        if (this.isSafeRegularWorkspaceFile(rel)) {
+          safeMatches.add(rel);
+        }
+      }
+      return [...safeMatches].sort(compareCodePoint);
+    } catch {
+      const allFiles = walkFilesRecursive(this._root);
+      const matches: string[] = [];
+      for (const full of allFiles) {
+        const rel = toPosixRelative(this._root, full);
+        if (isProtectedPath(rel)) continue;
+        if (matchGlobPath(rel, normPattern)) {
+          matches.push(rel);
+        }
+      }
+      return matches.sort(compareCodePoint);
+    }
   }
 
   public async grep(
@@ -570,13 +619,13 @@ export class WorkspaceCheckpointer {
       const indexFile = path.join(this.root, ".git", `meowflow_idx_${checkpointId}`);
       const env = { ...process.env, GIT_INDEX_FILE: indexFile };
       try {
-        execFileSync("git", ["add", "-A"], { cwd: this.root, env, stdio: "pipe" });
-        const tree = execFileSync("git", ["write-tree"], {
+        await execFileAsync("git", ["add", "-A"], { cwd: this.root, env });
+        const { stdout } = await execFileAsync("git", ["write-tree"], {
           cwd: this.root,
           env,
           encoding: "utf8",
-          stdio: ["pipe", "pipe", "pipe"],
-        }).trim();
+        });
+        const tree = stdout.trim();
         this.gitRefs.set(checkpointId, tree);
         return tree;
       } finally {
@@ -602,9 +651,8 @@ export class WorkspaceCheckpointer {
   public async restore(checkpointId: string): Promise<void> {
     const gitTree = this.gitRefs.get(checkpointId);
     if (gitTree && this.isGitRepo()) {
-      execFileSync("git", ["read-tree", "--reset", "-u", gitTree], {
+      await execFileAsync("git", ["read-tree", "--reset", "-u", gitTree], {
         cwd: this.root,
-        stdio: "pipe",
       });
       return;
     }

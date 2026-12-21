@@ -4,6 +4,8 @@
 
 import { performance } from "node:perf_hooks";
 
+import { splitLines, truncateUtf8Safe } from "@meowai/core";
+
 import type { RequestContext } from "../domain/context.js";
 import {
   createRetrievedEvidence,
@@ -22,10 +24,7 @@ import type {
 } from "../domain/protocols.js";
 import { tokenizeCjkAndWords } from "../gateway/mock-provider.js";
 
-export function splitLines(text: string): string[] {
-  if (!text) return [];
-  return text.replace(/\r?\n$/, "").split(/\r?\n/);
-}
+export { splitLines };
 
 export function utf8TruncateLines(
   lines: readonly string[],
@@ -41,23 +40,8 @@ export function utf8TruncateLines(
       return [out.join("\n"), lineNo];
     }
     if (out.length === 0 && encodedLen > options.maxBytes) {
-      let lo = 0;
-      let hi = formatted.length;
-      while (lo < hi) {
-        const mid = Math.floor((lo + hi + 1) / 2);
-        if (Buffer.byteLength(formatted.slice(0, mid), "utf8") <= options.maxBytes) {
-          lo = mid;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      if (lo > 0) {
-        const prevCode = formatted.charCodeAt(lo - 1);
-        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-          lo -= 1;
-        }
-      }
-      out.push(formatted.slice(0, lo));
+      const [truncated] = truncateUtf8Safe(formatted, options.maxBytes);
+      out.push(truncated);
       return [out.join("\n"), offset + 1 < lines.length ? lineNo + 1 : null];
     }
     out.push(formatted);

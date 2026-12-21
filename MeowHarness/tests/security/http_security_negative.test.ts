@@ -155,6 +155,20 @@ describe("MeowHarness HTTP security negative suite", () => {
       }
       expect(oauthErr).toBeInstanceOf(PolicyDeniedError);
       expect((oauthErr as PolicyDeniedError).error_code).toBe("OAUTH_INVALID");
+
+      // Authenticated POST /mcp with Accept: */* must return 200 (not 406) via unified Fastify<->Web bridge
+      const okMcp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        payload: { jsonrpc: "2.0", id: 42, method: "tools/list" },
+        headers: {
+          authorization: "Bearer dev-eng-token",
+          accept: "*/*",
+          "content-type": "application/json",
+        },
+      });
+      expect(okMcp.statusCode).toBe(200);
+      expect(okMcp.body).toContain("harness_list_sessions");
     } finally {
       await app.close();
     }

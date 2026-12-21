@@ -167,7 +167,7 @@ export function verifyBearerPrincipal(
   authorization: string | null | undefined,
   xAudience?: string | null,
 ): Principal {
-  const secret = process.env["MEOWGATE_HMAC_SECRET"] || DEFAULT_DEV_GATE_HMAC_SECRET;
+  const secret = process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
   return buildBearerVerifier({ hmacSecret: secret })(authorization, xAudience);
 }
 

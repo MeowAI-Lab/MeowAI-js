@@ -2,7 +2,7 @@
  * Slot 5: FIDES Taint Control, 4-Layer Guardrails, Dual-Side Fail-Closed PII, 8-Variant Scrubber & 2-Stage Audit.
  */
 
-import { stripInvisibleUnicode } from "@meowai/core";
+import { rfc3986EncodeAll, stripInvisibleUnicode } from "@meowai/core";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import {
@@ -124,10 +124,7 @@ export class SecretScrubber {
       (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
     const urlEncoded = encodeURIComponent(secret);
-    const rfc3986Encoded = urlEncoded.replace(
-      /[!'()*]/g,
-      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
+    const rfc3986Encoded = rfc3986EncodeAll(secret);
     const candidates = [
       secret,
       jsonEscaped,

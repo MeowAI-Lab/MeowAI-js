@@ -6,6 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { resolveWithExistingRealpath } from "@meowai/core";
+
 import { MeowWikiError } from "../domain/errors.js";
 
 export class SidecarLockBusyError extends MeowWikiError {
@@ -95,57 +97,11 @@ class AsyncMutex {
 }
 
 function resolveCanonicalLockKey(vaultRoot: string): string {
-  let current = path.resolve(vaultRoot);
-  for (let hop = 0; hop <= 40; hop += 1) {
-    const tail: string[] = [];
-    let cursor = current;
-    let stat: fs.Stats | null = null;
-
-    while (true) {
-      try {
-        stat = fs.lstatSync(cursor);
-        break;
-      } catch {
-        const parent = path.dirname(cursor);
-        if (parent === cursor) {
-          break;
-        }
-        tail.unshift(path.basename(cursor));
-        cursor = parent;
-      }
-    }
-
-    if (stat === null) {
-      return tail.length > 0 ? path.join(cursor, ...tail) : cursor;
-    }
-
-    if (stat.isSymbolicLink()) {
-      try {
-        const realTarget = fs.realpathSync(cursor);
-        return tail.length > 0 ? path.join(realTarget, ...tail) : realTarget;
-      } catch {
-        const linkTarget = fs.readlinkSync(cursor);
-        const parentDir = path.dirname(cursor);
-        let realParent: string;
-        try {
-          realParent = fs.realpathSync(parentDir);
-        } catch {
-          realParent = parentDir;
-        }
-        const nextBase = path.resolve(realParent, linkTarget);
-        current = tail.length > 0 ? path.join(nextBase, ...tail) : nextBase;
-        continue;
-      }
-    }
-
-    try {
-      const realBase = fs.realpathSync(cursor);
-      return tail.length > 0 ? path.join(realBase, ...tail) : realBase;
-    } catch {
-      return tail.length > 0 ? path.join(cursor, ...tail) : cursor;
-    }
+  try {
+    return resolveWithExistingRealpath(vaultRoot);
+  } catch {
+    return path.resolve(vaultRoot);
   }
-  return current;
 }
 
 export class CanonicalVaultMutationCoordinator {
