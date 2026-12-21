@@ -16,16 +16,37 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: meowwiki
-          image: meowwiki:0.1.0
+          image: meowai/meowwiki:0.1.0
           ports:
             - containerPort: 8020
+          env:
+            - name: MEOWWIKI_SQLITE_PATH
+              value: /data/meowwiki.db
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8020
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
             httpGet:
               path: /healthz
               port: 8020
-            periodSeconds: 10
+            initialDelaySeconds: 10
+            periodSeconds: 20
           resources:
             requests:
               cpu: "250m"
@@ -33,3 +54,8 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

@@ -2,13 +2,17 @@
  * Anti-PR-Poisoning `AGENTS.md` Loader (`git cat-file` from Trusted `baseRef`) & Skills Cache Router.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import fs from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { isPathRelativeTo } from "@meowai/core";
 
+const execFileAsync = promisify(execFile);
+
 export const CODEX_AGENTS_MD_MAX_BYTES = 32 * 1024;
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@^~-]+$/;
 
 export interface LoadedRulesResult {
   readonly source_ref: string;
@@ -19,22 +23,22 @@ export interface LoadedRulesResult {
   readonly within_codex_32k_budget: boolean;
 }
 
-/** Read rules from trusted `base_ref` via `git cat-file` when checking out untrusted PRs. */
-export function loadTrustedRulesFromBaseRef(
+/** Read rules from trusted `base_ref` via async `git cat-file -p --` when checking out untrusted PRs. */
+export async function loadTrustedRulesFromBaseRef(
   repoDir: string,
   options: {
     rules_path?: string;
     base_ref?: string;
     is_untrusted_pr?: boolean;
   } = {},
-): LoadedRulesResult {
+): Promise<LoadedRulesResult> {
   const rulesPath = options.rules_path ?? "AGENTS.md";
   const baseRef = options.base_ref ?? "main";
   const isUntrustedPr = options.is_untrusted_pr ?? true;
   const resolvedRepo = path.resolve(repoDir);
   let repo = resolvedRepo;
   try {
-    repo = fs.realpathSync(resolvedRepo);
+    repo = await fs.realpath(resolvedRepo);
   } catch {
     // Non-existent repoDir fails closed below
   }
@@ -43,18 +47,39 @@ export function loadTrustedRulesFromBaseRef(
   let sourceRef = baseRef;
 
   if (isUntrustedPr) {
-    const proc = spawnSync("git", ["-C", repo, "cat-file", "-p", `${baseRef}:${rulesPath}`], {
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    content = proc.status === 0 && typeof proc.stdout === "string" ? proc.stdout : "";
+    const safeRef =
+      SAFE_GIT_REF_RE.test(baseRef) && !baseRef.startsWith("-") && !baseRef.includes("..");
+    const safeRulesPath =
+      rulesPath.length > 0 &&
+      !rulesPath.startsWith("-") &&
+      !rulesPath.startsWith("/") &&
+      !rulesPath.includes("\0") &&
+      !rulesPath.includes("\\") &&
+      !rulesPath.split("/").some((seg) => seg === ".." || seg === ".");
+    if (safeRef && safeRulesPath) {
+      try {
+        const { stdout } = await execFileAsync(
+          "git",
+          ["-C", repo, "cat-file", "-p", "--", `${baseRef}:${rulesPath}`],
+          {
+            encoding: "utf8",
+            timeout: 5000,
+            maxBuffer: 1024 * 1024,
+          },
+        );
+        content = typeof stdout === "string" ? stdout : "";
+      } catch {
+        content = "";
+      }
+    }
   } else {
     sourceRef = "working_tree_trusted";
     const candidate = path.resolve(repo, rulesPath);
     try {
-      const realFp = fs.realpathSync(candidate);
-      if (isPathRelativeTo(realFp, repo) && fs.statSync(realFp).isFile()) {
-        content = fs.readFileSync(realFp, "utf8");
+      const realFp = await fs.realpath(candidate);
+      const st = await fs.stat(realFp);
+      if (isPathRelativeTo(realFp, repo) && st.isFile()) {
+        content = await fs.readFile(realFp, "utf8");
       }
     } catch {
       // Missing file, broken symlink, or ELOOP fails closed with empty content

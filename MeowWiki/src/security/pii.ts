@@ -69,7 +69,9 @@ export class DualEndPIIGateway {
         const strippedTag = placeholder.replace(/^<|>$/g, "");
         const lastIdx = strippedTag.lastIndexOf("_");
         const tag = lastIdx > 0 ? strippedTag.slice(0, lastIdx) : strippedTag;
-        counters.set(tag, Math.max(counters.get(tag) ?? 0, 1));
+        const rawSuffix = lastIdx > 0 ? strippedTag.slice(lastIdx + 1) : "";
+        const parsedIdx = /^\d+$/.test(rawSuffix) ? Number.parseInt(rawSuffix, 10) : 1;
+        counters.set(tag, Math.max(counters.get(tag) ?? 0, parsedIdx));
       }
 
       let count = 0;

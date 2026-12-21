@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
-  CSRF_COOKIE_NAME,
-  SESSION_COOKIE_NAME,
+  attachSessionCookies,
   createSignedSessionToken,
   resolvePrincipalFromRequest,
 } from "@/server/auth/session";
@@ -10,26 +9,12 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function attachSessionCookies(res: NextResponse, token: string, csrfToken: string): NextResponse {
-  res.cookies.set(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    maxAge: 8 * 60 * 60,
-  });
-  res.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
-    httpOnly: false,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    maxAge: 8 * 60 * 60,
-  });
-  return res;
-}
-
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const { principal, newlyIssuedCookie } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal, newlyIssuedCookie } = auth;
   const res = NextResponse.json({
     principal: {
       tenantId: principal.tenantId,

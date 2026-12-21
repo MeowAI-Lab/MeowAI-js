@@ -7,6 +7,7 @@ import { performance } from "node:perf_hooks";
 import { splitLines, truncateUtf8Safe } from "@meowai/core";
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import {
   createRetrievedEvidence,
   type Chunk,
@@ -23,6 +24,7 @@ import type {
   VectorIndex,
 } from "../domain/protocols.js";
 import { tokenizeCjkAndWords } from "../gateway/mock-provider.js";
+import { validateSafeRegex } from "../retrieval/explorer.js";
 
 export { splitLines };
 
@@ -83,7 +85,24 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     return `${tenantId}\0${docId}`;
   }
 
-  public async upsertDocument(doc: Document, chunks: readonly Chunk[]): Promise<void> {
+  public async upsertDocument(
+    doc: Document,
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
+    const callerCtx = options.callerCtx ?? null;
+    if (callerCtx && callerCtx.tenant_id !== doc.tenant_id) {
+      throw new TenantAccessDeniedError("Cannot write document across tenant boundary.");
+    }
+    const key = InMemoryKnowledgeStore.docKey(doc.tenant_id, doc.doc_id);
+    if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+      const existing = this.docs.get(key);
+      if (existing && !callerCtx.canAccessRoles(existing.acl_roles)) {
+        throw new TenantAccessDeniedError(
+          `Caller lacks ACL permission to overwrite existing document '${doc.doc_id}'.`,
+        );
+      }
+    }
     for (const ch of chunks) {
       if (ch.tenant_id !== doc.tenant_id || ch.doc_id !== doc.doc_id) {
         throw new Error("Chunk tenant_id/doc_id must match parent Document.");
@@ -92,18 +111,32 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
         throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
       }
     }
-    const key = InMemoryKnowledgeStore.docKey(doc.tenant_id, doc.doc_id);
     this.docs.set(key, doc);
     this.chunks.set(key, [...chunks]);
   }
 
-  public async upsertChunks(chunks: readonly Chunk[]): Promise<void> {
+  public async upsertChunks(
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
+    const callerCtx = options.callerCtx ?? null;
     const grouped = new Map<string, Chunk[]>();
     for (const ch of chunks) {
+      if (callerCtx && callerCtx.tenant_id !== ch.tenant_id) {
+        throw new TenantAccessDeniedError("Cannot write chunks across tenant boundary.");
+      }
       if (ch.embedding !== null && !ch.embedding.every((v) => Number.isFinite(v))) {
         throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
       }
       const key = InMemoryKnowledgeStore.docKey(ch.tenant_id, ch.doc_id);
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+        const existingDoc = this.docs.get(key);
+        if (existingDoc && !callerCtx.canAccessRoles(existingDoc.acl_roles)) {
+          throw new TenantAccessDeniedError(
+            `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
+          );
+        }
+      }
       const list = grouped.get(key) ?? [];
       list.push(ch);
       grouped.set(key, list);
@@ -209,9 +242,7 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     pattern: string,
     options: { docIds?: readonly string[] | null; limit?: number } = {},
   ): Promise<GrepMatch[]> {
-    if (pattern.length > 256) {
-      throw new Error("Regex pattern exceeds maximum allowed length (256 chars).");
-    }
+    validateSafeRegex(pattern);
     const compiled = new RegExp(pattern, "i");
     const limit = options.limit ?? 20;
     const matches: GrepMatch[] = [];
@@ -257,7 +288,11 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
       if (options.category != null && doc.category !== options.category) continue;
       for (const ch of chunkList) {
         if (ctx.canAccessRoles(ch.acl_roles)) {
-          authorizedChunks.push(ch);
+          authorizedChunks.push(
+            ch.metadata["category"] === undefined
+              ? { ...ch, metadata: { ...ch.metadata, category: doc.category } }
+              : ch,
+          );
         }
       }
     }

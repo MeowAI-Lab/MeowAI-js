@@ -31,6 +31,7 @@ const ResumeRunBodySchema = z
     decision: z.enum(["approve", "approved", "reject", "rejected", "respond"]),
     reason: z.string().optional().default(""),
     response_text: z.string().nullable().optional(),
+    action_digest: z.string().nullable().optional(),
   })
   .strict();
 
@@ -197,6 +198,7 @@ export function registerHarnessRestRoutes(
         decision: parsed.data.decision as ResumeDecision,
         reason: parsed.data.reason,
         responseText: parsed.data.response_text ?? null,
+        actionDigest: parsed.data.action_digest ?? null,
       });
     } catch (err) {
       if (err instanceof PolicyDeniedError) {

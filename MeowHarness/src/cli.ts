@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import { assertSingleWorkerForSqlite, isMainCliEntry } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
+import { HarnessSettings } from "./config.js";
 import { PermissionMode, Principal } from "./domain/models.js";
 import { createApp } from "./surfaces/app.js";
 import { buildMcpServer } from "./surfaces/mcp-server.js";
@@ -204,7 +205,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         "CLI/Headless -p",
         "REST+SSE/AG-UI",
         "ACP",
-        "FastMCP HTTP/Stdio",
+        "MCP Streamable HTTP/Stdio",
         "Optional Daemon",
       ],
     };
@@ -213,19 +214,24 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (args.command === "run") {
-    const svc = new MeowHarnessService();
+    const settings = HarnessSettings.fromEnv();
+    const svc = new MeowHarnessService({ settings });
     const principal = new Principal({
       tenant_id: "tenant_default",
       user_id: "headless_ci",
       roles: ["engineer"],
       scopes: ["read"],
     });
-    const rv = await svc.astartRun({
-      principal,
-      prompt: args.prompt!,
-      mode: args.permissionMode,
-    });
-    await svc.aclose();
+    let rv;
+    try {
+      rv = await svc.astartRun({
+        principal,
+        prompt: args.prompt!,
+        mode: args.permissionMode,
+      });
+    } finally {
+      await svc.aclose();
+    }
     if (args.outputFormat === "json") {
       process.stdout.write(`${JSON.stringify(rv, null, 2)}\n`);
     } else {
@@ -235,29 +241,56 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (args.command === "serve") {
-    const host = args.optHost ?? args.posHost ?? "127.0.0.1";
-    const port = args.optPort ?? args.posPort ?? 8090;
+    const settings = HarnessSettings.fromEnv();
+    const host = args.optHost ?? args.posHost ?? settings.host;
+    const port = args.optPort ?? args.posPort ?? settings.port;
     const dbPath =
-      (args.sqlitePath ?? process.env["MEOWHARNESS_SQLITE_PATH"] ?? "").trim() ||
-      ".meowharness_state.db";
+      (args.sqlitePath ?? settings.sqlite_path ?? "").trim() || ".meowharness_state.db";
     assertSingleWorkerForSqlite({
       databaseUrl: process.env["DATABASE_URL"] ?? null,
       sqlitePath: dbPath,
     });
-    const svc = new MeowHarnessService({ sqlitePath: dbPath });
+    const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });
     const app = createApp(svc);
+    let shuttingDown = false;
+    const shutdown = async (sig: string): Promise<void> => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      process.stderr.write(`[MeowHarness] received ${sig}, shutting down cleanly...\n`);
+      try {
+        await app.close();
+      } finally {
+        process.exit(0);
+      }
+    };
+    process.once("SIGINT", () => void shutdown("SIGINT"));
+    process.once("SIGTERM", () => void shutdown("SIGTERM"));
     await app.listen({ host, port });
     process.stderr.write(`[MeowHarness] listening on http://${host}:${port}\n`);
     return 0;
   }
 
   if (args.command === "mcp-stdio") {
+    const settings = HarnessSettings.fromEnv();
     const dbPath =
-      (args.sqlitePath ?? process.env["MEOWHARNESS_SQLITE_PATH"] ?? "").trim() ||
-      ".meowharness_state.db";
-    const svc = new MeowHarnessService({ sqlitePath: dbPath });
+      (args.sqlitePath ?? settings.sqlite_path ?? "").trim() || ".meowharness_state.db";
+    const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });
     const mcp = buildMcpServer(svc);
     const transport = new StdioServerTransport();
+    let shuttingDown = false;
+    const shutdown = async (sig: string): Promise<void> => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      process.stderr.write(`[MeowHarness] received ${sig}, closing MCP stdio...\n`);
+      try {
+        await mcp.close();
+        await svc.aclose();
+      } finally {
+        process.exit(0);
+      }
+    };
+    process.once("SIGINT", () => void shutdown("SIGINT"));
+    process.once("SIGTERM", () => void shutdown("SIGTERM"));
     await mcp.connect(transport);
     process.stderr.write("[MeowHarness] MCP Stdio server ready\n");
     return 0;

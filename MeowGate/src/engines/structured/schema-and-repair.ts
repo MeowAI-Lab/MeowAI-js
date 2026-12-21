@@ -22,7 +22,43 @@ export type StructuredMode = "native_strict" | "forced_tool" | "no_think" | "pro
 const THINK_BLOCK_RE = /<think>[\s\S]*?(?:<\/think>|$)/gi;
 const CODE_FENCE_RE = /```(?:json)?\s*([\s\S]*?)\s*```/i;
 const INVALID_LATEX_ESC_RE = /(?<!\\)\\(?!["\\/bfnrtu])/g;
-const TRAILING_COMMA_RE = /,\s*([}\]])/g;
+
+function stripTrailingCommasOutsideStrings(raw: string): string {
+  const out: string[] = [];
+  let inStr = false;
+  let escaped = false;
+  const n = raw.length;
+  for (let i = 0; i < n; i += 1) {
+    const ch = raw[i]!;
+    if (inStr) {
+      out.push(ch);
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out.push(ch);
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < n && (raw[j] === " " || raw[j] === "\t" || raw[j] === "\r" || raw[j] === "\n")) {
+        j += 1;
+      }
+      if (j < n && (raw[j] === "}" || raw[j] === "]")) {
+        continue;
+      }
+    }
+    out.push(ch);
+  }
+  return out.join("");
+}
 
 function deepClone<T>(obj: T): T {
   return structuredClone(obj);
@@ -63,7 +99,7 @@ export function lintStrictSchema(
 
   if (schema["type"] === "object") {
     if (schema["additionalProperties"] !== false) {
-      issues.push(`${pathStr}: must explicitly declare additionalProperties=False`);
+      issues.push(`${pathStr}: must explicitly declare additionalProperties: false`);
     }
     const props = schema["properties"];
     if (props && typeof props === "object" && !Array.isArray(props)) {
@@ -521,9 +557,9 @@ export function safeJsonParseAndRepair(
     try {
       val = rawDecodeFirstJson(candidate);
     } catch {
-      const fixed = candidate
-        .replace(INVALID_LATEX_ESC_RE, "\\\\")
-        .replace(TRAILING_COMMA_RE, "$1");
+      const fixed = stripTrailingCommasOutsideStrings(
+        candidate.replace(INVALID_LATEX_ESC_RE, "\\\\"),
+      );
       try {
         val = rawDecodeFirstJson(fixed);
       } catch (err) {
@@ -808,6 +844,7 @@ export class StructuredOutputPipeline {
     postGuards?: SchemaFlowPostGuards | null;
     enforceEvidenceFirst?: boolean;
     providerOptions?: Record<string, unknown> | null;
+    tenantId?: string;
   }): Promise<StructuredCallResult<T>> {
     const rawSchema = options.contract.jsonSchema;
     if (options.enforceEvidenceFirst) {
@@ -851,6 +888,7 @@ export class StructuredOutputPipeline {
         serviceTier: options.serviceTier ?? ServiceTier.STANDARD,
         providerOptions: safeOpts,
         toolFree: true,
+        tenantId: options.tenantId,
       });
 
       if (

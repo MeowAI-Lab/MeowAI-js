@@ -10,7 +10,8 @@
  * Plus `pass_hat_k` (`pass^k`) reliability aggregation across multiple runs!
  */
 
-import { exactPassHatK } from "@meowai/core";
+import crypto from "node:crypto";
+import { exactPassHatK, issueHmacUiChallenge } from "@meowai/core";
 
 import { synthesizeSinePcm16 } from "../codecs/audio.js";
 import { EngineMode, VoiceSettings } from "../config.js";
@@ -211,6 +212,9 @@ export class VoiceEvalHarness {
       if (!ticket) {
         throw new Error("Expected pending L2 approval ticket");
       }
+      if ("hmac_challenge" in ticket) {
+        throw new Error("SECURITY VIOLATION: pending_approval must NEVER emit hmac_challenge");
+      }
       const dbEmptyBeforeApproval = rt.siblings.spare_shipments_db.size === 0;
 
       const tamperedRes = await rt.resolveApproval(ctx.session_id, {
@@ -218,10 +222,23 @@ export class VoiceEvalHarness {
         decision: "approved",
         hmac_challenge: "tampered.0000",
       });
+      // Supervisor (MeowConsole) independently computes the HMAC UI challenge using shared secret
+      const supervisorChallenge = issueHmacUiChallenge(
+        {
+          ticketId: String(ticket["ticket_id"]),
+          tenantId: ctx.tenant_id,
+          actionDigest: String(ticket["action_digest"]),
+          expectedVersion: Number(ticket["expected_version"] ?? 1),
+          policyVersion: String(ticket["policy_version"] ?? "v1"),
+          expiresAt: String(ticket["expires_at"]),
+          nonce: crypto.randomBytes(8).toString("hex"),
+        },
+        this.settings.hitl_hmac_secret,
+      );
       const approvedRes = await rt.resolveApproval(ctx.session_id, {
         ticket_id: String(ticket["ticket_id"]),
         decision: "approved",
-        hmac_challenge: String(ticket["hmac_challenge"]),
+        hmac_challenge: supervisorChallenge,
         expected_plan_hash: String(ticket["plan_hash"]),
       });
       const dbCreatedAfterApproval = rt.siblings.spare_shipments_db.size === 1;

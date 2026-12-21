@@ -38,7 +38,7 @@ USER 10001:10001
 EXPOSE 8040 8041
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:8040/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+    CMD node -e "const p = process.env.MEOWHUB_HEALTH_PORT || process.env.MEOWHUB_CONTROL_PORT || '8040'; fetch('http://127.0.0.1:' + p + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 ENTRYPOINT ["node", "dist/cli.js"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8040"]

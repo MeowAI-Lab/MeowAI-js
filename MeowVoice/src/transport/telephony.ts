@@ -12,11 +12,36 @@
  */
 
 import crypto from "node:crypto";
+import net from "node:net";
 import { timingSafeEqualStr } from "@meowai/core";
 
 import { AudioCodec, AudioFormat } from "../models.js";
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const RFC3986_HOSTNAME_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const STRICT_PORT_RE = /^[1-9]\d{0,4}$/;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function parseStrictPort(portStr: string, rawHeader: string): string {
+  if (!STRICT_PORT_RE.test(portStr)) {
+    throw new TelephonySecurityError(`Invalid port in Host header: ${JSON.stringify(rawHeader)}`);
+  }
+  const portNum = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new TelephonySecurityError(`Out-of-range port in Host header: ${JSON.stringify(rawHeader)}`);
+  }
+  return String(portNum);
+}
 
 export class TelephonySecurityError extends Error {
   public constructor(message: string) {
@@ -25,24 +50,68 @@ export class TelephonySecurityError extends Error {
   }
 }
 
-/** Strictly validate Host / X-Forwarded-Host header (rejects `@` userinfo spoofing). */
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly validate Host / X-Forwarded-Host header against RFC 3986 syntax (hostname/IPv4 or
+ * bracketed IPv6 like `[::1]`, plus optional numeric port `1..65535`) and `allowedHosts`.
+ */
 export function validateHostHeader(hostHeader: string, allowedHosts: readonly string[]): string {
   const cleaned = hostHeader.trim();
-  if (
-    !cleaned ||
-    cleaned.includes("@") ||
-    cleaned.includes("/") ||
-    cleaned.includes("\\") ||
-    cleaned.includes(" ")
-  ) {
+  if (!cleaned || hasControlChar(cleaned) || /[\s@/\\?#"'<>&,]/.test(cleaned)) {
     throw new TelephonySecurityError(`Invalid or spoofed Host header: ${JSON.stringify(hostHeader)}`);
   }
-  const hostname = cleaned.split(":")[0]!.toLowerCase();
-  const allowedLower = new Set(allowedHosts.map((h) => h.toLowerCase()));
-  if (!allowedLower.has(hostname)) {
-    throw new TelephonySecurityError(`Host ${JSON.stringify(hostname)} not in allowed_hosts`);
+
+  const allowedLower = new Set(
+    allowedHosts.map((h) => h.trim().toLowerCase().replace(/^\[|\]$/g, "")),
+  );
+
+  // Bracketed IPv6 literal with optional port: `[::1]` or `[::1]:8030`
+  if (cleaned.startsWith("[")) {
+    const ipv6Match = /^\[([0-9a-fA-F:]+)\](?::(.+))?$/.exec(cleaned);
+    if (!ipv6Match) {
+      throw new TelephonySecurityError(`Invalid IPv6 Host header: ${JSON.stringify(hostHeader)}`);
+    }
+    const ipv6Inner = ipv6Match[1]!.toLowerCase();
+    if (!net.isIPv6(ipv6Inner)) {
+      throw new TelephonySecurityError(`Invalid IPv6 literal in Host header: ${JSON.stringify(hostHeader)}`);
+    }
+    const portSuffix =
+      ipv6Match[2] !== undefined ? `:${parseStrictPort(ipv6Match[2], hostHeader)}` : "";
+    if (!allowedLower.has(ipv6Inner)) {
+      throw new TelephonySecurityError(`Host ${JSON.stringify(ipv6Inner)} not in allowed_hosts`);
+    }
+    return `[${ipv6Inner}]${portSuffix}`;
   }
-  return cleaned;
+
+  // Hostname / IPv4 with optional single `:port`
+  const colonIdx = cleaned.indexOf(":");
+  let hostname = cleaned;
+  let portSuffix = "";
+  if (colonIdx !== -1) {
+    if (cleaned.indexOf(":", colonIdx + 1) !== -1) {
+      throw new TelephonySecurityError(`Malformed Host header: ${JSON.stringify(hostHeader)}`);
+    }
+    hostname = cleaned.slice(0, colonIdx);
+    portSuffix = `:${parseStrictPort(cleaned.slice(colonIdx + 1), hostHeader)}`;
+  }
+
+  const lowerHost = hostname.toLowerCase();
+  if (!lowerHost || lowerHost.length > 253 || !RFC3986_HOSTNAME_RE.test(lowerHost)) {
+    throw new TelephonySecurityError(`Invalid hostname in Host header: ${JSON.stringify(hostHeader)}`);
+  }
+  if (!allowedLower.has(lowerHost)) {
+    throw new TelephonySecurityError(`Host ${JSON.stringify(lowerHost)} not in allowed_hosts`);
+  }
+  return `${lowerHost}${portSuffix}`;
 }
 
 function twilioSignatureForUrl(
@@ -100,18 +169,21 @@ export function verifyTwilioSignature(input: {
   return false;
 }
 
-/** Emit TwiML passing auth token inside `<Parameter>` (Twilio strips WS query strings!). */
+/** Emit XML-escaped TwiML passing auth token inside `<Parameter>` (Twilio strips WS query strings!). */
 export function buildTwimlStreamResponse(input: {
   wss_url: string;
   session_id: string;
   stream_token: string;
 }): string {
+  const safeUrl = escapeXmlAttr(input.wss_url);
+  const safeSessionId = escapeXmlAttr(input.session_id);
+  const safeStreamToken = escapeXmlAttr(input.stream_token);
   return (
     '<?xml version="1.0" encoding="UTF-8"?>' +
     "<Response><Connect>" +
-    `<Stream url="${input.wss_url}">` +
-    `<Parameter name="session_id" value="${input.session_id}" />` +
-    `<Parameter name="stream_token" value="${input.stream_token}" />` +
+    `<Stream url="${safeUrl}">` +
+    `<Parameter name="session_id" value="${safeSessionId}" />` +
+    `<Parameter name="stream_token" value="${safeStreamToken}" />` +
     "</Stream>" +
     "</Connect></Response>"
   );
@@ -142,14 +214,20 @@ export function verifyPlivoV3Signature(input: {
 }
 
 /**
- * Telnyx Ed25519 webhook verifier with 5-minute timestamp window + replay cache.
+ * Telnyx Ed25519 webhook verifier with 5-minute timestamp window + bounded canonical replay cache.
  */
 export class ReplayProtectedTelnyxVerifier {
   public readonly replay_window_seconds: number;
+  public readonly max_cache_entries: number;
   private readonly _seen_signatures = new Map<string, number>();
 
-  public constructor(replayWindowSeconds = 300) {
+  public constructor(replayWindowSeconds = 300, maxCacheEntries = 10_000) {
     this.replay_window_seconds = replayWindowSeconds;
+    this.max_cache_entries = Math.max(16, maxCacheEntries);
+  }
+
+  public get cache_size(): number {
+    return this._seen_signatures.size;
   }
 
   public verify(input: {
@@ -162,21 +240,35 @@ export class ReplayProtectedTelnyxVerifier {
     const now = input.now_ts ?? Date.now() / 1000;
     this.prune(now);
 
-    if (!/^-?\d+$/.test(input.timestamp_header.trim())) {
+    const tsRaw = input.timestamp_header;
+    if (!tsRaw || tsRaw.trim() !== tsRaw || !/^\d+$/.test(tsRaw)) {
       return false;
     }
-    const ts = Number.parseInt(input.timestamp_header.trim(), 10);
-    if (Number.isNaN(ts) || Math.abs(now - ts) > this.replay_window_seconds) {
+    const ts = Number.parseInt(tsRaw, 10);
+    if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > this.replay_window_seconds) {
       return false;
     }
 
-    const replayKey = `${input.timestamp_header}:${input.signature_b64}`;
+    const sigRaw = input.signature_b64;
+    if (!sigRaw || !STRICT_BASE64_RE.test(sigRaw)) {
+      return false;
+    }
+    const sigBytes = Buffer.from(sigRaw, "base64");
+    if (sigBytes.length !== 64) {
+      return false;
+    }
+    const canonicalSig = sigBytes.toString("base64");
+    if (canonicalSig !== sigRaw) {
+      return false;
+    }
+
+    const replayKey = `${ts}:${canonicalSig}`;
     if (this._seen_signatures.has(replayKey)) {
       return false;
     }
 
     const signedPayload = Buffer.concat([
-      Buffer.from(`${input.timestamp_header}|`, "utf8"),
+      Buffer.from(`${tsRaw}|`, "utf8"),
       Buffer.from(input.raw_body),
     ]);
 
@@ -185,7 +277,6 @@ export class ReplayProtectedTelnyxVerifier {
       const spki =
         keyBuf.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, keyBuf]) : keyBuf;
       const pub = crypto.createPublicKey({ key: spki, format: "der", type: "spki" });
-      const sigBytes = Buffer.from(input.signature_b64, "base64");
       const ok = crypto.verify(null, signedPayload, pub, sigBytes);
       if (!ok) {
         return false;
@@ -194,6 +285,11 @@ export class ReplayProtectedTelnyxVerifier {
       return false;
     }
 
+    while (this._seen_signatures.size >= this.max_cache_entries) {
+      const oldestKey = this._seen_signatures.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._seen_signatures.delete(oldestKey);
+    }
     this._seen_signatures.set(replayKey, now + this.replay_window_seconds);
     return true;
   }

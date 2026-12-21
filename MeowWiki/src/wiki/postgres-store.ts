@@ -4,7 +4,7 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,24 +15,28 @@ import {
 } from "@meowai/core";
 
 import type { RequestContext } from "../domain/context.js";
-import { OptimisticLockConflictError } from "../domain/errors.js";
+import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
 import type { WikiPageRecord } from "./models.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+let cachedPgSchemaSql: string | null = null;
 
-function resolvePgSchemaPath(): string {
+async function resolvePgSchemaPath(): Promise<string> {
   const direct = path.join(THIS_DIR, "pg_schema.sql");
-  if (fs.existsSync(direct)) {
+  try {
+    await fsp.access(direct);
     return direct;
+  } catch {
+    return path.resolve(THIS_DIR, "..", "..", "src", "wiki", "pg_schema.sql");
   }
-  return path.resolve(THIS_DIR, "..", "..", "src", "wiki", "pg_schema.sql");
 }
 
-function loadPgSchemaSql(): string {
-  return fs.readFileSync(resolvePgSchemaPath(), "utf8");
+export async function loadPgWikiSchemaSql(): Promise<string> {
+  if (cachedPgSchemaSql === null) {
+    cachedPgSchemaSql = await fsp.readFile(await resolvePgSchemaPath(), "utf8");
+  }
+  return cachedPgSchemaSql;
 }
-
-export const POSTGRES_WIKI_SCHEMA_SQL: string = loadPgSchemaSql();
 
 export function wikiAdvisoryLockKey(tenantId: string, slug: string): bigint {
   const digest = crypto
@@ -110,6 +114,14 @@ export class PostgresWikiStore {
     }
   }
 
+  public async aclose(): Promise<void> {
+    await this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   public requirePool(): PgPoolLike {
     if (this.pool === null) {
       throw new Error("PostgresWikiStore is not opened. Call `await store.open()` first.");
@@ -138,54 +150,80 @@ export class PostgresWikiStore {
   }
 
   public async ensureSchema(): Promise<void> {
-    const ddl = loadPgSchemaSql();
+    const ddl = await loadPgWikiSchemaSql();
     await this.withTransaction(async (client) => {
       await client.query(ddl);
       await ensurePostgresSchemaVersion(client, {
         component: "meowwiki_postgres",
         expectedVersion: 2,
-        description: "PG16 CJK search_tokens FTS + RLS + advisory-locked wiki_pages",
+        description: "PG16 CJK search_tokens FTS + FORCE RLS + advisory-locked wiki_pages",
       });
     });
   }
 
-  private static async bindRls(client: PgClientLike, ctx: RequestContext): Promise<void> {
-    await client.query("SELECT set_config('app.tenant_id', $1, true)", [ctx.tenant_id]);
+  private static async bindRls(
+    client: PgClientLike,
+    tenantId: string,
+    aclRoles: Iterable<string>,
+  ): Promise<void> {
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     await client.query("SELECT set_config('app.acl_roles', $1, true)", [
-      [...ctx.acl_roles].sort().join(","),
+      [...new Set(aclRoles)].sort().join(","),
     ]);
   }
 
   public async upsertPage(
     page: WikiPageRecord,
-    options: { expectedVersion?: number | null } = {},
+    options: { expectedVersion?: number | null; callerCtx?: RequestContext | null } = {},
   ): Promise<void> {
     const expectedVersion = options.expectedVersion ?? null;
+    const callerCtx = options.callerCtx ?? null;
     const fm = page.frontmatter;
+    if (callerCtx !== null) {
+      if (fm.tenant_id !== callerCtx.tenant_id || !callerCtx.canAccessRoles(new Set(fm.acl_roles))) {
+        throw new TenantAccessDeniedError(
+          `Caller lacks tenant/ACL permission to write wiki_page:${fm.slug}.`,
+        );
+      }
+    }
     const searchTokens = buildCjkSearchTokens(
       `${fm.title} ${fm.summary} ${fm.aliases.join(" ")} ${fm.tags.join(" ")} ${page.body}`,
     );
     const lockKey = wikiAdvisoryLockKey(fm.tenant_id, fm.slug);
+    const rlsRoles = callerCtx ? callerCtx.acl_roles : fm.acl_roles;
 
     await this.withTransaction(async (client) => {
-      // Wave C-03 (W-02): serialize concurrent writers per (tenant_id, slug) inside transaction
+      await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
+      // Serialize concurrent writers per (tenant_id, slug) inside transaction
       await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey.toString()]);
 
       let effectiveVersion = fm.version;
-      if (expectedVersion !== null) {
+      if (expectedVersion !== null || callerCtx !== null) {
         const res = await client.query(
-          "SELECT version FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+          "SELECT version, acl_roles FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
           [fm.tenant_id, fm.slug],
         );
         const firstRow = res.rows[0];
-        const actualVersion = firstRow ? Number(firstRow["version"]) : 0;
-        if (actualVersion !== expectedVersion) {
-          throw new OptimisticLockConflictError(
-            `Optimistic lock conflict for wiki_page:${fm.slug} ` +
-              `(expected v${expectedVersion}, actual v${actualVersion}).`,
-          );
+        if (firstRow && callerCtx !== null) {
+          const existingAcl = Array.isArray(firstRow["acl_roles"])
+            ? (firstRow["acl_roles"] as string[])
+            : ["public"];
+          if (!callerCtx.canAccessRoles(new Set(existingAcl))) {
+            throw new TenantAccessDeniedError(
+              `Caller lacks ACL permission to overwrite wiki_page:${fm.slug}.`,
+            );
+          }
         }
-        effectiveVersion = Math.max(fm.version, actualVersion + 1);
+        if (expectedVersion !== null) {
+          const actualVersion = firstRow ? Number(firstRow["version"]) : 0;
+          if (actualVersion !== expectedVersion) {
+            throw new OptimisticLockConflictError(
+              `Optimistic lock conflict for wiki_page:${fm.slug} ` +
+                `(expected v${expectedVersion}, actual v${actualVersion}).`,
+            );
+          }
+          effectiveVersion = Math.max(fm.version, actualVersion + 1);
+        }
       }
 
       await client.query(
@@ -268,7 +306,7 @@ export class PostgresWikiStore {
     const pgQuery = buildCjkSearchTokens(query, { includeUnigrams: false }) || query;
 
     return this.withTransaction(async (client) => {
-      await PostgresWikiStore.bindRls(client, ctx);
+      await PostgresWikiStore.bindRls(client, ctx.tenant_id, ctx.acl_roles);
       const res = await client.query(
         `
         SELECT slug, title, page_type, summary, body, version, status,

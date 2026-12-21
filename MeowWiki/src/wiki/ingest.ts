@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import { WikiShrinkViolationError, antiShrinkMerge } from "./compiler.js";
 import {
   type RawSource,
@@ -64,6 +65,42 @@ function extractSummary(title: string, content: string): string {
   return title.slice(0, 50);
 }
 
+/**
+ * Intersect ACL role sets conservatively:
+ * - `"public"` grants universal read access so it imposes no restriction on its own.
+ * - Any restricted source narrows the allowed roles to the intersection of all restricted sources.
+ * - Mutually exclusive restricted sources fail closed to `["admin"]` (never widen to `"public"`).
+ */
+export function intersectAclRoleSets(aclSets: ReadonlyArray<ReadonlySet<string>>): string[] {
+  if (aclSets.length === 0) {
+    return ["public"];
+  }
+  let restrictedIntersection: Set<string> | null = null;
+  for (const roleSet of aclSets) {
+    if (roleSet.size === 0 || roleSet.has("public")) {
+      continue;
+    }
+    if (restrictedIntersection === null) {
+      restrictedIntersection = new Set(roleSet);
+    } else {
+      const next = new Set<string>();
+      for (const r of restrictedIntersection) {
+        if (roleSet.has(r)) {
+          next.add(r);
+        }
+      }
+      restrictedIntersection = next;
+    }
+  }
+  if (restrictedIntersection === null) {
+    return ["public"];
+  }
+  if (restrictedIntersection.size === 0) {
+    return ["admin"];
+  }
+  return [...restrictedIntersection].sort();
+}
+
 export class WikiIngestEngine {
   private readonly store: SQLiteWikiStore;
   private readonly maxLines: number;
@@ -90,10 +127,12 @@ export class WikiIngestEngine {
     options: { forceRecompile?: boolean; forceShrink?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     if (source.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(source.acl_roles)) {
-      throw new Error("Cannot ingest raw source outside caller's tenant/ACL boundary.");
+      throw new TenantAccessDeniedError(
+        "Cannot ingest raw source outside caller's tenant/ACL boundary.",
+      );
     }
 
-    const [savedRaw, changed] = await this.store.putRawSource(source);
+    const [savedRaw, changed] = await this.store.putRawSource(source, { callerCtx: ctx });
     if (!changed && !options.forceRecompile) {
       return {
         source_id: source.source_id,
@@ -202,6 +241,14 @@ export class WikiIngestEngine {
       }
 
       const existingEnt = await this.store.getPage(ctx, entSlug);
+      const entAclRoles =
+        existingEnt !== null
+          ? intersectAclRoleSets([
+              new Set(existingEnt.frontmatter.acl_roles),
+              savedRaw.acl_roles,
+            ])
+          : sortedRoles;
+
       let conflictNote = "";
       let pageStatus: WikiPageStatus = "active";
 
@@ -236,6 +283,7 @@ export class WikiIngestEngine {
               severity: "HIGH",
               summary: `实体 ${ent} 质保年限冲突 (${JSON.stringify(oldArr)} vs ${JSON.stringify(newArr)})`,
               diff_preview: matchingLines.slice(0, 3).join("\n"),
+              acl_roles: entAclRoles,
             }),
           );
         }
@@ -265,17 +313,6 @@ export class WikiIngestEngine {
         mergedBody = bodyLines.slice(0, this.maxLines - 25).join("\n");
       }
 
-      let entAclRoles: string[];
-      if (existingEnt !== null) {
-        const intersection = existingEnt.frontmatter.acl_roles.filter((r) =>
-          savedRaw.acl_roles.has(r),
-        );
-        entAclRoles =
-          intersection.length > 0 ? [...new Set(intersection)].sort() : sortedRoles;
-      } else {
-        entAclRoles = sortedRoles;
-      }
-
       const savedEnt = await this.mergeAndSavePage({
         ctx,
         existing: existingEnt,
@@ -302,6 +339,7 @@ export class WikiIngestEngine {
         operation: "ingest",
         summary: `Compiled source '${savedRaw.source_id}' (${affectedSlugs.length} page(s), ${conflictsDetected} conflict(s))`,
         affected_slugs: affectedSlugs,
+        acl_roles: sortedRoles,
       }),
     );
 
@@ -354,6 +392,7 @@ export class WikiIngestEngine {
               slug,
               severity: "HIGH",
               summary: `Page '${slug}' compile update blocked by 70% anti-shrink guard.`,
+              acl_roles: params.aclRoles,
             }),
           );
         }
@@ -375,6 +414,7 @@ export class WikiIngestEngine {
         reason: `ingest:${rawSource.source_id}`,
         authorId: ctx.user_id,
         contributions: [contrib],
+        callerCtx: ctx,
       });
     }
 
@@ -395,6 +435,7 @@ export class WikiIngestEngine {
       reason: `ingest:${rawSource.source_id}`,
       authorId: ctx.user_id,
       contributions: [contrib],
+      callerCtx: ctx,
     });
   }
 
@@ -402,6 +443,8 @@ export class WikiIngestEngine {
     ctx: RequestContext,
     sourceId: string,
   ): Promise<Record<string, unknown>> {
+    const existingRaw = await this.store.getRawSource(ctx, sourceId);
+    const retractedAcl = existingRaw ? [...existingRaw.acl_roles].sort() : [...ctx.acl_roles].sort();
     const res = await this.store.deleteRawSource(ctx, sourceId);
     if (!res.deleted) {
       return { retracted: false, deleted_pages: [], recompile_pages: [] };
@@ -420,6 +463,7 @@ export class WikiIngestEngine {
 
     for (const slug of recompilePages) {
       const existingPage = await this.store.getPage(ctx, slug);
+      let reviewAcl = existingPage ? [...existingPage.frontmatter.acl_roles] : retractedAcl;
       if (existingPage !== null) {
         const entityTokens = [
           existingPage.frontmatter.title,
@@ -430,7 +474,7 @@ export class WikiIngestEngine {
         const rebuiltSections: string[] = [];
         const survivingRels: string[] = [];
         const survivingTags = new Set<string>();
-        const survivingAcl = new Set<string>();
+        const survivingAclSets: ReadonlySet<string>[] = [];
 
         for (const src of survivingSources) {
           const matching = src.content
@@ -444,13 +488,13 @@ export class WikiIngestEngine {
             );
             survivingRels.push(src.rel_path);
             survivingTags.add(src.category);
-            for (const r of src.acl_roles) {
-              survivingAcl.add(r);
-            }
+            survivingAclSets.push(src.acl_roles);
           }
         }
 
         if (rebuiltSections.length > 0) {
+          const computedAcl = intersectAclRoleSets(survivingAclSets);
+          reviewAcl = computedAcl;
           const rebuiltBody =
             `# ${primaryToken}\n\n` +
             "## 已核验原文事实 ([src])\n\n" +
@@ -462,10 +506,7 @@ export class WikiIngestEngine {
               survivingTags.size > 0
                 ? [...survivingTags].sort()
                 : existingPage.frontmatter.tags,
-            acl_roles:
-              survivingAcl.size > 0
-                ? [...survivingAcl].sort()
-                : existingPage.frontmatter.acl_roles,
+            acl_roles: computedAcl,
             status: "active" as const,
             last_verified: new Date(),
           };
@@ -480,6 +521,7 @@ export class WikiIngestEngine {
                 reason: `retract_rebuild:${sourceId}`,
                 authorId: ctx.user_id,
                 allowHumanOverride: false,
+                callerCtx: ctx,
               },
             );
             rebuiltPages.push(slug);
@@ -498,6 +540,7 @@ export class WikiIngestEngine {
           summary: rebuiltPages.includes(slug)
             ? `Source '${sourceId}' was retracted; page '${slug}' was automatically rebuilt from surviving sources.`
             : `Source '${sourceId}' was retracted; page '${slug}' requires manual recompilation.`,
+          acl_roles: reviewAcl,
         }),
       );
     }
@@ -508,6 +551,7 @@ export class WikiIngestEngine {
         operation: "retract",
         summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${recompilePages.length}, rebuilt=${rebuiltPages.length})`,
         affected_slugs: [...deletedPages, ...recompilePages],
+        acl_roles: retractedAcl,
       }),
     );
 

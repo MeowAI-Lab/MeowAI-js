@@ -21,20 +21,20 @@ RUN npm ci --no-audit --no-fund \
 
 FROM node:24-slim AS runtime
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    MEOWFLOW_SQLITE_PATH=/data/meowflow.db
 
-RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow
+RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow \
+    && mkdir -p /data && chown 10001:10001 /data
 
 WORKDIR /workspace/MeowFlow
-COPY --from=builder /workspace/MeowCore/package.json /workspace/MeowCore/package.json
-COPY --from=builder /workspace/MeowCore/dist /workspace/MeowCore/dist
-COPY --from=builder /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
-COPY --from=builder /workspace/MeowFlow/package.json ./
-COPY --from=builder /workspace/MeowFlow/node_modules ./node_modules
-COPY --from=builder /workspace/MeowFlow/dist ./dist
-COPY --from=builder /workspace/MeowFlow/.agents ./.agents
-
-RUN mkdir -p /data && chown -R 10001:10001 /workspace /data
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowFlow/package.json ./
+COPY --from=builder --chown=10001:10001 /workspace/MeowFlow/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowFlow/dist ./dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowFlow/.agents ./.agents
 
 USER 10001:10001
 EXPOSE 8010

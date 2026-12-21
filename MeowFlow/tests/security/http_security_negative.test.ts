@@ -236,7 +236,7 @@ describe("HTTP security negative tests", () => {
         headers: { authorization: "Bearer dev-sales-token" },
       });
       expect(blocked.statusCode).not.toBe(404);
-      expect(blocked.statusCode).toBe(500);
+      expect(blocked.statusCode).toBe(409);
     } finally {
       await errApp.close();
     }

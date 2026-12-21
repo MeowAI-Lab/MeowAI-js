@@ -172,7 +172,7 @@ export function resolveNativePermissionConfig(input: {
     input.managed_locks.disable_bypass_permissions_mode
   ) {
     throw new HarnessCapabilityError(
-      "MANAGED_HARD_LOCK: disable_bypass_permissions_mode=True forbids SANDBOXED_AUTO / bypassPermissions",
+      "MANAGED_HARD_LOCK: disable_bypass_permissions_mode=true forbids SANDBOXED_AUTO / bypassPermissions",
     );
   }
   return { ...PERMISSION_MODE_CROSS_MAP[input.harness_kind][input.requested_tier] };

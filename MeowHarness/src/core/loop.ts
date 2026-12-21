@@ -6,10 +6,14 @@ import { ToolArgumentValidator } from "@meowai/core";
 
 import type { EventSourcedTranscriptStore } from "./transcript.js";
 import {
+  ApprovalRequiredError,
+  BudgetExceededError,
+  CircuitOpenError,
   HookBlockedError,
   LoopDetectedError,
-  MeowHarnessError,
   PolicyDeniedError,
+  ReceiptVerificationError,
+  TerminalBusinessError,
   ToolResultEnvelope,
 } from "../domain/errors.js";
 import {
@@ -48,6 +52,7 @@ import {
   HookEngine,
   HookEvent,
   PlanModeController,
+  escapeHookContext,
 } from "../vehicles/governance/hooks-and-plan.js";
 import {
   GovernancePolicyEngine,
@@ -57,8 +62,8 @@ import {
   OTelGenAIRecorder,
   createGenAISpan,
   parseOrMintTraceparent,
-  perAnextSpan,
   sanitizeMetricLabel,
+  withActiveSpan,
 } from "../vehicles/observability/otel.js";
 import {
   DoomLoopDetector,
@@ -185,7 +190,7 @@ export class PureHarnessLoop {
       new OTelGenAIRecorder({ allowedTools: Object.keys(this.tool_map) });
     this.evidence_registry = options.evidenceRegistry ?? null;
     this.transcript = options.transcript ?? null;
-    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "loop" });
+    this.env = options.env ?? new DeterministicEnv();
   }
 
   private newRunBudget(): PerRunBudgetController {
@@ -286,28 +291,62 @@ export class PureHarnessLoop {
       return invalidTr;
     }
 
-    const validatedArgs = val.arguments;
-    fidesGuard.assertToolSafe({ toolName: tool.spec.name, arguments: validatedArgs });
+    let effectiveArgs = val.arguments;
+    fidesGuard.assertToolSafe({ toolName: tool.spec.name, arguments: effectiveArgs });
     await this.policy.authorizeTool({
       spec: tool.spec,
-      arguments: validatedArgs,
+      arguments: effectiveArgs,
       principal,
       mode: this.plan_mode.mode,
       receipts: options.receipts ?? null,
     });
-    await this.hooks.dispatch(HookEvent.PRE_TOOL_USE, {
+    const preOutcomes = await this.hooks.dispatch(HookEvent.PRE_TOOL_USE, {
       tool_name: tool.spec.name,
-      arguments: validatedArgs,
+      arguments: effectiveArgs,
       surface,
     });
+    const hookContexts: string[] = [];
+    for (const outcome of preOutcomes) {
+      if (outcome.updated_input !== null) {
+        const reval = ToolArgumentValidator.validate(enforceSchema, outcome.updated_input);
+        if (!reval.ok) {
+          throw new PolicyDeniedError(
+            `PreToolUse hook returned invalid updated_input: ${reval.hint ?? reval.error_code ?? "INVALID_ARGUMENTS"}`,
+            { ruleId: "HOOK_INVALID_UPDATED_INPUT" },
+          );
+        }
+        fidesGuard.assertToolSafe({ toolName: tool.spec.name, arguments: reval.arguments });
+        await this.policy.authorizeTool({
+          spec: tool.spec,
+          arguments: reval.arguments,
+          principal,
+          mode: this.plan_mode.mode,
+          receipts: options.receipts ?? null,
+        });
+        effectiveArgs = reval.arguments;
+      }
+      if (outcome.additional_context && outcome.additional_context.trim()) {
+        hookContexts.push(escapeHookContext(outcome.additional_context));
+      }
+    }
 
     let tr: ToolResult;
+    const timeoutMs = Math.max(1, Math.round(tool.spec.timeout_seconds * 1000));
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const env = await tool.execute({
-        arguments: validatedArgs,
+      const execPromise = tool.execute({
+        arguments: effectiveArgs,
         principal,
         idempotencyKey,
       });
+      const env = await Promise.race([
+        execPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("__TOOL_TIMEOUT__"));
+          }, timeoutMs);
+        }),
+      ]);
       tr = createToolResult({
         call_id: call.call_id,
         tool_name: tool.spec.name,
@@ -315,16 +354,52 @@ export class PureHarnessLoop {
         is_error: !env.ok,
       });
     } catch (exc) {
-      const name = exc instanceof Error ? exc.name : "Error";
-      const msg = exc instanceof Error ? exc.message : String(exc);
+      if (exc instanceof Error && exc.message === "__TOOL_TIMEOUT__") {
+        tr = createToolResult({
+          call_id: call.call_id,
+          tool_name: tool.spec.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: "TOOL_TIMEOUT",
+            hint: `Tool '${tool.spec.name}' timed out after ${tool.spec.timeout_seconds}s.`,
+          }),
+          is_error: true,
+        });
+      } else {
+        const name = exc instanceof Error ? exc.name : "Error";
+        const msg = exc instanceof Error ? exc.message : String(exc);
+        tr = createToolResult({
+          call_id: call.call_id,
+          tool_name: tool.spec.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: "TOOL_RUNTIME_ERROR",
+            hint: `${name}: ${msg}`,
+          }),
+          is_error: true,
+        });
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+
+    if (hookContexts.length > 0) {
+      const wrappedCtx = `<hook_context>${hookContexts.join("\n")}</hook_context>`;
+      const mergedHint = tr.envelope.hint ? `${tr.envelope.hint}\n${wrappedCtx}` : wrappedCtx;
       tr = createToolResult({
-        call_id: call.call_id,
-        tool_name: tool.spec.name,
-        envelope: ToolResultEnvelope.failure({
-          errorCode: "TOOL_RUNTIME_ERROR",
-          hint: `${name}: ${msg}`,
+        call_id: tr.call_id,
+        tool_name: tr.tool_name,
+        envelope: new ToolResultEnvelope({
+          status: tr.envelope.status,
+          ok: tr.envelope.ok,
+          data: tr.envelope.data,
+          error_code: tr.envelope.error_code,
+          hint: mergedHint,
+          truncated: tr.envelope.truncated,
+          has_more: tr.envelope.has_more,
+          next_cursor: tr.envelope.next_cursor,
+          idempotency_key: tr.envelope.idempotency_key,
         }),
-        is_error: true,
+        is_error: tr.is_error,
+        taint: tr.taint,
       });
     }
 
@@ -333,7 +408,7 @@ export class PureHarnessLoop {
     tr = this.compaction.spillToolResultIfOversized(tr);
     doomGuard.observeTool({
       toolName: tool.spec.name,
-      arguments: call.arguments,
+      arguments: effectiveArgs,
       isError: tr.is_error,
     });
     await this.hooks.dispatch(
@@ -370,10 +445,18 @@ export class PureHarnessLoop {
       );
     } catch (exc) {
       if (
+        exc instanceof LoopDetectedError ||
+        exc instanceof ApprovalRequiredError ||
+        exc instanceof BudgetExceededError ||
+        exc instanceof ReceiptVerificationError
+      ) {
+        throw exc;
+      }
+      if (
         exc instanceof PolicyDeniedError ||
         exc instanceof HookBlockedError ||
-        exc instanceof LoopDetectedError ||
-        exc instanceof MeowHarnessError
+        exc instanceof CircuitOpenError ||
+        exc instanceof TerminalBusinessError
       ) {
         return createToolResult({
           call_id: call.call_id,
@@ -534,13 +617,34 @@ export class PureHarnessLoop {
         month: `month:${options.principal.tenant_id}:${nowIso.slice(0, 7)}`,
         total: `total:${options.principal.tenant_id}`,
       };
-      const res = await runBudget.reserve({
-        reservationId: this.env.id_gen.nextId("res"),
-        model: activeModel,
-        estimatedInputTokens: estIn,
-        maxOutputTokens: maxTokens,
-        windowKeys: winKeys,
-      });
+      let res;
+      try {
+        res = await runBudget.reserve({
+          reservationId: this.env.id_gen.nextId("res"),
+          model: activeModel,
+          estimatedInputTokens: estIn,
+          maxOutputTokens: maxTokens,
+          windowKeys: winKeys,
+        });
+      } catch (exc) {
+        if (exc instanceof BudgetExceededError) {
+          emit("budget_exceeded", { error_code: exc.error_code, message: exc.message });
+          return {
+            run_id: runId,
+            session_id: sessionId,
+            stop_reason: StopReason.BUDGET_EXCEEDED,
+            steps_used: stepsUsed,
+            workspace_mutated: workspaceMutated,
+            verifier_status: lastVerifierStatus,
+            final_answer: finalAnswer,
+            messages,
+            total_usage: totalUsage,
+            exact_usd_spent: runBudget.settled_usd.toString(),
+            events,
+          };
+        }
+        throw exc;
+      }
       const [traceId, spanId] = parseOrMintTraceparent(null, {
         seedKey: `${runId}:${stepsUsed}`,
       });
@@ -561,15 +665,19 @@ export class PureHarnessLoop {
         });
       };
 
+      let billedModel = activeModel;
       let response: ModelResponse;
       try {
-        response = await perAnextSpan(spanId, async () =>
+        response = await withActiveSpan(spanId, async () =>
           this.resilience.executeWithRecovery({
             model: activeModel,
             messages: prepared,
             providerOptions: cacheHints,
             maxTokens,
             callFn: rawCall,
+            onModelSwitch: (nextModel) => {
+              billedModel = nextModel;
+            },
           }),
         );
       } catch (exc) {
@@ -582,7 +690,7 @@ export class PureHarnessLoop {
             operation_name: "chat",
             status: "ERROR",
             attributes: {
-              "gen_ai.request.model": sanitizeMetricLabel(activeModel, {
+              "gen_ai.request.model": sanitizeMetricLabel(billedModel, {
                 allowlist: this.otel.allowed_models,
               }),
             },
@@ -591,7 +699,7 @@ export class PureHarnessLoop {
         throw exc;
       }
 
-      const actualUsd = await runBudget.settle(res, response.usage);
+      const actualUsd = await runBudget.settle(res, response.usage, { actualModel: billedModel });
       this.compaction.calibrateAfterResponse(estIn, response.usage);
       response = runFides.guardModelOutput(response);
       if (this.evidence_registry !== null && response.message.content) {
@@ -674,56 +782,131 @@ export class PureHarnessLoop {
         const toolResults: ToolResult[] = [];
         const readBatch: Array<readonly [ToolCall, ToolProtocol]> = [];
 
-        for (const tc of response.message.tool_calls) {
-          const toolObj = Object.hasOwn(this.tool_map, tc.name)
-            ? this.tool_map[tc.name]
-            : undefined;
-          if (!toolObj) {
-            await this.flushReadBatch(readBatch, toolResults, options.principal, {
-              runFides,
-              runDoomLoop,
-            });
-            toolResults.push(
-              createToolResult({
-                call_id: tc.call_id,
-                tool_name: tc.name,
-                envelope: ToolResultEnvelope.failure({
-                  errorCode: "UNKNOWN_TOOL",
-                  hint: `Tool '${tc.name}' not found. Available: ${JSON.stringify(sortedToolKeys)}`,
+        try {
+          for (const tc of response.message.tool_calls) {
+            const toolObj = Object.hasOwn(this.tool_map, tc.name)
+              ? this.tool_map[tc.name]
+              : undefined;
+            if (!toolObj) {
+              await this.flushReadBatch(readBatch, toolResults, options.principal, {
+                runFides,
+                runDoomLoop,
+              });
+              toolResults.push(
+                createToolResult({
+                  call_id: tc.call_id,
+                  tool_name: tc.name,
+                  envelope: ToolResultEnvelope.failure({
+                    errorCode: "UNKNOWN_TOOL",
+                    hint: `Tool '${tc.name}' not found. Available: ${JSON.stringify(sortedToolKeys)}`,
+                  }),
+                  is_error: true,
                 }),
-                is_error: true,
-              }),
-            );
-            continue;
-          }
-          if (parallelReads && toolObj.spec.permission_tier === PermissionTier.L0_READ) {
-            readBatch.push([tc, toolObj]);
-          } else {
-            await this.flushReadBatch(readBatch, toolResults, options.principal, {
-              runFides,
-              runDoomLoop,
-            });
-            const pair =
-              options.receiptsByTool && Object.hasOwn(options.receiptsByTool, tc.name)
-                ? (options.receiptsByTool[tc.name] ?? null)
-                : null;
-            const idemArg = tc.arguments["idempotency_key"];
-            const tr = await this.executeToolPaired(tc, toolObj, options.principal, {
-              idempotencyKey: typeof idemArg === "string" ? idemArg : null,
-              receipts: pair,
-              runFides,
-              runDoomLoop,
-            });
-            if (toolObj.spec.mutates_workspace && tr.envelope.ok) {
-              workspaceMutated = true;
+              );
+              continue;
             }
-            toolResults.push(tr);
+            if (parallelReads && toolObj.spec.permission_tier === PermissionTier.L0_READ) {
+              readBatch.push([tc, toolObj]);
+            } else {
+              await this.flushReadBatch(readBatch, toolResults, options.principal, {
+                runFides,
+                runDoomLoop,
+              });
+              const pair =
+                options.receiptsByTool && Object.hasOwn(options.receiptsByTool, tc.name)
+                  ? (options.receiptsByTool[tc.name] ?? null)
+                  : null;
+              const idemArg = tc.arguments["idempotency_key"];
+              const tr = await this.executeToolPaired(tc, toolObj, options.principal, {
+                idempotencyKey: typeof idemArg === "string" ? idemArg : null,
+                receipts: pair,
+                runFides,
+                runDoomLoop,
+              });
+              if (toolObj.spec.mutates_workspace && tr.envelope.ok) {
+                workspaceMutated = true;
+              }
+              toolResults.push(tr);
+            }
           }
+          await this.flushReadBatch(readBatch, toolResults, options.principal, {
+            runFides,
+            runDoomLoop,
+          });
+        } catch (exc) {
+          if (exc instanceof LoopDetectedError) {
+            emit("loop_detected", { error_code: exc.error_code, message: exc.message });
+            return {
+              run_id: runId,
+              session_id: sessionId,
+              stop_reason: StopReason.LOOP_DETECTED,
+              steps_used: stepsUsed,
+              workspace_mutated: workspaceMutated,
+              verifier_status: lastVerifierStatus,
+              final_answer: finalAnswer,
+              messages,
+              total_usage: totalUsage,
+              exact_usd_spent: runBudget.settled_usd.toString(),
+              events,
+            };
+          }
+          if (exc instanceof ApprovalRequiredError) {
+            emit("approval_required", {
+              ticket_id: exc.ticket_id,
+              action_digest: exc.action_digest,
+              message: exc.message,
+            });
+            return {
+              run_id: runId,
+              session_id: sessionId,
+              stop_reason: StopReason.REQUIRES_ACTION,
+              steps_used: stepsUsed,
+              workspace_mutated: workspaceMutated,
+              verifier_status: lastVerifierStatus,
+              final_answer: finalAnswer,
+              messages,
+              total_usage: totalUsage,
+              exact_usd_spent: runBudget.settled_usd.toString(),
+              events,
+            };
+          }
+          if (exc instanceof BudgetExceededError) {
+            emit("budget_exceeded", { error_code: exc.error_code, message: exc.message });
+            return {
+              run_id: runId,
+              session_id: sessionId,
+              stop_reason: StopReason.BUDGET_EXCEEDED,
+              steps_used: stepsUsed,
+              workspace_mutated: workspaceMutated,
+              verifier_status: lastVerifierStatus,
+              final_answer: finalAnswer,
+              messages,
+              total_usage: totalUsage,
+              exact_usd_spent: runBudget.settled_usd.toString(),
+              events,
+            };
+          }
+          if (exc instanceof ReceiptVerificationError) {
+            emit("receipt_verification_failed", {
+              error_code: exc.error_code,
+              message: exc.message,
+            });
+            return {
+              run_id: runId,
+              session_id: sessionId,
+              stop_reason: StopReason.ABORTED,
+              steps_used: stepsUsed,
+              workspace_mutated: workspaceMutated,
+              verifier_status: lastVerifierStatus,
+              final_answer: finalAnswer,
+              messages,
+              total_usage: totalUsage,
+              exact_usd_spent: runBudget.settled_usd.toString(),
+              events,
+            };
+          }
+          throw exc;
         }
-        await this.flushReadBatch(readBatch, toolResults, options.principal, {
-          runFides,
-          runDoomLoop,
-        });
 
         for (const tr of toolResults) {
           emit("tool_executed", {

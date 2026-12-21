@@ -152,7 +152,7 @@ export class EnterpriseIdentityAndScimManager {
     return p.password_version;
   }
 
-  /** SCIM 2.0 Instant Offboarding Kill: tombstone + cascade revoke all keys/bindings + kill sandboxes. */
+  /** SCIM 2.0 Instant Offboarding Kill: tombstone + cascade to sponsored service accounts + revoke all keys/bindings + kill sandboxes. */
   public scimOffboardUserInstantKill(
     principalId: string,
     options: {
@@ -164,13 +164,38 @@ export class EnterpriseIdentityAndScimManager {
     if (!p) {
       throw new Error(`Principal not found: ${principalId}`);
     }
-    p.disabled = true;
-    p.updated_at = utcNowIso();
+
+    const targets = new Set<string>([principalId]);
+    const cascadedServiceAccounts: string[] = [];
+    const queue: string[] = [principalId];
+    while (queue.length > 0) {
+      const sponsorId = queue.shift()!;
+      for (const candidate of this._principals.values()) {
+        if (
+          candidate.kind === "service_account" &&
+          candidate.human_sponsor === sponsorId &&
+          !targets.has(candidate.principal_id)
+        ) {
+          targets.add(candidate.principal_id);
+          cascadedServiceAccounts.push(candidate.principal_id);
+          queue.push(candidate.principal_id);
+        }
+      }
+    }
+
+    const nowIso = utcNowIso();
+    for (const pid of targets) {
+      const targetPrincipal = this._principals.get(pid);
+      if (targetPrincipal) {
+        targetPrincipal.disabled = true;
+        targetPrincipal.updated_at = nowIso;
+      }
+    }
 
     const revokedKeys: string[] = [];
     const revokedBindings: string[] = [];
     for (const vk of this._virtual_keys.values()) {
-      if (vk.principal_id === principalId && !vk.revoked) {
+      if (targets.has(vk.principal_id) && !vk.revoked) {
         vk.revoked = true;
         revokedKeys.push(vk.key_id);
         for (const bid of vk.vault_binding_ids) {
@@ -180,16 +205,21 @@ export class EnterpriseIdentityAndScimManager {
       }
     }
 
-    const killedSandboxes = options.on_kill_user_sandboxes
-      ? options.on_kill_user_sandboxes(principalId)
-      : [];
+    const killedSandboxes: string[] = [];
+    if (options.on_kill_user_sandboxes) {
+      for (const pid of targets) {
+        killedSandboxes.push(...options.on_kill_user_sandboxes(pid));
+      }
+    }
     const event: Record<string, unknown> = {
       principal_id: principalId,
+      org_id: p.org_id,
       tombstone_set: true,
+      cascaded_service_accounts: cascadedServiceAccounts,
       revoked_virtual_keys: revokedKeys,
       cascade_revoked_vault_bindings: revokedBindings,
       killed_sandboxes: killedSandboxes,
-      timestamp: utcNowIso(),
+      timestamp: nowIso,
     };
     this._offboarding_log.push(event);
     return event;

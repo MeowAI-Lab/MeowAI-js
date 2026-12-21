@@ -9,7 +9,7 @@
       "action": "deny",
       "bypass_immune": true,
       "command_patterns": [
-        "(?i)(?:^|[;&|()\\n])\\s*(?:rm\\s+-rf\\s+/|sudo\\b|mkfs\\b|dd\\s+if=)"
+        "(?:^|[;&|()\\n])\\s*(?:rm\\s+-rf\\s+/|sudo\\b|mkfs\\b|dd\\s+if=)"
       ],
       "reason": "L3 destructive shell commands are unconditionally blocked"
     },

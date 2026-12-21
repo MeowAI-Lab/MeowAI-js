@@ -4,6 +4,7 @@
 
 import {
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
   resolveAllowedHosts,
@@ -11,11 +12,18 @@ import {
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, {
+  type FastifyError,
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
 
+import { PolicyDeniedError, WorkflowBlockedError } from "../domain/errors.js";
+import type { Principal } from "../domain/models.js";
 import { buildMcpServer } from "./mcp-server.js";
 import { registerFlowRestRoutes } from "./rest-sse.js";
-import { MeowFlowService } from "./service.js";
+import { MeowFlowService, NotFoundError } from "./service.js";
 
 export interface MeowFlowApp extends FastifyInstance {
   service: MeowFlowService;
@@ -25,6 +33,23 @@ export interface MeowFlowApp extends FastifyInstance {
 export interface CreateAppOptions {
   allowedHosts?: ReadonlySet<string> | null;
   rateLimitRpm?: number | null;
+  bodyLimit?: number;
+}
+
+function extractHostHeaderHostname(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/\\@?]/.test(trimmed)) {
+    return "";
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return "";
+    }
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return "";
+  }
 }
 
 async function handleStatelessFlowMcp(
@@ -32,7 +57,11 @@ async function handleStatelessFlowMcp(
   reply: FastifyReply,
   service: MeowFlowService,
 ): Promise<unknown> {
-  const perReqServer = buildMcpServer(service);
+  const principal = getMcpAuthPrincipal<Principal>(request);
+  if (!principal) {
+    return reply.code(401).send({ detail: "Missing verified MCP authentication principal." });
+  }
+  const perReqServer = buildMcpServer(service, { defaultPrincipal: principal });
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
   });
@@ -58,9 +87,29 @@ export function createApp(
       : resolveAllowedHosts("meowflow");
   const mcpServer = buildMcpServer(svc);
 
-  const app = Fastify({ logger: false }) as unknown as MeowFlowApp;
-  app.service = svc;
-  app.mcpServer = mcpServer;
+  const app = Fastify({
+    logger: false,
+    bodyLimit: options.bodyLimit ?? 2_000_000,
+  }) as unknown as MeowFlowApp;
+  app.decorate("service", svc);
+  app.decorate("mcpServer", mcpServer);
+
+  app.setErrorHandler((err: FastifyError | Error, _request, reply) => {
+    if (err instanceof WorkflowBlockedError) {
+      return reply.code(409).send({ detail: err.message, code: err.error_code });
+    }
+    if (err instanceof PolicyDeniedError) {
+      return reply.code(403).send({ detail: err.message, code: err.error_code });
+    }
+    if (err instanceof NotFoundError) {
+      return reply.code(404).send({ detail: err.message });
+    }
+    const statusCode =
+      "statusCode" in err && typeof err.statusCode === "number" && err.statusCode >= 400
+        ? err.statusCode
+        : 500;
+    return reply.code(statusCode).send({ detail: err.message || "Internal Server Error" });
+  });
 
   // Install HTTP rate-limiting & metrics FIRST so unauthenticated /mcp floods are rate-limited (429).
   installStandardHttpGovernance(app, {
@@ -69,20 +118,14 @@ export function createApp(
     killSwitchProvider: () => svc.control_plane.level,
   });
 
-  // DNS Rebinding Guard: reject untrusted Host headers on all REST & MCP endpoints (fail-closed even on empty Set).
+  // DNS Rebinding Guard: fail-closed on missing, empty, malformed, or untrusted Host headers.
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
-    let hostName = "";
-    if (rawHost.startsWith("[")) {
-      const endBracket = rawHost.indexOf("]");
-      hostName = (endBracket > 0 ? rawHost.slice(1, endBracket) : rawHost).trim().toLowerCase();
-    } else {
-      hostName = rawHost.split(":")[0]?.trim().toLowerCase() ?? "";
-    }
-    if (hostName && !effectiveHosts.has(hostName)) {
+    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
+    const hostName = extractHostHeaderHostname(rawHost);
+    if (!hostName || !effectiveHosts.has(hostName)) {
       return reply
         .code(403)
-        .send(`Forbidden Host header '${hostName}' (DNS Rebinding Guard)`);
+        .send(`Forbidden Host header '${hostName || "<missing>"}' (DNS Rebinding Guard)`);
     }
     return undefined;
   });

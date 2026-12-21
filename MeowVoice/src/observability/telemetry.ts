@@ -57,13 +57,15 @@ export class VoiceSpanRecord {
  */
 export class VoiceTelemetryCollector {
   public readonly privacy_mode: string;
+  public readonly max_spans: number;
   private readonly _spans: VoiceSpanRecord[] = [];
 
-  public constructor(privacyMode = "metadata_only") {
+  public constructor(privacyMode = "metadata_only", options: { maxSpans?: number } = {}) {
     if (privacyMode !== "metadata_only") {
       throw new Error("VoiceTelemetryCollector requires privacy_mode='metadata_only'");
     }
     this.privacy_mode = privacyMode;
+    this.max_spans = Math.max(1, options.maxSpans ?? 5_000);
   }
 
   public recordSpan(input: {
@@ -84,6 +86,9 @@ export class VoiceTelemetryCollector {
       attributes: sanitized,
     });
     this._spans.push(rec);
+    if (this._spans.length > this.max_spans) {
+      this._spans.splice(0, this._spans.length - this.max_spans);
+    }
     return rec;
   }
 

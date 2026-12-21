@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-import { FailMode, RiskTier, createPrincipal } from "../domain/models.js";
+import { FailMode, type Principal, RiskTier, createPrincipal } from "../domain/models.js";
 import { MEOWGATE_VERSION } from "../version.js";
 import { MeowGateSidecar } from "./sidecar-sdk.js";
 
@@ -28,17 +28,22 @@ function toolResult(payload: Record<string, unknown>) {
   };
 }
 
-export function createStatelessMcpServer(sidecar: MeowGateSidecar): McpServer {
+export function createStatelessMcpServer(
+  sidecar: MeowGateSidecar,
+  principal?: Principal | null,
+): McpServer {
   const mcp = new McpServer(
     { name: "MeowGate", version: MEOWGATE_VERSION },
     { instructions: MCP_INSTRUCTIONS },
   );
-  const defaultPrincipal = createPrincipal({
-    tenant_id: "tenant_default",
-    user_id: "mcp_caller",
-    roles: ["engineer"],
-    scopes: ["read", "write"],
-  });
+  const effectivePrincipal: Principal =
+    principal ??
+    createPrincipal({
+      tenant_id: "tenant_default",
+      user_id: "mcp_stdio_local",
+      roles: ["engineer"],
+      scopes: ["read", "write"],
+    });
 
   mcp.registerTool(
     "meowgate_route",
@@ -54,7 +59,7 @@ export function createStatelessMcpServer(sidecar: MeowGateSidecar): McpServer {
     async ({ text, mime_type }) => {
       const [dec, tp] = await sidecar.preRoute({
         text,
-        principal: defaultPrincipal,
+        principal: effectivePrincipal,
         mimeType: mime_type,
       });
       return toolResult({ traceparent: tp, decision: dec });
@@ -75,7 +80,7 @@ export function createStatelessMcpServer(sidecar: MeowGateSidecar): McpServer {
     async ({ document_text, mime_type }) => {
       const [out, tp] = await sidecar.extractAndCheckCompliance({
         documentText: document_text,
-        principal: defaultPrincipal,
+        principal: effectivePrincipal,
         mimeType: mime_type,
       });
       return toolResult({ traceparent: tp, ...out });
@@ -106,9 +111,42 @@ export function createStatelessMcpServer(sidecar: MeowGateSidecar): McpServer {
         trustedUserIntent: trusted_user_intent,
         proposedAction: proposed_action,
         proposedArgs: proposed_args,
-        principal: defaultPrincipal,
+        principal: effectivePrincipal,
         riskTier: rt,
         failMode: FailMode.CLOSED,
+      });
+      return toolResult({ traceparent: tp, verdict });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_judge_output",
+    {
+      description:
+        "Calibrated cheap judge evaluating candidate output against a rubric with 128-bit nonce fencing and host score recomputation.",
+      inputSchema: {
+        rubric: z.string(),
+        candidate_output: z.string(),
+        expected_reference: z.string().nullable().optional(),
+        trailing_cache_prefix: z.string().nullable().optional(),
+        stop_gate: z.boolean().optional().default(false),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({
+      rubric,
+      candidate_output,
+      expected_reference,
+      trailing_cache_prefix,
+      stop_gate,
+    }) => {
+      const [verdict, tp] = await sidecar.judgeOutput({
+        rubric,
+        candidateOutput: candidate_output,
+        principal: effectivePrincipal,
+        expectedReference: expected_reference ?? null,
+        trailingCachePrefix: trailing_cache_prefix ?? null,
+        stopGate: stop_gate,
       });
       return toolResult({ traceparent: tp, verdict });
     },

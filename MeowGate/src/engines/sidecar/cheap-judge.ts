@@ -245,12 +245,14 @@ const PAIRWISE_CONTRACT: TypedSchemaContract<PairwiseOutput> = {
   },
 };
 
+const MAX_JUDGE_SCOPES = 10_000;
+
 export class CalibratedCheapJudge {
   public readonly gateway: ModelGatewayProtocol;
   public readonly provider: ProviderName;
   public readonly judge_model: string;
   public readonly stop_hook_block_cap: number;
-  public stop_blocks_used = 0;
+  private readonly stopBlocksByScope = new Map<string, number>();
   private readonly bgTasks = new Set<Promise<void>>();
 
   public constructor(options: {
@@ -265,6 +267,14 @@ export class CalibratedCheapJudge {
     this.stop_hook_block_cap = options.stopHookBlockCap ?? 3;
   }
 
+  public get stop_blocks_used(): number {
+    return this.stopBlocksByScope.get("__default__") ?? 0;
+  }
+
+  public stopBlocksUsedFor(scopeKey: string): number {
+    return this.stopBlocksByScope.get(scopeKey) ?? 0;
+  }
+
   public async judge(options: {
     rubric: string;
     candidateOutput: string;
@@ -272,6 +282,7 @@ export class CalibratedCheapJudge {
     deterministicChecks?: ReadonlyArray<readonly [string, (text: string) => boolean, number]>;
     blockerIds?: ReadonlySet<string>;
     trailingCachePrefix?: string | null;
+    tenantId?: string;
   }): Promise<JudgeVerdict> {
     const blockerIds = options.blockerIds ?? new Set<string>();
     const deterministicChecks = options.deterministicChecks ?? [];
@@ -330,6 +341,7 @@ export class CalibratedCheapJudge {
           contract: RAW_JUDGE_CONTRACT,
           reasoningEffort: "none",
           maxTokens: 384,
+          tenantId: options.tenantId,
         });
         rawOut = res.parsed;
         pathUsed = "cache_first";
@@ -348,6 +360,7 @@ export class CalibratedCheapJudge {
         contract: RAW_JUDGE_CONTRACT,
         reasoningEffort: "low",
         maxTokens: 384,
+        tenantId: options.tenantId,
       });
       rawOut = res.parsed;
       pathUsed = "isolated_low_effort";
@@ -384,15 +397,31 @@ export class CalibratedCheapJudge {
     rubric: string;
     candidateOutput: string;
     trailingCachePrefix?: string | null;
+    tenantId?: string;
+    runId?: string;
+    scopeKey?: string;
   }): Promise<JudgeVerdict> {
+    const scopeKey =
+      options.scopeKey ??
+      (options.tenantId
+        ? options.runId
+          ? `${options.tenantId}:${options.runId}`
+          : options.tenantId
+        : options.runId ?? "__default__");
     const verdict = await this.judge({
       rubric: options.rubric,
       candidateOutput: options.candidateOutput,
       trailingCachePrefix: options.trailingCachePrefix ?? null,
+      tenantId: options.tenantId,
     });
     if (!verdict.passed) {
-      this.stop_blocks_used += 1;
-      if (this.stop_blocks_used >= this.stop_hook_block_cap) {
+      if (!this.stopBlocksByScope.has(scopeKey) && this.stopBlocksByScope.size >= MAX_JUDGE_SCOPES) {
+        const oldest = this.stopBlocksByScope.keys().next().value;
+        if (oldest !== undefined) this.stopBlocksByScope.delete(oldest);
+      }
+      const nextCount = (this.stopBlocksByScope.get(scopeKey) ?? 0) + 1;
+      this.stopBlocksByScope.set(scopeKey, nextCount);
+      if (nextCount >= this.stop_hook_block_cap) {
         return Object.freeze({ ...verdict, stop_block_cap_reached: true });
       }
     }

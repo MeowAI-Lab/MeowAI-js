@@ -36,12 +36,12 @@ export function assertCleanWritebackSession(options: {
   const origin = options.origin ?? "external_agent";
   if (options.threadPolluted) {
     throw new PollutedSessionWritebackError(
-      `Session from '${origin}' is marked thread_polluted=True (touched untrusted content/injection).`,
+      `Session from '${origin}' is marked thread_polluted=true (touched untrusted content/injection).`,
     );
   }
   if (!options.verifierPassed) {
     throw new PollutedSessionWritebackError(
-      `Session from '${origin}' has verifier_passed=False; only verified learnings may propose Wiki updates.`,
+      `Session from '${origin}' has verifier_passed=false; only verified learnings may propose Wiki updates.`,
     );
   }
 }

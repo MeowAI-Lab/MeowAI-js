@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { CommonToolName, type HarnessEventFrame, HarnessKind } from "../models.js";
 import {
   BaseHarnessV1Adapter,
+  HarnessCapabilityError,
   HarnessSessionHandle,
   type HarnessStartOptions,
   resolveNativePermissionConfig,
@@ -55,6 +56,9 @@ export class MeowHarnessAdapter extends BaseHarnessV1Adapter {
     handle: HarnessSessionHandle,
     options: { prompt: string },
   ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
     const itemId = `mh_${crypto.randomBytes(5).toString("hex")}`;
     return [
       handle.emit("item_started", { item_id: itemId, harness: "meowharness" }),
@@ -65,7 +69,7 @@ export class MeowHarnessAdapter extends BaseHarnessV1Adapter {
       }),
       handle.emit("file_change", {
         action: "modify",
-        path: "src/service_guard.py",
+        path: "src/service-guard.ts",
         verified_by: "meowharness_verifier",
       }),
       handle.emit("delta", {
@@ -111,6 +115,9 @@ export class MeowFlowAdapter extends BaseHarnessV1Adapter {
     handle: HarnessSessionHandle,
     options: { prompt: string },
   ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
     const itemId = `mf_${crypto.randomBytes(5).toString("hex")}`;
     return [
       handle.emit("item_started", { item_id: itemId, harness: "meowflow" }),
@@ -154,6 +161,9 @@ export class ScriptedHarnessAdapter extends BaseHarnessV1Adapter {
     handle: HarnessSessionHandle,
     options: { prompt: string },
   ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
     const itemId = `scr_${crypto.randomBytes(5).toString("hex")}`;
     return [
       handle.emit("item_started", { item_id: itemId, harness: "scripted" }),

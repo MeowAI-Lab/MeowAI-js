@@ -26,6 +26,9 @@ export interface ModelGatewayInvokeParams {
   providerOptions?: Record<string, unknown> | null;
   requestLogprobs?: boolean;
   toolFree?: boolean;
+  tenantId?: string;
+  runId?: string;
+  signal?: AbortSignal;
 }
 
 export interface ModelGatewayProtocol {

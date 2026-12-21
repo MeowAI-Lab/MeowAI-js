@@ -1,25 +1,33 @@
 # Optional production infrastructure for MeowHub (:8040 control plane + :8041 zero-credential egress proxy)
 # Local zero-Docker development uses built-in in-memory stores + ScriptedHarnessAdapter + live local :8041 proxy.
+# To enable `MEOWHUB_PROFILE=production`, supply non-default >=32B secrets & 64-hex vault master key via `.env`.
 services:
   postgres:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: meowhub
-      POSTGRES_PASSWORD: meowhub_dev_change_me
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowhub_dev_change_me}
       POSTGRES_DB: meowhub
     ports:
-      - "5437:5432"
+      - "${BIND_ADDR:-127.0.0.1}:5437:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U meowhub"]
+      test: ["CMD-SHELL", "pg_isready -U meowhub -d meowhub"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-meowhub_redis_dev_pass}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-meowhub_redis_dev_pass}
     ports:
-      - "6384:6379"
+      - "${BIND_ADDR:-127.0.0.1}:6384:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -32,16 +40,25 @@ services:
       dockerfile: MeowHub/Dockerfile
     command: ["serve", "--host", "0.0.0.0", "--port", "8040"]
     ports:
-      - "8040:8040"
+      - "${BIND_ADDR:-127.0.0.1}:8040:8040"
     environment:
-      MEOWHUB_PROFILE: production
-      MEOWHUB_DATABASE_URL: postgresql://meowhub:meowhub_dev_change_me@postgres:5432/meowhub
-      MEOWHUB_REDIS_URL: redis://redis:6379/0
-      MEOWHUB_EGRESS_PROXY_URL: http://meowhub-proxy:8041
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+      MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
+      MEOWHUB_DATABASE_URL: postgresql://meowhub:${POSTGRES_PASSWORD:-meowhub_dev_change_me}@postgres:5432/meowhub
+      MEOWHUB_REDIS_URL: redis://:${REDIS_PASSWORD:-meowhub_redis_dev_pass}@redis:6379/0
+      MEOWHUB_EGRESS_PROXY_HOST: meowhub-proxy
+      MEOWHUB_EGRESS_PROXY_PORT: "8041"
+      MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_SCIM_BEARER_TOKEN: ${MEOWHUB_SCIM_BEARER_TOKEN:-meowhub-dev-scim-token}
+      MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
+      MEOWHUB_VAULT_MASTER_KEY_HEX: ${MEOWHUB_VAULT_MASTER_KEY_HEX:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      meowhub-proxy:
         condition: service_healthy
 
   meowhub-proxy:
@@ -50,6 +67,16 @@ services:
       dockerfile: MeowHub/Dockerfile
     command: ["serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
     ports:
-      - "8041:8041"
+      - "${BIND_ADDR:-127.0.0.1}:8041:8041"
     environment:
-      MEOWHUB_PROFILE: production
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+      MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
+      MEOWHUB_HEALTH_PORT: "8041"
+      MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub-proxy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8041/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 5

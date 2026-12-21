@@ -2,7 +2,7 @@
  * Standalone `/v1/wiki/*` Fastify REST Router (100% Zero-RAG, Zero-Vector Dependency).
  */
 
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,6 +13,7 @@ import { z } from "zod";
 import type { RequestContext } from "../../domain/context.js";
 import { MeowWikiError } from "../../domain/errors.js";
 import { SignedReceiptSchema } from "../../security/approval.js";
+import { SAFE_BIZ_DATE_RE } from "../../wiki/dreaming.js";
 import { createRawSource, frontmatterToYamlDict, parseWikiMarkdown } from "../../wiki/models.js";
 import {
   WIKI_VIEW_KINDS,
@@ -22,7 +23,7 @@ import {
 } from "../../wiki/multi-view.js";
 import { safeUtf8Filename } from "../../wiki/raw-store.js";
 import type { WikiService } from "../../wiki/service.js";
-import { exportWikiSkillZip } from "../../wiki/skill-exporter.js";
+import { SAFE_SKILL_NAME_RE, exportWikiSkillZip } from "../../wiki/skill-exporter.js";
 import type { BearerAuthVerifier } from "../auth.js";
 
 const WikiRawSourcePayloadSchema = z
@@ -96,14 +97,18 @@ const WikiAutoFixPayloadSchema = z
 const WikiDreamPayloadSchema = z
   .object({
     session_notes: z.array(z.string()).optional().default([]),
-    biz_date: z.string().nullable().optional().default(null),
+    biz_date: z.string().regex(SAFE_BIZ_DATE_RE, "biz_date must be YYYY-MM-DD").nullable().optional().default(null),
     dry_run: z.boolean().optional().default(true),
   })
   .strict();
 
 const WikiSkillExportPayloadSchema = z
   .object({
-    skill_name: z.string().min(1).max(64).optional().default("enterprise-wiki-kb"),
+    skill_name: z
+      .string()
+      .regex(SAFE_SKILL_NAME_RE, "skill_name must match /^[a-zA-Z0-9_-]{1,64}$/")
+      .optional()
+      .default("enterprise-wiki-kb"),
     description_scope: z
       .string()
       .max(512)
@@ -119,6 +124,37 @@ const WikiVaultExportPayloadSchema = z
     vault_dir: z.string().min(1).max(512),
   })
   .strict();
+
+const WikiProbePayloadSchema = z
+  .object({
+    query: z.string().trim().min(1).max(2000),
+  })
+  .strict();
+
+const WikiRawSessionPayloadSchema = z
+  .object({
+    session_id: z.string().min(1).max(128),
+    title: z.string().min(1).max(256).optional(),
+    content: z.string().min(1),
+    thread_polluted: z.boolean().optional().default(false),
+    verifier_passed: z.boolean(),
+    origin: z.string().min(1).max(128).optional().default("external_agent"),
+  })
+  .strict();
+
+const WikiRevisionRollbackPayloadSchema = z
+  .object({
+    slug: z.string().trim().min(1).max(200),
+  })
+  .strict();
+
+function safeDecodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
 
 function queryStr(req: FastifyRequest, key: string): string | null {
   const q = req.query as Record<string, unknown> | undefined;
@@ -177,7 +213,7 @@ export function registerWikiRestRoutes(
   // ------------------------------------------------------------------
   app.post("/v1/wiki/sources", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
     const body = WikiRawSourcePayloadSchema.parse(req.body);
     reply.header("Cache-Control", "private, no-store");
 
@@ -197,7 +233,7 @@ export function registerWikiRestRoutes(
         .code(201)
         .send({ source_id: raw.source_id, rel_path: raw.rel_path, compile: compiled });
     }
-    const [, changed] = await wikiService.store.putRawSource(raw);
+    const [, changed] = await wikiService.store.putRawSource(raw, { callerCtx: ctx });
     return reply
       .code(201)
       .send({ source_id: raw.source_id, rel_path: raw.rel_path, changed });
@@ -242,7 +278,7 @@ export function registerWikiRestRoutes(
 
   app.delete("/v1/wiki/sources/:source_id", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_retract_source");
     const { source_id } = req.params as { source_id: string };
     const res = await wikiService.ingest_engine.retractSource(ctx, source_id);
     if (!res["retracted"]) {
@@ -253,7 +289,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/compile/:source_id", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
     const { source_id } = req.params as { source_id: string };
     const force = queryBool(req, "force", true);
     const src = await wikiService.store.getRawSource(ctx, source_id);
@@ -312,7 +348,10 @@ export function registerWikiRestRoutes(
 
   app.get("/v1/wiki/revisions/*", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    const slug = decodeURIComponent(String((req.params as Record<string, string>)["*"] ?? ""));
+    const slug = safeDecodePathParam(String((req.params as Record<string, string>)["*"] ?? ""));
+    if (slug === null) {
+      return reply.code(400).send({ error: "INVALID_URL_ENCODING", detail: "Malformed percent-encoding in slug." });
+    }
     const revs = await wikiService.store.listRevisions(ctx, slug);
     if (revs.length === 0) {
       return reply.code(404).send({ detail: "Wiki page not found or access denied." });
@@ -331,8 +370,11 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/rollback/*", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
-    const slug = decodeURIComponent(String((req.params as Record<string, string>)["*"] ?? ""));
+    wikiService.control_plane.assertWriteAllowed("wiki_rollback");
+    const slug = safeDecodePathParam(String((req.params as Record<string, string>)["*"] ?? ""));
+    if (slug === null) {
+      return reply.code(400).send({ error: "INVALID_URL_ENCODING", detail: "Malformed percent-encoding in slug." });
+    }
     const body = WikiRollbackPayloadSchema.parse(req.body);
     try {
       const restored = await wikiService.store.rollbackPage(ctx, slug, {
@@ -356,7 +398,10 @@ export function registerWikiRestRoutes(
 
   app.get("/v1/wiki/pages/*", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    const slug = decodeURIComponent(String((req.params as Record<string, string>)["*"] ?? ""));
+    const slug = safeDecodePathParam(String((req.params as Record<string, string>)["*"] ?? ""));
+    if (slug === null) {
+      return reply.code(400).send({ error: "INVALID_URL_ENCODING", detail: "Malformed percent-encoding in slug." });
+    }
     const startLine = queryInt(req, "start_line", 1);
     const endLine = queryOptInt(req, "end_line");
     const page = await wikiService.store.getPage(ctx, slug);
@@ -406,6 +451,8 @@ export function registerWikiRestRoutes(
         title: h.page.frontmatter.title,
         type: h.page.frontmatter.type,
         status: h.page.frontmatter.status,
+        version: h.page.frontmatter.version,
+        line_count: h.page.line_count,
         score: h.score,
         matched_via: h.matched_via,
         snippet: h.snippet,
@@ -426,7 +473,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/file-back", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_file_back");
     const body = WikiFileBackPayloadSchema.parse(req.body);
     return wikiService.query_engine.fileBack(ctx, {
       title: body.title,
@@ -442,7 +489,7 @@ export function registerWikiRestRoutes(
   // ------------------------------------------------------------------
   app.post("/v1/wiki/propose-edit", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
     const body = WikiProposeEditPayloadSchema.parse(req.body);
     try {
       return await wikiService.proposeEdit(ctx, {
@@ -465,6 +512,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/approvals/:ticket_id/resume", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
     const { ticket_id } = req.params as { ticket_id: string };
     const body = WikiResumeApprovalPayloadSchema.parse(req.body);
     return wikiService.resumeApprovedEdit(ctx, {
@@ -507,7 +555,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/lint/autofix", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_autofix");
     const body = WikiAutoFixPayloadSchema.parse(req.body ?? {});
     return wikiService.linter.autoFix(ctx, {
       createStubsForBrokenLinks: body.create_stubs_for_broken_links,
@@ -516,8 +564,12 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/dream", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
     const body = WikiDreamPayloadSchema.parse(req.body ?? {});
+    if (body.dry_run) {
+      wikiService.control_plane.assertServiceAvailable();
+    } else {
+      wikiService.control_plane.assertWriteAllowed("wiki_dream");
+    }
     return wikiService.dreamer.runNightlyDream(ctx, {
       sessionNotes: body.session_notes,
       bizDate: body.biz_date,
@@ -547,7 +599,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/export/obsidian-vault", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_export_vault");
     const body = WikiVaultExportPayloadSchema.parse(req.body);
     if (!ctx.acl_roles.has("admin")) {
       return reply.code(403).send({ detail: "ADMIN_ROLE_REQUIRED" });
@@ -561,10 +613,13 @@ export function registerWikiRestRoutes(
     ) {
       return reply.code(400).send({ detail: "VAULT_EXPORT_PATH_MUST_BE_RELATIVE_SUBDIR" });
     }
-    fs.mkdirSync(exportRoot, { recursive: true });
+    await fsp.mkdir(exportRoot, { recursive: true });
     let safeDir: string;
     try {
-      safeDir = resolveContainedPath(exportRoot, rawTarget);
+      const safeTenantSegment = safeUtf8Filename(ctx.tenant_id, { suffix: "" });
+      const tenantRoot = resolveContainedPath(exportRoot, safeTenantSegment);
+      await fsp.mkdir(tenantRoot, { recursive: true });
+      safeDir = resolveContainedPath(tenantRoot, rawTarget);
     } catch (err) {
       if (err instanceof SandboxSecurityError) {
         return reply.code(403).send({ detail: err.message });
@@ -579,9 +634,8 @@ export function registerWikiRestRoutes(
   // ------------------------------------------------------------------
   app.post("/v1/wiki/probe", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const query = String(body["query"] ?? "").trim();
-    return wikiService.search_engine.absoluteHybridProbe(ctx, query);
+    const body = WikiProbePayloadSchema.parse(req.body ?? {});
+    return wikiService.search_engine.absoluteHybridProbe(ctx, body.query);
   });
 
   app.get("/v1/wiki/views/:view_kind", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -599,23 +653,22 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/raw/sessions", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
-    const body = (req.body ?? {}) as Record<string, unknown>;
+    wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
+    const body = WikiRawSessionPayloadSchema.parse(req.body ?? {});
     assertCleanWritebackSession({
-      threadPolluted: Boolean(body["thread_polluted"] ?? false),
-      verifierPassed: Boolean(body["verifier_passed"] ?? false),
-      origin: String(body["origin"] ?? "external_agent"),
+      threadPolluted: body.thread_polluted,
+      verifierPassed: body.verifier_passed,
+      origin: body.origin,
     });
-    const sessionId = String(body["session_id"] ?? "sess_unknown");
-    const title = String(body["title"] ?? `Postmortem ${sessionId}`);
-    const content = String(body["content"] ?? "");
+    const sessionId = body.session_id;
+    const title = body.title ?? `Postmortem ${sessionId}`;
     const raw = createRawSource({
       source_id: `session_${sessionId}`,
       tenant_id: ctx.tenant_id,
       title,
       rel_path: `raw/sessions/${safeUtf8Filename(sessionId, { suffix: ".md" })}`,
       category: "postmortem",
-      content,
+      content: body.content,
       acl_roles: ctx.acl_roles,
     });
     const res = await wikiService.ingest_engine.ingestSource(ctx, raw);
@@ -624,14 +677,17 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/revisions/:version/rollback", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertWriteAllowed("wiki_rollback");
     const rawVer = (req.params as { version: string }).version;
-    const version = Number.parseInt(rawVer, 10);
-    if (Number.isNaN(version) || version < 1) {
+    if (!/^\d+$/.test(rawVer)) {
       return reply.code(422).send({ detail: `Invalid revision version: ${rawVer}` });
     }
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const slug = String(body["slug"] ?? "").trim();
+    const version = Number.parseInt(rawVer, 10);
+    if (!Number.isSafeInteger(version) || version < 1) {
+      return reply.code(422).send({ detail: `Invalid revision version: ${rawVer}` });
+    }
+    const body = WikiRevisionRollbackPayloadSchema.parse(req.body ?? {});
+    const slug = body.slug;
     const revs = await wikiService.store.listRevisions(ctx, slug);
     const target = revs.find((r) => r.version === version);
     if (!target) {
@@ -654,6 +710,7 @@ export function registerWikiRestRoutes(
       reason: `saga_rollback_to_v${version}`,
       authorId: ctx.user_id,
       expectedVersion: current.frontmatter.version,
+      callerCtx: ctx,
     });
     return {
       rolled_back: true,

@@ -35,6 +35,9 @@ export interface ApprovalTicket {
   agent_receipt: SignedExecutionReceipt | null;
 }
 
+const DEFAULT_MAX_TICKETS = 50_000;
+const DEFAULT_MAX_IDEMPOTENCY_KEYS = 50_000;
+
 /**
  * 8-state cryptographic approval engine synchronized with MeowConsole control plane.
  */
@@ -42,6 +45,8 @@ export class ServerAuthoritativeHitlEngine {
   private readonly _hmac_secret: string;
   public readonly key_registry: PinnedKeyRegistry;
   public readonly policy_version: string;
+  public readonly max_tickets: number;
+  public readonly max_idempotency_keys: number;
   private readonly _tickets = new Map<string, ApprovalTicket>();
   private readonly _session_assignment_version = new Map<string, number>();
   private readonly _consumed_idempotency_keys = new Set<string>();
@@ -51,10 +56,21 @@ export class ServerAuthoritativeHitlEngine {
     hmac_secret: string;
     key_registry?: PinnedKeyRegistry | null;
     policy_version?: string;
+    max_tickets?: number;
+    max_idempotency_keys?: number;
   }) {
     this._hmac_secret = input.hmac_secret;
     this.key_registry = input.key_registry ?? PinnedKeyRegistry.createDefaultDevRegistry();
     this.policy_version = input.policy_version ?? "v1";
+    this.max_tickets = Math.max(100, input.max_tickets ?? DEFAULT_MAX_TICKETS);
+    this.max_idempotency_keys = Math.max(
+      100,
+      input.max_idempotency_keys ?? DEFAULT_MAX_IDEMPOTENCY_KEYS,
+    );
+  }
+
+  public getTicket(ticketId: string): ApprovalTicket | undefined {
+    return this._tickets.get(ticketId);
   }
 
   public createTicket(input: {
@@ -104,15 +120,21 @@ export class ServerAuthoritativeHitlEngine {
       human_receipt: null,
       agent_receipt: null,
     };
+    while (this._tickets.size >= this.max_tickets) {
+      const oldestKey = this._tickets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._tickets.delete(oldestKey);
+    }
     this._tickets.set(tid, ticket);
     return ticket;
   }
 
-  /** Atomically verify HMAC, TTL, arg immutability, Ed25519 dual receipts & idempotency. */
+  /** Atomically verify session binding, HMAC, TTL, arg immutability, Ed25519 dual receipts & idempotency. */
   public claimAndSettleApproval(input: {
     ticket_id: string;
     decision: string;
     hmac_signature: string;
+    expected_session_id?: string | null;
     presented_args?: Record<string, unknown> | null;
     approver_key_id?: string;
     agent_key_id?: string;
@@ -125,6 +147,12 @@ export class ServerAuthoritativeHitlEngine {
     const ticket = this._tickets.get(input.ticket_id) ?? null;
     if (!ticket) {
       return [false, "TICKET_NOT_FOUND", null];
+    }
+    if (
+      input.expected_session_id != null &&
+      ticket.session_id !== input.expected_session_id
+    ) {
+      return [false, "TICKET_SESSION_MISMATCH", ticket];
     }
     if (ticket.status !== ApprovalStatus.PENDING) {
       return [false, `INVALID_STATE:${ticket.status}`, ticket];
@@ -225,6 +253,11 @@ export class ServerAuthoritativeHitlEngine {
       ticket.human_receipt = humanRcpt;
       ticket.agent_receipt = agentRcpt;
       this._receipt_chain_head = agentRcpt.receipt_hash;
+      while (this._consumed_idempotency_keys.size >= this.max_idempotency_keys) {
+        const oldestIdem = this._consumed_idempotency_keys.values().next().value;
+        if (oldestIdem === undefined) break;
+        this._consumed_idempotency_keys.delete(oldestIdem);
+      }
       this._consumed_idempotency_keys.add(idem);
       ticket.status = ApprovalStatus.SETTLED;
       return [true, "SETTLED_DUAL_AUTHORITY", ticket];

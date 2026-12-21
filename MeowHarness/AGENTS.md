@@ -16,7 +16,7 @@
 6. **精准 `Rational` 美元硬预算**：预扣 + `inner_llm_max_retries === 0` + **严禁重算 `reasoning_tokens`** + 异常 Fail-Closed 保留挂起预扣。
 7. **双权威密码学审批**：JCS+Ed25519 只认带外 `PinnedKeyRegistry`，拒绝内联公钥与 Confused Deputy，且 `run`/`resume` 双端验签。
 8. **真沙箱与零密钥计算面**：`git worktree` 非安全边界；`O_NOFOLLOW` + 6 旗标 Docker + 出网凭据代理。
-9. **OTel GenAI 7 铁律**：重放去重、`unknown_hallucinated`、流式 `UNSET` 正常态、单侧计费、per-`anext` (`AsyncLocalStorage`)、`metadata_only` ZDR、尾采样。
+9. **OTel GenAI 7 铁律**：重放去重、`unknown_hallucinated`、流式 `UNSET` 正常态、单侧计费、`AsyncLocalStorage` 每步 span 上下文、`metadata_only` ZDR、尾采样。
 10. **最小权限 CI**：不可信 PR CI 严禁同 Job 混放 `API_KEY` 与 `contents: write`。
 
 ## 3. 必跑门禁

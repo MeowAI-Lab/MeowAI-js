@@ -380,7 +380,7 @@ export function chunkMarkdownDocument(
         acl_roles: doc.acl_roles,
         updated_at: doc.updated_at,
         taint_level: doc.taint_level,
-        metadata: { ...doc.metadata },
+        metadata: { ...doc.metadata, category: doc.category },
       }),
     );
     bufTexts = [];

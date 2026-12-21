@@ -10,7 +10,13 @@
  */
 
 import crypto from "node:crypto";
-import { b64urlDecode, b64urlEncode, canonicalizeJcs, timingSafeEqualStr } from "@meowai/core";
+import {
+  b64urlDecode,
+  b64urlEncode,
+  canonicalizeJcs,
+  timingSafeEqualStr,
+  verifySignedBearerToken,
+} from "@meowai/core";
 
 export class WsSecurityError extends Error {
   public readonly code: string;
@@ -105,6 +111,7 @@ export interface WsConnectionGuardState {
   connected_at: number;
   last_reauth_at: number;
   paused: boolean;
+  pending_released: boolean;
   readonly pending_frames: Buffer[];
 }
 
@@ -117,6 +124,8 @@ function nowMonotonicSeconds(): number {
  */
 export class WsConnectionGovernor {
   public readonly expected_bearer_token: string;
+  private readonly _admin_bearer_token: string | null;
+  private readonly _signed_bearer_secret: string | null;
   private readonly _stream_token_secret: string;
   public readonly preauth_max_payload_bytes: number;
   public readonly max_pending_per_ip: number;
@@ -128,6 +137,8 @@ export class WsConnectionGovernor {
 
   public constructor(options: {
     expected_bearer_token: string;
+    admin_bearer_token?: string | null;
+    signed_bearer_secret?: string | null;
     stream_token_secret?: string | null;
     preauth_max_payload_bytes?: number;
     max_pending_per_ip?: number;
@@ -136,6 +147,8 @@ export class WsConnectionGovernor {
     hard_session_max_seconds?: number;
   }) {
     this.expected_bearer_token = options.expected_bearer_token;
+    this._admin_bearer_token = options.admin_bearer_token ?? null;
+    this._signed_bearer_secret = options.signed_bearer_secret ?? null;
     this._stream_token_secret =
       options.stream_token_secret ||
       crypto
@@ -147,6 +160,10 @@ export class WsConnectionGovernor {
     this.max_pending_frames = options.max_pending_frames ?? 16;
     this.reauth_interval_seconds = options.reauth_interval_seconds ?? 60;
     this.hard_session_max_seconds = options.hard_session_max_seconds ?? 3600;
+  }
+
+  public get tracked_pending_ip_count(): number {
+    return this._pending_by_ip.size;
   }
 
   /** Issue a short-lived, session-bound HMAC stream token (NEVER exposes master auth_bearer_token). */
@@ -227,8 +244,23 @@ export class WsConnectionGovernor {
       connected_at: ts,
       last_reauth_at: ts,
       paused: true,
+      pending_released: false,
       pending_frames: [],
     };
+  }
+
+  /** Idempotently decrement pending counter for IP and delete zero-count keys to prevent leaks. */
+  public releasePending(state: WsConnectionGuardState): void {
+    if (state.pending_released) {
+      return;
+    }
+    state.pending_released = true;
+    const pending = this._pending_by_ip.get(state.client_ip) ?? 0;
+    if (pending <= 1) {
+      this._pending_by_ip.delete(state.client_ip);
+    } else {
+      this._pending_by_ip.set(state.client_ip, pending - 1);
+    }
   }
 
   public bufferPreauthFrame(state: WsConnectionGuardState, frame: Uint8Array | Buffer): void {
@@ -252,10 +284,15 @@ export class WsConnectionGovernor {
   public authenticate(
     state: WsConnectionGuardState,
     presentedToken: string,
-    options: { now_mono?: number | null; session_id?: string | null } = {},
+    options: { now_mono?: number | null; session_id?: string | null; tenant_id?: string | null } = {},
   ): Buffer[] {
     try {
-      if (!this.checkTokenValid(presentedToken, { session_id: options.session_id })) {
+      if (
+        !this.checkTokenValid(presentedToken, {
+          session_id: options.session_id,
+          tenant_id: options.tenant_id,
+        })
+      ) {
         throw new WsSecurityError(
           "WS_AUTH_FAILED",
           "Invalid or revoked bearer/stream token",
@@ -269,10 +306,7 @@ export class WsConnectionGovernor {
       state.pending_frames.length = 0;
       return buffered;
     } finally {
-      const pending = this._pending_by_ip.get(state.client_ip) ?? 0;
-      if (pending > 0) {
-        this._pending_by_ip.set(state.client_ip, pending - 1);
-      }
+      this.releasePending(state);
     }
   }
 
@@ -280,7 +314,7 @@ export class WsConnectionGovernor {
   public checkLiveSession(
     state: WsConnectionGuardState,
     presentedToken: string,
-    options: { now_mono?: number | null; session_id?: string | null } = {},
+    options: { now_mono?: number | null; session_id?: string | null; tenant_id?: string | null } = {},
   ): void {
     const ts = options.now_mono ?? nowMonotonicSeconds();
     if (ts - state.connected_at >= this.hard_session_max_seconds) {
@@ -291,7 +325,12 @@ export class WsConnectionGovernor {
       );
     }
     if (ts - state.last_reauth_at >= this.reauth_interval_seconds) {
-      if (!this.checkTokenValid(presentedToken, { session_id: options.session_id })) {
+      if (
+        !this.checkTokenValid(presentedToken, {
+          session_id: options.session_id,
+          tenant_id: options.tenant_id,
+        })
+      ) {
         throw new WsSecurityError(
           "WS_REAUTH_FAILED",
           "Session token revoked during periodic live check_auth()",
@@ -312,7 +351,7 @@ export class WsConnectionGovernor {
 
   public checkTokenValid(
     presentedToken: string,
-    options: { session_id?: string | null; now_ts?: number | null } = {},
+    options: { session_id?: string | null; tenant_id?: string | null; now_ts?: number | null } = {},
   ): boolean {
     if (!presentedToken || this._revoked_tokens.has(presentedToken)) {
       return false;
@@ -320,6 +359,31 @@ export class WsConnectionGovernor {
     if (timingSafeEqualStr(presentedToken, this.expected_bearer_token)) {
       return true;
     }
-    return this.verifyEphemeralStreamToken(presentedToken, options);
+    if (
+      this._admin_bearer_token &&
+      timingSafeEqualStr(presentedToken, this._admin_bearer_token)
+    ) {
+      return true;
+    }
+    if (presentedToken.startsWith("vst1.")) {
+      return this.verifyEphemeralStreamToken(presentedToken, options);
+    }
+    if (this._signed_bearer_secret && presentedToken.startsWith("v1.")) {
+      try {
+        const claims = verifySignedBearerToken(`Bearer ${presentedToken}`, {
+          secret: this._signed_bearer_secret,
+          expectedAudience: "meowvoice",
+          nowTs: options.now_ts,
+        });
+        const isAdmin = claims.roles.some((r) => r.toLowerCase() === "admin");
+        if (options.tenant_id != null && !isAdmin && claims.tenant_id !== options.tenant_id) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 }

@@ -3,7 +3,7 @@ services:
     image: openpolicyagent/opa:latest
     command: ["run", "--server", "--addr=:8181"]
     ports:
-      - "8181:8181"
+      - "${BIND_ADDR:-127.0.0.1}:8181:8181"
 
   meowharness:
     build:
@@ -12,7 +12,10 @@ services:
     depends_on:
       - opa
     environment:
-      MEOWHARNESS_OPA_URL: http://opa:8181/v1/data/meowharness/authz
-      MEOWHARNESS_OPA_MODE: shadow
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+      MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
+      MEOWHARNESS_DEV_TOKEN: ${MEOWHARNESS_DEV_TOKEN:-dev-eng-token}
+      MEOWHARNESS_ADMIN_TOKEN: ${MEOWHARNESS_ADMIN_TOKEN:-dev-admin-token}
     ports:
-      - "8090:8090"
+      - "${BIND_ADDR:-127.0.0.1}:8090:8090"

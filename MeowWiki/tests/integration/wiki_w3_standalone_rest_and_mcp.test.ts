@@ -255,9 +255,11 @@ describe("W3 Standalone REST API, Skill ZIP Export & Standard MCP Server", () =>
         payload: { vault_dir: "rest_obsidian_vault" },
       });
       expect(vResp.statusCode).toBe(200);
-      expect(fs.existsSync(path.join(tmpDir, "rest_obsidian_vault", "wiki", "index.md"))).toBe(
-        true,
-      );
+      expect(
+        fs.existsSync(
+          path.join(tmpDir, DEFAULT_TENANT_ID, "rest_obsidian_vault", "wiki", "index.md"),
+        ),
+      ).toBe(true);
 
       // 9. Kill Switch (admin auth + truly wired to wiki.control_plane!)
       expect(

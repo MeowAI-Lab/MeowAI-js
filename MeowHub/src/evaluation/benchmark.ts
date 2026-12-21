@@ -54,7 +54,7 @@ export class CrossHarnessBenchmarkRunner {
   ): Promise<BenchmarkMatrixReport> {
     const trials = options.trials ?? 3;
     const prompt =
-      options.prompt ?? "Inspect src/service_guard.py and run isolated verification tests";
+      options.prompt ?? "Inspect src/service-guard.ts and run isolated verification tests";
     const probes = runFourVerifierProbes();
     const pairs: ReadonlyArray<readonly [HarnessKind, string]> = [
       [HarnessKind.CLAUDE_CODE, "claude-sonnet-4-6"],

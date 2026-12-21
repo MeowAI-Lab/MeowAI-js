@@ -1,6 +1,6 @@
 /**
- * Deterministic Ratcliff-Obershelp sequence matching (`getCloseMatches`) & unified diff helpers
- * matching Python `difflib` semantics with zero external dependencies.
+ * Deterministic Ratcliff-Obershelp sequence matching (`getCloseMatches`) & LCS unified diff helpers
+ * implemented with zero external dependencies.
  */
 
 function countMatchingChars(a: string, aStart: number, aEnd: number, b: string, bStart: number, bEnd: number): number {

@@ -12,23 +12,48 @@ import { PermissionTier, type Principal } from "../../domain/models.js";
 import { sha256Hex } from "../../domain/ports.js";
 import { ToolSpec } from "../../domain/protocols.js";
 
+function containsYamlAnchorOrAlias(node: unknown): boolean {
+  if (node === null || node === undefined || typeof node !== "object") return false;
+  if (YAML.isAlias(node)) return true;
+  if ("anchor" in node && typeof (node as { anchor?: unknown }).anchor === "string" && (node as { anchor: string }).anchor.length > 0) {
+    return true;
+  }
+  if (YAML.isPair(node)) {
+    return containsYamlAnchorOrAlias(node.key) || containsYamlAnchorOrAlias(node.value);
+  }
+  if (YAML.isCollection(node)) {
+    for (const item of node.items) {
+      if (containsYamlAnchorOrAlias(item)) return true;
+    }
+  }
+  return false;
+}
+
 function parseSafeFrontmatter(rawMd: string): readonly [Record<string, unknown>, string] {
-  if (!rawMd.startsWith("---\n")) {
+  const normalized = rawMd.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
     return [{}, rawMd];
   }
-  const sepIdx = rawMd.indexOf("\n---\n", 4);
+  const sepIdx = normalized.indexOf("\n---\n", 4);
   if (sepIdx === -1) {
     return [{}, rawMd];
   }
-  const headerYaml = rawMd.slice(4, sepIdx);
-  const body = rawMd.slice(sepIdx + 5);
-  if (headerYaml.includes("&") || headerYaml.includes("*")) {
+  const headerYaml = normalized.slice(4, sepIdx);
+  const body = normalized.slice(sepIdx + 5);
+  const doc = YAML.parseDocument(headerYaml);
+  if (containsYamlAnchorOrAlias(doc.contents)) {
     throw new PolicyDeniedError(
       "YAML alias/anchor syntax blocked in SKILL.md frontmatter (anti-Alias-Bomb).",
       { ruleId: "YAML_ALIAS_BOMB_DENY" },
     );
   }
-  const loaded: unknown = YAML.parse(headerYaml);
+  if (doc.errors.length > 0) {
+    throw new PolicyDeniedError(
+      `Invalid YAML frontmatter in SKILL.md: ${doc.errors[0]!.message}`,
+      { ruleId: "YAML_FRONTMATTER_INVALID" },
+    );
+  }
+  const loaded: unknown = doc.toJS({ maxAliasCount: 0 });
   if (loaded === null || typeof loaded !== "object" || Array.isArray(loaded)) {
     return [{}, body];
   }

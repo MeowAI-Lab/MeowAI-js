@@ -12,6 +12,7 @@ import {
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
+import { GateSettings } from "./config.js";
 import { createPrincipal } from "./domain/models.js";
 import { createApp } from "./surfaces/app.js";
 import { createStatelessMcpServer } from "./surfaces/mcp-server.js";
@@ -235,16 +236,37 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
     case "serve": {
       const logger = configureRuntimeLogging("MeowGate", { level: "INFO" });
-      assertSingleWorkerForSqlite({
-        databaseUrl: process.env["DATABASE_URL"] ?? null,
-        sqlitePath: parsed.sqlitePath,
-      });
-      const app = createApp(buildDefaultSidecar({ sqlitePath: parsed.sqlitePath }));
-      await app.listen({ host: parsed.host, port: parsed.port });
-      logger.info("MeowGate server listening", {
+      const settings = new GateSettings({
         host: parsed.host,
         port: parsed.port,
         sqlite_path: parsed.sqlitePath,
+      });
+      assertSingleWorkerForSqlite({
+        databaseUrl: process.env["DATABASE_URL"] ?? null,
+        sqlitePath: settings.sqlite_path,
+      });
+      const app = createApp(buildDefaultSidecar({ sqlitePath: settings.sqlite_path }), {
+        authHmacSecret: settings.hmac_secret,
+        adminBearerToken: settings.admin_token,
+        environment: settings.environment,
+      });
+      let closing = false;
+      const onSignal = (sig: NodeJS.Signals): void => {
+        if (closing) return;
+        closing = true;
+        logger.info("MeowGate shutting down", { signal: sig });
+        void app.close().finally(() => {
+          process.exit(0);
+        });
+      };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+
+      await app.listen({ host: settings.host, port: settings.port });
+      logger.info("MeowGate server listening", {
+        host: settings.host,
+        port: settings.port,
+        sqlite_path: settings.sqlite_path,
       });
       return 0;
     }
@@ -253,8 +275,22 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       // CRITICAL INVARIANT: zero stdout pollution in stdio mode!
       configureRuntimeLogging("MeowGate", { level: "INFO" });
       process.stderr.write("Starting MeowGate Stateless MCP stdio server...\n");
-      const mcp = createStatelessMcpServer(buildDefaultSidecar({ sqlitePath: parsed.sqlitePath }));
+      const sidecar = buildDefaultSidecar({ sqlitePath: parsed.sqlitePath });
+      const mcp = createStatelessMcpServer(sidecar);
       const transport = new StdioServerTransport();
+      let closing = false;
+      const onSignal = (): void => {
+        if (closing) return;
+        closing = true;
+        void mcp
+          .close()
+          .then(() => sidecar.aclose())
+          .finally(() => {
+            process.exit(0);
+          });
+      };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
       await mcp.connect(transport);
       return 0;
     }

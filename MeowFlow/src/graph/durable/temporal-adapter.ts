@@ -341,6 +341,10 @@ export function createTemporalWorkerConfig(
   });
 }
 
+export interface TemporalConnectionLike {
+  close(): Promise<void>;
+}
+
 export interface TemporalClientLike {
   workflow: {
     start(workflowType: unknown, options: Record<string, unknown>): Promise<unknown>;
@@ -348,18 +352,32 @@ export interface TemporalClientLike {
   };
 }
 
+export interface TemporalActivityOptions {
+  readonly startToCloseTimeout: number;
+  readonly scheduleToCloseTimeout: number;
+  readonly heartbeatTimeout: number;
+  readonly retry: {
+    readonly maximumAttempts: number;
+  };
+}
+
 export class TemporalLiveRuntimeBridge {
   /**
-   * Wave 4 P11: Lazy-imported `@temporalio/client` & `@temporalio/worker` bridge.
+   * Lazy-imported `@temporalio/client` & `@temporalio/worker` TypeScript SDK bridge.
    */
   public readonly config: TemporalWorkerConfig;
   private client: TemporalClientLike | null = null;
+  private clientConnection: TemporalConnectionLike | null = null;
+  private nativeConnection: TemporalConnectionLike | null = null;
 
   public constructor(config?: TemporalWorkerConfig | null) {
     this.config = config ?? createTemporalWorkerConfig();
   }
 
-  private static async importTemporalSdk(): Promise<{ clientMod: Record<string, unknown>; workerMod: Record<string, unknown> }> {
+  private static async importTemporalSdk(): Promise<{
+    clientMod: Record<string, unknown>;
+    workerMod: Record<string, unknown>;
+  }> {
     try {
       const clientPkg = "@temporalio/client";
       const workerPkg = "@temporalio/worker";
@@ -373,52 +391,60 @@ export class TemporalLiveRuntimeBridge {
     }
   }
 
-  public buildActivityTimeoutKwargs(): Record<string, unknown> {
+  public buildActivityOptions(): TemporalActivityOptions {
     const p = this.config.activity_policy;
-    return {
-      start_to_close_timeout_ms: Math.round(p.start_to_close_seconds * 1000),
-      schedule_to_close_timeout_ms: Math.round(p.schedule_to_close_seconds * 1000),
-      heartbeat_timeout_ms: Math.round(p.heartbeat_timeout_seconds * 1000),
-      maximum_attempts: p.max_attempts,
-    };
+    return Object.freeze({
+      startToCloseTimeout: Math.round(p.start_to_close_seconds * 1000),
+      scheduleToCloseTimeout: Math.round(p.schedule_to_close_seconds * 1000),
+      heartbeatTimeout: Math.round(p.heartbeat_timeout_seconds * 1000),
+      retry: Object.freeze({
+        maximumAttempts: p.max_attempts,
+      }),
+    });
   }
 
   public async connect(): Promise<TemporalClientLike> {
+    if (this.client !== null) {
+      return this.client;
+    }
     const { clientMod } = await TemporalLiveRuntimeBridge.importTemporalSdk();
-    const Connection = clientMod["Connection"] as { connect(opts: Record<string, unknown>): Promise<unknown> };
+    const Connection = clientMod["Connection"] as {
+      connect(opts: Record<string, unknown>): Promise<TemporalConnectionLike>;
+    };
     const Client = clientMod["Client"] as new (opts: Record<string, unknown>) => TemporalClientLike;
     const connection = await Connection.connect({ address: this.config.target_host });
+    this.clientConnection = connection;
     this.client = new Client({ connection, namespace: this.config.namespace });
     return this.client;
   }
 
   public async buildWorker(options: {
-    workflows: readonly unknown[] | string;
-    activities?: Record<string, unknown> | readonly unknown[];
-    client?: TemporalClientLike | null;
+    workflowsPath: string;
+    activities?: Record<string, unknown>;
+    nativeConnection?: TemporalConnectionLike | null;
   }): Promise<unknown> {
-    const { workerMod } = await TemporalLiveRuntimeBridge.importTemporalSdk();
-    const active = options.client ?? this.client;
-    if (active === null) {
-      throw new Error(
-        "Temporal client is not connected. Call `await bridge.connect()` first.",
-      );
+    if (!options.workflowsPath || !options.workflowsPath.trim()) {
+      throw new Error("Temporal worker requires a non-empty workflowsPath string.");
     }
+    const { workerMod } = await TemporalLiveRuntimeBridge.importTemporalSdk();
+    const NativeConnection = workerMod["NativeConnection"] as {
+      connect(opts: Record<string, unknown>): Promise<TemporalConnectionLike>;
+    };
     const Worker = workerMod["Worker"] as {
       create(opts: Record<string, unknown>): Promise<unknown>;
     };
-    const workerOpts: Record<string, unknown> = {
-      client: active,
+    let conn = options.nativeConnection ?? this.nativeConnection;
+    if (conn === null) {
+      conn = await NativeConnection.connect({ address: this.config.target_host });
+      this.nativeConnection = conn;
+    }
+    return Worker.create({
+      connection: conn,
       namespace: this.config.namespace,
       taskQueue: this.config.task_queue,
+      workflowsPath: options.workflowsPath,
       activities: options.activities ?? {},
-    };
-    if (typeof options.workflows === "string") {
-      workerOpts["workflowsPath"] = options.workflows;
-    } else {
-      workerOpts["workflows"] = [...options.workflows];
-    }
-    return Worker.create(workerOpts);
+    });
   }
 
   public async startWorkflow(
@@ -443,5 +469,23 @@ export class TemporalLiveRuntimeBridge {
     const active = options.client ?? this.client ?? (await this.connect());
     const handle = active.workflow.getHandle(options.workflowId);
     await handle.signal(options.signalName, options.payload);
+  }
+
+  public async close(): Promise<void> {
+    const nativeConn = this.nativeConnection;
+    const clientConn = this.clientConnection;
+    this.nativeConnection = null;
+    this.clientConnection = null;
+    this.client = null;
+    if (nativeConn !== null) {
+      await nativeConn.close();
+    }
+    if (clientConn !== null) {
+      await clientConn.close();
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }

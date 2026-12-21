@@ -19,12 +19,14 @@ import {
   type KeyObject,
 } from "node:crypto";
 import type {
+  ApprovalDecision,
   ApprovalRejectionCode,
   ApprovalSubmitRequest,
   ApprovalTicketView,
   DualAuthorityReceipt,
 } from "@/shared/crypto-types";
 import type { KillSwitchLevel } from "@/shared/protocol";
+import { requireRuntimeSecret } from "@/server/auth/session";
 import {
   canonicalizeJcs,
   fromBase64UrlUnpadded,
@@ -34,6 +36,16 @@ import {
 import { redactObjectForApprovalUi, redactPiiFailClosed } from "./pii-gateway";
 
 export type KeyRole = "human_approver" | "agent_executor";
+
+function isExpiredFailClosed(expiresAtIso: string, nowMs: number): boolean {
+  const expMs = Date.parse(expiresAtIso);
+  return !Number.isFinite(expMs) || nowMs > expMs;
+}
+
+const NON_EXECUTING_SELF_ALLOWED_DECISIONS: ReadonlySet<ApprovalDecision> = new Set([
+  "reject",
+  "clarify",
+]);
 
 export interface PinnedKeyEntry {
   readonly keyId: string;
@@ -63,7 +75,7 @@ export class PinnedKeyRegistry {
     if (!entry) return null;
     if (entry.role !== expectedRole) return null;
     if (entry.revoked) return null;
-    if (nowMs > entry.expiresAtMs) return null;
+    if (!Number.isFinite(entry.expiresAtMs) || nowMs > entry.expiresAtMs) return null;
     return entry.publicKey;
   }
 
@@ -115,17 +127,19 @@ export const DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET = "meowconsole-dev-hmac-secret-
 export const DEFAULT_MEOWHUB_APPROVAL_DOMAIN_TAG = "meowhub-tool-approval-v2";
 
 export function getMeowVoiceHitlHmacSecret(): string {
-  return (
-    (process.env.MEOWVOICE_HITL_HMAC_SECRET ?? "").trim() ||
-    DEFAULT_MEOWVOICE_HITL_HMAC_SECRET
-  );
+  return requireRuntimeSecret(process.env.MEOWVOICE_HITL_HMAC_SECRET, {
+    name: "MEOWVOICE_HITL_HMAC_SECRET",
+    devDefault: DEFAULT_MEOWVOICE_HITL_HMAC_SECRET,
+    minLength: 32,
+  });
 }
 
 export function getMeowHubHmacSigningSecret(): string {
-  return (
-    (process.env.MEOWHUB_HMAC_SIGNING_SECRET ?? "").trim() ||
-    DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET
-  );
+  return requireRuntimeSecret(process.env.MEOWHUB_HMAC_SIGNING_SECRET, {
+    name: "MEOWHUB_HMAC_SIGNING_SECRET",
+    devDefault: DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET,
+    minLength: 32,
+  });
 }
 
 export interface ApprovalHmacArrayParams {
@@ -281,7 +295,7 @@ export function verifyHmacUiChallenge(
     if (parsed.policyVersion !== expected.policyVersion) {
       return { ok: false, code: "STALE_POLICY_VERSION" };
     }
-    if (nowMs > Date.parse(parsed.expiresAt)) {
+    if (typeof parsed.expiresAt !== "string" || isExpiredFailClosed(parsed.expiresAt, nowMs)) {
       return { ok: false, code: "TICKET_EXPIRED_FAIL_CLOSED" };
     }
     return { ok: true, payload: parsed };
@@ -366,7 +380,7 @@ export function verifyDualAuthorityChain(
     if (rcpt.policyVersion !== params.activePolicyVersion) {
       return { ok: false, code: "STALE_POLICY_VERSION" };
     }
-    if (nowMs > Date.parse(rcpt.expiresAtUtc)) {
+    if (typeof rcpt.expiresAtUtc !== "string" || isExpiredFailClosed(rcpt.expiresAtUtc, nowMs)) {
       return { ok: false, code: "TICKET_EXPIRED_FAIL_CLOSED" };
     }
     if (rcpt.actionDigest !== params.expectedActionDigest) {
@@ -400,7 +414,7 @@ export function verifyDualAuthorityChain(
   return { ok: true };
 }
 
-/** Map canonical receipt to MeowRAG/MeowWiki `security/approval.py` wire payload. */
+/** Map canonical receipt to MeowRAG/MeowWiki approval wire payload. */
 export function toMeowRagWikiReceiptWire(rcpt: DualAuthorityReceipt): Record<string, unknown> {
   return {
     schema_version: rcpt.receiptType,
@@ -444,6 +458,11 @@ export interface InternalApprovalTicket extends ApprovalTicketView {
   readonly remoteActionDigest?: string;
   readonly remoteTenantId?: string;
   readonly remotePolicyVersion?: string;
+  readonly lastAttemptedDecision?: Exclude<ApprovalDecision, "clarify">;
+  readonly provisionalHumanReceipt?: DualAuthorityReceipt;
+  readonly provisionalAgentReceipt?: DualAuthorityReceipt;
+  readonly provisionalEffectiveArgs?: Record<string, unknown>;
+  readonly provisionalEffectiveDigest?: string;
 }
 
 /** Server-only context used by BFF approval dispatchers (never serialized to browser clients). */
@@ -481,6 +500,9 @@ export interface ResumeApprovalResult {
   readonly humanReceipt?: DualAuthorityReceipt;
   readonly agentReceipt?: DualAuthorityReceipt;
   readonly executionOutcome?: Record<string, unknown>;
+  readonly provisional?: boolean;
+  readonly effectiveArgs?: Record<string, unknown>;
+  readonly effectiveDigest?: string;
 }
 
 /**
@@ -489,13 +511,27 @@ export interface ResumeApprovalResult {
 export class ApprovalControlPlane {
   private readonly tickets = new Map<string, InternalApprovalTicket>();
   private readonly consumedIdempotencyKeys = new Set<string>();
+  private readonly inFlightTickets = new Set<string>();
   private readonly auditChain: DualAuthorityReceipt[] = [];
-  private lastReceiptHash = "0".repeat(64);
+  private readonly lastReceiptHashByTenant = new Map<string, string>();
+  private readonly hmacSecretProvider: string | (() => string);
 
   constructor(
     public readonly keyRegistry: PinnedKeyRegistry,
-    private readonly hmacSecret: string,
-  ) {}
+    hmacSecret: string | (() => string),
+  ) {
+    this.hmacSecretProvider = hmacSecret;
+  }
+
+  private resolveHmacSecret(): string {
+    return typeof this.hmacSecretProvider === "function"
+      ? this.hmacSecretProvider()
+      : this.hmacSecretProvider;
+  }
+
+  private getTenantLastReceiptHash(tenantId: string): string {
+    return this.lastReceiptHashByTenant.get(tenantId) ?? "0".repeat(64);
+  }
 
   createTicket(input: {
     readonly ticketId?: string;
@@ -559,7 +595,7 @@ export class ApprovalControlPlane {
         expiresAt: expires.toISOString(),
         nonce: randomUUID().slice(0, 16),
       },
-      this.hmacSecret,
+      this.resolveHmacSecret(),
     );
 
     const internal: InternalApprovalTicket = {
@@ -616,19 +652,115 @@ export class ApprovalControlPlane {
   }
 
   /**
+   * Commit a previously validated provisional approval/reject/respond AFTER upstream dispatch succeeds.
+   * Ensures terminal `EXECUTED` receipts are NEVER committed to `auditChain` prior to upstream confirmation!
+   */
+  commitProvisionalResolution(
+    ticketId: string,
+    params: {
+      readonly decision: Exclude<ApprovalDecision, "clarify">;
+      readonly humanReceipt?: DualAuthorityReceipt;
+      readonly agentReceipt?: DualAuthorityReceipt;
+      readonly effectiveArgs?: Record<string, unknown>;
+      readonly effectiveDigest?: string;
+    },
+  ): ApprovalTicketView | null {
+    this.inFlightTickets.delete(ticketId);
+    const ticket = this.tickets.get(ticketId);
+    if (!ticket) return null;
+
+    if (params.decision === "reject") {
+      const rejected: InternalApprovalTicket = {
+        ...ticket,
+        status: "REJECTED",
+        assignmentVersion: ticket.assignmentVersion + 1,
+        lastAttemptedDecision: "reject",
+        provisionalHumanReceipt: undefined,
+        provisionalAgentReceipt: undefined,
+        provisionalEffectiveArgs: undefined,
+        provisionalEffectiveDigest: undefined,
+      };
+      this.tickets.set(ticketId, rejected);
+      this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+      return this.toPublicView(rejected);
+    }
+
+    if (params.decision === "respond") {
+      const responded: InternalApprovalTicket = {
+        ...ticket,
+        status: "RESPONDED_BY_HUMAN",
+        assignmentVersion: ticket.assignmentVersion + 1,
+        lastAttemptedDecision: "respond",
+        provisionalHumanReceipt: undefined,
+        provisionalAgentReceipt: undefined,
+        provisionalEffectiveArgs: undefined,
+        provisionalEffectiveDigest: undefined,
+      };
+      this.tickets.set(ticketId, responded);
+      this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+      return this.toPublicView(responded);
+    }
+
+    // approve / edit_and_approve
+    if (params.humanReceipt && params.agentReceipt) {
+      this.auditChain.push(params.humanReceipt, params.agentReceipt);
+      this.lastReceiptHashByTenant.set(ticket.tenantId, sha256CanonicalHex(params.agentReceipt));
+    }
+    this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+    const nextArgs = params.effectiveArgs ?? ticket.rawProposedArgs;
+    const nextDigest = params.effectiveDigest ?? ticket.actionDigest;
+    const committed: InternalApprovalTicket = {
+      ...ticket,
+      actionDigest: nextDigest,
+      proposedArgsRedacted: redactObjectForApprovalUi(nextArgs).redacted,
+      rawProposedArgs: nextArgs,
+      currentResourceVersion: ticket.expectedVersion + 1,
+      status: "EXECUTED",
+      lastAttemptedDecision: params.decision,
+      provisionalHumanReceipt: undefined,
+      provisionalAgentReceipt: undefined,
+      provisionalEffectiveArgs: undefined,
+      provisionalEffectiveDigest: undefined,
+    };
+    this.tickets.set(ticketId, committed);
+    return this.toPublicView(committed);
+  }
+
+  /**
    * Transition a ticket into EMILIA `INDETERMINATE_RECONCILE_REQUIRED` state when
    * downstream backend approval dispatch fails or times out (W1-10).
+   * Preserves `attemptedDecision` and provisional receipts without committing them to `auditChain`!
    */
-  markIndeterminate(ticketId: string, hint: string): ApprovalTicketView | null {
+  markIndeterminate(
+    ticketId: string,
+    hint: string,
+    context?: {
+      readonly attemptedDecision?: Exclude<ApprovalDecision, "clarify">;
+      readonly provisionalHumanReceipt?: DualAuthorityReceipt;
+      readonly provisionalAgentReceipt?: DualAuthorityReceipt;
+      readonly effectiveArgs?: Record<string, unknown>;
+      readonly effectiveDigest?: string;
+    },
+  ): ApprovalTicketView | null {
+    this.inFlightTickets.delete(ticketId);
     const t = this.tickets.get(ticketId);
     if (!t) return null;
     const updated: InternalApprovalTicket = {
       ...t,
       status: "INDETERMINATE_RECONCILE_REQUIRED",
       emiliaReconcileHint: hint,
+      lastAttemptedDecision: context?.attemptedDecision ?? t.lastAttemptedDecision,
+      provisionalHumanReceipt: context?.provisionalHumanReceipt ?? t.provisionalHumanReceipt,
+      provisionalAgentReceipt: context?.provisionalAgentReceipt ?? t.provisionalAgentReceipt,
+      provisionalEffectiveArgs: context?.effectiveArgs ?? t.provisionalEffectiveArgs,
+      provisionalEffectiveDigest: context?.effectiveDigest ?? t.provisionalEffectiveDigest,
     };
     this.tickets.set(ticketId, updated);
     return this.toPublicView(updated);
+  }
+
+  releaseProvisionalInFlight(ticketId: string): void {
+    this.inFlightTickets.delete(ticketId);
   }
 
   listTickets(tenantId: string): ApprovalTicketView[] {
@@ -636,8 +768,8 @@ export class ApprovalControlPlane {
     const out: ApprovalTicketView[] = [];
     for (const [id, t] of this.tickets.entries()) {
       if (t.tenantId !== tenantId) continue;
-      // Fail-Closed TTL Sweep: expired pending tickets auto-cancel, NEVER auto-approve!
-      if (t.status === "PENDING" && nowMs > Date.parse(t.expiresAt)) {
+      // Fail-Closed TTL Sweep: expired or malformed pending tickets auto-cancel, NEVER auto-approve!
+      if (t.status === "PENDING" && isExpiredFailClosed(t.expiresAt, nowMs)) {
         const expired: InternalApprovalTicket = { ...t, status: "EXPIRED_CANCELLED" };
         this.tickets.set(id, expired);
         out.push(this.toPublicView(expired));
@@ -677,8 +809,11 @@ export class ApprovalControlPlane {
     };
   }
 
-  getAuditReceipts(): DualAuthorityReceipt[] {
-    return [...this.auditChain];
+  getAuditReceipts(tenantId?: string): DualAuthorityReceipt[] {
+    if (tenantId === undefined) {
+      return [...this.auditChain];
+    }
+    return this.auditChain.filter((r) => r.tenantId === tenantId);
   }
 
   /**
@@ -689,8 +824,10 @@ export class ApprovalControlPlane {
     readonly approver: { readonly tenantId: string; readonly userId: string; readonly roles: readonly string[] };
     readonly ops: OpsControlSnapshot;
     readonly nowMs?: number;
+    readonly commitMode?: "atomic" | "provisional";
   }): ResumeApprovalResult {
     const nowMs = params.nowMs ?? Date.now();
+    const commitMode = params.commitMode ?? "atomic";
     const { request, approver, ops } = params;
     const ticket = this.tickets.get(request.ticketId);
     if (!ticket || ticket.tenantId !== approver.tenantId) {
@@ -728,7 +865,7 @@ export class ApprovalControlPlane {
       };
     }
 
-    // Check 3: Segregation of Duties (SoD) — forbid self-approval & enforce approver RBAC
+    // Check 3: Segregation of Duties (SoD) — allow-list ONLY non-executing decisions for self!
     const canApprove =
       approver.roles.includes("approver") || approver.roles.includes("admin");
     if (!canApprove) {
@@ -741,14 +878,15 @@ export class ApprovalControlPlane {
       };
     }
     if (
-      (request.decision === "approve" || request.decision === "edit_and_approve") &&
+      !NON_EXECUTING_SELF_ALLOWED_DECISIONS.has(request.decision) &&
       approver.userId === ticket.requesterId
     ) {
       return {
         ok: false,
         status: 403,
         code: "DENIED_SELF_APPROVAL",
-        message: "Segregation of Duties violation: requester cannot approve their own high-risk action.",
+        message:
+          "Segregation of Duties violation: requester cannot approve, edit, or respond to their own high-risk action.",
         ticket: this.toPublicView(ticket),
       };
     }
@@ -756,10 +894,74 @@ export class ApprovalControlPlane {
     // Check 4: EMILIA Indeterminate State Reconciliation Guard (NEVER blindly retry!)
     if (ticket.status === "INDETERMINATE_RECONCILE_REQUIRED") {
       if (request.reconcileAction === "verify_remote_status") {
+        // NEVER turn a failed `reject` or `respond` into `EXECUTED`!
+        if (ticket.lastAttemptedDecision === "reject") {
+          const reconciledReject: InternalApprovalTicket = {
+            ...ticket,
+            status: "REJECTED",
+            assignmentVersion: ticket.assignmentVersion + 1,
+            emiliaReconcileHint:
+              "Reconciled against remote ledger: rejected decision confirmed (never executed).",
+            provisionalHumanReceipt: undefined,
+            provisionalAgentReceipt: undefined,
+            provisionalEffectiveArgs: undefined,
+            provisionalEffectiveDigest: undefined,
+          };
+          this.tickets.set(ticket.ticketId, reconciledReject);
+          this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+          return {
+            ok: true,
+            status: 200,
+            message: "EMILIA indeterminate rejection reconciled cleanly as REJECTED.",
+            ticket: this.toPublicView(reconciledReject),
+            executionOutcome: { reconciled: true, status: "confirmed_rejected", toolExecuted: false },
+          };
+        }
+        if (ticket.lastAttemptedDecision === "respond") {
+          const reconciledRespond: InternalApprovalTicket = {
+            ...ticket,
+            status: "RESPONDED_BY_HUMAN",
+            assignmentVersion: ticket.assignmentVersion + 1,
+            emiliaReconcileHint:
+              "Reconciled against remote ledger: direct human response confirmed (tool skipped).",
+            provisionalHumanReceipt: undefined,
+            provisionalAgentReceipt: undefined,
+            provisionalEffectiveArgs: undefined,
+            provisionalEffectiveDigest: undefined,
+          };
+          this.tickets.set(ticket.ticketId, reconciledRespond);
+          this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+          return {
+            ok: true,
+            status: 200,
+            message: "EMILIA indeterminate human response reconciled cleanly as RESPONDED_BY_HUMAN.",
+            ticket: this.toPublicView(reconciledRespond),
+            executionOutcome: { reconciled: true, status: "confirmed_responded", toolExecuted: false },
+          };
+        }
+
+        if (ticket.provisionalHumanReceipt && ticket.provisionalAgentReceipt) {
+          this.auditChain.push(ticket.provisionalHumanReceipt, ticket.provisionalAgentReceipt);
+          this.lastReceiptHashByTenant.set(
+            ticket.tenantId,
+            sha256CanonicalHex(ticket.provisionalAgentReceipt),
+          );
+        }
+        this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+        const nextArgs = ticket.provisionalEffectiveArgs ?? ticket.rawProposedArgs;
+        const nextDigest = ticket.provisionalEffectiveDigest ?? ticket.actionDigest;
         const reconciled: InternalApprovalTicket = {
           ...ticket,
+          actionDigest: nextDigest,
+          proposedArgsRedacted: redactObjectForApprovalUi(nextArgs).redacted,
+          rawProposedArgs: nextArgs,
+          currentResourceVersion: ticket.expectedVersion + 1,
           status: "EXECUTED",
           emiliaReconcileHint: "Reconciled against remote ledger: commit confirmed exactly-once.",
+          provisionalHumanReceipt: undefined,
+          provisionalAgentReceipt: undefined,
+          provisionalEffectiveArgs: undefined,
+          provisionalEffectiveDigest: undefined,
         };
         this.tickets.set(ticket.ticketId, reconciled);
         return {
@@ -767,6 +969,8 @@ export class ApprovalControlPlane {
           status: 200,
           message: "EMILIA indeterminate state reconciled: remote ledger confirmed commit.",
           ticket: this.toPublicView(reconciled),
+          humanReceipt: ticket.provisionalHumanReceipt,
+          agentReceipt: ticket.provisionalAgentReceipt,
           executionOutcome: { reconciled: true, status: "confirmed_committed" },
         };
       }
@@ -774,9 +978,15 @@ export class ApprovalControlPlane {
         const rolledBack: InternalApprovalTicket = {
           ...ticket,
           status: "REJECTED",
+          assignmentVersion: ticket.assignmentVersion + 1,
           emiliaReconcileHint: "Compensating LIFO Saga rollback executed with idempotency key.",
+          provisionalHumanReceipt: undefined,
+          provisionalAgentReceipt: undefined,
+          provisionalEffectiveArgs: undefined,
+          provisionalEffectiveDigest: undefined,
         };
         this.tickets.set(ticket.ticketId, rolledBack);
+        this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
         return {
           ok: true,
           status: 200,
@@ -796,7 +1006,7 @@ export class ApprovalControlPlane {
     }
 
     // Check 5: Fail-Closed TTL & Single-Use Consumption
-    if (nowMs > Date.parse(ticket.expiresAt)) {
+    if (isExpiredFailClosed(ticket.expiresAt, nowMs)) {
       const expired: InternalApprovalTicket = { ...ticket, status: "EXPIRED_CANCELLED" };
       this.tickets.set(ticket.ticketId, expired);
       return {
@@ -807,12 +1017,16 @@ export class ApprovalControlPlane {
         ticket: this.toPublicView(expired),
       };
     }
-    if (ticket.status !== "PENDING" || this.consumedIdempotencyKeys.has(ticket.idempotencyKey)) {
+    if (
+      ticket.status !== "PENDING" ||
+      this.consumedIdempotencyKeys.has(ticket.idempotencyKey) ||
+      this.inFlightTickets.has(ticket.ticketId)
+    ) {
       return {
         ok: false,
         status: 409,
         code: "IDEMPOTENCY_ALREADY_CONSUMED",
-        message: `Ticket '${ticket.ticketId}' already resolved (status=${ticket.status}).`,
+        message: `Ticket '${ticket.ticketId}' already resolved or dispatch in flight (status=${ticket.status}).`,
         ticket: this.toPublicView(ticket),
       };
     }
@@ -820,7 +1034,7 @@ export class ApprovalControlPlane {
     // Check 6: Stateless HMAC-SHA256 UI Challenge Verification (blocks DevTools tampering!)
     const hmacCheck = verifyHmacUiChallenge(
       request.hmacChallenge,
-      this.hmacSecret,
+      this.resolveHmacSecret(),
       {
         ticketId: ticket.ticketId,
         tenantId: ticket.tenantId,
@@ -840,206 +1054,301 @@ export class ApprovalControlPlane {
       };
     }
 
-    // Handle Reject (increments assignmentVersion invalidating stale plan/approvals)
-    if (request.decision === "reject") {
-      const rejected: InternalApprovalTicket = {
-        ...ticket,
-        status: "REJECTED",
-        assignmentVersion: ticket.assignmentVersion + 1,
-      };
-      this.tickets.set(ticket.ticketId, rejected);
-      this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
-      return {
-        ok: true,
-        status: 200,
-        message: `Action rejected by ${approver.userId}. assignmentVersion incremented to ${rejected.assignmentVersion}.`,
-        ticket: this.toPublicView(rejected),
-        executionOutcome: { rejected: true, reason: request.reason || "Operator rejected" },
-      };
-    }
-
-    // Wave C-06: 4th HITL Decision `respond` — human directly answers and SKIPS risky tool execution!
-    if (request.decision === "respond") {
-      const humanReply = (request.responseText ?? request.reason ?? "").trim();
-      if (!humanReply) {
+    // Exhaustive decision router — guarantees non-executing decisions NEVER fall through to execution!
+    switch (request.decision) {
+      case "clarify": {
+        const question =
+          (request.responseText ?? request.reason ?? "").trim() ||
+          "Reviewer requested additional clarification before deciding.";
         return {
-          ok: false,
-          status: 400,
-          code: "HUMAN_RESPONSE_REQUIRED",
-          message: "respond decision requires non-empty responseText so human answer can bypass tool execution.",
+          ok: true,
+          status: 200,
+          message: `Clarification requested by ${approver.userId}; ticket remains PENDING without execution.`,
           ticket: this.toPublicView(ticket),
+          executionOutcome: {
+            clarificationRequested: true,
+            toolExecuted: false,
+            question,
+          },
         };
       }
-      const responded: InternalApprovalTicket = {
-        ...ticket,
-        status: "RESPONDED_BY_HUMAN",
-        assignmentVersion: ticket.assignmentVersion + 1,
-      };
-      this.tickets.set(ticket.ticketId, responded);
-      this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
-      return {
-        ok: true,
-        status: 200,
-        message: `Operator ${approver.userId} answered directly; high-risk tool '${ticket.toolName}' skipped.`,
-        ticket: this.toPublicView(responded),
-        executionOutcome: {
-          responded: true,
-          toolExecuted: false,
-          responseText: humanReply,
-        },
-      };
-    }
 
-    // Plan Hash TOCTOU Guard
-    if (ticket.planHash && request.expectedPlanHash && request.expectedPlanHash !== ticket.planHash) {
-      return {
-        ok: false,
-        status: 409,
-        code: "PLAN_HASH_DRIFT",
-        message: "Approved plan_hash no longer matches latest plan snapshot (TOCTOU blocked).",
-        ticket: this.toPublicView(ticket),
-      };
-    }
-
-    // Check 7: Optimistic Lock Version Guard (TOCTOU against concurrent writers)
-    if (ticket.currentResourceVersion !== ticket.expectedVersion) {
-      return {
-        ok: false,
-        status: 409,
-        code: "OPTIMISTIC_LOCK_CONFLICT",
-        message: `Target version drifted (expected v${ticket.expectedVersion}, actual v${ticket.currentResourceVersion}).`,
-        ticket: this.toPublicView(ticket),
-      };
-    }
-
-    // Edit-and-Approve: validate editable fields & recompute canonical actionDigest!
-    let effectiveArgs = ticket.rawProposedArgs;
-    let effectiveDigest = ticket.actionDigest;
-    if (request.decision === "edit_and_approve") {
-      if (!request.editedArgs || Object.keys(request.editedArgs).length === 0) {
+      case "reject": {
+        if (commitMode === "provisional") {
+          this.inFlightTickets.add(ticket.ticketId);
+          return {
+            ok: true,
+            status: 200,
+            provisional: true,
+            message: `Rejection validated by ${approver.userId}; awaiting upstream dispatch confirmation.`,
+            ticket: this.toPublicView(ticket),
+            executionOutcome: { rejected: true, reason: request.reason || "Operator rejected" },
+          };
+        }
+        const rejected: InternalApprovalTicket = {
+          ...ticket,
+          status: "REJECTED",
+          assignmentVersion: ticket.assignmentVersion + 1,
+          lastAttemptedDecision: "reject",
+        };
+        this.tickets.set(ticket.ticketId, rejected);
+        this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
         return {
-          ok: false,
-          status: 400,
-          code: "EDITED_ARGS_VALIDATION_FAILED",
-          message: "edit_and_approve requires non-empty editedArgs.",
-          ticket: this.toPublicView(ticket),
+          ok: true,
+          status: 200,
+          message: `Action rejected by ${approver.userId}. assignmentVersion incremented to ${rejected.assignmentVersion}.`,
+          ticket: this.toPublicView(rejected),
+          executionOutcome: { rejected: true, reason: request.reason || "Operator rejected" },
         };
       }
-      const allowedSet = new Set(ticket.editableFields);
-      for (const k of Object.keys(request.editedArgs)) {
-        if (!allowedSet.has(k)) {
+
+      case "respond": {
+        const humanReply = (request.responseText ?? request.reason ?? "").trim();
+        if (!humanReply) {
           return {
             ok: false,
             status: 400,
-            code: "EDITED_ARGS_VALIDATION_FAILED",
-            message: `Field '${k}' is locked and not in editableFields.`,
+            code: "HUMAN_RESPONSE_REQUIRED",
+            message:
+              "respond decision requires non-empty responseText so human answer can bypass tool execution.",
             ticket: this.toPublicView(ticket),
           };
         }
+        if (commitMode === "provisional") {
+          this.inFlightTickets.add(ticket.ticketId);
+          return {
+            ok: true,
+            status: 200,
+            provisional: true,
+            message: `Direct human response validated by ${approver.userId}; awaiting upstream dispatch confirmation.`,
+            ticket: this.toPublicView(ticket),
+            executionOutcome: {
+              responded: true,
+              toolExecuted: false,
+              responseText: humanReply,
+            },
+          };
+        }
+        const responded: InternalApprovalTicket = {
+          ...ticket,
+          status: "RESPONDED_BY_HUMAN",
+          assignmentVersion: ticket.assignmentVersion + 1,
+          lastAttemptedDecision: "respond",
+        };
+        this.tickets.set(ticket.ticketId, responded);
+        this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+        return {
+          ok: true,
+          status: 200,
+          message: `Operator ${approver.userId} answered directly; high-risk tool '${ticket.toolName}' skipped.`,
+          ticket: this.toPublicView(responded),
+          executionOutcome: {
+            responded: true,
+            toolExecuted: false,
+            responseText: humanReply,
+          },
+        };
       }
-      effectiveArgs = { ...ticket.rawProposedArgs, ...request.editedArgs };
-      effectiveDigest = sha256CanonicalHex({
-        tool_name: ticket.toolName,
-        target: ticket.targetResourceId,
-        arguments: effectiveArgs,
-      });
+
+      case "approve":
+      case "edit_and_approve": {
+        // Plan Hash TOCTOU Guard: REQUIRED whenever ticket.planHash is set (never fail-open on omission!)
+        if (
+          ticket.planHash &&
+          (!request.expectedPlanHash || request.expectedPlanHash !== ticket.planHash)
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            code: "PLAN_HASH_DRIFT",
+            message: !request.expectedPlanHash
+              ? "Ticket requires expectedPlanHash to verify plan snapshot (TOCTOU blocked)."
+              : "Approved plan_hash no longer matches latest plan snapshot (TOCTOU blocked).",
+            ticket: this.toPublicView(ticket),
+          };
+        }
+
+        // Check 7: Optimistic Lock Version Guard (TOCTOU against concurrent writers)
+        if (ticket.currentResourceVersion !== ticket.expectedVersion) {
+          return {
+            ok: false,
+            status: 409,
+            code: "OPTIMISTIC_LOCK_CONFLICT",
+            message: `Target version drifted (expected v${ticket.expectedVersion}, actual v${ticket.currentResourceVersion}).`,
+            ticket: this.toPublicView(ticket),
+          };
+        }
+
+        // Edit-and-Approve: validate editable fields & recompute canonical actionDigest!
+        let effectiveArgs = ticket.rawProposedArgs;
+        let effectiveDigest = ticket.actionDigest;
+        if (request.decision === "edit_and_approve") {
+          if (!request.editedArgs || Object.keys(request.editedArgs).length === 0) {
+            return {
+              ok: false,
+              status: 400,
+              code: "EDITED_ARGS_VALIDATION_FAILED",
+              message: "edit_and_approve requires non-empty editedArgs.",
+              ticket: this.toPublicView(ticket),
+            };
+          }
+          const allowedSet = new Set(ticket.editableFields);
+          for (const k of Object.keys(request.editedArgs)) {
+            if (!allowedSet.has(k)) {
+              return {
+                ok: false,
+                status: 400,
+                code: "EDITED_ARGS_VALIDATION_FAILED",
+                message: `Field '${k}' is locked and not in editableFields.`,
+                ticket: this.toPublicView(ticket),
+              };
+            }
+          }
+          effectiveArgs = { ...ticket.rawProposedArgs, ...request.editedArgs };
+          effectiveDigest = sha256CanonicalHex({
+            tool_name: ticket.toolName,
+            target: ticket.targetResourceId,
+            arguments: effectiveArgs,
+          });
+        }
+
+        // Sign & Verify Dual-Authority Ed25519 Receipt Chain via out-of-band PinnedKeyRegistry
+        const humanReceipt = signDualAuthorityReceipt(this.keyRegistry, {
+          receiptType: "human.approval.v1",
+          keyId: "approver-ed25519-k1",
+          ticketId: ticket.ticketId,
+          tenantId: ticket.tenantId,
+          policyVersion: ops.activePolicyVersion,
+          expectedVersion: ticket.expectedVersion,
+          actionDigest: effectiveDigest,
+          idempotencyKey: ticket.idempotencyKey,
+          parentApprovalRef: null,
+          previousReceiptHash: this.getTenantLastReceiptHash(ticket.tenantId),
+        });
+        const humanHash = sha256CanonicalHex(humanReceipt);
+        const agentReceipt = signDualAuthorityReceipt(this.keyRegistry, {
+          receiptType: "agent.action.v1",
+          keyId: "agent-ed25519-k1",
+          ticketId: ticket.ticketId,
+          tenantId: ticket.tenantId,
+          policyVersion: ops.activePolicyVersion,
+          expectedVersion: ticket.expectedVersion,
+          actionDigest: effectiveDigest,
+          idempotencyKey: ticket.idempotencyKey,
+          parentApprovalRef: humanReceipt.receiptId,
+          previousReceiptHash: humanHash,
+        });
+
+        const chainCheck = verifyDualAuthorityChain(this.keyRegistry, {
+          humanReceipt,
+          agentReceipt,
+          expectedActionDigest: effectiveDigest,
+          activePolicyVersion: ops.activePolicyVersion,
+          expectedTenantId: ticket.tenantId,
+          nowMs,
+        });
+        if (!chainCheck.ok) {
+          return {
+            ok: false,
+            status: 403,
+            code: chainCheck.code,
+            message: `Dual-authority receipt chain rejected (${chainCheck.code}).`,
+            ticket: this.toPublicView(ticket),
+          };
+        }
+
+        // Optional EMILIA Indeterminate Commit Simulation (hold receipts provisionally until reconciled!)
+        if (ticket.simulateIndeterminateCommit) {
+          const indeterminate: InternalApprovalTicket = {
+            ...ticket,
+            actionDigest: effectiveDigest,
+            status: "INDETERMINATE_RECONCILE_REQUIRED",
+            emiliaReconcileHint:
+              "Downstream target timed out after dispatch. Verify remote ledger or run compensating Saga rollback — DO NOT blind retry.",
+            lastAttemptedDecision: request.decision,
+            provisionalHumanReceipt: humanReceipt,
+            provisionalAgentReceipt: agentReceipt,
+            provisionalEffectiveArgs: effectiveArgs,
+            provisionalEffectiveDigest: effectiveDigest,
+          };
+          this.tickets.set(ticket.ticketId, indeterminate);
+          return {
+            ok: false,
+            status: 409,
+            code: "INDETERMINATE_RECONCILE_REQUIRED",
+            message: "Downstream commit state indeterminate (EMILIA protocol engaged).",
+            ticket: this.toPublicView(indeterminate),
+            humanReceipt,
+            agentReceipt,
+          };
+        }
+
+        if (commitMode === "provisional") {
+          this.inFlightTickets.add(ticket.ticketId);
+          return {
+            ok: true,
+            status: 200,
+            provisional: true,
+            message: `Approval verified & signed provisionally; awaiting upstream dispatch confirmation.`,
+            ticket: this.toPublicView(ticket),
+            humanReceipt,
+            agentReceipt,
+            effectiveArgs,
+            effectiveDigest,
+            executionOutcome: {
+              committed: false,
+              provisional: true,
+              actionDigest: effectiveDigest,
+              meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt),
+              meowFlowHarnessWire: toMeowFlowHarnessReceiptWire(agentReceipt),
+            },
+          };
+        }
+
+        this.auditChain.push(humanReceipt, agentReceipt);
+        this.lastReceiptHashByTenant.set(ticket.tenantId, sha256CanonicalHex(agentReceipt));
+        this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+        const committed: InternalApprovalTicket = {
+          ...ticket,
+          actionDigest: effectiveDigest,
+          proposedArgsRedacted: redactObjectForApprovalUi(effectiveArgs).redacted,
+          rawProposedArgs: effectiveArgs,
+          currentResourceVersion: ticket.expectedVersion + 1,
+          status: "EXECUTED",
+          lastAttemptedDecision: request.decision,
+        };
+        this.tickets.set(ticket.ticketId, committed);
+
+        return {
+          ok: true,
+          status: 200,
+          message: `Approved & committed atomically (v${ticket.expectedVersion} -> v${committed.currentResourceVersion}).`,
+          ticket: this.toPublicView(committed),
+          humanReceipt,
+          agentReceipt,
+          effectiveArgs,
+          effectiveDigest,
+          executionOutcome: {
+            committed: true,
+            newVersion: committed.currentResourceVersion,
+            actionDigest: effectiveDigest,
+            meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt),
+            meowFlowHarnessWire: toMeowFlowHarnessReceiptWire(agentReceipt),
+          },
+        };
+      }
+
+      default: {
+        const _exhaustive: never = request.decision;
+        return {
+          ok: false,
+          status: 400,
+          code: "HMAC_CHALLENGE_TAMPERED",
+          message: `Unsupported approval decision: ${String(_exhaustive)}`,
+          ticket: this.toPublicView(ticket),
+        };
+      }
     }
-
-    // Sign & Verify Dual-Authority Ed25519 Receipt Chain via out-of-band PinnedKeyRegistry
-    const humanReceipt = signDualAuthorityReceipt(this.keyRegistry, {
-      receiptType: "human.approval.v1",
-      keyId: "approver-ed25519-k1",
-      ticketId: ticket.ticketId,
-      tenantId: ticket.tenantId,
-      policyVersion: ops.activePolicyVersion,
-      expectedVersion: ticket.expectedVersion,
-      actionDigest: effectiveDigest,
-      idempotencyKey: ticket.idempotencyKey,
-      parentApprovalRef: null,
-      previousReceiptHash: this.lastReceiptHash,
-    });
-    const humanHash = sha256CanonicalHex(humanReceipt);
-    const agentReceipt = signDualAuthorityReceipt(this.keyRegistry, {
-      receiptType: "agent.action.v1",
-      keyId: "agent-ed25519-k1",
-      ticketId: ticket.ticketId,
-      tenantId: ticket.tenantId,
-      policyVersion: ops.activePolicyVersion,
-      expectedVersion: ticket.expectedVersion,
-      actionDigest: effectiveDigest,
-      idempotencyKey: ticket.idempotencyKey,
-      parentApprovalRef: humanReceipt.receiptId,
-      previousReceiptHash: humanHash,
-    });
-
-    const chainCheck = verifyDualAuthorityChain(this.keyRegistry, {
-      humanReceipt,
-      agentReceipt,
-      expectedActionDigest: effectiveDigest,
-      activePolicyVersion: ops.activePolicyVersion,
-      expectedTenantId: ticket.tenantId,
-      nowMs,
-    });
-    if (!chainCheck.ok) {
-      return {
-        ok: false,
-        status: 403,
-        code: chainCheck.code,
-        message: `Dual-authority receipt chain rejected (${chainCheck.code}).`,
-        ticket: this.toPublicView(ticket),
-      };
-    }
-
-    this.auditChain.push(humanReceipt, agentReceipt);
-    this.lastReceiptHash = sha256CanonicalHex(agentReceipt);
-
-    // Optional EMILIA Indeterminate Commit Simulation (for demonstrating safe reconciliation UI)
-    if (ticket.simulateIndeterminateCommit) {
-      const indeterminate: InternalApprovalTicket = {
-        ...ticket,
-        actionDigest: effectiveDigest,
-        status: "INDETERMINATE_RECONCILE_REQUIRED",
-        emiliaReconcileHint:
-          "Downstream ERP timed out after dispatch. Verify remote order ledger or run compensating Saga rollback — DO NOT blind retry.",
-      };
-      this.tickets.set(ticket.ticketId, indeterminate);
-      return {
-        ok: false,
-        status: 409,
-        code: "INDETERMINATE_RECONCILE_REQUIRED",
-        message: "Downstream commit state indeterminate (EMILIA protocol engaged).",
-        ticket: this.toPublicView(indeterminate),
-        humanReceipt,
-        agentReceipt,
-      };
-    }
-
-    this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
-    const committed: InternalApprovalTicket = {
-      ...ticket,
-      actionDigest: effectiveDigest,
-      proposedArgsRedacted: redactObjectForApprovalUi(effectiveArgs).redacted,
-      rawProposedArgs: effectiveArgs,
-      currentResourceVersion: ticket.expectedVersion + 1,
-      status: "EXECUTED",
-    };
-    this.tickets.set(ticket.ticketId, committed);
-
-    return {
-      ok: true,
-      status: 200,
-      message: `Approved & committed atomically (v${ticket.expectedVersion} -> v${committed.currentResourceVersion}).`,
-      ticket: this.toPublicView(committed),
-      humanReceipt,
-      agentReceipt,
-      executionOutcome: {
-        committed: true,
-        newVersion: committed.currentResourceVersion,
-        actionDigest: effectiveDigest,
-        meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt),
-        meowFlowHarnessWire: toMeowFlowHarnessReceiptWire(agentReceipt),
-      },
-    };
   }
 
   private toPublicView(t: InternalApprovalTicket): ApprovalTicketView {
@@ -1054,6 +1363,11 @@ export class ApprovalControlPlane {
       remoteActionDigest: _remoteActDigest,
       remoteTenantId: _remoteTenant,
       remotePolicyVersion: _remotePolicyVer,
+      lastAttemptedDecision: _lastDec,
+      provisionalHumanReceipt: _provH,
+      provisionalAgentReceipt: _provA,
+      provisionalEffectiveArgs: _provArgs,
+      provisionalEffectiveDigest: _provDigest,
       ...view
     } = t;
     return view;

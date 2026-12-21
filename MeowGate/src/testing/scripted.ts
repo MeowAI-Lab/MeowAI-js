@@ -38,14 +38,19 @@ export interface RecordedGatewayCall {
 export class ScriptedGateway implements ModelGatewayProtocol {
   private readonly queue: Array<RawModelResponse | Error>;
   private readonly dynamicHandler: ((call: RecordedGatewayCall) => RawModelResponse) | null;
+  private readonly maxRecordedCalls: number;
   public readonly recorded_calls: RecordedGatewayCall[] = [];
 
   public constructor(
     responses: ReadonlyArray<RawModelResponse | Error> = [],
-    options: { dynamicHandler?: ((call: RecordedGatewayCall) => RawModelResponse) | null } = {},
+    options: {
+      dynamicHandler?: ((call: RecordedGatewayCall) => RawModelResponse) | null;
+      maxRecordedCalls?: number;
+    } = {},
   ) {
     this.queue = [...responses];
     this.dynamicHandler = options.dynamicHandler ?? null;
+    this.maxRecordedCalls = Math.max(100, options.maxRecordedCalls ?? 10_000);
   }
 
   public push(item: RawModelResponse | Error): void {
@@ -69,6 +74,9 @@ export class ScriptedGateway implements ModelGatewayProtocol {
       tool_free: params.toolFree ?? true,
     });
     this.recorded_calls.push(call);
+    if (this.recorded_calls.length > this.maxRecordedCalls) {
+      this.recorded_calls.splice(0, this.recorded_calls.length - this.maxRecordedCalls);
+    }
     if (this.queue.length > 0) {
       const nxt = this.queue.shift()!;
       if (nxt instanceof Error) {

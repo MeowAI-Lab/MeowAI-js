@@ -1,16 +1,18 @@
 /**
- * Durable Event Log (Node 26 built-in SQLite WAL or In-Memory fallback) + Production SSE Stream Builder.
+ * Durable Event Log (Node 24+ built-in SQLite WAL or In-Memory fallback) + Production SSE Stream Builder.
  *
  * Implements:
  * - Persistent monotonic `seq` + `textBytes` watermark for gapless `Last-Event-ID` replay
+ * - Tenant/owner metadata binding per `runId` for strict cross-tenant stream isolation
  * - Subscribe -> Replay -> Dedup invariant (eliminates race between replay and live frames)
- * - Immediate initial `: ping\n\n` (prevents browser/CDN pending hang — Dify pattern)
- * - 15-20s `: ping\n\n` keepalive heartbeat with strict abort cleanup (zero timer/FD leak)
+ * - Immediate initial `: ping\n\n` (prevents browser/CDN pending hang)
+ * - 15s `: ping\n\n` keepalive heartbeat with strict `cancel()` & `AbortSignal` teardown (zero timer/listener leak)
  * - Mandatory anti-buffering headers (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`)
  * - Unicode line-separator escaping (`\x85`, `\u2028`, `\u2029`)
  * - 100ms/4KB text delta coalescer flushing strictly before non-text events
  */
 
+import { createRequire } from "node:module";
 import type { CanonicalEventType, CanonicalStreamEvent } from "@/shared/protocol";
 import { escapeSseDataString } from "@/shared/security-guards";
 
@@ -28,8 +30,18 @@ export function formatSseFrame(event: CanonicalStreamEvent): string {
 
 type EventListener = (event: CanonicalStreamEvent) => void;
 
+export interface RunOwnershipMetadata {
+  readonly runId: string;
+  readonly tenantId: string;
+  readonly ownerId: string;
+  readonly sessionId?: string;
+  readonly backend?: CanonicalStreamEvent["backend"];
+  readonly remoteRunId?: string;
+}
+
 interface SqliteLikeStatement {
   run(...params: unknown[]): unknown;
+  get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
 }
 
@@ -38,13 +50,21 @@ interface SqliteLikeDb {
   prepare(sql: string): SqliteLikeStatement;
 }
 
-function tryOpenNodeSqlite(dbPath: string): SqliteLikeDb | null {
+interface CachedSqliteHandles {
+  readonly db: SqliteLikeDb;
+  readonly insertEvent: SqliteLikeStatement;
+  readonly replayAfter: SqliteLikeStatement;
+  readonly upsertMeta: SqliteLikeStatement;
+  readonly selectMeta: SqliteLikeStatement;
+}
+
+function tryOpenNodeSqlite(dbPath: string): CachedSqliteHandles | null {
   try {
-    // Dynamic require avoids bundler static resolution warnings while using Node 26 native sqlite
-    const dynamicReq = Function("return require")() as (id: string) => {
+    const req = createRequire(import.meta.url);
+    const sqliteModuleId = ["node", "sqlite"].join(":");
+    const mod = req(sqliteModuleId) as {
       DatabaseSync: new (path: string) => SqliteLikeDb;
     };
-    const mod = dynamicReq("node:sqlite");
     const db = new mod.DatabaseSync(dbPath);
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec(`
@@ -55,23 +75,124 @@ function tryOpenNodeSqlite(dbPath: string): SqliteLikeDb | null {
         PRIMARY KEY (run_id, seq)
       );
       CREATE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq);
+      CREATE TABLE IF NOT EXISTS run_meta (
+        run_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        session_id TEXT,
+        backend TEXT,
+        remote_run_id TEXT
+      );
     `);
-    return db;
+    return {
+      db,
+      insertEvent: db.prepare("INSERT INTO run_events(run_id, seq, event_json) VALUES (?, ?, ?)"),
+      replayAfter: db.prepare(
+        "SELECT event_json FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
+      ),
+      upsertMeta: db.prepare(`
+        INSERT INTO run_meta(run_id, tenant_id, owner_id, session_id, backend, remote_run_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          tenant_id = excluded.tenant_id,
+          owner_id = excluded.owner_id,
+          session_id = COALESCE(excluded.session_id, run_meta.session_id),
+          backend = COALESCE(excluded.backend, run_meta.backend),
+          remote_run_id = COALESCE(excluded.remote_run_id, run_meta.remote_run_id)
+      `),
+      selectMeta: db.prepare(
+        "SELECT run_id, tenant_id, owner_id, session_id, backend, remote_run_id FROM run_meta WHERE run_id = ?",
+      ),
+    };
   } catch {
     return null;
   }
 }
 
 export class DurableEventLog {
-  private readonly db: SqliteLikeDb | null;
+  private readonly sqlite: CachedSqliteHandles | null;
   private readonly memoryFallback = new Map<string, CanonicalStreamEvent[]>();
+  private readonly runMetadata = new Map<string, RunOwnershipMetadata>();
   private readonly seqCounters = new Map<string, number>();
   private readonly textByteCounters = new Map<string, number>();
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readonly terminalRuns = new Set<string>();
+  private readonly completedRunOrder: string[] = [];
+  private readonly maxCompletedRuns: number;
 
-  constructor(sqlitePath = ":memory:") {
-    this.db = tryOpenNodeSqlite(sqlitePath);
+  constructor(sqlitePath = ":memory:", maxCompletedRuns = 500) {
+    this.sqlite = tryOpenNodeSqlite(sqlitePath);
+    this.maxCompletedRuns = Math.max(10, maxCompletedRuns);
+  }
+
+  registerRunMetadata(meta: RunOwnershipMetadata): void {
+    const existing = this.runMetadata.get(meta.runId);
+    const merged: RunOwnershipMetadata = {
+      runId: meta.runId,
+      tenantId: meta.tenantId,
+      ownerId: meta.ownerId,
+      sessionId: meta.sessionId ?? existing?.sessionId,
+      backend: meta.backend ?? existing?.backend,
+      remoteRunId: meta.remoteRunId ?? existing?.remoteRunId,
+    };
+    this.runMetadata.set(meta.runId, merged);
+    if (this.sqlite) {
+      this.sqlite.upsertMeta.run(
+        merged.runId,
+        merged.tenantId,
+        merged.ownerId,
+        merged.sessionId ?? null,
+        merged.backend ?? null,
+        merged.remoteRunId ?? null,
+      );
+    }
+  }
+
+  getRunMetadata(runId: string): RunOwnershipMetadata | null {
+    const cached = this.runMetadata.get(runId);
+    if (cached) return cached;
+    if (this.sqlite) {
+      const row = this.sqlite.selectMeta.get(runId) as
+        | {
+            run_id: string;
+            tenant_id: string;
+            owner_id: string;
+            session_id: string | null;
+            backend: CanonicalStreamEvent["backend"] | null;
+            remote_run_id: string | null;
+          }
+        | undefined;
+      if (row) {
+        const meta: RunOwnershipMetadata = {
+          runId: row.run_id,
+          tenantId: row.tenant_id,
+          ownerId: row.owner_id,
+          sessionId: row.session_id ?? undefined,
+          backend: row.backend ?? undefined,
+          remoteRunId: row.remote_run_id ?? undefined,
+        };
+        this.runMetadata.set(runId, meta);
+        return meta;
+      }
+    }
+    return null;
+  }
+
+  private evictCompletedRunsIfNeeded(): void {
+    while (this.completedRunOrder.length > this.maxCompletedRuns) {
+      const oldestRunId = this.completedRunOrder.shift();
+      if (!oldestRunId) break;
+      const activeSubs = this.listeners.get(oldestRunId);
+      if (activeSubs && activeSubs.size > 0) {
+        // Defer eviction if an active subscriber is still draining this run
+        continue;
+      }
+      this.memoryFallback.delete(oldestRunId);
+      this.seqCounters.delete(oldestRunId);
+      this.textByteCounters.delete(oldestRunId);
+      this.terminalRuns.delete(oldestRunId);
+      this.runMetadata.delete(oldestRunId);
+    }
   }
 
   append(input: {
@@ -83,7 +204,19 @@ export class DurableEventLog {
     readonly epoch?: number;
     readonly revision?: number;
     readonly traceparent?: string;
+    readonly tenantId?: string;
+    readonly ownerId?: string;
   }): CanonicalStreamEvent {
+    if (input.tenantId) {
+      this.registerRunMetadata({
+        runId: input.runId,
+        tenantId: input.tenantId,
+        ownerId: input.ownerId ?? "system",
+        sessionId: input.sessionId,
+        backend: input.backend,
+      });
+    }
+
     const nextSeq = (this.seqCounters.get(input.runId) ?? 0) + 1;
     this.seqCounters.set(input.runId, nextSeq);
 
@@ -107,22 +240,21 @@ export class DurableEventLog {
       payload: input.payload,
     };
 
-    if (this.db) {
-      this.db
-        .prepare("INSERT INTO run_events(run_id, seq, event_json) VALUES (?, ?, ?)")
-        .run(input.runId, nextSeq, JSON.stringify(event));
+    if (this.sqlite) {
+      this.sqlite.insertEvent.run(input.runId, nextSeq, JSON.stringify(event));
     } else {
       const list = this.memoryFallback.get(input.runId) ?? [];
       list.push(event);
       this.memoryFallback.set(input.runId, list);
     }
 
-    if (
+    const isTerminalEvent =
       input.type === "run_completed" ||
       input.type === "run_aborted" ||
-      input.type === "run_error"
-    ) {
+      input.type === "run_error";
+    if (isTerminalEvent && !this.terminalRuns.has(input.runId)) {
       this.terminalRuns.add(input.runId);
+      this.completedRunOrder.push(input.runId);
     }
 
     const subs = this.listeners.get(input.runId);
@@ -131,14 +263,16 @@ export class DurableEventLog {
         listener(event);
       }
     }
+
+    if (isTerminalEvent) {
+      this.evictCompletedRunsIfNeeded();
+    }
     return event;
   }
 
   replayAfter(runId: string, afterSeq: number): CanonicalStreamEvent[] {
-    if (this.db) {
-      const rows = this.db
-        .prepare("SELECT event_json FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC")
-        .all(runId, afterSeq) as Array<{ event_json: string }>;
+    if (this.sqlite) {
+      const rows = this.sqlite.replayAfter.all(runId, afterSeq) as Array<{ event_json: string }>;
       return rows.map((r) => JSON.parse(r.event_json) as CanonicalStreamEvent);
     }
     const list = this.memoryFallback.get(runId) ?? [];
@@ -147,6 +281,14 @@ export class DurableEventLog {
 
   isTerminal(runId: string): boolean {
     return this.terminalRuns.has(runId);
+  }
+
+  getTrackedCompletedCount(): number {
+    return this.completedRunOrder.length;
+  }
+
+  getActiveSubscriberCount(runId: string): number {
+    return this.listeners.get(runId)?.size ?? 0;
   }
 
   subscribe(runId: string, listener: EventListener): () => void {
@@ -166,7 +308,7 @@ export class DurableEventLog {
 
   /**
    * Build a gapless SSE ReadableStream honoring:
-   * Subscribe FIRST -> Replay after `lastEventId` -> Dedup by `seq` -> 15s keepalive -> Clean abort teardown.
+   * Subscribe FIRST -> Replay after `lastEventId` -> Dedup by `seq` -> 15s keepalive -> Clean `cancel()` & abort teardown.
    */
   createSseResponseStream(params: {
     readonly runId: string;
@@ -177,6 +319,7 @@ export class DurableEventLog {
     const encoder = new TextEncoder();
     const { runId, lastEventId, signal } = params;
     const heartbeatMs = params.heartbeatIntervalMs ?? 15_000;
+    let teardown: (() => void) | null = null;
 
     return new ReadableStream<Uint8Array>({
       start: (controller) => {
@@ -184,18 +327,31 @@ export class DurableEventLog {
         const bufferedLive: CanonicalStreamEvent[] = [];
         let replaying = true;
         let closed = false;
+        let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+        let unsubscribe: (() => void) | undefined;
+
+        const onAbort = (): void => {
+          safeClose();
+        };
 
         const safeClose = (): void => {
           if (closed) return;
           closed = true;
-          clearInterval(heartbeatTimer);
-          unsubscribe();
+          if (heartbeatTimer !== undefined) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          signal.removeEventListener("abort", onAbort);
+          unsubscribe?.();
+          unsubscribe = undefined;
           try {
             controller.close();
           } catch {
-            // Stream already closed
+            // Stream already closed or cancelled
           }
         };
+
+        teardown = safeClose;
 
         const emit = (ev: CanonicalStreamEvent): void => {
           if (closed || emittedSeqs.has(ev.seq)) return;
@@ -215,11 +371,16 @@ export class DurableEventLog {
           }
         };
 
-        // 1. Immediate initial ping breaks proxy/Chrome pending hang (Dify pattern)
+        if (signal.aborted) {
+          safeClose();
+          return;
+        }
+
+        // 1. Immediate initial ping breaks proxy/Chrome pending hang
         controller.enqueue(encoder.encode(": ping\n\n"));
 
         // 2. Subscribe BEFORE replay so zero frames fall through the gap!
-        const unsubscribe = this.subscribe(runId, (ev) => {
+        unsubscribe = this.subscribe(runId, (ev) => {
           if (replaying) {
             bufferedLive.push(ev);
           } else {
@@ -227,7 +388,7 @@ export class DurableEventLog {
           }
         });
 
-        const heartbeatTimer = setInterval(() => {
+        heartbeatTimer = setInterval(() => {
           if (closed) return;
           try {
             controller.enqueue(encoder.encode(": ping\n\n"));
@@ -235,8 +396,11 @@ export class DurableEventLog {
             safeClose();
           }
         }, heartbeatMs);
+        if (typeof heartbeatTimer.unref === "function") {
+          heartbeatTimer.unref();
+        }
 
-        signal.addEventListener("abort", () => safeClose(), { once: true });
+        signal.addEventListener("abort", onAbort, { once: true });
 
         // 3. Replay persisted backlog after `lastEventId`
         const historical = this.replayAfter(runId, lastEventId);
@@ -255,12 +419,16 @@ export class DurableEventLog {
           safeClose();
         }
       },
+      cancel: () => {
+        teardown?.();
+        teardown = null;
+      },
     });
   }
 }
 
 /**
- * 100ms / 4KB Text Delta Coalescer (Dify `event_coalescer.py` pattern):
+ * 100ms / 4KB Text Delta Coalescer:
  * Batches rapid token deltas and flushes immediately before any non-text semantic event.
  */
 export class TextDeltaCoalescer {

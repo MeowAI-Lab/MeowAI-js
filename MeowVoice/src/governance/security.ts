@@ -15,8 +15,7 @@
 import crypto from "node:crypto";
 import { timingSafeEqualStr } from "@meowai/core";
 
-const THINK_BLOCK_RE =
-  /<(?:think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|analysis|reasoning)>/gi;
+const THINK_BLOCK_RE = /<(think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const UNCLOSED_THINK_RE = /<(?:think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*$/gi;
 
 /**
@@ -24,7 +23,12 @@ const UNCLOSED_THINK_RE = /<(?:think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*
  * Returns `[safeSpokenText, hadReasoningStripped]`.
  */
 export function stripReasoningTagsStrict(text: string): [string, boolean] {
-  let cleaned = text.replace(THINK_BLOCK_RE, "");
+  let cleaned = text;
+  let prev = "";
+  while (cleaned !== prev) {
+    prev = cleaned;
+    cleaned = cleaned.replace(THINK_BLOCK_RE, "");
+  }
   cleaned = cleaned.replace(UNCLOSED_THINK_RE, "");
   cleaned = cleaned.replace(/[ \t]{2,}/g, " ").trim();
   return [cleaned, cleaned !== text.trim()];
@@ -127,7 +131,6 @@ export class ExactSpeechProtocol {
 
 export interface NoRedirectHttpClient {
   readonly timeout_s: number;
-  readonly follow_redirects: false;
   readonly redirect: "error";
   request(url: string, init?: Omit<RequestInit, "redirect">): Promise<Response>;
 }
@@ -136,7 +139,6 @@ export interface NoRedirectHttpClient {
 export function buildNoRedirectHttpClient(timeoutS = 10.0): NoRedirectHttpClient {
   return {
     timeout_s: timeoutS,
-    follow_redirects: false,
     redirect: "error",
     async request(url: string, init: Omit<RequestInit, "redirect"> = {}): Promise<Response> {
       return fetch(url, {

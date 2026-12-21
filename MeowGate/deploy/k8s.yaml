@@ -16,16 +16,37 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: meowgate
-          image: meowgate:0.1.0
+          image: meowai/meowgate:0.1.0
           ports:
             - containerPort: 8095
+          env:
+            - name: MEOWGATE_SQLITE_PATH
+              value: /data/meowgate.db
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
-              path: /v1/health
+              path: /readyz
               port: 8095
+            initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8095
+            initialDelaySeconds: 10
+            periodSeconds: 20
           resources:
             requests:
               cpu: "250m"
@@ -33,6 +54,11 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 # Scale on in-flight concurrency / queue depth / P95 latency — NEVER CPU HPA for I/O-bound LLM workers!
 apiVersion: autoscaling/v2

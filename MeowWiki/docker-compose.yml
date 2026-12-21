@@ -4,25 +4,48 @@ services:
       context: ..
       dockerfile: MeowWiki/Dockerfile
     ports:
-      - "8020:8020"
+      - "${BIND_ADDR:-127.0.0.1}:8020:8020"
     environment:
-      - MEOWWIKI_MODE=production
-      - DATABASE_URL=postgresql://meowwiki:meowwiki@postgres:5432/meowwiki
-      - REDIS_URL=redis://redis:6379/0
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+      MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
+      MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
+      DATABASE_URL: postgresql://meowwiki:${POSTGRES_PASSWORD:-meowwiki_dev_pass}@postgres:5432/meowwiki
+      REDIS_URL: redis://:${REDIS_PASSWORD:-meowwiki_redis_dev_pass}@redis:6379/0
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   postgres:
     image: postgres:16-alpine
     environment:
-      - POSTGRES_USER=meowwiki
-      - POSTGRES_PASSWORD=meowwiki
-      - POSTGRES_DB=meowwiki
+      POSTGRES_USER: meowwiki
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowwiki_dev_pass}
+      POSTGRES_DB: meowwiki
     ports:
-      - "5433:5432"
+      - "${BIND_ADDR:-127.0.0.1}:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meowwiki -d meowwiki"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:8-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-meowwiki_redis_dev_pass}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-meowwiki_redis_dev_pass}
     ports:
-      - "6380:6379"
+      - "${BIND_ADDR:-127.0.0.1}:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

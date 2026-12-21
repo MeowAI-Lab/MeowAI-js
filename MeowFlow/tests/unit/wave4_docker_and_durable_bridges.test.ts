@@ -16,7 +16,7 @@ import {
   type PgClientLike,
   type PgPoolLike,
   PolicyDeniedError,
-  PsycopgDbosStore,
+  PostgresDbosStore,
   TemporalLiveRuntimeBridge,
   buildSandboxFromEnv,
   createCheckpointRecord,
@@ -106,13 +106,13 @@ describe("Wave 4 Docker CLI runner & durable PG/Temporal bridges", () => {
         }),
       }),
     );
-    const kwargs = bridge.buildActivityTimeoutKwargs();
-    expect(kwargs["maximum_attempts"]).toBe(4);
-    expect(kwargs["start_to_close_timeout_ms"]).toBe(45_000);
+    const actOpts = bridge.buildActivityOptions();
+    expect(actOpts.retry.maximumAttempts).toBe(4);
+    expect(actOpts.startToCloseTimeout).toBe(45_000);
     expect(typeof bridge.buildWorker).toBe("function");
     await expect(
-      bridge.buildWorker({ workflows: [], activities: [] }),
-    ).rejects.toThrow(/@temporalio\/client and @temporalio\/worker|not connected/);
+      bridge.buildWorker({ workflowsPath: "/tmp/workflows.js", activities: {} }),
+    ).rejects.toThrow(/@temporalio\/client and @temporalio\/worker/);
 
     const executedSql: Array<[string, unknown[] | undefined]> = [];
     let savedRow: Record<string, unknown> | null = null;
@@ -153,8 +153,8 @@ describe("Wave 4 Docker CLI runner & durable PG/Temporal bridges", () => {
       },
     };
 
-    const store = new PsycopgDbosStore("postgresql://fake", {
-      tenantId: "t_acme",
+    const store = new PostgresDbosStore("postgresql://fake", {
+      tenantId: "t_alpha",
       pool: fakePool,
     });
     await store.ensureSchema();

@@ -58,7 +58,6 @@ import {
   macroSuspectScore,
   passAtK,
   passPowK,
-  perAnextSpan,
   ratchetKeepOrRevert,
   redactTelemetry,
   runBoundedEval,
@@ -66,6 +65,7 @@ import {
   sanitizeMetricLabel,
   shouldAlertSpan,
   truncateAxTree8020,
+  withActiveSpan,
 } from "../../src/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -229,7 +229,7 @@ describe("H5 & H6 OTel invariants, Daemon, REST/SSE/ACP/MCP, Browser, Eval Flywh
     ).not.toContain("AAAA");
 
     const spanWorker = async (sid: string): Promise<string | null> =>
-      perAnextSpan(sid, async () => {
+      withActiveSpan(sid, async () => {
         await new Promise((r) => setTimeout(r, 10));
         return activeSpanId();
       });

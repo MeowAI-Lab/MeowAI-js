@@ -9,6 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import { tokenizeCjkAndWords } from "../gateway/mock-provider.js";
 import { MemoryWriteGate } from "./write-gate.js";
 
@@ -72,13 +73,13 @@ interface RawMemoryRow {
 export class PersistentMemoryStore {
   private readonly db: DatabaseSync;
   private readonly writeGate: MemoryWriteGate;
-  public readonly hotCache = new Map<string, MemoryRecord[]>();
 
   public constructor(dbPath = ":memory:", options: { writeGate?: MemoryWriteGate } = {}) {
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
@@ -90,16 +91,8 @@ export class PersistentMemoryStore {
     this.db.close();
   }
 
-  private invalidateCache(tenantId: string, ownerId: string): number {
-    let deleted = 0;
-    for (const key of [...this.hotCache.keys()]) {
-      const [tId, , oId] = key.split("\0");
-      if (tId === tenantId && oId === ownerId) {
-        this.hotCache.delete(key);
-        deleted += 1;
-      }
-    }
-    return deleted;
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   public async upsertMemory(
@@ -113,6 +106,15 @@ export class PersistentMemoryStore {
       validTo?: Date | null;
     },
   ): Promise<MemoryRecord | null> {
+    if (
+      params.scope === "app:" &&
+      !ctx.acl_roles.has("admin") &&
+      !ctx.acl_roles.has("editor")
+    ) {
+      throw new TenantAccessDeniedError(
+        "Admin or editor role is required to write 'app:' scope memories.",
+      );
+    }
     const decision = await this.writeGate.evaluate(params.content, { scope: params.scope });
     if (!decision.allowed) return null;
 
@@ -186,7 +188,6 @@ export class PersistentMemoryStore {
           newRec.created_at.toISOString(),
         );
       this.db.exec("COMMIT");
-      this.invalidateCache(ctx.tenant_id, resolvedOwner);
       return newRec;
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -239,13 +240,6 @@ export class PersistentMemoryStore {
       created_at: new Date(r.created_at),
     }));
 
-    if (scopes.includes("user:")) {
-      this.hotCache.set(
-        `${ctx.tenant_id}\0user:\0${resolvedOwner}`,
-        records.filter((m) => m.scope === "user:"),
-      );
-    }
-
     const q = (options.query ?? "").trim();
     if (!q) return records.slice(0, limit);
 
@@ -268,7 +262,6 @@ export class PersistentMemoryStore {
         "DELETE FROM user_memories WHERE tenant_id = ? AND scope = 'temp:' AND owner_id = ?",
       )
       .run(ctx.tenant_id, ctx.run_id);
-    this.invalidateCache(ctx.tenant_id, ctx.run_id);
     return Number(res.changes);
   }
 
@@ -280,12 +273,11 @@ export class PersistentMemoryStore {
     const res = this.db
       .prepare("DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ?")
       .run(ctx.tenant_id, targetOwner);
-    const cacheDeleted = this.invalidateCache(ctx.tenant_id, targetOwner);
     return {
       tenant_id: ctx.tenant_id,
       owner_id: targetOwner,
       deleted_db_rows: Number(res.changes),
-      deleted_cache_keys: cacheDeleted,
+      deleted_cache_keys: 0,
       executed_at: new Date(),
     };
   }

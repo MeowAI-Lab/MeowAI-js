@@ -6,8 +6,8 @@
 
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 会话绑定一次性 `stream_token`、Twilio/Plivo 表单 Webhook 验签、Telnyx Ed25519 防重放、Kill Switch 鉴权/Fail-Closed | `Production-Ready` | 零主密钥泄露，全量通过安全负向门禁。 |
-| OpenAI Realtime / Gemini Live WS 协议桥、Twilio Media Streams 双向 μ-law 编解码与 `clear`/`mark` 桥、`AiortcWebRtcPeerBridge`、`RedisVoiceSessionStore` | `Production-Ready` | 内置标准 JSON/音频帧协议桥；按需接入 `werift` WebRTC Peer 或 `ioredis` 跨副本会话存储。 |
+| 会话绑定一次性 `stream_token`、全控制面 Bearer/多租户鉴权、独立 HMAC L2 审批防自批、`/mcp` 管理员 RBAC、Twilio/Plivo 表单 Webhook 验签 + XML 转义 TwiML、Telnyx 规范 Base64 Ed25519 防重放、Kill Switch 鉴权/Fail-Closed | `Production-Ready` | 零主密钥泄露，全量通过安全负向门禁。 |
+| OpenAI Realtime / Gemini Live WS 协议桥、Twilio Media Streams 双向 μ-law 编解码与预鉴权 `start` 握手桥、`WebRtcPeerBridge`、`RedisVoiceSessionStore`、真实 ESM `worker_threads` 转码器 | `Production-Ready` | 内置标准 JSON/音频帧协议桥与独立 ESM 转码线程；按需接入 `werift` WebRTC Peer 或 `ioredis` 跨副本会话存储。 |
 | 双脑委派/串行级联/外呼混合状态机、VAD/截断参考管线、AG-UI SSE 与 Fastify WebSocket 协议壳 | `Local-Reference` | 本地零 Docker 完整联调协议与控制流。 |
 
 ## 核心架构亮点

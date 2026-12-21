@@ -6,7 +6,9 @@
 
 import {
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
+  registerMcpBearerAuthHook,
   writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -79,42 +81,22 @@ async function handleStatelessMcpRequest(
   reply: FastifyReply,
   options: {
     container: ServiceContainer;
-    verifier: BearerAuthVerifier;
     requireAuth: boolean;
   },
 ): Promise<unknown> {
-  const rawAuth = request.headers["authorization"];
-  const authHeader = typeof rawAuth === "string" ? rawAuth : null;
-
-  let verifiedCtx: RequestContext | null = null;
-  if (!authHeader) {
-    if (options.requireAuth) {
-      return reply
-        .code(401)
-        .header(
-          "WWW-Authenticate",
-          'Bearer resource_metadata="/.well-known/oauth-protected-resource"',
-        )
-        .header("Cache-Control", "private, no-store")
-        .send({
-          error: "AUTH_CONTEXT_MISSING",
-          message: "Bearer token required for /mcp.",
-        });
-    }
-  } else {
-    try {
-      verifiedCtx = options.verifier.verifyAuthorizationHeader(authHeader);
-    } catch (err) {
-      const code = err instanceof MeowRAGError ? err.code : "AUTH_CONTEXT_MISSING";
-      const msg =
-        err instanceof MeowRAGError
-          ? err.safePublicMessage
-          : "Authentication context is missing or invalid.";
-      return reply
-        .code(401)
-        .header("Cache-Control", "private, no-store")
-        .send({ error: code, message: msg });
-    }
+  const verifiedCtx = getMcpAuthPrincipal<RequestContext>(request) ?? null;
+  if (!verifiedCtx && options.requireAuth) {
+    return reply
+      .code(401)
+      .header(
+        "WWW-Authenticate",
+        'Bearer resource_metadata="/.well-known/oauth-protected-resource"',
+      )
+      .header("Cache-Control", "private, no-store")
+      .send({
+        error: "AUTH_CONTEXT_MISSING",
+        message: "Bearer token required for /mcp.",
+      });
   }
 
   const execMcp = async (): Promise<Response> => {
@@ -149,10 +131,11 @@ export function createApp(
     options.authVerifier ?? new BearerAuthVerifier({ expectedAudience: resourceUrl });
   const requireMcpAuth = options.requireMcpAuth ?? true;
 
-  const app = Fastify({ logger: false }) as unknown as MeowRAGApp;
+  const baseApp = Fastify({ logger: false });
   const mcpServer = buildMcpServer(container);
-  app.container = container;
-  app.mcpServer = mcpServer;
+  baseApp.decorate("container", container);
+  baseApp.decorate("mcpServer", mcpServer);
+  const app = baseApp as unknown as MeowRAGApp;
 
   // 1. DNS-Rebinding & Origin guard (first onRequest hook)
   registerDnsRebindingGuard(app, {
@@ -160,15 +143,22 @@ export function createApp(
     allowedOrigins: options.allowedOrigins,
   });
 
-  // 2. Standard HTTP governance (rate-limiting + Prometheus /metrics)
+  // 2. Authenticate `/mcp` onRequest (BEFORE body parsing) using @meowai/core hook
+  registerMcpBearerAuthHook(app, {
+    requireAuth: requireMcpAuth,
+    mcpPrefix: "/mcp",
+    resourceMetadataPath: "/.well-known/oauth-protected-resource",
+    verifier: (authHeader) => verifier.verifyAuthorizationHeader(authHeader),
+  });
+
+  // 3. Standard HTTP governance (rate-limiting + Prometheus /metrics)
   installStandardHttpGovernance(app, {
     serviceName: "MeowRAG",
     maxRequestsPerMinute: options.rateLimitRpm,
-    killSwitchProvider: () =>
-      container.control_plane.kill_switch_active ? "global_kill" : "normal",
+    killSwitchProvider: () => container.control_plane.kill_switch_level,
   });
 
-  // 3. Global sanitized domain & validation error handler
+  // 4. Global sanitized domain & validation error handler
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof MeowRAGError) {
       return reply.code(statusCodeForError(error)).send({
@@ -196,25 +186,24 @@ export function createApp(
     });
   });
 
-  // 4. REST + SSE routes
+  // 5. REST + SSE routes
   registerRestRoutes(app, {
     container,
     authVerifier: verifier,
     resourceUrl,
   });
 
-  // 5. Stateless Streamable HTTP `/mcp` & `/mcp/`
+  // 6. Stateless Streamable HTTP `/mcp` & `/mcp/`
   const mcpHandler = async (request: FastifyRequest, reply: FastifyReply) =>
     handleStatelessMcpRequest(request, reply, {
       container,
-      verifier,
       requireAuth: requireMcpAuth,
     });
 
   app.route({ method: ["GET", "POST", "DELETE"], url: "/mcp", handler: mcpHandler });
   app.route({ method: ["GET", "POST", "DELETE"], url: "/mcp/", handler: mcpHandler });
 
-  // 6. Graceful shutdown hook
+  // 7. Graceful shutdown hook
   app.addHook("onClose", async () => {
     await container.shutdown();
   });

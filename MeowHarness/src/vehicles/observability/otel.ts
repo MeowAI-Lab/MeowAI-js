@@ -39,6 +39,7 @@ export function parseOrMintTraceparent(
 export function redactTelemetry(
   val: unknown,
   options: { contentMode: "metadata_only" | "full" },
+  activeStack: WeakSet<object> = new WeakSet(),
 ): unknown {
   if (typeof val === "string") {
     const clean = scrubTextSecrets(val.replace(B64_RE, "[BASE64_REDACTED]"));
@@ -47,12 +48,23 @@ export function redactTelemetry(
     }
     return clean;
   }
-  if (val !== null && typeof val === "object" && !Array.isArray(val)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[String(k)] = redactTelemetry(v, options);
+  if (val !== null && typeof val === "object") {
+    if (activeStack.has(val)) {
+      return "[Circular]";
     }
-    return out;
+    activeStack.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return val.map((item) => redactTelemetry(item, options, activeStack));
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[String(k)] = redactTelemetry(v, options, activeStack);
+      }
+      return out;
+    } finally {
+      activeStack.delete(val);
+    }
   }
   return val;
 }
@@ -104,7 +116,7 @@ export function shouldAlertSpan(span: GenAISpan): boolean {
   return span.attributes["gen_ai.response.finish_reason"] === StopReason.MAX_TOKENS;
 }
 
-export async function perAnextSpan<T>(
+export async function withActiveSpan<T>(
   spanId: string,
   fn: (spanId: string) => Promise<T> | T,
 ): Promise<T> {
@@ -202,13 +214,15 @@ export class OTelGenAIRecorder {
       }
       this.replayKeys.add(options.replayKey);
     }
-    let normalized = span;
-    if (span.billing_side !== this.billing_side) {
-      normalized = createGenAISpan({
-        ...span,
-        cost_usd: "0",
-      });
-    } else {
+    const redactedAttributes = redactTelemetry(span.attributes, {
+      contentMode: this.content_mode,
+    }) as Record<string, unknown>;
+    const normalized = createGenAISpan({
+      ...span,
+      cost_usd: span.billing_side !== this.billing_side ? "0" : span.cost_usd,
+      attributes: redactedAttributes,
+    });
+    if (span.billing_side === this.billing_side) {
       this.total_billed_usd = this.total_billed_usd.add(parseCostRational(span.cost_usd));
     }
     this.spans.push(normalized);

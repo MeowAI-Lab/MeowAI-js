@@ -1,6 +1,5 @@
 /**
  * Security tests for restricted() sandboxes, streaming ZIP bomb, Bare-Git diff, cause scrub & Reaper.
- * 1:1 port of `MeowAI-python/MeowHub/tests/test_sandbox_fs_git_reaper.py`.
  */
 
 import { execFileSync } from "node:child_process";
@@ -28,17 +27,6 @@ import {
   truncateStderrBounded,
 } from "../src/index.js";
 
-function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc ^= buf[i]!;
-    for (let j = 0; j < 8; j += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
 function buildDeflatedZip(
   entries: Array<{ name: string; content: Buffer; externalAttr?: number }>,
 ): Buffer {
@@ -49,7 +37,7 @@ function buildDeflatedZip(
   for (const e of entries) {
     const nameBuf = Buffer.from(e.name, "utf8");
     const compressed = zlib.deflateRawSync(e.content);
-    const crc = crc32(e.content);
+    const crc = zlib.crc32(e.content) >>> 0;
 
     const lfh = Buffer.alloc(30);
     lfh.writeUInt32LE(0x04034b50, 0);

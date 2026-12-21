@@ -102,7 +102,22 @@ export function ApprovalCard({
       if (params.decision === "edit_and_approve") {
         for (const [k, v] of Object.entries(editedValues)) {
           const orig = ticket.proposedArgsRedacted[k];
-          parsedEdited[k] = typeof orig === "number" ? Number(v) : v;
+          if (typeof orig === "number") {
+            const trimmedVal = v.trim();
+            const parsedNum = Number(trimmedVal);
+            if (!trimmedVal || !Number.isFinite(parsedNum)) {
+              setFeedback({
+                ok: false,
+                code: "INVALID_NUMERIC_EDIT",
+                message: `字段 '${k}' 必须为有效有限数值（当前输入：'${v}'）。`,
+              });
+              setSubmitting(false);
+              return;
+            }
+            parsedEdited[k] = parsedNum;
+          } else {
+            parsedEdited[k] = v;
+          }
         }
       }
       const challenge = params.tamperChallengeForTest
@@ -309,7 +324,14 @@ export function ApprovalCard({
                   <code className="text-slate-200">{d.fieldOrPath}</code>
                   {(d.beforeScan.hasDanger || d.afterScan.hasDanger) && (
                     <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                      BiDi 字符检出 ({d.afterScan.findings.map((f) => f.codePoint).join(", ")})
+                      BiDi 字符检出 (
+                      {Array.from(
+                        new Set([
+                          ...d.beforeScan.findings.map((f) => f.codePoint),
+                          ...d.afterScan.findings.map((f) => f.codePoint),
+                        ]),
+                      ).join(", ")}
+                      )
                     </span>
                   )}
                 </div>
@@ -467,14 +489,16 @@ export function ApprovalCard({
                 <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>拒绝并反馈</span>
               </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => submitDecision({ decision: "approve", tamperChallengeForTest: true })}
-                className="ml-auto rounded-lg border border-slate-700 px-2.5 py-1.5 text-[11px] text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
-              >
-                攻防自测：篡改 HMAC 回传
-              </button>
+              {process.env.NODE_ENV !== "production" && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => submitDecision({ decision: "approve", tamperChallengeForTest: true })}
+                  className="ml-auto rounded-lg border border-slate-700 px-2.5 py-1.5 text-[11px] text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
+                >
+                  攻防自测：篡改 HMAC 回传
+                </button>
+              )}
             </div>
           </div>
         )}

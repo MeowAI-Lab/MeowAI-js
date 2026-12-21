@@ -74,12 +74,14 @@ describe("Audited P1/P2 Parity & Security Regressions", () => {
       },
     );
 
-    // 2. Weak secret explicitly set in production -> rejected; strong secret -> accepted
+    // 2. Weak secret or weak admin token in production -> rejected; strong secrets -> accepted
     const strongSecret = "k8Q9vR2xP7mN4wZ1cF6hJ3bL5yT0dS8aX9uV2eK4gM7";
+    const strongAdminToken = "A9f3K7mQ2xR8wZ4cN6pL1vB5tY0hJ8dS";
     withTempEnv(
       {
         MEOWGATE_ENVIRONMENT: "production",
         MEOWGATE_HMAC_SECRET: "weak-dev-placeholder-secret-32chars-minimum",
+        MEOWGATE_ADMIN_TOKEN: strongAdminToken,
       },
       () => {
         expect(() => new GateSettings()).toThrow(/FAIL_CLOSED_SECRET_VIOLATION/);
@@ -89,6 +91,17 @@ describe("Audited P1/P2 Parity & Security Regressions", () => {
       {
         MEOWGATE_ENVIRONMENT: "production",
         MEOWGATE_HMAC_SECRET: strongSecret,
+        MEOWGATE_ADMIN_TOKEN: undefined,
+      },
+      () => {
+        expect(() => new GateSettings()).toThrow(/FAIL_CLOSED_SECRET_VIOLATION/);
+      },
+    );
+    withTempEnv(
+      {
+        MEOWGATE_ENVIRONMENT: "production",
+        MEOWGATE_HMAC_SECRET: strongSecret,
+        MEOWGATE_ADMIN_TOKEN: strongAdminToken,
         MEOWGATE_PORT: "0",
         MEOWGATE_ZDR_ENFORCED: "false",
         MEOWGATE_INFERENCE_GEO: "eu-central-1",
@@ -99,6 +112,7 @@ describe("Audited P1/P2 Parity & Security Regressions", () => {
         expect(cfg.port).toBe(0);
         expect(cfg.zdr_enforced).toBe(false);
         expect(cfg.inference_geo).toBe("eu-central-1");
+        expect(cfg.admin_token).toBe(strongAdminToken);
       },
     );
 

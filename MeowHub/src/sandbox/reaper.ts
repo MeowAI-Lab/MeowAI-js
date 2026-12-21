@@ -109,7 +109,7 @@ export class HarborDualContainerVerifier {
   }): VerifierVerdict {
     const spec: Record<string, unknown> = {
       container_user: "nobody",
-      python_isolated_flag: "-I",
+      isolated_runtime: true,
       hidden_tests_mounted_in_agent: false,
       verifier_log_dir_owner: "root:root",
     };

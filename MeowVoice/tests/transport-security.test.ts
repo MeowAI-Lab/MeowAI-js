@@ -401,7 +401,7 @@ describe("Transport & Security Boundaries", () => {
         tool_call_id: "tc_empty_sum",
         tool_name: "lookup",
         priority: ToolPriority.NORMAL,
-        coro_fn: async () => ({ summary: "", answer: "非空答案" }),
+        taskFn: async () => ({ summary: "", answer: "非空答案" }),
       });
       expect(delivered.spoken_summary).toBe("非空答案");
 

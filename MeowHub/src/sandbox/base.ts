@@ -1,7 +1,7 @@
 /**
  * Two-Tier Sandbox Isolation (`NetworkSandboxSession` -> `.restricted()`), Ownership & 7-Backend Metadata.
  *
- * Adopts Vercel AI SDK `HarnessV1NetworkSandboxSession.restricted()` + Pydantic AI `token_in_sandbox`:
+ * Adopts Vercel AI SDK `HarnessV1NetworkSandboxSession.restricted()` + zero-token sandbox invariant (`token_in_sandbox=false`):
  * - Control plane holds `NetworkSandboxSession` (egress rules, ports, lifecycle, stop/destroy).
  * - Tools and agents receive ONLY `RestrictedSandboxView` (`readFile`, `writeFile`, `execCommand`),
  *   preventing untrusted tool code from loosening network policy or terminating the sandbox!
@@ -78,6 +78,8 @@ export class RestrictedSandboxView implements RestrictedSandboxProtocol {
   }
 }
 
+const DEFAULT_MAX_CACHED_FILES = 500;
+
 /**
  * Full control-plane sandbox handle supporting `.restricted()` narrowing & ownership guard.
  */
@@ -86,11 +88,13 @@ export class NetworkSandboxSession {
   public backend_kind: SandboxBackendKind;
   public readonly workspace_dir: string;
   public readonly isolated_home_dir: string;
+  public readonly owned_root_dir: string | null;
   public readonly token_in_sandbox: boolean;
   public owned_by_gateway: boolean;
   public allowed_egress_domains: Set<string>;
   public readonly injected_placeholders: Record<string, string>;
   public destroyed = false;
+  public readonly max_cached_files: number;
   private readonly _files = new Map<string, Buffer>();
   private readonly _network_mutations: Array<Record<string, unknown>> = [];
 
@@ -99,19 +103,23 @@ export class NetworkSandboxSession {
     backend_kind: SandboxBackendKind;
     workspace_dir: string;
     isolated_home_dir: string;
+    owned_root_dir?: string | null;
     token_in_sandbox?: boolean;
     owned_by_gateway?: boolean;
     allowed_egress_domains?: Iterable<string>;
     injected_placeholders?: Record<string, string>;
+    max_cached_files?: number;
   }) {
     this.sandbox_id = input.sandbox_id;
     this.backend_kind = input.backend_kind;
     this.workspace_dir = input.workspace_dir;
     this.isolated_home_dir = input.isolated_home_dir;
+    this.owned_root_dir = input.owned_root_dir ?? null;
     this.token_in_sandbox = input.token_in_sandbox ?? false;
     this.owned_by_gateway = input.owned_by_gateway ?? true;
     this.allowed_egress_domains = new Set(input.allowed_egress_domains ?? []);
     this.injected_placeholders = { ...(input.injected_placeholders ?? {}) };
+    this.max_cached_files = Math.max(16, input.max_cached_files ?? DEFAULT_MAX_CACHED_FILES);
   }
 
   /** Return narrowed handle for tools (cannot touch egress policy, ports, or destroy). */
@@ -132,6 +140,9 @@ export class NetworkSandboxSession {
   }
 
   public readFile(relativePath: string): Buffer {
+    if (this.destroyed) {
+      throw new Error(`Sandbox ${this.sandbox_id} already destroyed`);
+    }
     const safe = resolveContainedPath(this.workspace_dir, relativePath);
     const cached = this._files.get(safe);
     if (cached !== undefined) {
@@ -141,10 +152,19 @@ export class NetworkSandboxSession {
   }
 
   public writeFile(relativePath: string, content: Uint8Array | Buffer): void {
+    if (this.destroyed) {
+      throw new Error(`Sandbox ${this.sandbox_id} already destroyed`);
+    }
     const safe = resolveContainedPath(this.workspace_dir, relativePath);
     const buf = Buffer.from(content);
     fs.mkdirSync(path.dirname(safe), { recursive: true });
     fs.writeFileSync(safe, buf);
+    if (this._files.has(safe)) {
+      this._files.delete(safe);
+    } else if (this._files.size >= this.max_cached_files) {
+      const oldest = this._files.keys().next().value;
+      if (oldest !== undefined) this._files.delete(oldest);
+    }
     this._files.set(safe, buf);
   }
 
@@ -165,13 +185,32 @@ export class NetworkSandboxSession {
     });
   }
 
-  /** Honor Vercel ownership rule: NEVER destroy caller-provided sandboxes. */
+  /** Honor ownership rule: NEVER destroy caller-provided sandboxes; remove gateway-owned temp dir. */
   public destroyIfOwned(): boolean {
     if (!this.owned_by_gateway) {
       return false;
     }
+    if (this.destroyed) {
+      return true;
+    }
     this.destroyed = true;
+    this._files.clear();
+    if (this.owned_root_dir) {
+      try {
+        fs.rmSync(this.owned_root_dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup
+      }
+    }
     return true;
+  }
+
+  public close(): void {
+    this.destroyIfOwned();
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   public get network_mutations(): Array<Record<string, unknown>> {

@@ -22,7 +22,8 @@ RUN cd /workspace/MeowCore \
 
 FROM node:24-slim AS runtime
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    MEOWWIKI_SQLITE_PATH=/data/meowwiki.db
 RUN groupadd -g 10001 meowwiki && useradd -u 10001 -g 10001 -m meowwiki \
     && mkdir -p /data && chown 10001:10001 /data
 

@@ -65,8 +65,15 @@ export class ModelPrice {
     maxOutputTokens: number;
     isBatch?: boolean;
   }): Rational {
+    let worstInputRate = this.input_per_m;
+    if (this.cache_read_per_m.gt(worstInputRate)) {
+      worstInputRate = this.cache_read_per_m;
+    }
+    if (this.cache_write_per_m.gt(worstInputRate)) {
+      worstInputRate = this.cache_write_per_m;
+    }
     let cost = Rational.of(Math.max(0, options.estimatedInputTokens))
-      .mul(this.input_per_m)
+      .mul(worstInputRate)
       .add(Rational.of(Math.max(0, options.maxOutputTokens)).mul(this.output_per_m))
       .div(ONE_MILLION);
     if (options.isBatch) {
@@ -391,9 +398,11 @@ export class PerRunBudgetController {
   public async postCallSettle(options: {
     reservation: PendingReservation;
     usage: UsageMetrics;
+    actualModel?: string | null;
     isBatch?: boolean;
   }): Promise<Rational> {
-    const price = this.pricing.get(options.reservation.model);
+    const billedModel = options.actualModel || options.reservation.model;
+    const price = this.pricing.get(billedModel);
     const actual = price.calculateCost(options.usage, { isBatch: options.isBatch ?? false });
     await this.store.settle({
       reservationId: options.reservation.reservation_id,
@@ -572,13 +581,15 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
       return response;
     }
 
+    const billedModel = response.model || request.model;
     const actual = await this.controller.postCallSettle({
       reservation,
       usage: response.usage,
+      actualModel: billedModel,
       isBatch: Boolean(request.metadata["is_batch"]),
     });
     ctx.emitEvent("budget_settled", {
-      model: request.model,
+      model: billedModel,
       actual_usd: actual.toString(),
       total_settled_usd: this.controller.settled_usd.toString(),
     });

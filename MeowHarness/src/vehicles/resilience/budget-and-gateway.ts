@@ -18,8 +18,9 @@ import {
   type Message,
   type ModelResponse,
   StopReason,
-  type UsageMetrics,
+  UsageMetrics,
   createMessage,
+  createModelResponse,
 } from "../../domain/models.js";
 import {
   type ClockPort,
@@ -297,8 +298,13 @@ export class PerRunBudgetController {
     });
   }
 
-  public async settle(res: BudgetReservation, usage: UsageMetrics): Promise<Rational> {
-    const actual = this.pricing.get(res.model).calculateCost(usage);
+  public async settle(
+    res: BudgetReservation,
+    usage: UsageMetrics,
+    options: { actualModel?: string | null } = {},
+  ): Promise<Rational> {
+    const modelToBill = options.actualModel || res.model;
+    const actual = this.pricing.get(modelToBill).calculateCost(usage);
     return await this.mutex.runExclusive(() => {
       if (res.settled || res.locked_on_failure) {
         return actual;
@@ -601,6 +607,8 @@ export class GatewayResilienceEngine {
       providerOptions: Record<string, unknown>,
       maxTokens: number,
     ) => Promise<ModelResponse>;
+    onModelSwitch?: ((nextModel: string) => void) | null;
+    onIntermediateUsage?: ((model: string, usage: UsageMetrics) => Promise<void> | void) | null;
   }): Promise<ModelResponse> {
     let attempts = 0;
     let streak529 = 0;
@@ -610,6 +618,7 @@ export class GatewayResilienceEngine {
     let curMsgs = [...options.messages];
     let curOpts = structuredClone(options.providerOptions);
     let curMax = options.maxTokens;
+    let priorUsage: UsageMetrics | null = null;
 
     while (true) {
       let resp: ModelResponse;
@@ -627,6 +636,7 @@ export class GatewayResilienceEngine {
             });
             curModel = this.fallback_model;
             usedFallback = true;
+            options.onModelSwitch?.(curModel);
             continue;
           }
           if (attempts > this.max_retries) {
@@ -654,14 +664,34 @@ export class GatewayResilienceEngine {
       }
 
       if (resp.stop_reason === StopReason.REFUSAL) {
-        return resp;
+        return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;
       }
       if (resp.stop_reason === StopReason.MAX_TOKENS && !escalatedMax) {
         escalatedMax = true;
+        priorUsage = resp.usage;
+        await options.onIntermediateUsage?.(curModel, resp.usage);
         curMax = Math.min(curMax * 2, 16_384);
         continue;
       }
-      return resp;
+      return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;
     }
   }
+}
+
+function mergeResponseUsage(finalResp: ModelResponse, priorUsage: UsageMetrics): ModelResponse {
+  return createModelResponse({
+    response_id: finalResp.response_id,
+    model: finalResp.model,
+    provider: finalResp.provider,
+    message: finalResp.message,
+    stop_reason: finalResp.stop_reason,
+    usage: new UsageMetrics({
+      input_tokens: priorUsage.input_tokens + finalResp.usage.input_tokens,
+      output_tokens: priorUsage.output_tokens + finalResp.usage.output_tokens,
+      reasoning_tokens: priorUsage.reasoning_tokens + finalResp.usage.reasoning_tokens,
+      cache_read_tokens: priorUsage.cache_read_tokens + finalResp.usage.cache_read_tokens,
+      cache_write_tokens: priorUsage.cache_write_tokens + finalResp.usage.cache_write_tokens,
+      iterations: priorUsage.iterations + finalResp.usage.iterations,
+    }),
+  });
 }

@@ -3,6 +3,7 @@
  */
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import { getCloseMatches } from "./difflib.js";
 import {
   createWikiFrontmatter,
@@ -281,11 +282,19 @@ export class WikiLinter {
             "## Open Questions\n" +
             "- [open-question] 该页面由红链自动创建，请补充来自 `raw/` 的权威原文资料。\n",
         });
-        await this.store.savePage(stub, {
-          reason: "linter_autofix_stub",
-          authorId: ctx.user_id,
-        });
-        createdStubs.push(targetSlug);
+        try {
+          await this.store.savePage(stub, {
+            reason: "linter_autofix_stub",
+            authorId: ctx.user_id,
+            callerCtx: ctx,
+          });
+          createdStubs.push(targetSlug);
+        } catch (err) {
+          if (err instanceof TenantAccessDeniedError) {
+            continue;
+          }
+          throw err;
+        }
       }
     }
 
@@ -297,6 +306,7 @@ export class WikiLinter {
           operation: "lint",
           summary: `AutoFix created ${createdStubs.length} stub(s), swept ${swept} resolved review(s)`,
           affected_slugs: createdStubs,
+          acl_roles: [...ctx.acl_roles].sort(),
         }),
       );
     }
@@ -326,9 +336,14 @@ export class WikiLinter {
       else if (issue.code === "STALE_PAGE") addActive("stale", issue.slug);
     }
 
+    const authorizedPages = await this.store.listPages(ctx);
+    const authorizedSlugs = new Set(authorizedPages.map((p) => p.frontmatter.slug));
     const openReviews = await this.store.listReviews(ctx, { status: "open" });
     let resolvedCount = 0;
     for (const item of openReviews) {
+      if (!authorizedSlugs.has(item.slug)) {
+        continue;
+      }
       if (
         (item.kind === "broken_link" ||
           item.kind === "orphan" ||

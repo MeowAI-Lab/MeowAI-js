@@ -8,9 +8,9 @@
 
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 租户/ACL SQL 预过滤、Vault 路径穿越隔离、YAML Alias Bomb 防护、Kill Switch 鉴权 | `Production-Ready` | 已通过安全与 HTTP 负向门禁。 |
-| 非 ASCII/中文防碰撞 Slug、`retract` 实体页确定性重建、防缩水/表格行守卫、Ed25519 回执、`PostgresWikiStore` (PG16 FTS+RLS) | `Production-Ready` | 零向量库即可稳定编译与撤回溯源；配置 `DATABASE_URL` + 可选依赖 `pg` 可直连 PG16。 |
-| `node:sqlite` WAL + FTS5 权威存储、Obsidian 双向 Vault、五视图编译、`SKILL.md` ZIP 导出 | `Local-Reference` | 单机零 Docker、零 C++ 原生编译开箱持久化。 |
+| 租户/ACL SQL 预过滤（含日志/评审队列）、事务内 ACL 覆写防护、Vault 租户隔离与路径穿越防护、YAML AST Alias-Bomb 防护、生产 Fail-Closed JWT/HMAC 与 3-Tier Kill Switch | `Production-Ready` | 已通过安全与 HTTP/MCP 负向门禁；支持 Fastify v5 + Zod v4 `.strict()` 校验。 |
+| 非 ASCII/中文防碰撞 Slug、`retract` 严格 ACL 交集重建、防缩水/表格行守卫、Ed25519 双签回执验签、`PostgresWikiStore` (PG16 FTS + `FORCE ROW LEVEL SECURITY` + `WITH CHECK`) | `Production-Ready` | 零向量库即可稳定编译与撤回溯源；配置 `DATABASE_URL` + 可选依赖 `pg` 可直连 PG16。 |
+| `node:sqlite` WAL + FTS5 权威存储、异步 `node:fs/promises` Obsidian 双向 Vault、五视图编译、Node 24 原生 `zlib.crc32()` `SKILL.md` ZIP 导出 | `Local-Reference` | 单机零 Docker、零 C++ 原生编译开箱持久化。 |
 
 ## 快速开始
 

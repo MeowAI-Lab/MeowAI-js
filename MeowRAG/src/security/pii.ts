@@ -65,8 +65,17 @@ export class DualEndPIIGateway {
       const counters = new Map<string, number>();
       for (const [placeholder, rawVal] of Object.entries(mapping)) {
         reverseMap.set(rawVal, placeholder);
-        const tag = placeholder.replace(/^<|>$/g, "").replace(/_\d+$/, "");
-        counters.set(tag, Math.max(counters.get(tag) ?? 0, 1));
+        const match = /^<([A-Z0-9_]+)_(\d+)>$/.exec(placeholder);
+        if (match) {
+          const tag = match[1]!;
+          const num = Number.parseInt(match[2]!, 10);
+          if (Number.isSafeInteger(num)) {
+            counters.set(tag, Math.max(counters.get(tag) ?? 0, num));
+          }
+        } else {
+          const tag = placeholder.replace(/^<|>$/g, "").replace(/_\d+$/, "");
+          counters.set(tag, Math.max(counters.get(tag) ?? 0, 1));
+        }
       }
 
       let count = 0;

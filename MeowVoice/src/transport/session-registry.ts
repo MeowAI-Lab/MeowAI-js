@@ -1,7 +1,7 @@
 /**
  * Cross-replica Session Registry with graceful handoff/eviction.
  *
- * Solves AgentScope 2.0 multi-replica WebRTC HTTP 409 bug (`app.state` local-only lock):
+ * Solves multi-replica WebRTC HTTP 409 conflicts caused by process-local session locks:
  * - Tracks active `(session_id -> replica_id, lease_epoch)` across replicas
  * - Supports in-memory zero-Docker registry AND optional Redis Pub/Sub handoff adapter
  * - When a client reconnects to a new pod, increments `lease_epoch` and signals old pod to evict cleanly
@@ -32,6 +32,7 @@ export class CrossReplicaSessionRegistry {
   private readonly _leases = new Map<string, SessionLease>();
   private readonly _eviction_hooks = new Map<string, EvictionCallback>();
   private readonly _eviction_log: EvictionHistoryEntry[] = [];
+  private readonly _max_eviction_log = 2_000;
   private _lock_chain: Promise<void> = Promise.resolve();
 
   public constructor(replicaId = "meowvoice-local-1") {
@@ -79,6 +80,9 @@ export class CrossReplicaSessionRegistry {
           previousCallback = this._eviction_hooks.get(oldKey);
           this._eviction_hooks.delete(oldKey);
           this._eviction_log.push([sessionId, existing.replica_id, targetReplica, newEpoch]);
+          if (this._eviction_log.length > this._max_eviction_log) {
+            this._eviction_log.splice(0, this._eviction_log.length - this._max_eviction_log);
+          }
         }
       }
       const nextLease: SessionLease = {

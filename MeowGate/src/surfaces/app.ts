@@ -4,6 +4,7 @@
 
 import {
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
   resolveAllowedHosts,
@@ -14,6 +15,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 
+import { type Principal, createPrincipal } from "../domain/models.js";
 import { createStatelessMcpServer } from "./mcp-server.js";
 import { DEFAULT_DEV_GATE_HMAC_SECRET, registerGateRestRoutes } from "./rest-and-a2a.js";
 import { type MeowGateSidecar, buildDefaultSidecar } from "./sidecar-sdk.js";
@@ -22,6 +24,7 @@ export interface CreateAppOptions {
   allowedHosts?: ReadonlySet<string> | null;
   authHmacSecret?: string | null;
   adminBearerToken?: string | null;
+  metricsBearerToken?: string | null;
   environment?: string | null;
   rateLimitRpm?: number | null;
   maxBodyBytes?: number;
@@ -32,12 +35,36 @@ export interface MeowGateApp extends FastifyInstance {
   mcpServer: McpServer;
 }
 
+function extractHostHeaderHostname(rawHost: string | string[] | undefined): string | null {
+  const headerVal = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!headerVal) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`http://${headerVal}`);
+    const hostname = parsed.hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.+$/, "");
+    return hostname || null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleStatelessGateMcp(
   request: FastifyRequest,
   reply: FastifyReply,
   sidecar: MeowGateSidecar,
 ): Promise<unknown> {
-  const perReqServer = createStatelessMcpServer(sidecar);
+  const principal = getMcpAuthPrincipal<Principal>(request);
+  if (!principal) {
+    return reply.code(401).send({
+      error: "AUTH_CONTEXT_MISSING",
+      message: "Verified Bearer principal required for /mcp.",
+    });
+  }
+  const perReqServer = createStatelessMcpServer(sidecar, principal);
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
   });
@@ -69,17 +96,18 @@ export function createApp(
     bodyLimit: maxBodyBytes,
   }) as unknown as MeowGateApp;
 
-  app.sidecar = sc;
-  app.mcpServer = mcpServer;
+  app.decorate("sidecar", sc);
+  app.decorate("mcpServer", mcpServer);
 
-  // Pre-body Content-Length OOM DoS guard + DNS-Rebinding host check
+  // Pre-body Content-Length OOM DoS guard + DNS-Rebinding host check (IPv6-aware, empty Host fail-closed)
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
-    const hostHdr = rawHost.split(":")[0]?.toLowerCase() ?? "";
-    if (effectiveHosts.size > 0 && hostHdr && !effectiveHosts.has(hostHdr)) {
-      return reply
-        .code(403)
-        .send({ detail: `Host '${hostHdr}' blocked (DNS rebinding guard).` });
+    if (effectiveHosts.size > 0) {
+      const hostHdr = extractHostHeaderHostname(request.headers["host"]);
+      if (!hostHdr || !effectiveHosts.has(hostHdr)) {
+        return reply
+          .code(403)
+          .send({ detail: `Host '${hostHdr ?? "<empty>"}' blocked (DNS rebinding guard).` });
+      }
     }
     const rawLen = request.headers["content-length"];
     if (typeof rawLen === "string" && /^\d+$/.test(rawLen) && Number(rawLen) > maxBodyBytes) {
@@ -104,33 +132,38 @@ export function createApp(
     return payload;
   });
 
+  // Install standard HTTP governance (rate-limiting & Prometheus metrics) BEFORE MCP bearer auth hook!
+  installStandardHttpGovernance(app, {
+    serviceName: "MeowGate",
+    maxRequestsPerMinute: options.rateLimitRpm ?? null,
+    metricsBearerToken: options.metricsBearerToken,
+    killSwitchProvider: () => sc.kill_switch.level,
+  });
+
   const resolvedMcpSecret =
     options.authHmacSecret ?? process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
 
   registerMcpBearerAuthHook(app, {
-    verifier: (auth) =>
-      verifySignedBearerToken(auth, {
+    verifier: (auth) => {
+      const claims = verifySignedBearerToken(auth, {
         secret: resolvedMcpSecret,
         expectedAudience: "meowgate",
-      }),
+      });
+      return createPrincipal({
+        tenant_id: claims.tenant_id,
+        user_id: claims.user_id,
+        roles: claims.roles,
+        scopes: claims.scopes,
+      });
+    },
     requireAuth: true,
-  });
-
-  installStandardHttpGovernance(app, {
-    serviceName: "MeowGate",
-    maxRequestsPerMinute: options.rateLimitRpm ?? null,
-    killSwitchProvider: () =>
-      sc.kill_switch.global_kill
-        ? "global_kill"
-        : sc.kill_switch.shed_lanes.size > 0
-          ? "tool_shedding"
-          : "normal",
   });
 
   registerGateRestRoutes(app, sc, {
     maxBodyBytes,
     authHmacSecret: options.authHmacSecret,
     adminBearerToken: options.adminBearerToken,
+    metricsBearerToken: options.metricsBearerToken,
     environment: options.environment,
   });
 

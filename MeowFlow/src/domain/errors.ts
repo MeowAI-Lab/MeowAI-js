@@ -45,7 +45,7 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
   }) {
     if (input.status === "error") {
       if (input.ok) {
-        throw new Error("Error ToolResultEnvelope must set ok=False");
+        throw new Error("Error ToolResultEnvelope must set ok=false");
       }
       if (!input.error_code) {
         throw new Error("Error ToolResultEnvelope must specify error_code");
@@ -54,7 +54,7 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
         throw new Error("Error ToolResultEnvelope must provide a self-healing hint");
       }
     } else if (!input.ok) {
-      throw new Error("Non-error ToolResultEnvelope must set ok=True");
+      throw new Error("Non-error ToolResultEnvelope must set ok=true");
     }
 
     this.status = input.status;

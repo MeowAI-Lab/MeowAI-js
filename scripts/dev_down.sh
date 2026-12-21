@@ -16,22 +16,54 @@ if [[ ${#pid_files[@]} -eq 0 ]]; then
   exit 0
 fi
 
+collect_descendants() {
+  local parent="$1"
+  local child
+  for child in $(pgrep -P "${parent}" 2>/dev/null || true); do
+    collect_descendants "${child}"
+    echo "${child}"
+  done
+}
+
+signal_tree() {
+  local root_pid="$1"
+  local sig="$2"
+  local desc
+  # Post-order: signal deepest grandchildren (e.g. next-server) before wrappers (sh/npm)
+  for desc in $(collect_descendants "${root_pid}"); do
+    kill "-${sig}" "${desc}" 2>/dev/null || true
+  done
+  kill "-${sig}" "${root_pid}" 2>/dev/null || true
+}
+
+tree_alive() {
+  local root_pid="$1"
+  if kill -0 "${root_pid}" 2>/dev/null; then
+    return 0
+  fi
+  local desc
+  for desc in $(collect_descendants "${root_pid}"); do
+    if kill -0 "${desc}" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 for pid_file in "${pid_files[@]}"; do
   name="$(basename "${pid_file}" .pid)"
   pid="$(cat "${pid_file}")"
-  if kill -0 "${pid}" 2>/dev/null; then
-    echo "[dev_down] Stopping ${name} (PID ${pid})..."
-    pkill -TERM -P "${pid}" 2>/dev/null || true
-    kill -TERM "${pid}" 2>/dev/null || true
-    for _ in $(seq 1 15); do
-      if ! kill -0 "${pid}" 2>/dev/null; then
+  if tree_alive "${pid}"; then
+    echo "[dev_down] Stopping ${name} (PID ${pid} and descendant tree)..."
+    signal_tree "${pid}" TERM
+    for _ in $(seq 1 25); do
+      if ! tree_alive "${pid}"; then
         break
       fi
       sleep 0.2
     done
-    if kill -0 "${pid}" 2>/dev/null; then
-      pkill -KILL -P "${pid}" 2>/dev/null || true
-      kill -KILL "${pid}" 2>/dev/null || true
+    if tree_alive "${pid}"; then
+      signal_tree "${pid}" KILL
     fi
     echo "[OK] Stopped ${name}"
   else

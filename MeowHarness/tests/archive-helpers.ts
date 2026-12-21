@@ -4,17 +4,6 @@
 
 import zlib from "node:zlib";
 
-function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc ^= buf[i]!;
-    for (let j = 0; j < 8; j += 1) {
-      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
 export interface ZipEntrySpec {
   name: string;
   content: string | Buffer;
@@ -35,7 +24,7 @@ export function buildZipBuffer(entries: readonly ZipEntrySpec[]): Buffer {
     const useDeflate = ent.deflate ?? true;
     const compData = useDeflate ? zlib.deflateRawSync(rawData) : rawData;
     const method = useDeflate ? 8 : 0;
-    const crc = crc32(rawData);
+    const crc = zlib.crc32(rawData) >>> 0;
     const extAttr = ent.externalAttr ?? 0;
 
     const localHdr = Buffer.alloc(30);

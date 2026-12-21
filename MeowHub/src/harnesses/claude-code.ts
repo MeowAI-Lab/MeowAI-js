@@ -140,13 +140,13 @@ export class ClaudeCodeAdapter extends BaseHarnessV1Adapter {
         handle.emit("tool_call", {
           tool_name: "Read",
           common_name: CommonToolName.READ,
-          args: { path: "src/service_guard.py" },
+          args: { path: "src/service-guard.ts" },
         }),
       );
       events.push(
         handle.emit("file_change", {
           action: "modify",
-          path: "src/service_guard.py",
+          path: "src/service-guard.ts",
           harness: "claude-code",
         }),
       );
@@ -156,7 +156,7 @@ export class ClaudeCodeAdapter extends BaseHarnessV1Adapter {
       handle.emit("delta", {
         item_id: itemId,
         kind: "text",
-        content: `[Claude Code / ${handle.active_model}] Completed isolated sandbox analysis for src/service_guard.py.`,
+        content: `[Claude Code / ${handle.active_model}] Completed isolated sandbox analysis for src/service-guard.ts.`,
       }),
     );
     return events;

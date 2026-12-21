@@ -85,9 +85,17 @@ export class StreamingTtsSession {
 
 export class StreamingCascadeEngine implements RealtimeVoiceEngine {
   public readonly messages: CascadeConversationMessage[] = [];
+  private readonly maxMessages = 2_000;
   private toolInFlightCallId: string | null = null;
   private readonly pendingMidToolUtterances: string[] = [];
   public last_tts_session: StreamingTtsSession | null = null;
+
+  private pushMessage(msg: CascadeConversationMessage): void {
+    this.messages.push(msg);
+    if (this.messages.length > this.maxMessages) {
+      this.messages.splice(0, this.messages.length - this.maxMessages);
+    }
+  }
 
   public beginToolCall(options: {
     callId: string;
@@ -95,7 +103,7 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
     argsJson: string;
   }): void {
     this.toolInFlightCallId = options.callId;
-    this.messages.push({
+    this.pushMessage({
       role: "assistant",
       content: `CALL:${options.toolName}(${options.argsJson})`,
       tool_call_id: options.callId,
@@ -108,7 +116,7 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
       this.pendingMidToolUtterances.push(text);
       return false;
     }
-    this.messages.push({
+    this.pushMessage({
       role: "user",
       content: text,
       tool_call_id: null,
@@ -118,7 +126,7 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
   }
 
   public completeToolCall(options: { callId: string; resultText: string }): string[] {
-    this.messages.push({
+    this.pushMessage({
       role: "tool",
       content: options.resultText,
       tool_call_id: options.callId,
@@ -130,7 +138,7 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
     const flushed = [...this.pendingMidToolUtterances];
     this.pendingMidToolUtterances.length = 0;
     if (flushed.length > 0) {
-      this.messages.push({
+      this.pushMessage({
         role: "user",
         content: flushed.join(" "),
         tool_call_id: null,
@@ -167,7 +175,7 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
     const reply =
       `已通过全流式级联管线收到您的消息：${options.userText.slice(0, 40)}。` +
       "我正保持单连接流式合成，确保跨句韵律自然流畅。";
-    this.messages.push({
+    this.pushMessage({
       role: "assistant",
       content: reply,
       tool_call_id: null,

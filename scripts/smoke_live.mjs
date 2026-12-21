@@ -3,11 +3,12 @@
  * Live Multi-Service End-to-End Smoke Runner for MeowAI-js (Zero-Docker).
  *
  * Boots all 7 Node/TypeScript backends + MeowHub Egress Proxy (:8041) + MeowConsole (:3000)
- * + MeowConsole Outer Sandbox Proxy (:3001), verifies real cross-process HTTP/SSE/MCP/Auth/
- * Kill-Switch/CLI-symlink contracts, and cleanly tears down all processes in `finally`.
+ * + MeowConsole Outer Sandbox Proxy (:3001) via `scripts/dev_up.sh all`, verifies real
+ * cross-process HTTP/SSE/MCP/Auth/CSRF/Kill-Switch/CLI-symlink contracts, and cleanly tears
+ * down all processes in `finally`.
  */
 
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -80,19 +81,6 @@ async function fetchWithTimeout(url, init = {}, timeoutMs = 8000) {
   }
 }
 
-async function waitForHealth(url, label, maxAttempts = 40) {
-  for (let i = 0; i < maxAttempts; i += 1) {
-    try {
-      const r = await fetchWithTimeout(url, {}, 1500);
-      if (r.ok) return;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`Service ${label} did not become healthy at ${url}`);
-}
-
 async function verifyCliSymlinks() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowai-js-cli-symlinks-"));
   const checks = [
@@ -126,48 +114,92 @@ async function verifyCliSymlinks() {
 async function main() {
   await verifyCliSymlinks();
 
-  // Start sandbox-proxy (:3001) alongside dev_up.sh all
-  let sandboxProc = null;
+  const ragSecret =
+    process.env.MEOWRAG_JWT_SECRET ?? "meowrag-dev-only-hmac-secret-change-in-production-32b";
+  const wikiSecret =
+    process.env.MEOWWIKI_JWT_SECRET ?? "meowwiki-dev-only-hmac-secret-change-in-production-32b";
+  const gateSecret =
+    process.env.MEOWGATE_HMAC_SECRET ?? "meowgate-dev-hmac-secret-must-be-32bytes-min!";
+  const flowToken = process.env.MEOWFLOW_DEV_TOKEN ?? "dev-sales-token";
+  const harnessToken = process.env.MEOWHARNESS_DEV_TOKEN ?? "dev-eng-token";
+  const voiceToken =
+    process.env.MEOWVOICE_AUTH_BEARER_TOKEN ??
+    process.env.MEOWVOICE_BEARER_TOKEN ??
+    "meowvoice-dev-token";
+  const hubAdminToken = process.env.MEOWHUB_ADMIN_BEARER_TOKEN ?? "meowhub-dev-admin-token";
+
   try {
-    console.log("[smoke] Starting all services via scripts/dev_up.sh all ...");
+    console.log("[smoke] Starting all 10 services via scripts/dev_up.sh all ...");
     execFileSync("bash", [path.join(ROOT, "scripts/dev_up.sh"), "all"], {
       cwd: ROOT,
       stdio: "inherit",
     });
 
-    sandboxProc = spawn(process.execPath, ["sandbox-proxy/server.mjs"], {
-      cwd: path.join(ROOT, "MeowConsole"),
-      stdio: "ignore",
-      detached: false,
-    });
-    await waitForHealth("http://127.0.0.1:3001/healthz", "MeowConsole-Sandbox");
-    console.log("[OK] MeowConsole Sandbox Proxy (:3001) healthy");
+    // 0. Sandbox proxy (:3001) + Console shallow/authenticated health checks
+    const sandboxHealth = await fetchWithTimeout("http://127.0.0.1:3001/healthz");
+    assert(sandboxHealth.status === 200, `Sandbox Proxy /healthz returned ${sandboxHealth.status}`);
 
-    // 1. MeowConsole -> all 7 backends health probe
+    const shallowHealth = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/health");
+    assert(shallowHealth.status === 200, `Console bare /api/ops/health returned ${shallowHealth.status}`);
+
+    const unauthProbe = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/health?probe=1");
+    assert(
+      unauthProbe.status === 401,
+      `Console unauthenticated ?probe=1 must fail closed 401, got ${unauthProbe.status}`,
+    );
+
+    // 1. MeowConsole -> all 7 backends authenticated health probe
     const { cookie, csrfToken } = mintConsoleAdminSessionCookie();
     const healthRes = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/health?probe=1", {
       headers: { cookie },
     });
-    assert(healthRes.status === 200, `Console /api/ops/health returned ${healthRes.status}`);
+    assert(healthRes.status === 200, `Console /api/ops/health?probe=1 returned ${healthRes.status}`);
     const healthJson = await healthRes.json();
     const backends = healthJson.backends ?? [];
     assert(backends.length === 7, `Expected 7 backends in /api/ops/health, got ${backends.length}`);
     for (const b of backends) {
       assert(b.online === true, `Backend ${b.kind} reported offline by Console`);
     }
-    console.log("[OK] MeowConsole /api/ops/health confirmed 7/7 backends online");
+    console.log("[OK] MeowConsole (:3000/:3001) confirmed 7/7 backends online + unauth ?probe=1 blocked");
+
+    // 1b. Live negative security checks (fail-closed auth & mandatory CSRF)
+    const unauthVoice = await fetchWithTimeout("http://127.0.0.1:8030/v1/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "unauth probe" }),
+    });
+    assert(unauthVoice.status === 401, `MeowVoice unauth /v1/sessions expected 401, got ${unauthVoice.status}`);
+
+    const unauthHub = await fetchWithTimeout("http://127.0.0.1:8040/v1/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "unauth probe", harness_kind: "claude-code" }),
+    });
+    assert(unauthHub.status === 401, `MeowHub unauth /v1/sessions expected 401, got ${unauthHub.status}`);
+
+    const unauthProxy = await fetchWithTimeout("http://127.0.0.1:8041/proxy/audit");
+    assert(unauthProxy.status === 401, `MeowHub-Proxy unauth /proxy/audit expected 401, got ${unauthProxy.status}`);
+
+    const missingCsrf = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/control", {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: "http://127.0.0.1:3000",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "set_kill_switch", level: "normal", reason: "csrf check" }),
+    });
+    assert(
+      missingCsrf.status === 403,
+      `MeowConsole POST without x-csrf-token expected 403, got ${missingCsrf.status}`,
+    );
+    console.log("[OK] Live negative auth/CSRF gates passed (Voice 401, Hub 401, Proxy 401, Console CSRF 403)");
 
     // 2. Real cross-process authenticated calls to all 7 backends
-    const ragJwt = mintHs256Jwt(
-      "meowrag-dev-only-hmac-secret-change-in-production-32b",
-      "https://meowrag.local/api",
-    );
-    const wikiJwt = mintHs256Jwt(
-      "meowwiki-dev-only-hmac-secret-change-in-production-32b",
-      "https://meowwiki.local/api",
-    );
+    const ragJwt = mintHs256Jwt(ragSecret, "https://meowrag.local/api");
+    const wikiJwt = mintHs256Jwt(wikiSecret, "https://meowwiki.local/api");
     const gateTok = issueSignedBearerToken({
-      secret: "meowgate-dev-hmac-secret-must-be-32bytes-min!",
+      secret: gateSecret,
       tenantId: "tenant_default",
       userId: "smoke_tester",
       roles: ["admin", "engineer"],
@@ -217,40 +249,42 @@ async function main() {
     // 2d. MeowFlow POST /v1/runs + SSE stream
     const flowStart = await fetchWithTimeout("http://127.0.0.1:8010/v1/runs", {
       method: "POST",
-      headers: { Authorization: "Bearer dev-sales-token", "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${flowToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ query: "live smoke workflow" }),
     });
     assert(flowStart.status === 200 || flowStart.status === 202, `MeowFlow start=${flowStart.status}`);
     const flowData = await flowStart.json();
     const flowStream = await fetchWithTimeout(
       `http://127.0.0.1:8010/v1/runs/${flowData.run_id}/stream`,
-      { headers: { Authorization: "Bearer dev-sales-token" } },
+      { headers: { Authorization: `Bearer ${flowToken}` } },
     );
     assert(flowStream.status === 200, `MeowFlow stream=${flowStream.status}`);
-    await flowStream.text();
-    console.log("[OK] MeowFlow (:8010) 2-step run + SSE stream passed");
+    const flowSse = await flowStream.text();
+    assert(flowSse.includes("data:"), `MeowFlow SSE empty: ${flowSse.slice(0, 120)}`);
+    console.log("[OK] MeowFlow (:8010) 2-step run + non-empty SSE stream passed");
 
     // 2e. MeowHarness POST /v1/runs + SSE stream
     const hStart = await fetchWithTimeout("http://127.0.0.1:8090/v1/runs", {
       method: "POST",
-      headers: { Authorization: "Bearer dev-eng-token", "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${harnessToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ prompt: "live smoke harness", mode: "plan" }),
     });
     assert(hStart.status === 200 || hStart.status === 202, `MeowHarness start=${hStart.status}`);
     const hData = await hStart.json();
     const hStream = await fetchWithTimeout(
       `http://127.0.0.1:8090/v1/runs/${hData.run_id}/stream`,
-      { headers: { Authorization: "Bearer dev-eng-token" } },
+      { headers: { Authorization: `Bearer ${harnessToken}` } },
     );
     assert(hStream.status === 200, `MeowHarness stream=${hStream.status}`);
-    await hStream.text();
-    console.log("[OK] MeowHarness (:8090) 2-step run + SSE stream passed");
+    const hSse = await hStream.text();
+    assert(hSse.includes("data:"), `MeowHarness SSE empty: ${hSse.slice(0, 120)}`);
+    console.log("[OK] MeowHarness (:8090) 2-step run + non-empty SSE stream passed");
 
     // 2f. MeowVoice POST /v1/sessions + GET stream?once=true (must finish without hanging)
     const vStart = await fetchWithTimeout("http://127.0.0.1:8030/v1/sessions", {
       method: "POST",
       headers: {
-        Authorization: "Bearer meowvoice-dev-token",
+        Authorization: `Bearer ${voiceToken}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ prompt: "hello voice", direction: "webrtc", tenant_id: "org-default" }),
@@ -259,17 +293,18 @@ async function main() {
     const vData = await vStart.json();
     const vStream = await fetchWithTimeout(
       `http://127.0.0.1:8030/v1/sessions/${vData.run_id}/stream?once=true`,
-      { headers: { Authorization: "Bearer meowvoice-dev-token" } },
+      { headers: { Authorization: `Bearer ${voiceToken}` } },
     );
     assert(vStream.status === 200, `MeowVoice stream=${vStream.status}`);
-    await vStream.text();
-    console.log("[OK] MeowVoice (:8030) session + ?once=true SSE stream closed cleanly");
+    const vSse = await vStream.text();
+    assert(vSse.includes("data:"), `MeowVoice SSE empty: ${vSse.slice(0, 120)}`);
+    console.log("[OK] MeowVoice (:8030) session + ?once=true non-empty SSE stream closed cleanly");
 
-    // 2g. MeowHub POST /v1/sessions + GET stream
+    // 2g. MeowHub POST /v1/sessions + GET stream + authenticated :8041 audit
     const hubStart = await fetchWithTimeout("http://127.0.0.1:8040/v1/sessions", {
       method: "POST",
       headers: {
-        Authorization: "Bearer meowhub-dev-admin-token",
+        Authorization: `Bearer ${hubAdminToken}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ prompt: "hello hub", harness_kind: "claude-code", org_id: "org-default" }),
@@ -278,21 +313,27 @@ async function main() {
     const hubData = await hubStart.json();
     const hubStream = await fetchWithTimeout(
       `http://127.0.0.1:8040/v1/sessions/${hubData.run_id}/stream`,
-      { headers: { Authorization: "Bearer meowhub-dev-admin-token" } },
+      { headers: { Authorization: `Bearer ${hubAdminToken}` } },
     );
     assert(hubStream.status === 200, `MeowHub stream=${hubStream.status}`);
-    await hubStream.text();
-    console.log("[OK] MeowHub (:8040) session + SSE replay passed");
+    const hubSse = await hubStream.text();
+    assert(hubSse.includes("data:"), `MeowHub SSE empty: ${hubSse.slice(0, 120)}`);
+
+    const proxyAudit = await fetchWithTimeout("http://127.0.0.1:8041/proxy/audit", {
+      headers: { Authorization: `Bearer ${hubAdminToken}` },
+    });
+    assert(proxyAudit.status === 200, `MeowHub-Proxy authenticated /proxy/audit status=${proxyAudit.status}`);
+    console.log("[OK] MeowHub (:8040/:8041) session + non-empty SSE replay + authenticated proxy audit passed");
 
     // 3. Real POST /mcp with Accept: */* across ALL 7 backends (proves zero 406 errors!)
     const mcpTargets = [
       ["MeowRAG", "http://127.0.0.1:8000/mcp", `Bearer ${ragJwt}`],
       ["MeowWiki", "http://127.0.0.1:8020/mcp", `Bearer ${wikiJwt}`],
       ["MeowGate", "http://127.0.0.1:8095/mcp", `Bearer ${gateTok}`],
-      ["MeowFlow", "http://127.0.0.1:8010/mcp", "Bearer dev-sales-token"],
-      ["MeowHarness", "http://127.0.0.1:8090/mcp", "Bearer dev-eng-token"],
-      ["MeowVoice", "http://127.0.0.1:8030/mcp", "Bearer meowvoice-dev-token"],
-      ["MeowHub", "http://127.0.0.1:8040/mcp", "Bearer meowhub-dev-admin-token"],
+      ["MeowFlow", "http://127.0.0.1:8010/mcp", `Bearer ${flowToken}`],
+      ["MeowHarness", "http://127.0.0.1:8090/mcp", `Bearer ${harnessToken}`],
+      ["MeowVoice", "http://127.0.0.1:8030/mcp", `Bearer ${voiceToken}`],
+      ["MeowHub", "http://127.0.0.1:8040/mcp", `Bearer ${hubAdminToken}`],
     ];
     for (const [name, url, auth] of mcpTargets) {
       const r = await fetchWithTimeout(url, {
@@ -346,9 +387,6 @@ async function main() {
     console.log("ALL_LIVE_CROSS_SERVICE_SMOKE_CHECKS_PASSED");
     console.log("============================================================");
   } finally {
-    if (sandboxProc && !sandboxProc.killed) {
-      sandboxProc.kill("SIGTERM");
-    }
     try {
       execFileSync("bash", [path.join(ROOT, "scripts/dev_down.sh")], {
         cwd: ROOT,

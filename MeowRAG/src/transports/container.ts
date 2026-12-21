@@ -10,11 +10,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { OpenAICompatibleConfig, resolveLlmProviderMode } from "@meowai/core";
+import {
+  OpenAICompatibleConfig,
+  isDevEnvironment,
+  resolveLlmProviderMode,
+} from "@meowai/core";
 
 import { RAGSettings } from "../config.js";
 import { DEFAULT_TENANT_ID, seedDocuments } from "../data/seeding.js";
 import { RequestContext, runWithRequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
+import { resolveJwtSecret, resolveRuntimeEnvironment } from "./auth.js";
 import type {
   Citation,
   Document,
@@ -144,6 +150,7 @@ export class SessionStore {
         fs.mkdirSync(path.dirname(pathStr), { recursive: true });
       }
       this.conn = new DatabaseSync(pathStr);
+      this.conn.exec("PRAGMA busy_timeout = 5000;");
       if (pathStr !== ":memory:") {
         this.conn.exec("PRAGMA journal_mode = WAL;");
       }
@@ -194,6 +201,10 @@ export class SessionStore {
     }
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   public getOrCreate(
     ctx: RequestContext,
     sessionId?: string | null,
@@ -202,7 +213,12 @@ export class SessionStore {
     const title = options.title ?? "新会话";
     if (sessionId) {
       const existing = this.sessions.get(this.key(ctx.tenant_id, sessionId));
-      if (existing && !existing.deleted && existing.owner_id === ctx.user_id) {
+      if (existing) {
+        if (existing.deleted || existing.owner_id !== ctx.user_id) {
+          throw new TenantAccessDeniedError(
+            "Session belongs to another user or has been deleted.",
+          );
+        }
         return existing;
       }
     }
@@ -276,15 +292,76 @@ export class SessionStore {
   }
 }
 
+export interface ContinuationTaskEntry {
+  readonly tenantId: string;
+  readonly userId: string;
+  readonly task: Promise<QueryResponse>;
+  readonly createdAt: number;
+}
+
 export class ActiveRunRegistry {
   private readonly cancelled = new Set<string>();
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly steerQueues = new Map<string, string[]>();
-  private readonly continuationTasks = new Map<string, Promise<QueryResponse>>();
+  private readonly continuationTasks = new Map<string, ContinuationTaskEntry>();
   private readonly runOwners = new Map<string, readonly [string, string]>();
+  private readonly maxTrackedRuns: number;
+  private readonly maxContinuationTasks: number;
+  private readonly continuationTtlMs: number;
+
+  public constructor(
+    options: {
+      maxTrackedRuns?: number;
+      maxContinuationTasks?: number;
+      continuationTtlMs?: number;
+    } = {},
+  ) {
+    this.maxTrackedRuns = Math.max(16, Math.trunc(options.maxTrackedRuns ?? 2000));
+    this.maxContinuationTasks = Math.max(16, Math.trunc(options.maxContinuationTasks ?? 1000));
+    this.continuationTtlMs = Math.max(1000, Math.trunc(options.continuationTtlMs ?? 300_000));
+  }
+
+  private evictOldestRunsIfNeeded(): void {
+    while (this.runOwners.size >= this.maxTrackedRuns) {
+      const oldest = this.runOwners.keys().next();
+      if (oldest.done) break;
+      const runId = oldest.value;
+      this.runOwners.delete(runId);
+      this.abortControllers.delete(runId);
+      this.cancelled.delete(runId);
+      this.steerQueues.delete(runId);
+    }
+    while (this.abortControllers.size > this.maxTrackedRuns) {
+      const oldest = this.abortControllers.keys().next();
+      if (oldest.done) break;
+      this.abortControllers.delete(oldest.value);
+    }
+    while (this.cancelled.size > this.maxTrackedRuns) {
+      const oldest = this.cancelled.values().next();
+      if (oldest.done) break;
+      this.cancelled.delete(oldest.value);
+    }
+    while (this.steerQueues.size > this.maxTrackedRuns) {
+      const oldest = this.steerQueues.keys().next();
+      if (oldest.done) break;
+      this.steerQueues.delete(oldest.value);
+    }
+  }
+
+  public evictExpiredContinuations(nowMs: number = Date.now()): number {
+    let evicted = 0;
+    for (const [tok, entry] of this.continuationTasks.entries()) {
+      if (nowMs - entry.createdAt > this.continuationTtlMs) {
+        this.continuationTasks.delete(tok);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
 
   public registerOwner(runId: string, options: { tenantId: string; userId: string }): AbortSignal {
     if (!this.runOwners.has(runId)) {
+      this.evictOldestRunsIfNeeded();
       this.runOwners.set(runId, [options.tenantId, options.userId]);
     }
     return this.getAbortController(runId).signal;
@@ -293,6 +370,9 @@ export class ActiveRunRegistry {
   public getAbortController(runId: string): AbortController {
     let ctrl = this.abortControllers.get(runId);
     if (!ctrl) {
+      if (this.abortControllers.size >= this.maxTrackedRuns) {
+        this.evictOldestRunsIfNeeded();
+      }
       ctrl = new AbortController();
       if (this.cancelled.has(runId)) {
         ctrl.abort();
@@ -347,23 +427,60 @@ export class ActiveRunRegistry {
     return q;
   }
 
-  public registerTask(token: string, task: Promise<QueryResponse>): void {
-    this.continuationTasks.set(token, task);
+  public registerTask(
+    token: string,
+    task: Promise<QueryResponse>,
+    owner: { tenantId: string; userId: string },
+  ): void {
+    const nowMs = Date.now();
+    this.evictExpiredContinuations(nowMs);
+    while (this.continuationTasks.size >= this.maxContinuationTasks) {
+      const oldest = this.continuationTasks.keys().next();
+      if (oldest.done) break;
+      this.continuationTasks.delete(oldest.value);
+    }
+    this.continuationTasks.set(token, {
+      tenantId: owner.tenantId,
+      userId: owner.userId,
+      task,
+      createdAt: nowMs,
+    });
     void task.catch(() => {
-      if (this.continuationTasks.get(token) === task) {
+      if (this.continuationTasks.get(token)?.task === task) {
         this.continuationTasks.delete(token);
       }
     });
   }
 
-  public getTask(token: string): Promise<QueryResponse> | null {
-    return this.continuationTasks.get(token) ?? null;
+  public getTask(
+    token: string,
+    ctx?: Pick<RequestContext, "tenant_id" | "user_id"> | null,
+  ): Promise<QueryResponse> | null {
+    this.evictExpiredContinuations();
+    const entry = this.continuationTasks.get(token);
+    if (!entry) {
+      return null;
+    }
+    if (ctx && (entry.tenantId !== ctx.tenant_id || entry.userId !== ctx.user_id)) {
+      return null;
+    }
+    return entry.task;
   }
 
-  public popTask(token: string): Promise<QueryResponse> | null {
-    const task = this.continuationTasks.get(token) ?? null;
+  public popTask(
+    token: string,
+    ctx?: Pick<RequestContext, "tenant_id" | "user_id"> | null,
+  ): Promise<QueryResponse> | null {
+    this.evictExpiredContinuations();
+    const entry = this.continuationTasks.get(token);
+    if (!entry) {
+      return null;
+    }
+    if (ctx && (entry.tenantId !== ctx.tenant_id || entry.userId !== ctx.user_id)) {
+      return null;
+    }
     this.continuationTasks.delete(token);
-    return task;
+    return entry.task;
   }
 }
 
@@ -542,12 +659,16 @@ export class ServiceContainer {
     } else if (auxRetriever === "page_index") {
       aux = new PageIndexTreeRetriever();
     } else if (auxRetriever === "wiki_hot_brain") {
+      const runtimeEnv = resolveRuntimeEnvironment();
       const resolvedWikiJwtSecret =
         options.wikiJwtSecret !== undefined
           ? options.wikiJwtSecret
-          : options.wikiBaseUrl
-            ? (process.env["MEOWWIKI_JWT_SECRET"] ||
-              "meowwiki-dev-only-hmac-secret-change-in-production-32b")
+          : options.wikiBaseUrl && !options.wikiServiceToken
+            ? resolveJwtSecret({
+                envVarName: "MEOWWIKI_JWT_SECRET",
+                devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+                environment: runtimeEnv,
+              })
             : null;
       aux =
         options.remoteWikiClient ??
@@ -616,6 +737,12 @@ export class ServiceContainer {
     } = {},
   ): Promise<ServiceContainer> {
     const cfg = settings ?? RAGSettings.fromEnv();
+    if (!isDevEnvironment(cfg.environment)) {
+      resolveJwtSecret({
+        envVarName: "MEOWRAG_JWT_SECRET",
+        environment: cfg.environment,
+      });
+    }
     const effectiveAux: AuxRetrieverKind =
       options.auxRetriever ?? (cfg.meowwiki_url ? "wiki_hot_brain" : "none");
 
@@ -656,9 +783,11 @@ export class ServiceContainer {
       } else if (effectiveAux === "wiki_hot_brain" && cfg.meowwiki_url) {
         aux = new RemoteWikiHotBrainClient({
           wikiBaseUrl: cfg.meowwiki_url,
-          wikiJwtSecret:
-            process.env["MEOWWIKI_JWT_SECRET"] ||
-            "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+          wikiJwtSecret: resolveJwtSecret({
+            envVarName: "MEOWWIKI_JWT_SECRET",
+            devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+            environment: cfg.environment,
+          }),
         });
       }
 
@@ -755,14 +884,24 @@ export class ServiceContainer {
       await (this.event_store.close as () => Promise<void> | void)();
     }
     for (const adapter of [this.llm, this.embedding, this.reranker]) {
-      if ("aclose" in adapter && typeof adapter.aclose === "function") {
+      if ("close" in adapter && typeof adapter.close === "function") {
+        await (adapter.close as () => Promise<void> | void)();
+      } else if ("aclose" in adapter && typeof adapter.aclose === "function") {
         await (adapter.aclose as () => Promise<void> | void)();
       }
     }
   }
 
+  public async close(): Promise<void> {
+    await this.shutdown();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.shutdown();
+  }
+
   public buildHealthPayload(): Record<string, unknown> {
-    const ks = this.control_plane.kill_switch_active ? "global_kill" : "normal";
+    const ks = this.control_plane.kill_switch_level;
     return {
       status: this.ready ? "ready" : "draining",
       ready: this.ready,

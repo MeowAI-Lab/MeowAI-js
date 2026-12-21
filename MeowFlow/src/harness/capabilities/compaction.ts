@@ -79,6 +79,11 @@ export function buildProviderCacheHints(options: {
 
 export class SpillStore {
   private readonly blobs = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  public constructor(options: { maxEntries?: number } = {}) {
+    this.maxEntries = Math.max(16, options.maxEntries ?? 5_000);
+  }
 
   public spill(
     content: string,
@@ -86,6 +91,10 @@ export class SpillStore {
   ): Record<string, unknown> {
     const previewChars = options.previewChars ?? 2000;
     const digest = sha256Hex(content);
+    if (!this.blobs.has(digest) && this.blobs.size >= this.maxEntries) {
+      const oldestKey = this.blobs.keys().next().value;
+      if (oldestKey !== undefined) this.blobs.delete(oldestKey);
+    }
     this.blobs.set(digest, content);
     const totalChars = Array.from(content).length;
     const preview = sliceUnicodeSafe(content, previewChars);
@@ -117,11 +126,13 @@ export class SpillStore {
 
 export class CacheHealthMonitor {
   public readonly drop_threshold: number;
+  private readonly maxAlerts: number;
   public last_hit_ratio: number | null = null;
   public readonly alerts: Array<Record<string, unknown>> = [];
 
-  public constructor(options: { dropThreshold?: number } = {}) {
+  public constructor(options: { dropThreshold?: number; maxAlerts?: number } = {}) {
     this.drop_threshold = options.dropThreshold ?? 0.2;
+    this.maxAlerts = Math.max(16, options.maxAlerts ?? 1_000);
   }
 
   public record(usage: UsageMetrics): Record<string, unknown> | null {
@@ -135,6 +146,9 @@ export class CacheHealthMonitor {
         current_hit_ratio: Number(ratio.toFixed(4)),
         drop: Number((this.last_hit_ratio - ratio).toFixed(4)),
       };
+      if (this.alerts.length >= this.maxAlerts) {
+        this.alerts.shift();
+      }
       this.alerts.push(alert);
     }
     this.last_hit_ratio = ratio;
@@ -353,16 +367,30 @@ export class ContextCompactionCapability extends BaseCapability {
       if (foldTargets.has(idx) && msg.tool_result !== null && msg.content.length > 160) {
         const spilled = this.spill_store.spill(msg.content, { previewChars: 120 });
         const digest = String(spilled["sha256"]);
-        const foldedEnv = ToolResultEnvelope.success(
-          { compacted_handle: digest, preview: spilled["preview"] },
-          { truncated: true },
-        );
+        const origEnv = msg.tool_result.envelope;
+        const foldedData = { compacted_handle: digest, preview: spilled["preview"] };
+        const foldedEnv =
+          origEnv.status === "error" || !origEnv.ok
+            ? new ToolResultEnvelope({
+                status: "error",
+                ok: false,
+                data: foldedData,
+                error_code: origEnv.error_code ?? "TOOL_ERROR",
+                hint: origEnv.hint ?? "Inspect spilled error output handle.",
+                truncated: true,
+                idempotency_key: origEnv.idempotency_key,
+              })
+            : ToolResultEnvelope.success(foldedData, {
+                truncated: true,
+                idempotencyKey: origEnv.idempotency_key,
+              });
         return createMessage({
           ...msg,
           content: `[micro-compacted tool output sha256=${digest.slice(0, 12)}]`,
           tool_result: createToolResult({
             ...msg.tool_result,
             envelope: foldedEnv,
+            is_error: msg.tool_result.is_error || !foldedEnv.ok,
           }),
         });
       }
@@ -391,6 +419,10 @@ export class ContextCompactionCapability extends BaseCapability {
         summary_message: summaryMsg,
         original_message_count: messages.length,
       });
+      const sidecarKeys = Object.keys(this.sidecars);
+      if (sidecarKeys.length >= 1_000) {
+        delete this.sidecars[sidecarKeys[0]!];
+      }
       this.sidecars[prefixFp] = sidecar;
     }
 
@@ -495,12 +527,28 @@ export class ContextCompactionCapability extends BaseCapability {
         sha256: spilled["sha256"],
         chars: serialized.length,
       });
+      const origEnv = result.envelope;
+      const spilledEnv =
+        origEnv.status === "error" || !origEnv.ok
+          ? new ToolResultEnvelope({
+              status: "error",
+              ok: false,
+              data: spilled,
+              error_code: origEnv.error_code ?? "TOOL_ERROR",
+              hint: origEnv.hint ?? "Inspect spilled error output handle.",
+              truncated: true,
+              has_more: origEnv.has_more,
+              next_cursor: origEnv.next_cursor,
+              idempotency_key: origEnv.idempotency_key,
+            })
+          : ToolResultEnvelope.success(spilled, {
+              truncated: true,
+              idempotencyKey: origEnv.idempotency_key,
+            });
       return createToolResult({
         ...result,
-        envelope: ToolResultEnvelope.success(spilled, {
-          truncated: true,
-          idempotencyKey: result.envelope.idempotency_key,
-        }),
+        envelope: spilledEnv,
+        is_error: result.is_error || !spilledEnv.ok,
       });
     }
     return result;

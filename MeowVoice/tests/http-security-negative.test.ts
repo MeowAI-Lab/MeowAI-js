@@ -80,14 +80,20 @@ describe("HTTP Security Negative Gates", () => {
         const res = await app.inject({
           method: "GET",
           url: "/v1/sessions",
-          headers: { "x-tenant-id": "rl-v1" },
+          headers: {
+            "x-tenant-id": "rl-v1",
+            authorization: "Bearer meowvoice-dev-token",
+          },
         });
         expect(res.statusCode).toBe(200);
       }
       const throttled = await app.inject({
         method: "GET",
         url: "/v1/sessions",
-        headers: { "x-tenant-id": "rl-v1" },
+        headers: {
+          "x-tenant-id": "rl-v1",
+          authorization: "Bearer meowvoice-dev-token",
+        },
       });
       expect(throttled.statusCode).toBe(429);
       expect(Number(throttled.headers["retry-after"])).toBeGreaterThanOrEqual(1);

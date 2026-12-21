@@ -12,6 +12,7 @@ import {
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
+import { WikiSettings } from "./config.js";
 import { createWikiOnlyApp } from "./transports/app.js";
 import { buildStandaloneWikiMcpServer } from "./transports/mcp/wiki-server.js";
 import { MEOWWIKI_VERSION } from "./version.js";
@@ -73,8 +74,22 @@ export function parseCliArgs(
   }
 
   const cmd = values.version ? "version" : (positionals[0] ?? "");
-  let host = "127.0.0.1";
+  let host = env["MEOWWIKI_HOST"]?.trim() || "127.0.0.1";
   let port = 8020;
+  const envPortRaw = env["MEOWWIKI_PORT"]?.trim();
+  if (envPortRaw !== undefined && envPortRaw !== "") {
+    if (!/^\d+$/.test(envPortRaw)) {
+      return { ok: false, error: `Invalid MEOWWIKI_PORT value: ${JSON.stringify(envPortRaw)}` };
+    }
+    const parsedEnvPort = Number.parseInt(envPortRaw, 10);
+    if (!Number.isSafeInteger(parsedEnvPort) || parsedEnvPort < 0 || parsedEnvPort > 65535) {
+      return {
+        ok: false,
+        error: `Invalid MEOWWIKI_PORT value (must be 0..65535): ${JSON.stringify(envPortRaw)}`,
+      };
+    }
+    port = parsedEnvPort;
+  }
   const allowWikiWrite = Boolean(values["allow-wiki-write"]);
   let sqlitePath = env["MEOWWIKI_SQLITE_PATH"]?.trim() || ":memory:";
 
@@ -154,13 +169,34 @@ export async function runCli(
 
   if (args.cmd === "serve") {
     configureRuntimeLogging("MeowWiki", { level: "INFO" });
+    const settings = WikiSettings.fromEnv(env);
+    const effectiveSqlitePath = args.sqlitePath || settings.sqlite_path || ":memory:";
     assertSingleWorkerForSqlite({
-      databaseUrl: env["DATABASE_URL"] ?? null,
-      sqlitePath: args.sqlitePath,
+      databaseUrl: settings.database_url,
+      sqlitePath: effectiveSqlitePath,
       env,
     });
-    const wikiSvc = await WikiService.createStandalone({ dbPath: args.sqlitePath });
-    const app = createWikiOnlyApp(wikiSvc, { allowWikiWrite: args.allowWikiWrite });
+    const wikiSvc = await WikiService.createStandalone({ dbPath: effectiveSqlitePath });
+    const app = createWikiOnlyApp(wikiSvc, {
+      allowWikiWrite: args.allowWikiWrite,
+      vaultExportRoot: settings.vault_export_root,
+    });
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals): void => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      wikiSvc.ready = false;
+      void app
+        .close()
+        .catch((err: unknown) => {
+          process.stderr.write(`Error during ${signal} shutdown: ${String(err)}\n`);
+        })
+        .finally(() => {
+          process.exit(0);
+        });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
     await app.listen({ host: args.host, port: args.port });
     return 0;
   }
@@ -168,9 +204,28 @@ export async function runCli(
   if (args.cmd === "mcp-stdio") {
     // Strictly stderr logging — zero stdout pollution on MCP JSON-RPC stdio!
     configureRuntimeLogging("MeowWiki", { level: "INFO" });
-    const wikiSvc = await WikiService.createStandalone({ dbPath: args.sqlitePath });
+    const settings = WikiSettings.fromEnv(env);
+    const effectiveSqlitePath = args.sqlitePath || settings.sqlite_path || ":memory:";
+    const wikiSvc = await WikiService.createStandalone({ dbPath: effectiveSqlitePath });
     const mcp = buildStandaloneWikiMcpServer(wikiSvc, { allowWikiWrite: args.allowWikiWrite });
     const transport = new StdioServerTransport();
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals): void => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void mcp
+        .close()
+        .catch(() => undefined)
+        .then(() => wikiSvc.shutdown())
+        .catch((err: unknown) => {
+          process.stderr.write(`Error during ${signal} shutdown: ${String(err)}\n`);
+        })
+        .finally(() => {
+          process.exit(0);
+        });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
     await mcp.connect(transport);
     return 0;
   }

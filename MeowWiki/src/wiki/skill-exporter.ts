@@ -1,33 +1,19 @@
 /**
  * Reverse-Export Enterprise Wiki into a Portable `SKILL.md` + `references/` ZIP Pack (OpenDeepWiki pattern).
  *
- * Uses zero external dependencies (pure `node:zlib` Deflate + standard CRC32 ZIP archive format).
+ * Uses zero external dependencies (Node 24+ native `node:zlib` Deflate + `zlib.crc32()`).
  */
 
 import zlib from "node:zlib";
 
 import type { RequestContext } from "../domain/context.js";
+import { WikiSchemaError } from "./models.js";
 import { safeUtf8Filename } from "./raw-store.js";
 import type { WikiSearchEngine } from "./search.js";
 import type { SQLiteWikiStore } from "./store.js";
 import { DEFAULT_WIKI_SCHEMA_MD } from "./vault.js";
 
-const CRC32_TABLE = new Uint32Array(256);
-for (let i = 0; i < 256; i += 1) {
-  let c = i;
-  for (let k = 0; k < 8; k += 1) {
-    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  }
-  CRC32_TABLE[i] = c >>> 0;
-}
-
-function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc = CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
+export const SAFE_SKILL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export interface ZipEntryInput {
   name: string;
@@ -43,7 +29,7 @@ export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
     const nameBuf = Buffer.from(entry.name, "utf8");
     const rawBuf = typeof entry.content === "string" ? Buffer.from(entry.content, "utf8") : entry.content;
     const compressed = zlib.deflateRawSync(rawBuf);
-    const checksum = crc32(rawBuf);
+    const checksum = zlib.crc32(rawBuf) >>> 0;
 
     // Local file header (30 bytes + name)
     const localHeader = Buffer.alloc(30);
@@ -99,13 +85,24 @@ export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
   return Buffer.concat([...localChunks, centralDirBuf, eocd]);
 }
 
-export function parseZipEntries(zipBuf: Buffer): Map<string, Buffer> {
+export function parseZipEntries(
+  zipBuf: Buffer,
+  options: { maxEntries?: number; maxEntryBytes?: number; maxTotalBytes?: number } = {},
+): Map<string, Buffer> {
+  const maxEntries = Math.max(1, options.maxEntries ?? 1024);
+  const maxEntryBytes = Math.max(1, options.maxEntryBytes ?? 10 * 1024 * 1024);
+  const maxTotalBytes = Math.max(1, options.maxTotalBytes ?? 50 * 1024 * 1024);
   const out = new Map<string, Buffer>();
   let pos = 0;
+  let totalBytes = 0;
+
   while (pos + 30 <= zipBuf.length) {
     const sig = zipBuf.readUInt32LE(pos);
     if (sig !== 0x04034b50) {
       break;
+    }
+    if (out.size >= maxEntries) {
+      throw new Error(`ZIP entry count exceeds limit (${maxEntries}).`);
     }
     const method = zipBuf.readUInt16LE(pos + 8);
     const compSize = zipBuf.readUInt32LE(pos + 18);
@@ -113,9 +110,28 @@ export function parseZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     const extraLen = zipBuf.readUInt16LE(pos + 28);
     const nameStart = pos + 30;
     const dataStart = nameStart + nameLen + extraLen;
+    if (dataStart > zipBuf.length || dataStart + compSize > zipBuf.length) {
+      throw new Error("Malformed ZIP archive: truncated entry payload.");
+    }
+    const remainingBudget = maxTotalBytes - totalBytes;
+    if (remainingBudget <= 0) {
+      throw new Error(`ZIP total decompressed size exceeds limit (${maxTotalBytes} bytes).`);
+    }
+    const allowedBytes = Math.min(maxEntryBytes, remainingBudget);
     const name = zipBuf.subarray(nameStart, nameStart + nameLen).toString("utf8");
     const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
-    const data = method === 8 ? zlib.inflateRawSync(compSlice) : Buffer.from(compSlice);
+    let data: Buffer;
+    if (method === 8) {
+      data = zlib.inflateRawSync(compSlice, { maxOutputLength: allowedBytes });
+    } else if (method === 0) {
+      if (compSlice.length > allowedBytes) {
+        throw new Error(`ZIP entry '${name}' exceeds size limit (${allowedBytes} bytes).`);
+      }
+      data = Buffer.from(compSlice);
+    } else {
+      throw new Error(`Unsupported ZIP compression method: ${method}`);
+    }
+    totalBytes += data.length;
     out.set(name, data);
     pos = dataStart + compSize;
   }
@@ -132,9 +148,17 @@ export async function exportWikiSkillZip(
   },
 ): Promise<[Buffer, Record<string, unknown>]> {
   const skillName = options.skillName ?? "enterprise-wiki-kb";
-  const descriptionScope =
+  if (!SAFE_SKILL_NAME_RE.test(skillName)) {
+    throw new WikiSchemaError(
+      `Invalid skill_name ${JSON.stringify(skillName)}; must match /^[a-zA-Z0-9_-]{1,64}$/.`,
+    );
+  }
+  const descriptionScope = (
     options.descriptionScope ??
-    "Querying compiled enterprise Wiki pages, product entities, SOPs, and verified raw sources.";
+    "Querying compiled enterprise Wiki pages, product entities, SOPs, and verified raw sources."
+  )
+    .replace(/[\r\n]+/g, " ")
+    .trim();
 
   const pages = await options.store.listPages(ctx);
   const rawSources = await options.store.listRawSources(ctx);

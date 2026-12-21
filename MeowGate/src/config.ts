@@ -7,7 +7,10 @@ import {
   type MeowBaseSettingsInput,
   loadPrefixedBaseSettingsEnv,
   parseEnvIntStrict,
+  validateProductionSecret,
 } from "@meowai/core";
+
+import { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET } from "./surfaces/rest-and-a2a.js";
 
 export interface GateSettingsInput extends MeowBaseSettingsInput {
   host?: string;
@@ -42,7 +45,11 @@ export class GateSettings extends MeowBaseSettings {
       ...(init.cors_allow_credentials !== undefined
         ? { cors_allow_credentials: init.cors_allow_credentials }
         : {}),
-      ...(init.hmac_secret !== undefined ? { hmac_secret: init.hmac_secret } : {}),
+      ...(init.hmac_secret !== undefined
+        ? { hmac_secret: init.hmac_secret }
+        : envBase.hmac_secret !== undefined
+          ? {}
+          : { hmac_secret: DEFAULT_DEV_GATE_HMAC_SECRET }),
       ...(init.zdr_enforced !== undefined ? { zdr_enforced: init.zdr_enforced } : {}),
       ...(init.inference_geo !== undefined ? { inference_geo: init.inference_geo } : {}),
     });
@@ -59,6 +66,11 @@ export class GateSettings extends MeowBaseSettings {
         ? init.sqlite_path
         : (env["MEOWGATE_SQLITE_PATH"] ?? null);
     this.admin_token =
-      init.admin_token ?? env["MEOWGATE_ADMIN_TOKEN"] ?? "meowgate-dev-admin-token";
+      init.admin_token ?? env["MEOWGATE_ADMIN_TOKEN"] ?? DEFAULT_DEV_GATE_ADMIN_TOKEN;
+    validateProductionSecret(this.admin_token, {
+      fieldName: "MEOWGATE_ADMIN_TOKEN",
+      environment: this.environment,
+      minLength: 24,
+    });
   }
 }

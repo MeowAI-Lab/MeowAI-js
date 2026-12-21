@@ -5,7 +5,7 @@
  * 1. `OpenAIRealtimeWebSocketBridge`: OpenAI Realtime API WS wire protocol + barge-in `response.cancel`.
  * 2. `GeminiLiveWebSocketBridge`: Gemini Multimodal Live BidiGenerateContent WS wire protocol.
  * 3. `TwilioMediaStreamBridge`: Twilio `<Stream>` WS μ-law 8kHz <-> PCM16 bidirectional bridge + `clear`/`mark`.
- * 4. `AiortcWebRtcPeerBridge`: Lazy-imported WebRTC RTCPeerConnection SDP negotiation bridge.
+ * 4. `WebRtcPeerBridge`: Lazy-imported WebRTC RTCPeerConnection SDP negotiation bridge.
  * 5. `RedisVoiceSessionStore`: Async Redis cross-replica voice session store.
  */
 
@@ -20,24 +20,42 @@ export interface AsyncWebSocketProtocol {
   close(): Promise<void>;
 }
 
+export interface WsConnectOptions {
+  connect_timeout_ms?: number;
+  max_inbox_size?: number;
+}
+
 export type WsConnector = (
   url: string,
   headers: Record<string, string>,
+  options?: WsConnectOptions,
 ) => Promise<AsyncWebSocketProtocol>;
+
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_WS_MAX_INBOX_SIZE = 1_024;
 
 async function defaultWsConnect(
   url: string,
   headers: Record<string, string>,
+  options: WsConnectOptions = {},
 ): Promise<AsyncWebSocketProtocol> {
+  const connectTimeoutMs = Math.max(50, options.connect_timeout_ms ?? DEFAULT_WS_CONNECT_TIMEOUT_MS);
+  const maxInboxSize = Math.max(1, options.max_inbox_size ?? DEFAULT_WS_MAX_INBOX_SIZE);
+
   return new Promise<AsyncWebSocketProtocol>((resolve, reject) => {
-    const ws = new WebSocket(url, { headers });
+    const ws = new WebSocket(url, { headers, handshakeTimeout: connectTimeoutMs });
     const inbox: Array<string | Buffer> = [];
     const waiters: Array<{
       resolve: (msg: string | Buffer) => void;
       reject: (err: Error) => void;
     }> = [];
     let opened = false;
+    let settled = false;
     let terminalError: Error | null = null;
+
+    const clearTimer = (): void => {
+      clearTimeout(connectTimer);
+    };
 
     const failPending = (err: Error): void => {
       if (!terminalError) {
@@ -48,6 +66,21 @@ async function defaultWsConnect(
         w.reject(terminalError);
       }
     };
+
+    const connectTimer = setTimeout(() => {
+      if (!opened && !settled) {
+        settled = true;
+        const timeoutErr = new Error(`WebSocket connect timed out after ${connectTimeoutMs}ms`);
+        failPending(timeoutErr);
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore terminate errors on half-open sockets
+        }
+        reject(timeoutErr);
+      }
+    }, connectTimeoutMs);
+    connectTimer.unref?.();
 
     ws.on("message", (raw: WebSocket.RawData, isBinary: boolean) => {
       const buf = Buffer.isBuffer(raw)
@@ -60,31 +93,48 @@ async function defaultWsConnect(
       if (w) {
         w.resolve(payload);
       } else {
+        if (inbox.length >= maxInboxSize) {
+          inbox.shift();
+        }
         inbox.push(payload);
       }
     });
 
     ws.on("error", (err: Error) => {
+      clearTimer();
       const normalized = err instanceof Error ? err : new Error(String(err));
-      if (!opened) {
+      if (!opened && !settled) {
+        settled = true;
         reject(normalized);
       }
       failPending(normalized);
     });
 
     ws.on("close", (code: number, reasonBuf: Buffer) => {
+      clearTimer();
       const reason = reasonBuf.toString("utf8");
       const closeErr = new Error(
         `WebSocket closed (code=${code}${reason ? `, reason=${reason}` : ""})`,
       );
-      if (!opened) {
+      if (!opened && !settled) {
+        settled = true;
         reject(closeErr);
       }
       failPending(closeErr);
     });
 
     ws.once("open", () => {
+      clearTimer();
+      if (settled) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close after timeout
+        }
+        return;
+      }
       opened = true;
+      settled = true;
       resolve({
         async send(data: string): Promise<void> {
           if (terminalError) {
@@ -106,6 +156,7 @@ async function defaultWsConnect(
           });
         },
         async close(): Promise<void> {
+          inbox.length = 0;
           if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
             ws.close();
           }
@@ -148,6 +199,8 @@ export class OpenAIRealtimeWebSocketBridge {
   public readonly api_key: string;
   public readonly model: string;
   public readonly base_wss_url: string;
+  public readonly connect_timeout_ms: number;
+  private readonly _max_inbox_size: number;
   private readonly _connector: WsConnector;
   private _ws: AsyncWebSocketProtocol | null = null;
 
@@ -155,21 +208,28 @@ export class OpenAIRealtimeWebSocketBridge {
     api_key: string;
     model?: string;
     base_wss_url?: string;
+    connect_timeout_ms?: number;
+    max_inbox_size?: number;
     connector?: WsConnector | null;
   }) {
     this.api_key = input.api_key;
     this.model = input.model ?? "gpt-4o-realtime-preview";
     this.base_wss_url = input.base_wss_url ?? "wss://api.openai.com/v1/realtime";
+    this.connect_timeout_ms = Math.max(50, input.connect_timeout_ms ?? DEFAULT_WS_CONNECT_TIMEOUT_MS);
+    this._max_inbox_size = Math.max(1, input.max_inbox_size ?? DEFAULT_WS_MAX_INBOX_SIZE);
     this._connector = input.connector ?? defaultWsConnect;
   }
 
   public async connect(): Promise<void> {
-    const url = `${this.base_wss_url}?model=${this.model}`;
+    const url = `${this.base_wss_url}?model=${encodeURIComponent(this.model)}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.api_key}`,
       "OpenAI-Beta": "realtime=v1",
     };
-    this._ws = await this._connector(url, headers);
+    this._ws = await this._connector(url, headers, {
+      connect_timeout_ms: this.connect_timeout_ms,
+      max_inbox_size: this._max_inbox_size,
+    });
   }
 
   private requireWs(): AsyncWebSocketProtocol {
@@ -305,6 +365,10 @@ export class OpenAIRealtimeWebSocketBridge {
       this._ws = null;
     }
   }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
 }
 
 /**
@@ -318,6 +382,8 @@ export class GeminiLiveWebSocketBridge {
   public readonly api_key: string;
   public readonly model: string;
   public readonly wss_url: string;
+  public readonly connect_timeout_ms: number;
+  private readonly _max_inbox_size: number;
   private readonly _connector: WsConnector;
   private _ws: AsyncWebSocketProtocol | null = null;
 
@@ -325,17 +391,24 @@ export class GeminiLiveWebSocketBridge {
     api_key: string;
     model?: string;
     wss_url?: string;
+    connect_timeout_ms?: number;
+    max_inbox_size?: number;
     connector?: WsConnector | null;
   }) {
     this.api_key = input.api_key;
     this.model = input.model ?? "models/gemini-2.5-flash-native-audio-preview";
     this.wss_url = input.wss_url ?? GeminiLiveWebSocketBridge.DEFAULT_WSS_URL;
+    this.connect_timeout_ms = Math.max(50, input.connect_timeout_ms ?? DEFAULT_WS_CONNECT_TIMEOUT_MS);
+    this._max_inbox_size = Math.max(1, input.max_inbox_size ?? DEFAULT_WS_MAX_INBOX_SIZE);
     this._connector = input.connector ?? defaultWsConnect;
   }
 
   public async connect(): Promise<void> {
     const headers: Record<string, string> = this.api_key ? { "x-goog-api-key": this.api_key } : {};
-    this._ws = await this._connector(this.wss_url, headers);
+    this._ws = await this._connector(this.wss_url, headers, {
+      connect_timeout_ms: this.connect_timeout_ms,
+      max_inbox_size: this._max_inbox_size,
+    });
   }
 
   private requireWs(): AsyncWebSocketProtocol {
@@ -452,6 +525,10 @@ export class GeminiLiveWebSocketBridge {
       await this._ws.close();
       this._ws = null;
     }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }
 
@@ -580,12 +657,16 @@ export interface WebRtcPeerModuleLike {
 /**
  * Lazy-imported WebRTC PeerConnection bridge (supports optional `werift` / injected peer engine).
  */
-export class AiortcWebRtcPeerBridge {
+export class WebRtcPeerBridge {
   private readonly _peers = new Map<string, WebRtcPeerConnectionLike>();
   private readonly _module_loader: () => Promise<WebRtcPeerModuleLike>;
 
   public constructor(options: { module_loader?: () => Promise<WebRtcPeerModuleLike> } = {}) {
-    this._module_loader = options.module_loader ?? AiortcWebRtcPeerBridge.defaultImportWebRtc;
+    this._module_loader = options.module_loader ?? WebRtcPeerBridge.defaultImportWebRtc;
+  }
+
+  public get active_peer_count(): number {
+    return this._peers.size;
   }
 
   public static async defaultImportWebRtc(): Promise<WebRtcPeerModuleLike> {
@@ -612,17 +693,23 @@ export class AiortcWebRtcPeerBridge {
     }
     const rtc = await this._module_loader();
     const pc = new rtc.RTCPeerConnection();
-    this._peers.set(input.call_id, pc);
-    await pc.setRemoteDescription(
-      new rtc.RTCSessionDescription({ sdp: input.offer_sdp, type: input.offer_type ?? "offer" }),
-    );
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    return {
-      call_id: input.call_id,
-      type: String(pc.localDescription.type),
-      sdp: String(pc.localDescription.sdp),
-    };
+    try {
+      await pc.setRemoteDescription(
+        new rtc.RTCSessionDescription({ sdp: input.offer_sdp, type: input.offer_type ?? "offer" }),
+      );
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      this._peers.set(input.call_id, pc);
+      return {
+        call_id: input.call_id,
+        type: String(pc.localDescription.type),
+        sdp: String(pc.localDescription.sdp),
+      };
+    } catch (err) {
+      this._peers.delete(input.call_id);
+      await pc.close().catch(() => undefined);
+      throw err;
+    }
   }
 
   public async closeCall(callId: string): Promise<void> {
@@ -638,6 +725,10 @@ export class AiortcWebRtcPeerBridge {
       await this.closeCall(cid);
     }
   }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.closeAll();
+  }
 }
 
 export interface AsyncRedisClientLike {
@@ -646,8 +737,9 @@ export interface AsyncRedisClientLike {
   del?(key: string): Promise<unknown>;
   delete?(key: string): Promise<unknown>;
   quit?(): Promise<unknown>;
+  disconnect?(): void;
   close?(): Promise<unknown> | void;
-  aclose?(): Promise<unknown>;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 /**
@@ -662,6 +754,7 @@ export class RedisVoiceSessionStore {
     options: { key_prefix?: string } = {},
   ) {
     this._redis = redisClient;
+    this._redis.on?.("error", () => undefined);
     this._prefix = options.key_prefix ?? "meowvoice:session:";
   }
 
@@ -672,14 +765,20 @@ export class RedisVoiceSessionStore {
     try {
       const modName = "ioredis";
       const mod = (await import(modName)) as {
-        default?: new (url: string) => AsyncRedisClientLike;
-        Redis?: new (url: string) => AsyncRedisClientLike;
+        default?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisClientLike;
+        Redis?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisClientLike;
       };
       const RedisCtor = mod.default ?? mod.Redis;
       if (!RedisCtor) {
         throw new Error("ioredis constructor not found");
       }
-      return new RedisVoiceSessionStore(new RedisCtor(redisUrl), options);
+      const client = new RedisCtor(redisUrl, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+      });
+      // Prevent unhandled EventEmitter errors during transient Redis outages
+      client.on?.("error", () => undefined);
+      return new RedisVoiceSessionStore(client, options);
     } catch (err) {
       throw new Error(
         "ioredis is required for RedisVoiceSessionStore.fromUrl(). " +
@@ -717,20 +816,28 @@ export class RedisVoiceSessionStore {
 
   public async deleteSession(sessionId: string): Promise<void> {
     const key = `${this._prefix}${sessionId}`;
-    if (typeof this._redis.delete === "function") {
-      await this._redis.delete(key);
-    } else if (typeof this._redis.del === "function") {
+    if (typeof this._redis.del === "function") {
       await this._redis.del(key);
+    } else if (typeof this._redis.delete === "function") {
+      await this._redis.delete(key);
     }
   }
 
   public async close(): Promise<void> {
-    if (typeof this._redis.aclose === "function") {
-      await this._redis.aclose();
-    } else if (typeof this._redis.quit === "function") {
-      await this._redis.quit();
-    } else if (typeof this._redis.close === "function") {
-      await this._redis.close();
+    try {
+      if (typeof this._redis.quit === "function") {
+        await this._redis.quit();
+      } else if (typeof this._redis.close === "function") {
+        await this._redis.close();
+      } else if (typeof this._redis.disconnect === "function") {
+        this._redis.disconnect();
+      }
+    } catch {
+      this._redis.disconnect?.();
     }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }

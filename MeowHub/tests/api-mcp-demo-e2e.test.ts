@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { createControlApp } from "../src/api/control-app.js";
 import { buildMcpServer } from "../src/api/mcp-server.js";
 import { HubSettings } from "../src/config.js";
+import { signApprovalHmacArray } from "../src/crypto/jcs-receipts.js";
 import {
   CrossHarnessBenchmarkRunner,
   exactPassAtK,
@@ -26,7 +27,11 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
       dns_guard: rt.dns_guard,
       broker: rt.broker,
       redactor: rt.dlp,
+      control_token: settings.admin_bearer_token,
+      tunnel_tokens: ["mhtun_e2e_session_token"],
     });
+    const adminHdr = { authorization: `Bearer ${settings.admin_bearer_token}` };
+    const tunnelHdr = { "x-meowhub-tunnel-token": "mhtun_e2e_session_token" };
 
     try {
       // 1. Both /healthz endpoints respond cleanly
@@ -37,6 +42,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
       const created = await ctrl.inject({
         method: "POST",
         url: "/v1/sessions",
+        headers: adminHdr,
         payload: {
           harness_kind: "claude-code",
           prompt: "修复 ERR-SYS-402 并申请生产发布",
@@ -49,21 +55,33 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
         "pending_approval"
       ] as Record<string, unknown>;
       expect(ticket).toBeTruthy();
+      // Security invariant (P0-3): hmac_signature MUST NEVER be emitted in prompt response or SSE
+      expect("hmac_signature" in ticket).toBe(false);
 
       // 3. Cursor-based doReadHistory & AG-UI SSE stream
       const hist = (
-        await ctrl.inject({ method: "GET", url: `/v1/sessions/${sid}/history?since_seq=0` })
+        await ctrl.inject({
+          method: "GET",
+          url: `/v1/sessions/${sid}/history?since_seq=0`,
+          headers: adminHdr,
+        })
       ).json() as Record<string, unknown>;
       expect((hist["frames"] as unknown[]).length).toBeGreaterThanOrEqual(3);
 
-      const sse = await ctrl.inject({ method: "GET", url: `/v1/sessions/${sid}/stream` });
+      const sse = await ctrl.inject({
+        method: "GET",
+        url: `/v1/sessions/${sid}/stream`,
+        headers: adminHdr,
+      });
       expect(sse.statusCode).toBe(200);
       expect(sse.body).toContain("event: approval_required");
+      expect(sse.body).not.toContain("hmac_signature");
 
       // 4. Egress proxy (:8041): blocks IMDSv6 (403), allows scoped GitHub placeholder injection (200)
       const badSsrf = await proxy.inject({
         method: "POST",
         url: "/proxy/forward",
+        headers: tunnelHdr,
         payload: { method: "GET", url: "https://[fd00:ec2::254]/latest" },
       });
       expect(badSsrf.statusCode).toBe(403);
@@ -72,6 +90,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
         await proxy.inject({
           method: "POST",
           url: "/proxy/bindings",
+          headers: adminHdr,
           payload: {
             binding_id: "test_gh",
             real_secret: "ghp_SecretTokenOnlyInsideProxy999",
@@ -86,6 +105,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
       const fwd = await proxy.inject({
         method: "POST",
         url: "/proxy/forward",
+        headers: tunnelHdr,
         payload: {
           method: "GET",
           url: "https://api.github.com/repos/org-default/fw",
@@ -98,12 +118,13 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
       expect(fwdJson["injected_binding_ids"]).toEqual(["test_gh"]);
       expect(String(fwdJson["response_body"])).not.toContain("ghp_SecretToken");
 
-      // 5. Tampered approval rejected (403); valid Dual-Authority HMAC+Ed25519 approval succeeds (200)
+      // 5. Tampered approval rejected (403); MeowConsole independently computes HMAC for Dual-Authority approval (200)
       expect(
         (
           await ctrl.inject({
             method: "POST",
             url: `/v1/sessions/${sid}/approve`,
+            headers: adminHdr,
             payload: {
               ticket_id: String(ticket["ticket_id"]),
               decision: "approved",
@@ -113,13 +134,24 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
         ).statusCode,
       ).toBe(403);
 
+      const expectedHmac = signApprovalHmacArray({
+        hmacSecret: settings.hmac_signing_secret,
+        approvalId: String(ticket["ticket_id"]),
+        toolCallId: String(ticket["tool_call_id"]),
+        toolName: String(ticket["tool_name"]),
+        inputDigest: String(ticket["input_digest"]),
+        planHash: String(ticket["plan_hash"]),
+      });
+      expect(sse.body).not.toContain(expectedHmac);
+
       const goodApr = await ctrl.inject({
         method: "POST",
         url: `/v1/sessions/${sid}/approve`,
+        headers: adminHdr,
         payload: {
           ticket_id: String(ticket["ticket_id"]),
           decision: "approved",
-          hmac_signature: String(ticket["hmac_signature"]),
+          hmac_signature: expectedHmac,
           presented_args: ticket["args"],
         },
       });
@@ -128,7 +160,13 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
 
       // 6. 750s suspend, Chargeback report, SOC2 evidence, SCIM offboarding & Kill Switch
       expect(
-        (await ctrl.inject({ method: "POST", url: `/v1/sessions/${sid}/suspend` })).statusCode,
+        (
+          await ctrl.inject({
+            method: "POST",
+            url: `/v1/sessions/${sid}/suspend`,
+            headers: adminHdr,
+          })
+        ).statusCode,
       ).toBe(200);
       expect(
         (
@@ -136,6 +174,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
             await ctrl.inject({
               method: "GET",
               url: "/v1/billing/chargeback?org_id=org-default",
+              headers: adminHdr,
             })
           ).json() as Record<string, unknown>
         )["entries_count"],
@@ -146,6 +185,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
             await ctrl.inject({
               method: "GET",
               url: "/v1/audit/soc2-evidence?org_id=org-default",
+              headers: adminHdr,
             })
           ).json() as Record<string, unknown>
         )["hash_chain_intact"],
@@ -179,7 +219,6 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
         ).statusCode,
       ).toBe(403);
 
-      const adminHdr = { authorization: `Bearer ${settings.admin_bearer_token}` };
       const ks = await ctrl.inject({
         method: "POST",
         url: "/v1/admin/kill-switch",
@@ -204,6 +243,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
           await ctrl.inject({
             method: "POST",
             url: "/v1/sessions",
+            headers: adminHdr,
             payload: { harness_kind: "codex" },
           })
         ).statusCode,
@@ -216,7 +256,11 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
         headers: adminHdr,
       });
 
-      const ab = await ctrl.inject({ method: "POST", url: `/v1/sessions/${sid}/abort` });
+      const ab = await ctrl.inject({
+        method: "POST",
+        url: `/v1/sessions/${sid}/abort`,
+        headers: adminHdr,
+      });
       expect((ab.json() as Record<string, unknown>)["aborted"]).toBe(true);
     } finally {
       await ctrl.close();

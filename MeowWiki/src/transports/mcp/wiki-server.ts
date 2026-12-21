@@ -303,19 +303,25 @@ export function registerWikiMcp(
         let token: string;
         let task: Promise<Awaited<ReturnType<typeof wikiService.query_engine.query>>>;
         if (continuation_token) {
-          const existing = wikiService.getQueryTask(continuation_token);
+          const existing = wikiService.getQueryTask(continuation_token, ctx);
           if (!existing) {
             throw new McpError(ErrorCode.InvalidParams, "Unknown or expired continuation_token.");
           }
           token = continuation_token;
           task = existing;
         } else {
-          token = `wcont_${crypto.randomBytes(6).toString("hex")}`;
+          token = `wcont_${crypto.randomBytes(16).toString("base64url")}`;
           task = wikiService.query_engine.query(ctx, question);
-          wikiService.registerQueryTask(token, task);
+          wikiService.registerQueryTask(token, task, ctx);
         }
 
-        const raced = await raceWithTimeout(task, timeoutMs);
+        let raced: Awaited<ReturnType<typeof raceWithTimeout<Awaited<typeof task>>>>;
+        try {
+          raced = await raceWithTimeout(task, timeoutMs);
+        } catch (err) {
+          wikiService.popQueryTask(token, ctx);
+          throw err;
+        }
         if (raced.timedOut) {
           return toolJsonResult({
             status: "in_progress",
@@ -324,7 +330,7 @@ export function registerWikiMcp(
           });
         }
 
-        wikiService.popQueryTask(token);
+        wikiService.popQueryTask(token, ctx);
         const res = raced.value;
         const [safeAns, truncated] = truncateUtf8Bytes(res.answer, {
           maxBytes: maxResponseBytes,
@@ -401,7 +407,7 @@ export function registerWikiMcp(
       },
       async ({ source_id, title, content, category, idempotency_key }) => {
         try {
-          wikiService.control_plane.assertToolAvailable("wiki_ingest_source");
+          wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
           const ctx = activeCtx();
           const fname = safeUtf8Filename(source_id, { suffix: ".md" });
           const raw = createRawSource({
@@ -441,6 +447,7 @@ export function registerWikiMcp(
       },
       async ({ slug, expected_version, patch_body, reason, idempotency_key }) => {
         try {
+          wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
           const ctx = activeCtx();
           const res = await wikiService.proposeEdit(ctx, {
             slug,
@@ -477,7 +484,7 @@ export function registerWikiMcp(
       },
       async ({ title, question, answer, source_slugs }) => {
         try {
-          wikiService.control_plane.assertToolAvailable("wiki_file_back");
+          wikiService.control_plane.assertWriteAllowed("wiki_file_back");
           const ctx = activeCtx();
           const res = await wikiService.query_engine.fileBack(ctx, {
             title,
@@ -500,6 +507,18 @@ export function registerWikiMcp(
   // ------------------------------------------------------------------
   // MCP Resources & Resource Templates (`wiki://...`)
   // ------------------------------------------------------------------
+  const guardResource = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      wikiService.control_plane.assertServiceAvailable();
+      return await fn();
+    } catch (err) {
+      if (err instanceof MeowWikiError) {
+        throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
+      }
+      throw err;
+    }
+  };
+
   mcp.registerResource(
     "wiki_index",
     "wiki://index",
@@ -507,13 +526,14 @@ export function registerWikiMcp(
       description: "ACL-filtered root `index.md` catalog of authorized Wiki pages.",
       mimeType: "text/markdown",
     },
-    async (uri) => {
-      const ctx = activeCtx();
-      const [text] = truncateUtf8Bytes(await wikiService.store.renderIndexMd(ctx), {
-        maxBytes: maxResponseBytes,
-      });
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    },
+    async (uri) =>
+      guardResource(async () => {
+        const ctx = activeCtx();
+        const [text] = truncateUtf8Bytes(await wikiService.store.renderIndexMd(ctx), {
+          maxBytes: maxResponseBytes,
+        });
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+      }),
   );
 
   mcp.registerResource(
@@ -523,14 +543,15 @@ export function registerWikiMcp(
       description: "Recent episodic `log.md` entries for this tenant.",
       mimeType: "text/markdown",
     },
-    async (uri) => {
-      const ctx = activeCtx();
-      const [text] = truncateUtf8Bytes(
-        await wikiService.store.renderLogMd(ctx, { limit: 50 }),
-        { maxBytes: maxResponseBytes },
-      );
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    },
+    async (uri) =>
+      guardResource(async () => {
+        const ctx = activeCtx();
+        const [text] = truncateUtf8Bytes(
+          await wikiService.store.renderLogMd(ctx, { limit: 50 }),
+          { maxBytes: maxResponseBytes },
+        );
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+      }),
   );
 
   mcp.registerResource(
@@ -540,14 +561,15 @@ export function registerWikiMcp(
       description: "Domain-scoped `sub-index/<domain>.md` catalog.",
       mimeType: "text/markdown",
     },
-    async (uri, vars) => {
-      const ctx = activeCtx();
-      const domain = String(vars["domain"] ?? "");
-      const [text] = truncateUtf8Bytes(await wikiService.store.renderSubIndexMd(ctx, domain), {
-        maxBytes: maxResponseBytes,
-      });
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    },
+    async (uri, vars) =>
+      guardResource(async () => {
+        const ctx = activeCtx();
+        const domain = String(vars["domain"] ?? "");
+        const [text] = truncateUtf8Bytes(await wikiService.store.renderSubIndexMd(ctx, domain), {
+          maxBytes: maxResponseBytes,
+        });
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+      }),
   );
 
   mcp.registerResource(
@@ -557,24 +579,25 @@ export function registerWikiMcp(
       description: "Read an authorized compiled Wiki page by slug.",
       mimeType: "text/markdown",
     },
-    async (uri, vars) => {
-      const ctx = activeCtx();
-      const slug = String(vars["slug"] ?? "").replace(/^\/+|\/+$/g, "");
-      const page = await wikiService.store.getPage(ctx, slug);
-      if (!page) {
-        return {
-          contents: [
-            {
-              uri: uri.href,
-              mimeType: "text/plain",
-              text: `Wiki page '${slug}' not found or access denied.`,
-            },
-          ],
-        };
-      }
-      const [text] = truncateUtf8Bytes(page.markdown, { maxBytes: maxResponseBytes });
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    },
+    async (uri, vars) =>
+      guardResource(async () => {
+        const ctx = activeCtx();
+        const slug = String(vars["slug"] ?? "").replace(/^\/+|\/+$/g, "");
+        const page = await wikiService.store.getPage(ctx, slug);
+        if (!page) {
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "text/plain",
+                text: `Wiki page '${slug}' not found or access denied.`,
+              },
+            ],
+          };
+        }
+        const [text] = truncateUtf8Bytes(page.markdown, { maxBytes: maxResponseBytes });
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+      }),
   );
 
   mcp.registerResource(
@@ -584,24 +607,25 @@ export function registerWikiMcp(
       description: "Read an authorized immutable `raw/sources/` document.",
       mimeType: "text/markdown",
     },
-    async (uri, vars) => {
-      const ctx = activeCtx();
-      const sourceId = String(vars["source_id"] ?? "");
-      const src = await wikiService.store.getRawSource(ctx, sourceId);
-      if (!src) {
-        return {
-          contents: [
-            {
-              uri: uri.href,
-              mimeType: "text/plain",
-              text: `Raw source '${sourceId}' not found or access denied.`,
-            },
-          ],
-        };
-      }
-      const [text] = truncateUtf8Bytes(src.content, { maxBytes: maxResponseBytes });
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
-    },
+    async (uri, vars) =>
+      guardResource(async () => {
+        const ctx = activeCtx();
+        const sourceId = String(vars["source_id"] ?? "");
+        const src = await wikiService.store.getRawSource(ctx, sourceId);
+        if (!src) {
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "text/plain",
+                text: `Raw source '${sourceId}' not found or access denied.`,
+              },
+            ],
+          };
+        }
+        const [text] = truncateUtf8Bytes(src.content, { maxBytes: maxResponseBytes });
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text }] };
+      }),
   );
 
   // ------------------------------------------------------------------

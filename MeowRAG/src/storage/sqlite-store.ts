@@ -15,6 +15,7 @@ import {
 } from "@meowai/core";
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import {
   ContentStatus,
   TaintLevel,
@@ -29,6 +30,8 @@ import {
   type RunEvent,
 } from "../domain/models.js";
 import type { DocumentStore, EventStore, VectorIndex } from "../domain/protocols.js";
+import { validateSafeRegex } from "../retrieval/explorer.js";
+import { escapeSqlLikeWildcards } from "../retrieval/query-intelligence.js";
 import { cosineSimilarity, splitLines, utf8TruncateLines } from "./memory-store.js";
 
 const SQLITE_DDL = `
@@ -124,7 +127,20 @@ interface RawChunkRow {
   taint_level: string;
   metadata: string;
   doc_acl_roles?: string;
+  doc_category?: string;
   bm25_rank?: number;
+}
+
+function buildSqliteAclPredicate(
+  columnExpr: string,
+  roles: readonly string[],
+): { sql: string; params: string[] } {
+  const effectiveRoles = [...new Set(["public", ...roles])];
+  const placeholders = effectiveRoles.map(() => "?").join(", ");
+  return {
+    sql: `(json_array_length(${columnExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${columnExpr}) WHERE value IN (${placeholders})))`,
+    params: effectiveRoles,
+  };
 }
 
 export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventStore {
@@ -147,6 +163,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     this.recencyHalfLifeDays = options.recencyHalfLifeDays ?? 365.0;
     this.maxDenseScan = Math.max(50, options.maxDenseScan ?? 500);
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
@@ -209,6 +226,10 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     this.db.close();
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   private static rowToDoc(row: RawDocRow): Document {
     return createDocument({
       tenant_id: row.tenant_id,
@@ -227,6 +248,10 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
   }
 
   private static rowToChunk(row: RawChunkRow): Chunk {
+    const metadata = JSON.parse(row.metadata) as Record<string, unknown>;
+    if (metadata["category"] === undefined && row.doc_category !== undefined) {
+      metadata["category"] = row.doc_category;
+    }
     return createChunk({
       tenant_id: row.tenant_id,
       chunk_id: row.chunk_id,
@@ -243,11 +268,19 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       content_hash: row.content_hash,
       embedding: row.embedding ? (JSON.parse(row.embedding) as number[]) : null,
       taint_level: row.taint_level as TaintLevel,
-      metadata: JSON.parse(row.metadata) as Record<string, unknown>,
+      metadata,
     });
   }
 
-  public async upsertDocument(doc: Document, chunks: readonly Chunk[]): Promise<void> {
+  public async upsertDocument(
+    doc: Document,
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
+    const callerCtx = options.callerCtx ?? null;
+    if (callerCtx && callerCtx.tenant_id !== doc.tenant_id) {
+      throw new TenantAccessDeniedError("Cannot write document across tenant boundary.");
+    }
     for (const ch of chunks) {
       if (ch.tenant_id !== doc.tenant_id || ch.doc_id !== doc.doc_id) {
         throw new Error("Chunk tenant_id/doc_id must match parent Document.");
@@ -259,6 +292,20 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+        const existingRow = this.db
+          .prepare("SELECT acl_roles FROM documents WHERE tenant_id = ? AND doc_id = ?")
+          .get(doc.tenant_id, doc.doc_id) as { acl_roles: string } | undefined;
+        if (existingRow) {
+          const existingRoles = JSON.parse(existingRow.acl_roles) as string[];
+          if (!callerCtx.canAccessRoles(existingRoles)) {
+            throw new TenantAccessDeniedError(
+              `Caller lacks ACL permission to overwrite existing document '${doc.doc_id}'.`,
+            );
+          }
+        }
+      }
+
       this.db
         .prepare(
           `
@@ -346,15 +393,45 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     }
   }
 
-  public async upsertChunks(chunks: readonly Chunk[]): Promise<void> {
+  public async upsertChunks(
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
     if (chunks.length === 0) return;
+    const callerCtx = options.callerCtx ?? null;
     for (const ch of chunks) {
+      if (callerCtx && callerCtx.tenant_id !== ch.tenant_id) {
+        throw new TenantAccessDeniedError("Cannot write chunks across tenant boundary.");
+      }
       if (ch.embedding !== null && !ch.embedding.every((v) => Number.isFinite(v))) {
         throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
       }
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+        const checkDoc = this.db.prepare(
+          "SELECT acl_roles FROM documents WHERE tenant_id = ? AND doc_id = ?",
+        );
+        const checkedDocs = new Set<string>();
+        for (const ch of chunks) {
+          const dk = `${ch.tenant_id}\0${ch.doc_id}`;
+          if (checkedDocs.has(dk)) continue;
+          checkedDocs.add(dk);
+          const existingRow = checkDoc.get(ch.tenant_id, ch.doc_id) as
+            | { acl_roles: string }
+            | undefined;
+          if (existingRow) {
+            const existingRoles = JSON.parse(existingRow.acl_roles) as string[];
+            if (!callerCtx.canAccessRoles(existingRoles)) {
+              throw new TenantAccessDeniedError(
+                `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
+              );
+            }
+          }
+        }
+      }
+
       const stmt = this.db.prepare(
         `
         INSERT INTO chunks (
@@ -363,11 +440,16 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
             content_hash, embedding, taint_level, metadata
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
+            title = excluded.title,
+            section_path = excluded.section_path,
             content = excluded.content,
             index_text = excluded.index_text,
             search_tokens = excluded.search_tokens,
+            acl_roles = excluded.acl_roles,
             content_hash = excluded.content_hash,
             embedding = excluded.embedding,
+            taint_level = excluded.taint_level,
+            metadata = excluded.metadata,
             updated_at = excluded.updated_at
         `,
       );
@@ -469,15 +551,16 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     ctx: RequestContext,
     options: { category?: string | null; prefix?: string | null } = {},
   ): Promise<Document[]> {
-    const clauses = ["tenant_id = ?"];
-    const params: Array<string> = [ctx.tenant_id];
+    const docAcl = buildSqliteAclPredicate("acl_roles", [...ctx.acl_roles]);
+    const clauses = ["tenant_id = ?", docAcl.sql];
+    const params: Array<string> = [ctx.tenant_id, ...docAcl.params];
     if (options.category != null) {
       clauses.push("category = ?");
       params.push(options.category);
     }
     if (options.prefix != null) {
-      clauses.push("(doc_id LIKE ? OR title LIKE ?)");
-      const like = `${options.prefix}%`;
+      clauses.push("(doc_id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')");
+      const like = `${escapeSqlLikeWildcards(options.prefix)}%`;
       params.push(like, like);
     }
     const sql = `SELECT * FROM documents WHERE ${clauses.join(" AND ")} ORDER BY doc_id`;
@@ -538,9 +621,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     pattern: string,
     options: { docIds?: readonly string[] | null; limit?: number } = {},
   ): Promise<GrepMatch[]> {
-    if (pattern.length > 256) {
-      throw new Error("Regex pattern exceeds maximum allowed length (256 chars).");
-    }
+    validateSafeRegex(pattern);
     const compiled = new RegExp(pattern, "i");
     const limit = options.limit ?? 20;
     const docs = await this.listDocuments(ctx);
@@ -580,15 +661,23 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     const ftsLimit = Math.max(topK * 8, 64);
     const lexical: Array<[Chunk, number]> = [];
     const seenChunks = new Map<string, Chunk>();
+    const rolesList = [...ctx.acl_roles];
+    const chunkAcl = buildSqliteAclPredicate("c.acl_roles", rolesList);
+    const docAcl = buildSqliteAclPredicate("d.acl_roles", rolesList);
 
     if (ftsExpr) {
       let ftsSql =
-        "SELECT c.*, d.acl_roles AS doc_acl_roles, bm25(chunks_fts) AS bm25_rank " +
+        "SELECT c.*, d.acl_roles AS doc_acl_roles, d.category AS doc_category, bm25(chunks_fts) AS bm25_rank " +
         "FROM chunks_fts f " +
         "JOIN chunks c ON c.tenant_id = f.tenant_id AND c.chunk_id = f.chunk_id " +
         "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id " +
-        "WHERE chunks_fts MATCH ? AND f.tenant_id = ?";
-      const ftsParams: Array<string | number> = [ftsExpr, ctx.tenant_id];
+        `WHERE chunks_fts MATCH ? AND f.tenant_id = ? AND ${chunkAcl.sql} AND ${docAcl.sql}`;
+      const ftsParams: Array<string | number> = [
+        ftsExpr,
+        ctx.tenant_id,
+        ...chunkAcl.params,
+        ...docAcl.params,
+      ];
       if (options.category != null) {
         ftsSql += " AND d.category = ?";
         ftsParams.push(options.category);
@@ -614,10 +703,14 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     const denseCandidates: Chunk[] = [...seenChunks.values()];
     if (queryEmbedding !== null) {
       let denseSql =
-        "SELECT c.*, d.acl_roles AS doc_acl_roles FROM chunks c " +
+        "SELECT c.*, d.acl_roles AS doc_acl_roles, d.category AS doc_category FROM chunks c " +
         "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id " +
-        "WHERE c.tenant_id = ? AND c.embedding IS NOT NULL";
-      const denseParams: Array<string | number> = [ctx.tenant_id];
+        `WHERE c.tenant_id = ? AND c.embedding IS NOT NULL AND ${chunkAcl.sql} AND ${docAcl.sql}`;
+      const denseParams: Array<string | number> = [
+        ctx.tenant_id,
+        ...chunkAcl.params,
+        ...docAcl.params,
+      ];
       if (options.category != null) {
         denseSql += " AND d.category = ?";
         denseParams.push(options.category);

@@ -383,7 +383,7 @@ export class ApprovalManager {
       now?: Date | null;
     },
   ): Promise<Record<string, unknown>> {
-    this.control.assertServiceAvailable();
+    this.control.assertWriteAllowed();
 
     return this.withLock(async () => {
       const ticket = this.tickets.get(`${ctx.tenant_id}\0${params.ticketId}`);
@@ -395,17 +395,10 @@ export class ApprovalManager {
 
       this.control.assertToolAvailable(ticket.action_type);
 
-      if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
-        return { ...ticket.execution_result, deduplicated: true };
-      }
-
       const refNow = params.now ?? new Date();
-      const ticketExpMs = ticket.expires_at.getTime();
-      if (Number.isNaN(ticketExpMs) || refNow.getTime() > ticketExpMs) {
-        ticket.status = "EXPIRED";
-        throw new ReceiptVerificationError(`Approval ticket '${params.ticketId}' has expired.`);
-      }
 
+      // Always verify both cryptographic receipts BEFORE returning cached EXECUTED results
+      // so forged/unauthorized callers cannot retrieve execution results via replay!
       verifyReceipt(params.humanReceipt, {
         registry: this.registry,
         expectedSchema: "human.approval.v1",
@@ -420,6 +413,16 @@ export class ApprovalManager {
         ticket,
         now: refNow,
       });
+
+      if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
+        return { ...ticket.execution_result, deduplicated: true };
+      }
+
+      const ticketExpMs = ticket.expires_at.getTime();
+      if (Number.isNaN(ticketExpMs) || refNow.getTime() > ticketExpMs) {
+        ticket.status = "EXPIRED";
+        throw new ReceiptVerificationError(`Approval ticket '${params.ticketId}' has expired.`);
+      }
 
       const currentVersion = await params.getCurrentVersion(
         ctx.tenant_id,

@@ -168,6 +168,12 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
+export interface RerankExecutionResult {
+  readonly items: RetrievedEvidence[];
+  readonly degraded: boolean;
+  readonly degraded_reason: string | null;
+}
+
 export class SixStepRerankPipeline {
   private readonly reranker: RerankerProvider;
   private readonly rrfK: number;
@@ -236,19 +242,23 @@ export class SixStepRerankPipeline {
     }));
   }
 
-  public async execute(
+  /**
+   * Concurrency-safe per-call execution returning degradation metadata without mutating shared
+   * instance state across concurrent awaits.
+   */
+  public async executeWithMeta(
     query: string,
     channels: ReadonlyArray<readonly [number, readonly RetrievedEvidence[]]>,
     options: { topK?: number; now?: Date | null } = {},
-  ): Promise<RetrievedEvidence[]> {
+  ): Promise<RerankExecutionResult> {
     const topK = options.topK ?? 6;
-    this._lastDegraded = false;
-    this._lastDegradedReason = null;
+    let degraded = false;
+    let degradedReason: string | null = null;
 
     // Step 1: Weighted RRF Fusion
     const fused = rrfFuse(channels, { rrfK: this.rrfK });
     if (fused.length === 0) {
-      return [];
+      return { items: [], degraded: false, degraded_reason: null };
     }
 
     // Step 2: Cross-Encoder Reranking with timeout + circuit-breaker graceful fallback to RRF
@@ -258,9 +268,9 @@ export class SixStepRerankPipeline {
     let reranked: RetrievedEvidence[];
 
     if (nowMono < this.circuitOpenUntil) {
-      this._lastDegraded = true;
-      this._lastDegradedReason = "rerank_circuit_open";
-      reranked = SixStepRerankPipeline.tagDegraded(candidates, this._lastDegradedReason);
+      degraded = true;
+      degradedReason = "rerank_circuit_open";
+      reranked = SixStepRerankPipeline.tagDegraded(candidates, degradedReason);
     } else {
       try {
         reranked = await withTimeout(
@@ -274,10 +284,10 @@ export class SixStepRerankPipeline {
         if (this.consecutiveFailures >= this.circuitFailureThreshold) {
           this.circuitOpenUntil = performance.now() + this.circuitRecoveryMs;
         }
-        this._lastDegraded = true;
+        degraded = true;
         const errName = err instanceof Error ? err.name || err.constructor.name : "Error";
-        this._lastDegradedReason = `rerank_fallback:${errName}`;
-        reranked = SixStepRerankPipeline.tagDegraded(candidates, this._lastDegradedReason);
+        degradedReason = `rerank_fallback:${errName}`;
+        reranked = SixStepRerankPipeline.tagDegraded(candidates, degradedReason);
       }
     }
 
@@ -294,13 +304,29 @@ export class SixStepRerankPipeline {
       return Math.min(e.score, preBoost) >= this.scoreFloor;
     });
     if (aboveFloor.length === 0) {
-      return [];
+      return { items: [], degraded, degraded_reason: degradedReason };
     }
 
     // Step 4: MMR Diversity Selection down to topK
     const diverse = mmrSelect(aboveFloor, { topK, lambdaMult: this.mmrLambda });
 
     // Step 5: LongContextReorder (anti-Lost-in-the-Middle)
-    return this.enableLcr ? longContextReorder(diverse) : diverse;
+    const finalItems = this.enableLcr ? longContextReorder(diverse) : diverse;
+    return {
+      items: finalItems,
+      degraded,
+      degraded_reason: degradedReason,
+    };
+  }
+
+  public async execute(
+    query: string,
+    channels: ReadonlyArray<readonly [number, readonly RetrievedEvidence[]]>,
+    options: { topK?: number; now?: Date | null } = {},
+  ): Promise<RetrievedEvidence[]> {
+    const res = await this.executeWithMeta(query, channels, options);
+    this._lastDegraded = res.degraded;
+    this._lastDegradedReason = res.degraded_reason;
+    return res.items;
   }
 }

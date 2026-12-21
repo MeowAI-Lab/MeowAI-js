@@ -157,15 +157,40 @@ export class VoiceConsentVerifier {
 }
 
 /**
+ * Serialize a `PendingApprovalRequest` for untrusted/control-plane emission (NEVER exposes `hmac_challenge`).
+ * Supervisors (e.g. `MeowConsole`) independently compute the HMAC challenge using the shared secret.
+ */
+export function toPublicApprovalSummary(ticket: PendingApprovalRequest): Record<string, unknown> {
+  return {
+    ticket_id: ticket.ticket_id,
+    session_id: ticket.session_id,
+    tenant_id: ticket.tenant_id,
+    tool_call_id: ticket.tool_call_id,
+    tool_name: ticket.tool_name,
+    risk_tier: ticket.risk_tier,
+    args: { ...ticket.args },
+    plan_hash: ticket.plan_hash,
+    action_digest: ticket.action_digest,
+    expected_version: ticket.expected_version,
+    policy_version: ticket.policy_version,
+    expires_at: ticket.expires_at,
+    voice_prompt: ticket.voice_prompt,
+    status: ticket.status,
+  };
+}
+
+/**
  * Issues & re-verifies MeowConsole-compatible HMAC-SHA256 / Ed25519 L2/L3 approval tickets.
  */
 export class CryptoApprovalBridge {
   private readonly _hmac_secret: string;
+  private readonly _max_tickets: number;
   private readonly _tickets = new Map<string, PendingApprovalRequest>();
   private readonly _pinned_approver_pubkeys = new Map<string, KeyObject>();
 
-  public constructor(hmacSecret: string) {
+  public constructor(hmacSecret: string, options: { maxTickets?: number } = {}) {
     this._hmac_secret = hmacSecret;
+    this._max_tickets = Math.max(16, options.maxTickets ?? 5_000);
   }
 
   public registerPinnedApproverPubkey(
@@ -221,15 +246,30 @@ export class CryptoApprovalBridge {
       voice_prompt: input.voice_prompt,
       status: "pending",
     };
+    if (this._tickets.size >= this._max_tickets) {
+      const nowMs = Date.now();
+      for (const [k, existing] of this._tickets.entries()) {
+        if (existing.status !== "pending" || new Date(existing.expires_at).getTime() <= nowMs) {
+          this._tickets.delete(k);
+        }
+      }
+      while (this._tickets.size >= this._max_tickets) {
+        const oldestKey = this._tickets.keys().next().value;
+        if (oldestKey === undefined) break;
+        this._tickets.delete(oldestKey);
+      }
+    }
     this._tickets.set(ticketId, ticket);
     return ticket;
   }
 
-  /** Verify HMAC challenge, TTL, plan_hash immutability lock, and optional Ed25519 signature. */
+  /** Verify HMAC challenge, session/tenant binding, TTL, plan_hash immutability lock, and optional Ed25519 signature. */
   public verifyAndResolve(input: {
     ticket_id: string;
     decision: string;
     hmac_challenge: string;
+    expected_session_id?: string | null;
+    expected_tenant_id?: string | null;
     expected_plan_hash?: string | null;
     approver_key_id?: string | null;
     ed25519_signature_b64url?: string | null;
@@ -238,6 +278,12 @@ export class CryptoApprovalBridge {
     const ticket = this._tickets.get(input.ticket_id) ?? null;
     if (!ticket) {
       return [false, "APPROVAL_TICKET_NOT_FOUND", null];
+    }
+    if (input.expected_session_id != null && ticket.session_id !== input.expected_session_id) {
+      return [false, "APPROVAL_SESSION_MISMATCH", ticket];
+    }
+    if (input.expected_tenant_id != null && ticket.tenant_id !== input.expected_tenant_id) {
+      return [false, "APPROVAL_TENANT_MISMATCH", ticket];
     }
     if (ticket.status !== "pending") {
       return [false, "APPROVAL_TICKET_ALREADY_RESOLVED", ticket];
@@ -251,10 +297,18 @@ export class CryptoApprovalBridge {
     }
 
     const now = input.now_utc ?? new Date();
+    const ticketExpMs = new Date(ticket.expires_at).getTime();
+    if (Number.isNaN(ticketExpMs) || now.getTime() > ticketExpMs) {
+      ticket.status = "expired";
+      return [false, "TICKET_EXPIRED_FAIL_CLOSED", ticket];
+    }
+
     const [okHmac, hmacCode] = verifyHmacUiChallenge(input.hmac_challenge, this._hmac_secret, {
       expectedTicketId: ticket.ticket_id,
       expectedTenantId: ticket.tenant_id,
       expectedActionDigest: ticket.action_digest,
+      expectedVersion: ticket.expected_version,
+      expectedPolicyVersion: ticket.policy_version,
       now,
     });
     if (!okHmac) {
@@ -304,5 +358,9 @@ export class CryptoApprovalBridge {
     return Array.from(this._tickets.values()).filter(
       (t) => t.status === "pending" && (sessionId == null || t.session_id === sessionId),
     );
+  }
+
+  public get ticket_count(): number {
+    return this._tickets.size;
   }
 }

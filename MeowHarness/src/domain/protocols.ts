@@ -17,7 +17,7 @@ function checkStrictSchema(schema: Record<string, unknown>, depth = 0): void {
   }
   if (schema["type"] === "object") {
     if (schema["additionalProperties"] !== false) {
-      throw new Error("Strict JSON Schema object must set additionalProperties=False");
+      throw new Error("Strict JSON Schema object must set additionalProperties=false");
     }
     const props = (schema["properties"] as Record<string, unknown> | undefined) ?? {};
     const reqList = (schema["required"] as readonly string[] | undefined) ?? [];

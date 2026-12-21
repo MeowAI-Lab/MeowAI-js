@@ -353,7 +353,9 @@ export class CapabilityBus {
       schema["properties"] !== null &&
       Object.keys(schema["properties"] as Record<string, unknown>).length > 0;
     const hasReq = Array.isArray(schema["required"]) && schema["required"].length > 0;
-    const enforceSchema = hasProps || hasReq ? schema : null;
+    const hasExplicitStrictZeroArg =
+      toolReq.spec.has_explicit_schema && schema["additionalProperties"] === false;
+    const enforceSchema = hasProps || hasReq || hasExplicitStrictZeroArg ? schema : null;
 
     const val = ToolArgumentValidator.validate(enforceSchema, toolReq.call.arguments);
     if (!val.ok) {

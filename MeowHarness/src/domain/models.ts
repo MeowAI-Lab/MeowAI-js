@@ -4,9 +4,9 @@
 
 import type { ToolResultEnvelope } from "./errors.js";
 
-export function rejectBoolAsInt(value: unknown, fieldName = "value"): number {
-  if (typeof value === "boolean" || typeof value !== "number" || !Number.isInteger(value)) {
-    throw new Error(`Field '${fieldName}' must be int, not ${typeof value}`);
+function requireInteger(value: unknown, fieldName: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new TypeError(`Field '${fieldName}' must be an integer, got ${typeof value}`);
   }
   return value;
 }
@@ -318,12 +318,12 @@ export class UsageMetrics {
   public readonly iterations: number;
 
   public constructor(input: UsageMetricsInput = {}) {
-    const inputTokens = rejectBoolAsInt(input.input_tokens ?? 0, "usage_tokens");
-    const outputTokens = rejectBoolAsInt(input.output_tokens ?? 0, "usage_tokens");
-    const reasoningTokens = rejectBoolAsInt(input.reasoning_tokens ?? 0, "usage_tokens");
-    const cacheReadTokens = rejectBoolAsInt(input.cache_read_tokens ?? 0, "usage_tokens");
-    const cacheWriteTokens = rejectBoolAsInt(input.cache_write_tokens ?? 0, "usage_tokens");
-    const iterations = rejectBoolAsInt(input.iterations ?? 1, "usage_tokens");
+    const inputTokens = requireInteger(input.input_tokens ?? 0, "input_tokens");
+    const outputTokens = requireInteger(input.output_tokens ?? 0, "output_tokens");
+    const reasoningTokens = requireInteger(input.reasoning_tokens ?? 0, "reasoning_tokens");
+    const cacheReadTokens = requireInteger(input.cache_read_tokens ?? 0, "cache_read_tokens");
+    const cacheWriteTokens = requireInteger(input.cache_write_tokens ?? 0, "cache_write_tokens");
+    const iterations = requireInteger(input.iterations ?? 1, "iterations");
 
     if (
       inputTokens < 0 ||

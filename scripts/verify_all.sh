@@ -71,11 +71,14 @@ verify_mandatory_gates_present() {
   if [[ "${name}" == "MeowCore" ]]; then
     return 0
   fi
-  if ! find "${ROOT_DIR}/${name}/tests" -name "*default*boot*smoke*.test.ts" | grep -q .; then
+  local boot_match security_match
+  boot_match="$(find "${ROOT_DIR}/${name}/tests" -name "*default*boot*smoke*.test.ts" -print -quit)"
+  if [[ -z "${boot_match}" ]]; then
     echo "[FAIL] ${name} missing mandatory gate: default-boot-smoke test" >&2
     exit 1
   fi
-  if ! find "${ROOT_DIR}/${name}/tests" -name "*http*security*negative*.test.ts" | grep -q .; then
+  security_match="$(find "${ROOT_DIR}/${name}/tests" -name "*http*security*negative*.test.ts" -print -quit)"
+  if [[ -z "${security_match}" ]]; then
     echo "[FAIL] ${name} missing mandatory gate: http-security-negative test" >&2
     exit 1
   fi

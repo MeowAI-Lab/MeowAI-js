@@ -6,7 +6,7 @@ import crypto, { type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { fnmatch } from "@meowai/core";
+import { fnmatch, resolveWithExistingRealpath } from "@meowai/core";
 
 import {
   ApprovalRequiredError,
@@ -97,8 +97,16 @@ export class TrustLadder {
     this.scores = new Map(Object.entries(initialScores ?? {}));
   }
 
+  private static principalKey(principal: Principal): string {
+    return `${principal.tenant_id}:${principal.user_id}`;
+  }
+
   public scoreOf(principal: Principal): number {
-    return this.scores.get(principal.user_id) ?? principal.trust_score;
+    const scoped = this.scores.get(TrustLadder.principalKey(principal));
+    if (scoped !== undefined) return scoped;
+    const legacy = this.scores.get(principal.user_id);
+    if (legacy !== undefined) return legacy;
+    return principal.trust_score;
   }
 
   public bandOf(principal: Principal): TrustBand {
@@ -112,13 +120,13 @@ export class TrustLadder {
 
   public penalize(principal: Principal, delta = 100): number {
     const nextScore = Math.max(0, this.scoreOf(principal) - Math.abs(delta));
-    this.scores.set(principal.user_id, nextScore);
+    this.scores.set(TrustLadder.principalKey(principal), nextScore);
     return nextScore;
   }
 
   public reward(principal: Principal, delta = 20): number {
     const nextScore = Math.min(1000, this.scoreOf(principal) + Math.abs(delta));
-    this.scores.set(principal.user_id, nextScore);
+    this.scores.set(TrustLadder.principalKey(principal), nextScore);
     return nextScore;
   }
 
@@ -190,34 +198,39 @@ const READONLY_VERBS = new Set([
   "grep",
 ]);
 
-export { fnmatch };
+const FILE_READING_VERBS = new Set(["ls", "cat", "head", "tail", "wc", "rg", "grep"]);
+const DANGEROUS_ENV_EXACT = new Set([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "PERL5OPT",
+  "RUBYOPT",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+  "PROMPT_COMMAND",
+  "PATH",
+  "CDPATH",
+  "SHELLOPTS",
+  "PS4",
+  "ZDOTDIR",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+]);
 
-function resolveCanonicalPath(target: string): string {
-  const abs = path.resolve(target);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    // Walk up until an existing parent is found, then append remaining segments.
-    const parts: string[] = [];
-    let cur = abs;
-    while (true) {
-      try {
-        const realParent = fs.realpathSync(cur);
-        return parts.length > 0 ? path.join(realParent, ...parts.reverse()) : realParent;
-      } catch {
-        const parent = path.dirname(cur);
-        if (parent === cur) return abs;
-        parts.push(path.basename(cur));
-        cur = parent;
-      }
-    }
-  }
+function isDangerousEnvVarName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return upper.startsWith("LD_") || upper.startsWith("DYLD_") || DANGEROUS_ENV_EXACT.has(upper);
 }
 
+export { fnmatch };
+
 export function assertPathContained(root: string, candidate: string): string {
-  const rootResolved = resolveCanonicalPath(root);
+  const rootResolved = resolveWithExistingRealpath(root);
   const combined = path.isAbsolute(candidate) ? candidate : path.join(rootResolved, candidate);
-  const resolved = resolveCanonicalPath(combined);
+  const resolved = resolveWithExistingRealpath(combined);
   const rel = path.relative(rootResolved, resolved);
   if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new PolicyDeniedError(
@@ -316,11 +329,79 @@ function shlexSplit(segment: string): string[] {
   return tokens;
 }
 
+function detectUnquotedShellDanger(command: string): {
+  subshell: boolean;
+  processSubstitution: boolean;
+  redirect: boolean;
+} {
+  let inSingle = false;
+  let inDouble = false;
+  let subshell = false;
+  let processSubstitution = false;
+  let redirect = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+        subshell = true;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      subshell = true;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && command[i + 1] === "(") {
+      processSubstitution = true;
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      redirect = true;
+    }
+  }
+  return { subshell, processSubstitution, redirect };
+}
+
 export class ShellAstGuard {
   public readonly allowed_prefixes: readonly string[];
+  public readonly workspace_root: string | null;
+  public readonly extra_protected_globs: readonly string[];
 
-  public constructor(options: { allowedPrefixes?: readonly string[] } = {}) {
+  public constructor(
+    options: {
+      allowedPrefixes?: readonly string[];
+      workspaceRoot?: string | null;
+      extraProtectedGlobs?: readonly string[];
+    } = {},
+  ) {
     this.allowed_prefixes = Object.freeze([...(options.allowedPrefixes ?? [])]);
+    this.workspace_root = options.workspaceRoot ?? null;
+    this.extra_protected_globs = Object.freeze([...(options.extraProtectedGlobs ?? [])]);
   }
 
   public splitCompoundSegments(command: string): string[] {
@@ -332,44 +413,69 @@ export class ShellAstGuard {
     const n = command.length;
     while (i < n) {
       const ch = command[i]!;
-      if (ch === "'" && !inDouble) {
-        inSingle = !inSingle;
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
         buf += ch;
         i += 1;
-      } else if (ch === '"' && !inSingle) {
-        inDouble = !inDouble;
-        buf += ch;
-        i += 1;
-      } else if (!inSingle && !inDouble) {
-        const two = command.slice(i, i + 2);
-        if (two === "&&" || two === "||") {
-          const seg = buf.trim();
-          if (seg) segments.push(seg);
-          buf = "";
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\" && i + 1 < n) {
+          buf += ch + command[i + 1]!;
           i += 2;
           continue;
         }
-        if (ch === ";" || ch === "|" || ch === "\n") {
-          const seg = buf.trim();
-          if (seg) segments.push(seg);
-          buf = "";
-          i += 1;
-          continue;
-        }
+        if (ch === '"') inDouble = false;
         buf += ch;
         i += 1;
-      } else {
-        buf += ch;
-        i += 1;
+        continue;
       }
+      if (ch === "\\" && i + 1 < n) {
+        buf += ch + command[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        buf += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        buf += ch;
+        i += 1;
+        continue;
+      }
+      const two = command.slice(i, i + 2);
+      if (two === "&&" || two === "||") {
+        const seg = buf.trim();
+        if (seg) segments.push(seg);
+        buf = "";
+        i += 2;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
+        const seg = buf.trim();
+        if (seg) segments.push(seg);
+        buf = "";
+        i += 1;
+        continue;
+      }
+      buf += ch;
+      i += 1;
     }
     const tail = buf.trim();
     if (tail) segments.push(tail);
     return segments;
   }
 
-  public inspectCommand(command: string): PolicyDecision {
-    if (command.includes("$(") || command.includes("`")) {
+  public inspectCommand(
+    command: string,
+    options: { workspaceRoot?: string | null; extraProtectedGlobs?: readonly string[] } = {},
+  ): PolicyDecision {
+    const danger = detectUnquotedShellDanger(command);
+    if (danger.subshell) {
       return createPolicyDecision({
         action: PolicyAction.DENY,
         rule_id: "SHELL_SUBSHELL_DENY",
@@ -377,14 +483,29 @@ export class ShellAstGuard {
         bypass_immune: true,
       });
     }
-    if (/(?:^|\s)[12]?>>?\s*[^\s]+/.test(command)) {
+    if (danger.processSubstitution) {
       return createPolicyDecision({
         action: PolicyAction.DENY,
-        rule_id: "SHELL_REDIRECT_DENY",
-        reason: "Output shell redirection is forbidden; use controlled workspace write tools.",
+        rule_id: "SHELL_PROC_SUB_DENY",
+        reason: "Process substitution (<(...) or >(...)) is forbidden.",
         bypass_immune: true,
       });
     }
+    if (danger.redirect) {
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: "SHELL_REDIRECT_DENY",
+        reason: "Shell I/O redirection (<, >, >>, &>, fd>) is forbidden; use controlled workspace tools.",
+        bypass_immune: true,
+      });
+    }
+
+    const effectiveWorkspaceRoot =
+      options.workspaceRoot !== undefined ? options.workspaceRoot : this.workspace_root;
+    const effectiveGlobs = [
+      ...this.extra_protected_globs,
+      ...(options.extraProtectedGlobs ?? []),
+    ];
 
     const segments = this.splitCompoundSegments(command);
     if (segments.length === 0) {
@@ -411,6 +532,17 @@ export class ShellAstGuard {
       if (tokens.length === 0) continue;
       let idx = 0;
       while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(tokens[idx]!)) {
+        const envToken = tokens[idx]!;
+        const eqPos = envToken.indexOf("=");
+        const envName = envToken.slice(0, eqPos);
+        if (isDangerousEnvVarName(envName)) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "DANGEROUS_ENV_PREFIX_DENY",
+            reason: `Dangerous environment variable override '${envName}' is forbidden in shell commands.`,
+            bypass_immune: true,
+          });
+        }
         idx += 1;
       }
       if (idx >= tokens.length) continue;
@@ -419,13 +551,20 @@ export class ShellAstGuard {
       const args = tokens.slice(idx + 1);
 
       for (const arg of args) {
-        if (isProtectedPath(arg)) {
-          return createPolicyDecision({
-            action: PolicyAction.DENY,
-            rule_id: "PROTECTED_PATH_IN_SHELL",
-            reason: `Shell command references protected path '${arg}'.`,
-            bypass_immune: true,
-          });
+        const candidates = [arg];
+        const eqPos = arg.indexOf("=");
+        if (eqPos > 0 && arg.startsWith("-")) {
+          candidates.push(arg.slice(eqPos + 1));
+        }
+        for (const cand of candidates) {
+          if (isProtectedPath(cand, effectiveGlobs)) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "PROTECTED_PATH_IN_SHELL",
+              reason: `Shell command references protected path '${cand}'.`,
+              bypass_immune: true,
+            });
+          }
         }
       }
 
@@ -453,6 +592,88 @@ export class ShellAstGuard {
           bypass_immune: true,
         });
       }
+
+      // Enforce workspace containment on path arguments for read-only file-inspecting verbs
+      if (FILE_READING_VERBS.has(verb)) {
+        const isPatternSearchVerb = verb === "grep" || verb === "rg";
+        let positionalIdx = 0;
+        let expectFlagValue = false;
+        for (const arg of args) {
+          if (expectFlagValue) {
+            expectFlagValue = false;
+            continue;
+          }
+          if (arg === "--") continue;
+          if (arg.startsWith("-")) {
+            const eqPos = arg.indexOf("=");
+            if (eqPos > 0) {
+              const flagName = arg.slice(0, eqPos);
+              const flagVal = arg.slice(eqPos + 1);
+              if (
+                (flagName === "--file" || flagName === "-f") &&
+                flagVal &&
+                effectiveWorkspaceRoot !== null
+              ) {
+                try {
+                  assertPathContained(effectiveWorkspaceRoot, flagVal);
+                } catch {
+                  return createPolicyDecision({
+                    action: PolicyAction.DENY,
+                    rule_id: "SHELL_PATH_ESCAPE_DENY",
+                    reason: `Shell read command path '${flagVal}' escapes workspace root.`,
+                    bypass_immune: true,
+                  });
+                }
+              }
+            } else if (
+              arg === "-n" ||
+              arg === "-c" ||
+              arg === "-m" ||
+              arg === "-A" ||
+              arg === "-B" ||
+              arg === "-C" ||
+              arg === "-e"
+            ) {
+              expectFlagValue = true;
+            }
+            continue;
+          }
+          positionalIdx += 1;
+          const looksLikeExternalPath =
+            arg.startsWith("/") || arg.startsWith("~") || arg.split(/[\\/]/).includes("..");
+          if (isPatternSearchVerb && positionalIdx === 1 && !looksLikeExternalPath) {
+            continue;
+          }
+          if (effectiveWorkspaceRoot !== null) {
+            if (arg.startsWith("~")) {
+              return createPolicyDecision({
+                action: PolicyAction.DENY,
+                rule_id: "SHELL_PATH_ESCAPE_DENY",
+                reason: `Shell read command path '${arg}' escapes workspace root.`,
+                bypass_immune: true,
+              });
+            }
+            try {
+              assertPathContained(effectiveWorkspaceRoot, arg);
+            } catch {
+              return createPolicyDecision({
+                action: PolicyAction.DENY,
+                rule_id: "SHELL_PATH_ESCAPE_DENY",
+                reason: `Shell read command path '${arg}' escapes workspace root.`,
+                bypass_immune: true,
+              });
+            }
+          } else if (looksLikeExternalPath) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "SHELL_PATH_ESCAPE_DENY",
+              reason: `Shell read command path '${arg}' references external/traversal path.`,
+              bypass_immune: true,
+            });
+          }
+        }
+      }
+
       if (DESTRUCTIVE_VERBS.has(verb)) {
         verdicts.push(
           createPolicyDecision({
@@ -497,10 +718,20 @@ export class ShellAstGuard {
   }
 }
 
+interface CompiledCommandRule {
+  readonly rule_id: string;
+  readonly action: PolicyAction;
+  readonly pattern: RegExp;
+  readonly reason: string;
+  readonly bypass_immune: boolean;
+}
+
 export class LocalRulePolicyEngine {
   public readonly shell_guard: ShellAstGuard;
   public readonly deny_tools: Set<string>;
   public readonly ask_tools: Set<string>;
+  public readonly extra_protected_globs: readonly string[];
+  public readonly command_rules: readonly CompiledCommandRule[];
   public interactive: boolean;
   public readonly workspace_root: string | null;
 
@@ -509,11 +740,21 @@ export class LocalRulePolicyEngine {
       shellGuard?: ShellAstGuard | null;
       denyTools?: Iterable<string>;
       askTools?: Iterable<string>;
+      extraProtectedGlobs?: readonly string[];
+      commandRules?: readonly CompiledCommandRule[];
       interactive?: boolean;
       workspaceRoot?: string | null;
     } = {},
   ) {
-    this.shell_guard = options.shellGuard ?? new ShellAstGuard();
+    this.workspace_root = options.workspaceRoot ?? null;
+    this.extra_protected_globs = Object.freeze([...(options.extraProtectedGlobs ?? [])]);
+    this.command_rules = Object.freeze([...(options.commandRules ?? [])]);
+    this.shell_guard =
+      options.shellGuard ??
+      new ShellAstGuard({
+        workspaceRoot: this.workspace_root,
+        extraProtectedGlobs: this.extra_protected_globs,
+      });
     this.deny_tools = new Set(
       options.denyTools ?? ["drop_table", "flush_all", "delete_tenant"],
     );
@@ -525,7 +766,6 @@ export class LocalRulePolicyEngine {
       ],
     );
     this.interactive = options.interactive ?? true;
-    this.workspace_root = options.workspaceRoot ?? null;
   }
 
   public static fromHookConfig(
@@ -533,19 +773,57 @@ export class LocalRulePolicyEngine {
     options: { interactive?: boolean; workspaceRoot?: string | null } = {},
   ): LocalRulePolicyEngine {
     const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
-      rules?: Array<{ action?: string; tool_names?: string[] }>;
+      rules?: Array<{
+        id?: string;
+        action?: string;
+        bypass_immune?: boolean;
+        reason?: string;
+        tool_names?: string[];
+        protected_path_globs?: string[];
+        command_patterns?: string[];
+      }>;
     };
     const askTools = new Set<string>();
     const denyTools = new Set<string>();
+    const extraProtectedGlobs: string[] = [];
+    const commandRules: CompiledCommandRule[] = [];
+
     for (const rule of raw.rules ?? []) {
+      const act =
+        rule.action === "deny"
+          ? PolicyAction.DENY
+          : rule.action === "ask"
+            ? PolicyAction.ASK
+            : PolicyAction.ALLOW;
       for (const t of rule.tool_names ?? []) {
-        if (rule.action === "ask") askTools.add(String(t));
-        else if (rule.action === "deny") denyTools.add(String(t));
+        if (act === PolicyAction.ASK) askTools.add(String(t));
+        else if (act === PolicyAction.DENY) denyTools.add(String(t));
+      }
+      for (const glob of rule.protected_path_globs ?? []) {
+        if (typeof glob === "string" && glob.trim()) {
+          extraProtectedGlobs.push(glob.trim());
+        }
+      }
+      for (const pat of rule.command_patterns ?? []) {
+        if (typeof pat === "string" && pat.trim()) {
+          const jsPattern = pat.replace(/^\(\?i\)/, "");
+          commandRules.push(
+            Object.freeze({
+              rule_id: rule.id ?? "HOOK_COMMAND_RULE",
+              action: act,
+              pattern: new RegExp(jsPattern, "i"),
+              reason: rule.reason ?? `Blocked by hook command pattern '${jsPattern}'`,
+              bypass_immune: Boolean(rule.bypass_immune),
+            }),
+          );
+        }
       }
     }
     return new LocalRulePolicyEngine({
       denyTools,
       askTools,
+      extraProtectedGlobs,
+      commandRules,
       interactive: options.interactive ?? true,
       workspaceRoot: options.workspaceRoot ?? null,
     });
@@ -594,7 +872,7 @@ export class LocalRulePolicyEngine {
     for (const key of ["path", "file_path", "target_path"] as const) {
       const val = args[key];
       if (typeof val === "string") {
-        if (isProtectedPath(val)) {
+        if (isProtectedPath(val, this.extra_protected_globs)) {
           return createPolicyDecision({
             action: PolicyAction.DENY,
             rule_id: "PROTECTED_PATH_DENY",
@@ -610,7 +888,28 @@ export class LocalRulePolicyEngine {
 
     const command = args["command"];
     if (typeof command === "string") {
-      const shellDecision = this.shell_guard.inspectCommand(command);
+      for (const cmdRule of this.command_rules) {
+        if (cmdRule.pattern.test(command)) {
+          if (cmdRule.action === PolicyAction.ASK && !this.interactive) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "NON_INTERACTIVE_AUTO_DENY",
+              reason: `Non-interactive run auto-denied ASK: ${cmdRule.reason}`,
+              bypass_immune: cmdRule.bypass_immune,
+            });
+          }
+          return createPolicyDecision({
+            action: cmdRule.action,
+            rule_id: cmdRule.rule_id,
+            reason: cmdRule.reason,
+            bypass_immune: cmdRule.bypass_immune,
+          });
+        }
+      }
+      const shellDecision = this.shell_guard.inspectCommand(command, {
+        workspaceRoot: this.workspace_root,
+        extraProtectedGlobs: this.extra_protected_globs,
+      });
       if (shellDecision.action !== PolicyAction.ALLOW) {
         if (shellDecision.action === PolicyAction.ASK && !this.interactive) {
           return createPolicyDecision({
@@ -659,6 +958,9 @@ export class OpaHttpPolicyAdapter {
   public readonly mode: "shadow" | "enforce";
   public readonly opa_url: string;
   private readonly evaluator: OpaEvaluatorFn | null;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly maxShadowDiffs: number;
   public readonly shadow_diffs: OpaShadowDiff[] = [];
 
   public constructor(
@@ -666,11 +968,82 @@ export class OpaHttpPolicyAdapter {
       mode?: "shadow" | "enforce";
       opaUrl?: string;
       evaluator?: OpaEvaluatorFn | null;
+      timeoutMs?: number;
+      fetchImpl?: typeof fetch;
+      maxShadowDiffs?: number;
     } = {},
   ) {
     this.mode = options.mode ?? "shadow";
-    this.opa_url = options.opaUrl ?? "http://127.0.0.1:8181/v1/data/meowflow/authz";
+    this.opa_url = options.opaUrl ?? "";
     this.evaluator = options.evaluator ?? null;
+    this.timeoutMs = Math.max(50, options.timeoutMs ?? 2_000);
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.maxShadowDiffs = Math.max(16, options.maxShadowDiffs ?? 1_000);
+  }
+
+  private async evaluateViaHttp(opaInput: Record<string, unknown>): Promise<PolicyDecision> {
+    const resp = await this.fetchImpl(this.opa_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ input: opaInput }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel();
+      throw new PolicyDeniedError(`OPA endpoint returned redirect HTTP ${resp.status} (rejected).`, {
+        ruleId: "OPA_REDIRECT_DENY",
+      });
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel();
+      throw new Error(`OPA HTTP evaluation failed with status ${resp.status}`);
+    }
+    const parsed = (await resp.json()) as {
+      result?:
+        | boolean
+        | {
+            action?: string;
+            allow?: boolean;
+            rule_id?: string;
+            reason?: string;
+            bypass_immune?: boolean;
+          };
+    };
+    const res = parsed.result;
+    if (typeof res === "boolean") {
+      return createPolicyDecision({
+        action: res ? PolicyAction.ALLOW : PolicyAction.DENY,
+        rule_id: res ? "OPA_HTTP_ALLOW" : "OPA_HTTP_DENY",
+        reason: res ? "OPA allowed request" : "OPA denied request",
+      });
+    }
+    if (res && typeof res === "object") {
+      const actionRaw = typeof res.action === "string" ? res.action.toLowerCase() : null;
+      let action: PolicyAction;
+      if (actionRaw === "allow") action = PolicyAction.ALLOW;
+      else if (actionRaw === "ask") action = PolicyAction.ASK;
+      else if (actionRaw === "deny") action = PolicyAction.DENY;
+      else if (typeof res.allow === "boolean") {
+        action = res.allow ? PolicyAction.ALLOW : PolicyAction.DENY;
+      } else {
+        action = PolicyAction.DENY;
+      }
+      return createPolicyDecision({
+        action,
+        rule_id: res.rule_id ?? `OPA_HTTP_${action.toUpperCase()}`,
+        reason: res.reason ?? `OPA HTTP policy decision: ${action}`,
+        bypass_immune: Boolean(res.bypass_immune),
+      });
+    }
+    return createPolicyDecision({
+      action: PolicyAction.DENY,
+      rule_id: "OPA_HTTP_EMPTY_RESULT",
+      reason: "OPA returned empty/unrecognized result (fail-closed).",
+    });
   }
 
   public async evaluateWithLocal(options: {
@@ -678,8 +1051,24 @@ export class OpaHttpPolicyAdapter {
     localDecision: PolicyDecision;
     opaInput: Record<string, unknown>;
   }): Promise<PolicyDecision> {
-    if (!this.evaluator) return options.localDecision;
-    const opaDecision = await this.evaluator(options.opaInput);
+    let opaDecision: PolicyDecision;
+    if (this.evaluator !== null) {
+      opaDecision = await this.evaluator(options.opaInput);
+    } else if (this.opa_url.trim().length > 0) {
+      try {
+        opaDecision = await this.evaluateViaHttp(options.opaInput);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opaDecision = createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "OPA_HTTP_FAIL_CLOSED",
+          reason: `OPA HTTP evaluation failed (fail-closed): ${msg}`,
+        });
+      }
+    } else {
+      return options.localDecision;
+    }
+
     if (this.mode === "shadow") {
       if (opaDecision.action !== options.localDecision.action) {
         const diff: OpaShadowDiff = {
@@ -688,6 +1077,9 @@ export class OpaHttpPolicyAdapter {
           opa_action: opaDecision.action,
           opa_rule_id: opaDecision.rule_id,
         };
+        if (this.shadow_diffs.length >= this.maxShadowDiffs) {
+          this.shadow_diffs.shift();
+        }
         this.shadow_diffs.push(diff);
         options.ctx.emitEvent("opa_shadow_diff", {
           tool_name: diff.tool_name,
@@ -729,6 +1121,8 @@ export class SignedReceipt {
   public readonly previous_receipt_hash: string;
   public readonly signature_b64: string;
   public readonly inline_public_key_b64: string | null;
+  public readonly tenant_id: string | null;
+  public readonly ticket_id: string | null;
 
   public constructor(input: {
     receipt_type: "human.approval.v1" | "agent.action.v1";
@@ -743,6 +1137,8 @@ export class SignedReceipt {
     previous_receipt_hash?: string;
     signature_b64: string;
     inline_public_key_b64?: string | null;
+    tenant_id?: string | null;
+    ticket_id?: string | null;
   }) {
     if (!input.receipt_id || !input.key_id || !input.policy_version || !input.idempotency_key) {
       throw new Error("SignedReceipt required fields must be non-empty");
@@ -765,11 +1161,13 @@ export class SignedReceipt {
     this.previous_receipt_hash = input.previous_receipt_hash ?? "";
     this.signature_b64 = input.signature_b64;
     this.inline_public_key_b64 = input.inline_public_key_b64 ?? null;
+    this.tenant_id = input.tenant_id ?? null;
+    this.ticket_id = input.ticket_id ?? null;
     Object.freeze(this);
   }
 
   public canonicalSignableBytes(): Buffer {
-    const payload = {
+    const payload: Record<string, unknown> = {
       receipt_type: this.receipt_type,
       receipt_id: this.receipt_id,
       key_id: this.key_id,
@@ -781,6 +1179,12 @@ export class SignedReceipt {
       parent_approval_ref: this.parent_approval_ref,
       previous_receipt_hash: this.previous_receipt_hash,
     };
+    if (this.tenant_id !== null) {
+      payload["tenant_id"] = this.tenant_id;
+    }
+    if (this.ticket_id !== null) {
+      payload["ticket_id"] = this.ticket_id;
+    }
     return canonicalJsonBytes(payload);
   }
 
@@ -804,6 +1208,8 @@ export class SignedReceipt {
       previous_receipt_hash: string;
       signature_b64: string;
       inline_public_key_b64: string | null;
+      tenant_id: string | null;
+      ticket_id: string | null;
     }>,
   ): SignedReceipt {
     return new SignedReceipt({
@@ -825,6 +1231,8 @@ export class SignedReceipt {
         updates.inline_public_key_b64 !== undefined
           ? updates.inline_public_key_b64
           : this.inline_public_key_b64,
+      tenant_id: updates.tenant_id !== undefined ? updates.tenant_id : this.tenant_id,
+      ticket_id: updates.ticket_id !== undefined ? updates.ticket_id : this.ticket_id,
     });
   }
 }
@@ -861,6 +1269,8 @@ export function signReceipt(options: {
   ttlSeconds?: number;
   parentApprovalRef?: string | null;
   previousReceiptHash?: string;
+  tenantId?: string | null;
+  ticketId?: string | null;
 }): SignedReceipt {
   const ttl = options.ttlSeconds ?? 300.0;
   const unsigned = new SignedReceipt({
@@ -875,6 +1285,8 @@ export function signReceipt(options: {
     parent_approval_ref: options.parentApprovalRef ?? null,
     previous_receipt_hash: options.previousReceiptHash ?? "",
     signature_b64: "pending",
+    tenant_id: options.tenantId ?? null,
+    ticket_id: options.ticketId ?? null,
   });
   const sig = crypto.sign(null, unsigned.canonicalSignableBytes(), options.privateKey);
   return unsigned.withUpdates({ signature_b64: sig.toString("base64") });
@@ -883,17 +1295,37 @@ export function signReceipt(options: {
 export class DualAuthorityReceiptVerifier {
   public readonly registry: PinnedKeyRegistry;
   public readonly expected_policy_version: string;
+  public readonly require_tenant_binding: boolean;
   private readonly clock: ClockPort;
-  private readonly consumedIdempotencyKeys = new Set<string>();
+  private readonly maxConsumedKeys: number;
+  private readonly consumedIdempotencyKeys = new Map<string, number>();
 
   public constructor(options: {
     registry: PinnedKeyRegistry;
     expectedPolicyVersion?: string;
     clock?: ClockPort | null;
+    maxConsumedKeys?: number;
+    requireTenantBinding?: boolean;
   }) {
     this.registry = options.registry;
     this.expected_policy_version = options.expectedPolicyVersion ?? "1.0";
     this.clock = options.clock ?? new SystemClock();
+    this.maxConsumedKeys = Math.max(100, options.maxConsumedKeys ?? 50_000);
+    this.require_tenant_binding = options.requireTenantBinding ?? false;
+  }
+
+  private pruneConsumedKeys(nowMs: number): void {
+    if (this.consumedIdempotencyKeys.size < this.maxConsumedKeys) return;
+    for (const [k, expMs] of this.consumedIdempotencyKeys.entries()) {
+      if (expMs <= nowMs) {
+        this.consumedIdempotencyKeys.delete(k);
+      }
+    }
+    while (this.consumedIdempotencyKeys.size >= this.maxConsumedKeys) {
+      const oldest = this.consumedIdempotencyKeys.keys().next().value;
+      if (oldest === undefined) break;
+      this.consumedIdempotencyKeys.delete(oldest);
+    }
   }
 
   private verifySingle(
@@ -901,6 +1333,8 @@ export class DualAuthorityReceiptVerifier {
     options: {
       expectedType: "human.approval.v1" | "agent.action.v1";
       expectedActionDigest: string;
+      expectedTenantId?: string | null;
+      expectedTicketId?: string | null;
     },
   ): void {
     if (receipt.receipt_type !== options.expectedType) {
@@ -926,6 +1360,18 @@ export class DualAuthorityReceiptVerifier {
       throw new ReceiptVerificationError(
         "Action digest substitution detected: receipt digest does not match execution payload.",
         { errorCode: "ACTION_DIGEST_MISMATCH" },
+      );
+    }
+    if (options.expectedTenantId != null && receipt.tenant_id !== options.expectedTenantId) {
+      throw new ReceiptVerificationError(
+        `Receipt tenant_id mismatch: expected '${options.expectedTenantId}', got '${String(receipt.tenant_id)}'.`,
+        { errorCode: "RECEIPT_TENANT_MISMATCH" },
+      );
+    }
+    if (options.expectedTicketId != null && receipt.ticket_id !== options.expectedTicketId) {
+      throw new ReceiptVerificationError(
+        `Receipt ticket_id mismatch: expected '${options.expectedTicketId}', got '${String(receipt.ticket_id)}'.`,
+        { errorCode: "RECEIPT_TICKET_MISMATCH" },
       );
     }
     const keyPool =
@@ -963,6 +1409,8 @@ export class DualAuthorityReceiptVerifier {
     actionReceipt: SignedReceipt;
     toolName: string;
     arguments: Record<string, unknown>;
+    expectedTenantId?: string | null;
+    expectedTicketId?: string | null;
   }): void {
     const expectedDigest = sha256Hex({
       tool_name: options.toolName,
@@ -971,11 +1419,27 @@ export class DualAuthorityReceiptVerifier {
     this.verifySingle(options.approvalReceipt, {
       expectedType: "human.approval.v1",
       expectedActionDigest: expectedDigest,
+      expectedTenantId: options.expectedTenantId,
+      expectedTicketId: options.expectedTicketId,
     });
     this.verifySingle(options.actionReceipt, {
       expectedType: "agent.action.v1",
       expectedActionDigest: expectedDigest,
+      expectedTenantId: options.expectedTenantId,
+      expectedTicketId: options.expectedTicketId,
     });
+    if (options.approvalReceipt.tenant_id !== options.actionReceipt.tenant_id) {
+      throw new ReceiptVerificationError(
+        "Tenant ID mismatch between approval and action receipts.",
+        { errorCode: "RECEIPT_TENANT_MISMATCH" },
+      );
+    }
+    if (options.approvalReceipt.ticket_id !== options.actionReceipt.ticket_id) {
+      throw new ReceiptVerificationError(
+        "Ticket ID mismatch between approval and action receipts.",
+        { errorCode: "RECEIPT_TICKET_MISMATCH" },
+      );
+    }
     if (options.actionReceipt.parent_approval_ref !== options.approvalReceipt.receipt_id) {
       throw new ReceiptVerificationError(
         "agent.action.v1 parent_approval_ref does not match human.approval.v1 receipt_id",
@@ -988,13 +1452,20 @@ export class DualAuthorityReceiptVerifier {
         { errorCode: "IDEMPOTENCY_KEY_MISMATCH" },
       );
     }
-    if (this.consumedIdempotencyKeys.has(options.actionReceipt.idempotency_key)) {
+    const replayScopeKey = `${options.actionReceipt.tenant_id ?? ""}\0${options.actionReceipt.idempotency_key}`;
+    if (this.consumedIdempotencyKeys.has(replayScopeKey)) {
       throw new ReceiptVerificationError(
         `Receipt idempotency_key '${options.actionReceipt.idempotency_key}' already consumed (replay blocked).`,
         { errorCode: "RECEIPT_REPLAY" },
       );
     }
-    this.consumedIdempotencyKeys.add(options.actionReceipt.idempotency_key);
+    const nowMs = this.clock.nowUtc().getTime();
+    this.pruneConsumedKeys(nowMs);
+    const maxExpMs = Math.max(
+      options.approvalReceipt.expires_at_utc.getTime(),
+      options.actionReceipt.expires_at_utc.getTime(),
+    );
+    this.consumedIdempotencyKeys.set(replayScopeKey, maxExpMs);
   }
 }
 
@@ -1090,11 +1561,21 @@ export class PolicyAuthzCapability extends BaseCapability {
         approvalReceipt instanceof SignedReceipt &&
         actionReceipt instanceof SignedReceipt
       ) {
+        const enforceTenant =
+          this.receipt_verifier.require_tenant_binding ||
+          approvalReceipt.tenant_id !== null ||
+          actionReceipt.tenant_id !== null;
+        const expectedTicket =
+          typeof toolReq.metadata["ticket_id"] === "string"
+            ? toolReq.metadata["ticket_id"]
+            : null;
         this.receipt_verifier.verifyAndConsumePair({
           approvalReceipt,
           actionReceipt,
           toolName: name,
           arguments: toolReq.call.arguments,
+          expectedTenantId: enforceTenant ? ctx.principal.tenant_id : null,
+          expectedTicketId: expectedTicket,
         });
         ctx.emitEvent("dual_authority_receipt_verified", {
           tool_name: name,

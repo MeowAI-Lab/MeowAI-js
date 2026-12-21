@@ -114,10 +114,13 @@ CREATE TABLE IF NOT EXISTS wiki_review_queue (
     summary      TEXT        NOT NULL,
     diff_preview TEXT        NOT NULL DEFAULT '',
     status       TEXT        NOT NULL DEFAULT 'open',
+    acl_roles    TEXT[]      NOT NULL DEFAULT ARRAY['public']::TEXT[],
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     resolved_at  TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, review_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_wiki_review_acl ON wiki_review_queue USING GIN (acl_roles);
 
 -- 7. Append-Only Episodic Changelog (`wiki/log.md`)
 CREATE TABLE IF NOT EXISTS wiki_log_entries (
@@ -126,17 +129,39 @@ CREATE TABLE IF NOT EXISTS wiki_log_entries (
     operation      TEXT        NOT NULL,
     summary        TEXT        NOT NULL,
     affected_slugs TEXT[]      NOT NULL DEFAULT ARRAY[]::TEXT[],
+    acl_roles      TEXT[]      NOT NULL DEFAULT ARRAY['public']::TEXT[],
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, entry_id)
 );
 
--- 8. Row-Level Security (RLS) Defense-in-Depth
-ALTER TABLE wiki_raw_sources ENABLE ROW LEVEL SECURITY;
-ALTER TABLE wiki_pages       ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_wiki_log_acl ON wiki_log_entries USING GIN (acl_roles);
+
+-- 8. Row-Level Security (RLS) Defense-in-Depth (FORCE RLS + WITH CHECK on all tenant tables)
+ALTER TABLE wiki_raw_sources    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_raw_sources    FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_pages          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_pages          FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_page_links     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_page_links     FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_contributions  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_contributions  FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_page_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_page_revisions FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_review_queue   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_review_queue   FORCE ROW LEVEL SECURITY;
+ALTER TABLE wiki_log_entries    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wiki_log_entries    FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS wiki_raw_acl_policy ON wiki_raw_sources;
 CREATE POLICY wiki_raw_acl_policy ON wiki_raw_sources
     USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    )
+    WITH CHECK (
         tenant_id = current_setting('app.tenant_id', true)
         AND (
             'public' = ANY(acl_roles)
@@ -147,6 +172,62 @@ CREATE POLICY wiki_raw_acl_policy ON wiki_raw_sources
 DROP POLICY IF EXISTS wiki_pages_acl_policy ON wiki_pages;
 CREATE POLICY wiki_pages_acl_policy ON wiki_pages
     USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    );
+
+DROP POLICY IF EXISTS wiki_links_tenant_policy ON wiki_page_links;
+CREATE POLICY wiki_links_tenant_policy ON wiki_page_links
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS wiki_contrib_tenant_policy ON wiki_contributions;
+CREATE POLICY wiki_contrib_tenant_policy ON wiki_contributions
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS wiki_rev_tenant_policy ON wiki_page_revisions;
+CREATE POLICY wiki_rev_tenant_policy ON wiki_page_revisions
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DROP POLICY IF EXISTS wiki_review_acl_policy ON wiki_review_queue;
+CREATE POLICY wiki_review_acl_policy ON wiki_review_queue
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    );
+
+DROP POLICY IF EXISTS wiki_log_acl_policy ON wiki_log_entries;
+CREATE POLICY wiki_log_acl_policy ON wiki_log_entries
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND (
+            'public' = ANY(acl_roles)
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    )
+    WITH CHECK (
         tenant_id = current_setting('app.tenant_id', true)
         AND (
             'public' = ANY(acl_roles)

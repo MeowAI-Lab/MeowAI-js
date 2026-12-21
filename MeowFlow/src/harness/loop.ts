@@ -119,17 +119,48 @@ export class BoundedAgentLoop {
       runCtx: RunContext<unknown>,
       req: ToolExecutionRequest,
     ): Promise<ToolResult> => {
-      const env = await tool.execute({
-        arguments: req.call.arguments,
-        principal: runCtx.principal,
-        idempotencyKey: req.idempotency_key,
+      const timeoutMs = Math.max(1, Math.round(req.spec.timeout_seconds * 1000));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutSentinel = Symbol("tool_timeout");
+      const timeoutPromise = new Promise<typeof timeoutSentinel>((resolve) => {
+        timer = setTimeout(() => resolve(timeoutSentinel), timeoutMs);
       });
-      return createToolResult({
-        call_id: req.call.call_id,
-        tool_name: req.call.name,
-        envelope: env,
-        is_error: !env.ok,
-      });
+      try {
+        const execPromise = tool.execute({
+          arguments: req.call.arguments,
+          principal: runCtx.principal,
+          idempotencyKey: req.idempotency_key,
+        });
+        // Prevent unhandled rejection if tool finishes with error after timeout
+        execPromise.catch(() => {});
+        const outcome = await Promise.race([execPromise, timeoutPromise]);
+        if (outcome === timeoutSentinel) {
+          runCtx.emitEvent("tool_timeout", {
+            tool_name: req.call.name,
+            timeout_seconds: req.spec.timeout_seconds,
+          });
+          return createToolResult({
+            call_id: req.call.call_id,
+            tool_name: req.call.name,
+            envelope: ToolResultEnvelope.failure({
+              errorCode: "TOOL_TIMEOUT",
+              hint: `Tool '${req.call.name}' exceeded timeout_seconds=${req.spec.timeout_seconds}; narrow input scope or retry.`,
+              idempotencyKey: req.idempotency_key,
+            }),
+            is_error: true,
+          });
+        }
+        return createToolResult({
+          call_id: req.call.call_id,
+          tool_name: req.call.name,
+          envelope: outcome,
+          is_error: !outcome.ok,
+        });
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
     };
 
     return this._bus.executeToolCall(ctx, toolReq, terminalExec);

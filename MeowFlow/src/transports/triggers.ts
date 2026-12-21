@@ -43,15 +43,59 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function isKnownAsyncRedisClient(client: SyncRedisSetNxLike | AsyncRedisSetNxLike): boolean {
+  const rawSet = client.set as unknown as { constructor?: { name?: string }; length?: number };
+  if (rawSet?.constructor?.name === "AsyncFunction") {
+    return true;
+  }
+  const rec = client as unknown as Record<string, unknown>;
+  // Real ioredis & node-redis clients expose lifecycle properties/methods
+  if (
+    "status" in rec ||
+    "isReady" in rec ||
+    "isOpen" in rec ||
+    "commandsExecutor" in rec ||
+    typeof rec["defineCommand"] === "function" ||
+    typeof rec["quit"] === "function"
+  ) {
+    return true;
+  }
+  // 5-arg ioredis-style set(key, val, "EX", ttl, "NX") cannot be called synchronously with 3 args
+  if (typeof rawSet?.length === "number" && rawSet.length >= 4) {
+    return true;
+  }
+  return false;
+}
+
+function detectRedisWireStyle(
+  client: SyncRedisSetNxLike | AsyncRedisSetNxLike,
+  explicit: "auto" | "ioredis" | "node-redis",
+): "ioredis" | "node-redis" | "options_lower" {
+  if (explicit === "ioredis" || explicit === "node-redis") {
+    return explicit;
+  }
+  const rec = client as unknown as Record<string, unknown>;
+  if ("isReady" in rec || "isOpen" in rec || "commandsExecutor" in rec) {
+    return "node-redis";
+  }
+  if ("status" in rec || typeof rec["defineCommand"] === "function") {
+    return "ioredis";
+  }
+  const rawSet = client.set as (...args: unknown[]) => unknown;
+  return rawSet.length === 3 ? "options_lower" : "ioredis";
+}
+
 export class WebhookHmacVerifier {
   private readonly secret: Buffer;
   private readonly maxAgeSeconds: number;
   private readonly clock: ClockPort;
   private readonly requireTimestamp: boolean;
   private readonly dedupTtlSeconds: number;
-  private readonly seenKeys = new Set<string>();
+  private readonly maxSeenKeys: number;
+  private readonly seenKeys = new Map<string, number>();
   private readonly sqliteStore: SqliteTombstoneRecordStore | null;
   private readonly redisClient: SyncRedisSetNxLike | AsyncRedisSetNxLike | null;
+  private readonly redisStyle: "auto" | "ioredis" | "node-redis";
 
   public constructor(options: {
     secret: string;
@@ -60,24 +104,32 @@ export class WebhookHmacVerifier {
     requireTimestamp?: boolean;
     sqlitePath?: string | null;
     redisClient?: SyncRedisSetNxLike | AsyncRedisSetNxLike | null;
+    redisStyle?: "auto" | "ioredis" | "node-redis";
     dedupTtlSeconds?: number;
+    maxSeenKeys?: number;
   }) {
     this.secret = Buffer.from(options.secret, "utf8");
     this.maxAgeSeconds = Math.max(1, Math.trunc(options.maxAgeSeconds ?? 300));
     this.clock = options.clock ?? new SystemClock();
     this.requireTimestamp = options.requireTimestamp ?? false;
     this.dedupTtlSeconds = Math.max(60, Math.trunc(options.dedupTtlSeconds ?? 86_400));
+    this.maxSeenKeys = Math.max(64, Math.trunc(options.maxSeenKeys ?? 50_000));
     this.sqliteStore =
       options.sqlitePath !== undefined && options.sqlitePath !== null
         ? new SqliteTombstoneRecordStore(options.sqlitePath)
         : null;
     this.redisClient = options.redisClient ?? null;
+    this.redisStyle = options.redisStyle ?? "auto";
   }
 
   public close(): void {
     if (this.sqliteStore !== null) {
       this.sqliteStore.close();
     }
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   public sign(rawBody: Uint8Array | string, options: { timestamp?: number | null } = {}): string {
@@ -127,16 +179,31 @@ export class WebhookHmacVerifier {
         markerId: composite,
       });
     }
-    if (this.seenKeys.has(composite)) {
+    const nowMs = this.clock.nowUtc().getTime();
+    const existingExp = this.seenKeys.get(composite);
+    if (existingExp !== undefined && existingExp > nowMs) {
       return false;
     }
-    this.seenKeys.add(composite);
+    if (this.seenKeys.size >= this.maxSeenKeys) {
+      for (const [k, exp] of this.seenKeys.entries()) {
+        if (exp <= nowMs) this.seenKeys.delete(k);
+      }
+      while (this.seenKeys.size >= this.maxSeenKeys) {
+        const oldest = this.seenKeys.keys().next().value;
+        if (oldest === undefined) break;
+        this.seenKeys.delete(oldest);
+      }
+    }
+    this.seenKeys.set(composite, nowMs + this.dedupTtlSeconds * 1000);
     return true;
   }
 
   private claimDedupKey(turnId: string, callId: string): boolean {
     const composite = `${turnId}:${callId}`;
     if (this.redisClient !== null) {
+      if (isKnownAsyncRedisClient(this.redisClient)) {
+        throw new Error("ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync");
+      }
       const redisKey = `meowflow:webhook:dedup:${composite}`;
       const setFn = this.redisClient.set as (
         key: string,
@@ -163,20 +230,28 @@ export class WebhookHmacVerifier {
     if (this.redisClient !== null) {
       const redisKey = `meowflow:webhook:dedup:${composite}`;
       const rawSet = this.redisClient.set as (...args: unknown[]) => unknown;
-      const acquired =
-        rawSet.length === 3
-          ? await rawSet.call(this.redisClient, redisKey, "1", {
-              nx: true,
-              ex: this.dedupTtlSeconds,
-            })
-          : await rawSet.call(
-              this.redisClient,
-              redisKey,
-              "1",
-              "EX",
-              this.dedupTtlSeconds,
-              "NX",
-            );
+      const style = detectRedisWireStyle(this.redisClient, this.redisStyle);
+      let acquired: unknown;
+      if (style === "node-redis") {
+        acquired = await rawSet.call(this.redisClient, redisKey, "1", {
+          NX: true,
+          EX: this.dedupTtlSeconds,
+        });
+      } else if (style === "options_lower") {
+        acquired = await rawSet.call(this.redisClient, redisKey, "1", {
+          nx: true,
+          ex: this.dedupTtlSeconds,
+        });
+      } else {
+        acquired = await rawSet.call(
+          this.redisClient,
+          redisKey,
+          "1",
+          "EX",
+          this.dedupTtlSeconds,
+          "NX",
+        );
+      }
       return Boolean(acquired);
     }
     return this.claimLocalDedupKey(composite);
@@ -213,18 +288,24 @@ export interface StreamMessage {
 
 export class DurableStreamQueue {
   public readonly max_delivery_attempts: number;
+  private readonly maxRetained: number;
   private readonly seenEventIds = new Set<string>();
   private readonly pending: StreamMessage[] = [];
   private readonly inFlight = new Map<string, StreamMessage>();
   public readonly acked_ids: string[] = [];
   public readonly dlq: StreamMessage[] = [];
 
-  public constructor(options: { maxDeliveryAttempts?: number } = {}) {
+  public constructor(options: { maxDeliveryAttempts?: number; maxRetained?: number } = {}) {
     this.max_delivery_attempts = options.maxDeliveryAttempts ?? 3;
+    this.maxRetained = Math.max(64, options.maxRetained ?? 10_000);
   }
 
   public publish(options: { eventId: string; payload: Record<string, unknown> }): boolean {
     if (this.seenEventIds.has(options.eventId)) return false;
+    if (this.seenEventIds.size >= this.maxRetained) {
+      const oldest = this.seenEventIds.values().next().value;
+      if (oldest !== undefined) this.seenEventIds.delete(oldest);
+    }
     this.seenEventIds.add(options.eventId);
     this.pending.push({
       event_id: options.eventId,
@@ -244,6 +325,9 @@ export class DurableStreamQueue {
 
   public ack(eventId: string): void {
     if (this.inFlight.delete(eventId)) {
+      if (this.acked_ids.length >= this.maxRetained) {
+        this.acked_ids.shift();
+      }
       this.acked_ids.push(eventId);
     }
   }
@@ -253,6 +337,9 @@ export class DurableStreamQueue {
     if (!msg) return false;
     this.inFlight.delete(eventId);
     if (msg.attempts >= this.max_delivery_attempts) {
+      if (this.dlq.length >= this.maxRetained) {
+        this.dlq.shift();
+      }
       this.dlq.push(msg);
       return true;
     }
@@ -294,7 +381,7 @@ export class AlwaysOnCronGuard {
     }
     if (!this.server_credentials_configured) {
       throw new PolicyDeniedError(
-        `Cron job '${options.jobId}' requested dry_run=False without verified server credentials.`,
+        `Cron job '${options.jobId}' requested dryRun=false without verified server credentials.`,
         { ruleId: "CRON_MISSING_SERVER_CREDS" },
       );
     }

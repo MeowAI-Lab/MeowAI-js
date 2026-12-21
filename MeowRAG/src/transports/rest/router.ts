@@ -9,8 +9,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import type { RequestContext } from "../../domain/context.js";
-import { TenantAccessDeniedError } from "../../domain/errors.js";
-import { QueryRequestSchema } from "../../domain/models.js";
+import { MeowRAGError, TenantAccessDeniedError } from "../../domain/errors.js";
+import { QueryRequestSchema, type Citation } from "../../domain/models.js";
 import { createIngestionJob } from "../../ingestion/worker.js";
 import {
   BearerAuthVerifier,
@@ -155,6 +155,14 @@ export function registerRestRoutes(
     return authVerifier.verifyAuthorizationHeader(header);
   };
 
+  const DOCUMENT_WRITE_ROLES: ReadonlySet<string> = new Set([
+    "admin",
+    "editor",
+    "writer",
+    "ops",
+    "engineer",
+  ]);
+
   const requireAdmin = (request: FastifyRequest): RequestContext => {
     const ctx = getAuthCtx(request);
     if (!ctx.acl_roles.has("admin")) {
@@ -162,6 +170,32 @@ export function registerRestRoutes(
     }
     return ctx;
   };
+
+  const requireDocumentWriter = (request: FastifyRequest): RequestContext => {
+    const ctx = getAuthCtx(request);
+    let allowed = false;
+    for (const role of ctx.acl_roles) {
+      if (DOCUMENT_WRITE_ROLES.has(role)) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) {
+      throw new TenantAccessDeniedError(
+        "Document write requires an authorized writer/editor/admin role.",
+      );
+    }
+    return ctx;
+  };
+
+  const redactCitationsForUi = async (citations: readonly Citation[]): Promise<Citation[]> =>
+    Promise.all(
+      citations.map(async (c) => ({
+        ...c,
+        verbatim_quote: (await container.pii_gateway.redactForHumanUi(c.verbatim_quote))
+          .redacted_text,
+      })),
+    );
 
   // ------------------------------------------------------------------
   // Discovery & Health
@@ -173,7 +207,7 @@ export function registerRestRoutes(
   app.get("/healthz", async () => ({
     status: "ok",
     service: "MeowRAG",
-    kill_switch: container.control_plane.kill_switch_active ? "global_kill" : "normal",
+    kill_switch: container.control_plane.kill_switch_level,
   }));
 
   app.get("/readyz", async (_req, reply) => {
@@ -195,7 +229,15 @@ export function registerRestRoutes(
       category_filter: body.category_filter,
       metadata_filter: body.metadata_filter,
     });
-    const result = await container.executeQuery(ctx, req);
+    const rawResult = await container.executeQuery(ctx, req);
+    const redactedAnswer = (await container.pii_gateway.redactForHumanUi(rawResult.answer))
+      .redacted_text;
+    const redactedCitations = await redactCitationsForUi(rawResult.citations);
+    const result = {
+      ...rawResult,
+      answer: redactedAnswer,
+      citations: redactedCitations,
+    };
     if (body.session_id) {
       container.sessions.appendTurn(
         ctx,
@@ -213,6 +255,7 @@ export function registerRestRoutes(
 
   app.post("/v1/query/stream", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const body = RESTQueryPayloadSchema.parse(request.body ?? {});
     const req = QueryRequestSchema.parse({
       question: body.question,
@@ -231,6 +274,7 @@ export function registerRestRoutes(
     const onReplyClose = (): void => {
       if (!reply.raw.writableEnded) {
         clientDisconnected = true;
+        container.active_runs.requestAbort(ctx.run_id);
       }
     };
     reply.raw.once("close", onReplyClose);
@@ -258,9 +302,10 @@ export function registerRestRoutes(
           yield formatSseFrame(ev.event_type, ev.payload, ev.seq);
         }
 
-        if (result.citations.length > 0) {
+        const redactedCitations = await redactCitationsForUi(result.citations);
+        if (redactedCitations.length > 0) {
           const evCit = await container.event_store.append(ctx.run_id, "citation_ready", {
-            citations: result.citations,
+            citations: redactedCitations,
           });
           yield formatSseFrame(evCit.event_type, evCit.payload, evCit.seq);
         }
@@ -279,7 +324,7 @@ export function registerRestRoutes(
             createSessionTurn({
               question: body.question,
               answer: redactedUi.redacted_text,
-              citations: result.citations,
+              citations: redactedCitations,
               run_id: result.run_id,
             }),
           );
@@ -292,6 +337,20 @@ export function registerRestRoutes(
           cost_usd_exact: result.cost_usd_exact,
         });
         yield formatSseFrame(evDone.event_type, evDone.payload, evDone.seq);
+      } catch (err) {
+        if (!clientDisconnected) {
+          const code = err instanceof MeowRAGError ? err.code : "INTERNAL_ERROR";
+          const safeMsg =
+            err instanceof MeowRAGError
+              ? err.safePublicMessage
+              : "An internal processing error occurred.";
+          const evErr = await container.event_store.append(ctx.run_id, "error", {
+            run_id: ctx.run_id,
+            error: code,
+            message: safeMsg,
+          });
+          yield formatSseFrame("error", evErr.payload, evErr.seq);
+        }
       } finally {
         reply.raw.off("close", onReplyClose);
       }
@@ -357,6 +416,7 @@ export function registerRestRoutes(
   // ------------------------------------------------------------------
   app.get("/v1/documents", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const q = (request.query as { category?: string } | undefined) ?? {};
     const docs = await container.doc_store.listDocuments(ctx, {
       category: q.category ?? null,
@@ -373,7 +433,8 @@ export function registerRestRoutes(
   });
 
   app.post("/v1/documents", async (request: FastifyRequest, reply: FastifyReply) => {
-    const ctx = getAuthCtx(request);
+    const ctx = requireDocumentWriter(request);
+    container.control_plane.assertWriteAllowed();
     const body = DocumentUploadPayloadSchema.parse(request.body ?? {});
     const resolvedFilename = body.filename ?? `${body.doc_id}.md`;
     const job = createIngestionJob({
@@ -384,6 +445,7 @@ export function registerRestRoutes(
       raw_bytes: Buffer.from(body.content, "utf8"),
       category: body.category,
       acl_roles: body.acl_roles,
+      caller_ctx: ctx,
     });
     container.ingestion_queue.enqueue(job);
     const result = await container.ingestion_worker.processJob(job.job_id);
@@ -391,7 +453,8 @@ export function registerRestRoutes(
   });
 
   app.delete("/v1/documents/:doc_id", async (request: FastifyRequest, reply: FastifyReply) => {
-    const ctx = getAuthCtx(request);
+    const ctx = requireDocumentWriter(request);
+    container.control_plane.assertWriteAllowed();
     const { doc_id } = request.params as { doc_id: string };
     const deleted = await container.doc_store.deleteDocument(ctx, doc_id);
     if (!deleted) {
@@ -405,6 +468,7 @@ export function registerRestRoutes(
   // ------------------------------------------------------------------
   app.get("/v1/sessions", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const { limit, offset } = SessionsQuerySchema.parse(request.query ?? {});
     const sessions = container.sessions.listSessions(ctx, { limit, offset });
     return { sessions };
@@ -414,6 +478,7 @@ export function registerRestRoutes(
     "/v1/sessions/:session_id/fork",
     async (request: FastifyRequest, reply: FastifyReply) => {
       const ctx = getAuthCtx(request);
+      container.control_plane.assertServiceAvailable();
       const { session_id } = request.params as { session_id: string };
       const body = ForkSessionPayloadSchema.parse(request.body ?? {});
       const forked = container.sessions.forkSession(ctx, session_id, {
@@ -431,6 +496,7 @@ export function registerRestRoutes(
   // ------------------------------------------------------------------
   app.get("/v1/memories", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const q = (request.query as { query?: string } | undefined) ?? {};
     const recs = await container.memory_store.queryMemories(ctx, { query: q.query ?? "" });
     return { memories: recs };
@@ -438,6 +504,7 @@ export function registerRestRoutes(
 
   app.post("/v1/memories", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertWriteAllowed();
     const body = MemoryWritePayloadSchema.parse(request.body ?? {});
     const rec = await container.memory_store.upsertMemory(ctx, {
       scope: body.scope,
@@ -452,6 +519,7 @@ export function registerRestRoutes(
 
   app.post("/v1/memories/forget", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertWriteAllowed();
     const receipt = await container.memory_store.forgetOwner(ctx);
     return receipt;
   });
@@ -468,14 +536,10 @@ export function registerRestRoutes(
     } catch (err) {
       return reply.code(400).send({ detail: err instanceof Error ? err.message : String(err) });
     }
-    if (resolved !== StandardKillSwitchLevel.NORMAL) {
-      container.control_plane.activateKillSwitch(body.reason || resolved);
-    } else {
-      container.control_plane.deactivateKillSwitch();
-    }
+    container.control_plane.setKillSwitchLevel(resolved, body.reason || resolved);
     return {
       level: resolved,
-      active: container.control_plane.kill_switch_active,
+      active: resolved !== StandardKillSwitchLevel.NORMAL,
       kill_switch_active: container.control_plane.kill_switch_active,
       reason: container.control_plane.kill_switch_reason,
     };

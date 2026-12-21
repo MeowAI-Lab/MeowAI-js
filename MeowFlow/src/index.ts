@@ -2,7 +2,7 @@
  * MeowFlow (@meowai/flow): Enterprise Orchestration Framework + Pluggable Harness Universal Service Template.
  */
 
-export { MEOWFLOW_VERSION, MEOWFLOW_VERSION as __version__ } from "./version.js";
+export { MEOWFLOW_VERSION } from "./version.js";
 export { FlowSettings, type FlowSettingsInput } from "./config.js";
 
 // Domain

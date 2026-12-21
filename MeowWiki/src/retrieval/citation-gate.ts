@@ -2,20 +2,40 @@
  * Anti-hallucination Verbatim Citation Gate & Egress Exfiltration Guard.
  */
 
+import { stripInvisibleUnicode } from "@meowai/core";
+
 import { CitationVerificationError, PromptInjectionBlockedError } from "../domain/errors.js";
 import type { Citation, RetrievedEvidence } from "../domain/models.js";
 
-const EXTERNAL_MD_IMAGE_RE = /!\[[^\]]*\]\(\s*(https?:|data:|javascript:)[^)]*\)/i;
+const EXTERNAL_MD_IMAGE_RE =
+  /!\[[^\]]*\]\(\s*<?\s*(?:https?:|data:|javascript:|\/\/)[^)]*\)/i;
+const HTML_IMG_TAG_RE = /<\s*img\b[^>]*\bsrc\s*=/i;
 
 function normalizeForMatch(text: string): string {
-  return text.normalize("NFKC").replace(/\s+/g, "").trim().toLowerCase();
+  return stripInvisibleUnicode(text).normalize("NFKC").replace(/\s+/g, "").trim().toLowerCase();
 }
 
 export class VerbatimCitationGate {
   private readonly allowExternalMarkdownImages: boolean;
+  private readonly minQuoteLength: number;
 
-  public constructor(options: { allowExternalMarkdownImages?: boolean } = {}) {
+  public constructor(
+    options: { allowExternalMarkdownImages?: boolean; minQuoteLength?: number } = {},
+  ) {
     this.allowExternalMarkdownImages = options.allowExternalMarkdownImages ?? false;
+    this.minQuoteLength = Math.max(1, Math.trunc(options.minQuoteLength ?? 4));
+  }
+
+  public assertSafeOutput(text: string): void {
+    if (this.allowExternalMarkdownImages) {
+      return;
+    }
+    const cleaned = stripInvisibleUnicode(text);
+    if (EXTERNAL_MD_IMAGE_RE.test(cleaned) || HTML_IMG_TAG_RE.test(cleaned)) {
+      throw new PromptInjectionBlockedError(
+        "Blocked external image/exfiltration markup in model output (anti-exfiltration gate).",
+      );
+    }
   }
 
   public verify(options: {
@@ -25,11 +45,7 @@ export class VerbatimCitationGate {
     requireCitations?: boolean;
   }): Citation[] {
     const requireCitations = options.requireCitations ?? true;
-    if (!this.allowExternalMarkdownImages && EXTERNAL_MD_IMAGE_RE.test(options.answer)) {
-      throw new PromptInjectionBlockedError(
-        "Blocked external Markdown image syntax in model output (anti-exfiltration gate).",
-      );
-    }
+    this.assertSafeOutput(options.answer);
 
     const poolMap: ReadonlyMap<string, RetrievedEvidence> =
       options.evidencePool instanceof Map
@@ -67,13 +83,14 @@ export class VerbatimCitationGate {
 
       const normQuote = normalizeForMatch(cit.verbatim_quote);
       const normSource = normalizeForMatch(evidence.chunk.content);
-      if (!normQuote || !normSource.includes(normQuote)) {
+      const effectiveMinLen = Math.min(this.minQuoteLength, Math.max(1, normSource.length));
+      if (!normQuote || normQuote.length < effectiveMinLen || !normSource.includes(normQuote)) {
         throw new CitationVerificationError(
           `Verbatim quote mismatch for chunk '${cit.chunk_id}': ` +
-            `quote ${JSON.stringify(cit.verbatim_quote)} not found in source text.`,
+            `quote ${JSON.stringify(cit.verbatim_quote)} is too short or not found in source text.`,
           {
             recoverableHint:
-              `Your quote for '${cit.chunk_id}' does not match the source verbatim. ` +
+              `Your quote for '${cit.chunk_id}' does not match the source verbatim (minimum ${effectiveMinLen} characters). ` +
               "Copy an exact substring from the retrieved evidence without altering numbers.",
           },
         );

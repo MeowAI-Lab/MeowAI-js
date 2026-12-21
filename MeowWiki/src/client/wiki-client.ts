@@ -74,6 +74,7 @@ export class MeowWikiClient {
         contentType: options.body ? "application/json" : null,
       }),
       body: options.body ? JSON.stringify(options.body) : undefined,
+      redirect: "manual",
       signal: AbortSignal.timeout(Math.max(100, this.timeout_seconds * 1000)),
     });
     if (!resp.ok) {
@@ -109,7 +110,12 @@ export class MeowWikiClient {
     slug: string,
     options: { traceparent?: string | null } = {},
   ): Promise<Record<string, unknown>> {
-    return this.requestJson("GET", `/v1/wiki/pages/${slug}`, {
+    const encodedSlug = slug
+      .replace(/^\/+|\/+$/g, "")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return this.requestJson("GET", `/v1/wiki/pages/${encodedSlug}`, {
       traceparent: options.traceparent,
     });
   }
@@ -177,11 +183,15 @@ export class MeowWikiClient {
     idempotencyKey?: string | null;
     traceparent?: string | null;
   }): Promise<Record<string, unknown>> {
-    return this.requestJson("POST", `/v1/wiki/revisions/${options.version}/rollback`, {
-      body: { slug: options.slug },
-      idempotencyKey: options.idempotencyKey,
-      traceparent: options.traceparent,
-    });
+    return this.requestJson(
+      "POST",
+      `/v1/wiki/revisions/${encodeURIComponent(String(options.version))}/rollback`,
+      {
+        body: { slug: options.slug },
+        idempotencyKey: options.idempotencyKey,
+        traceparent: options.traceparent,
+      },
+    );
   }
 
   public async exportSkillPack(options: {
@@ -195,6 +205,7 @@ export class MeowWikiClient {
         skill_name: options.skillName,
         description_scope: options.descriptionScope,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(Math.max(100, this.timeout_seconds * 1000)),
     });
     if (!resp.ok) {

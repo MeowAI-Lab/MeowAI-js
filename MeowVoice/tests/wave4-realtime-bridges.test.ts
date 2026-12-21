@@ -7,13 +7,13 @@ import { WebSocketServer } from "ws";
 
 import { pcm16ToUlaw, synthesizeSinePcm16 } from "../src/codecs/audio.js";
 import {
-  AiortcWebRtcPeerBridge,
   type AsyncRedisClientLike,
   type AsyncWebSocketProtocol,
   GeminiLiveWebSocketBridge,
   OpenAIRealtimeWebSocketBridge,
   RedisVoiceSessionStore,
   TwilioMediaStreamBridge,
+  WebRtcPeerBridge,
 } from "../src/transport/realtime-bridges.js";
 
 class FakeWebSocket implements AsyncWebSocketProtocol {
@@ -164,7 +164,7 @@ describe("Wave 4 P10 Production Realtime Bridges", () => {
       async delete(k) {
         backing.delete(k);
       },
-      async aclose() {
+      async quit() {
         return;
       },
     };
@@ -185,7 +185,7 @@ describe("Wave 4 P10 Production Realtime Bridges", () => {
     await store.close();
 
     // Optional WebRTC peer engine fails closed with actionable guidance when absent
-    await expect(AiortcWebRtcPeerBridge.defaultImportWebRtc()).rejects.toThrow(/WebRTC/i);
+    await expect(WebRtcPeerBridge.defaultImportWebRtc()).rejects.toThrow(/WebRTC/i);
   });
 
   it("defaultWsConnect rejects pending and subsequent recv() cleanly when remote WS closes", async () => {

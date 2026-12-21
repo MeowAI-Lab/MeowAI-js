@@ -3,17 +3,36 @@
  */
 
 import crypto from "node:crypto";
-import dns from "node:dns";
-import net from "node:net";
+import zlib from "node:zlib";
 
 import {
+  DialTimeDnsPinningGuard,
   type ParsedTarEntry,
+  type PinnedDialTarget,
   SandboxSecurityError,
+  SsrfBlockedError,
+  createPinnedUndiciAgent,
   isForbiddenIp,
   parseTarEntriesSafe,
+  pinnedFetch,
+  safeExtractZipStreaming,
+  stripCrossHostRedirectHeaders,
+  timingSafeEqualStr,
 } from "@meowai/core";
 
 import { PolicyDeniedError } from "../domain/errors.js";
+import { isProtectedPath } from "../harness/capabilities/policy-and-authz.js";
+
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+const PROTECTED_ARCHIVE_SEGMENTS = new Set([
+  ".git",
+  ".vscode",
+  ".gemini",
+  ".claude",
+  ".codex",
+  ".husky",
+]);
 
 export type ResolverFn = (host: string, port: number) => string[];
 export type AsyncResolverFn = (host: string, port: number) => Promise<string[]>;
@@ -35,136 +54,181 @@ export interface PinnedEndpoint {
   readonly path: string;
 }
 
-interface ParsedUrlTarget {
-  readonly scheme: string;
-  readonly host: string;
-  readonly port: number;
-  readonly path: string;
-}
-
 export class DnsPinningSsrfGuard {
   public readonly allowed_domains: ReadonlySet<string> | null;
   private readonly resolver: ResolverFn | null;
   private readonly asyncResolver: AsyncResolverFn | null;
+  private readonly coreGuard: DialTimeDnsPinningGuard;
 
   public constructor(
     options: {
       allowedDomains?: Iterable<string> | null;
       resolver?: ResolverFn | null;
       asyncResolver?: AsyncResolverFn | null;
+      blockDohDot?: boolean;
     } = {},
   ) {
     this.allowed_domains = options.allowedDomains
-      ? new Set(Array.from(options.allowedDomains, (d) => d.toLowerCase()))
+      ? new Set(Array.from(options.allowedDomains, (d) => d.trim().toLowerCase().replace(/\.+$/, "")))
       : null;
     this.resolver = options.resolver ?? null;
     this.asyncResolver = options.asyncResolver ?? null;
+    this.coreGuard = new DialTimeDnsPinningGuard({
+      allowedDomains: this.allowed_domains ?? [],
+      blockDohDot: options.blockDohDot ?? true,
+    });
   }
 
-  private preValidateUrl(url: string): ParsedUrlTarget {
+  private domainMatches(host: string): boolean {
+    if (this.allowed_domains === null) return true;
+    for (const allowed of this.allowed_domains) {
+      if (allowed.startsWith("*.")) {
+        const suffix = allowed.slice(1);
+        if (host.endsWith(suffix) && host.length > suffix.length) return true;
+      } else if (host === allowed) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private mapCoreError(err: unknown, url: string): never {
+    if (err instanceof PolicyDeniedError) throw err;
+    if (err instanceof SsrfBlockedError) {
+      const msg = err.message;
+      if (msg.startsWith("DOMAIN_NOT_IN_ALLOWLIST:")) {
+        const host = msg.slice("DOMAIN_NOT_IN_ALLOWLIST:".length);
+        throw new PolicyDeniedError(`Host '${host}' is outside egress domain allowlist.`, {
+          ruleId: "EGRESS_DOMAIN_DENY",
+        });
+      }
+      if (msg.startsWith("FORBIDDEN_SCHEME:") || msg.startsWith("INVALID_URL:")) {
+        throw new PolicyDeniedError(msg, { ruleId: "SSRF_SCHEME_DENY" });
+      }
+      if (msg.startsWith("DOH_DOT_BYPASS_BLOCKED:")) {
+        throw new PolicyDeniedError(`Blocked DoH/DoT bypass endpoint: ${msg}`, {
+          ruleId: "SSRF_DOH_DOT_DENY",
+        });
+      }
+      if (msg === "INLINE_URL_CREDENTIALS_FORBIDDEN") {
+        throw new PolicyDeniedError("Inline URL credentials (user:pass@host) are forbidden.", {
+          ruleId: "SSRF_INLINE_CREDENTIALS_DENY",
+        });
+      }
+      if (msg.startsWith("DNS_RESOLUTION_SYNC_UNAVAILABLE:")) {
+        throw new PolicyDeniedError(
+          `Synchronous live DNS resolution is not supported for '${url}'; use validateAndPinAsync() or supply an explicit sync resolver.`,
+          { ruleId: "SSRF_ASYNC_DNS_REQUIRED" },
+        );
+      }
+      if (msg.startsWith("DNS_RESOLUTION_EMPTY:") || msg.startsWith("DNS_RESOLUTION_FAILED:")) {
+        throw new PolicyDeniedError(`DNS resolution returned no IPs (${msg}).`, {
+          ruleId: "SSRF_DNS_EMPTY",
+        });
+      }
+      if (
+        msg.startsWith("RESOLVED_TARGET_DENIED:") ||
+        msg.startsWith("NON_PUBLIC_IP_BLOCKED:") ||
+        msg.startsWith("CGNAT_") ||
+        msg.startsWith("AWS_IMDSV6") ||
+        msg.startsWith("EMBEDDED_IPV4_")
+      ) {
+        throw new PolicyDeniedError(
+          `Target resolved to blocked internal/IMDS IP (${msg}).`,
+          { ruleId: "SSRF_BLOCKED_IP" },
+        );
+      }
+      throw new PolicyDeniedError(msg, { ruleId: "SSRF_BLOCKED" });
+    }
+    throw err;
+  }
+
+  private assertExplicitEmptyAllowlist(url: string): string {
     let parsed: URL;
     try {
-      parsed = new URL(url);
+      parsed = new URL(url.trim());
     } catch {
       throw new PolicyDeniedError(`Invalid URL '${url}'.`, { ruleId: "SSRF_SCHEME_DENY" });
     }
-    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
-    if (scheme !== "http" && scheme !== "https") {
-      throw new PolicyDeniedError(
-        `Disallowed URL scheme '${scheme}'; only http/https permitted.`,
-        { ruleId: "SSRF_SCHEME_DENY" },
-      );
-    }
-    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-    if (!host) {
-      throw new PolicyDeniedError("URL missing hostname.", { ruleId: "SSRF_MISSING_HOST" });
-    }
-    if (this.allowed_domains !== null && !this.allowed_domains.has(host)) {
+    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (this.allowed_domains !== null && !this.domainMatches(host)) {
       throw new PolicyDeniedError(`Host '${host}' is outside egress domain allowlist.`, {
         ruleId: "EGRESS_DOMAIN_DENY",
       });
     }
-    const port = parsed.port ? Number(parsed.port) : scheme === "https" ? 443 : 80;
-    return { scheme, host, port, path: parsed.pathname || "/" };
+    return parsed.search;
   }
 
-  private tryPinLiteral(target: ParsedUrlTarget): PinnedEndpoint | null {
-    if (net.isIP(target.host) === 0) {
-      return null;
-    }
-    if (isIpBlocked(target.host)) {
-      throw new PolicyDeniedError(`Blocked private/loopback/IMDS literal IP '${target.host}'.`, {
-        ruleId: "SSRF_BLOCKED_IP",
-      });
-    }
+  private toPinnedEndpoint(target: PinnedDialTarget, search: string): PinnedEndpoint {
     return Object.freeze({
       scheme: target.scheme,
-      host: target.host,
-      pinned_ip: target.host,
+      host: target.hostname,
+      pinned_ip: target.pinned_ip,
       port: target.port,
-      path: target.path,
+      path: `${target.path}${search}`,
     });
   }
 
-  private finalizePin(target: ParsedUrlTarget, resolvedIps: readonly string[]): PinnedEndpoint {
-    if (resolvedIps.length === 0) {
-      throw new PolicyDeniedError(`DNS resolution returned no IPs for '${target.host}'.`, {
-        ruleId: "SSRF_DNS_EMPTY",
+  public validateAndPin(
+    url: string,
+    options: { hostHeader?: string | null; allowHttpPlain?: boolean } = {},
+  ): PinnedEndpoint {
+    const search = this.assertExplicitEmptyAllowlist(url);
+    try {
+      const pinned = this.coreGuard.validateAndPin(url, {
+        hostHeader: options.hostHeader,
+        allowHttpPlain: options.allowHttpPlain ?? true,
+        resolver: this.resolver ?? undefined,
       });
+      return this.toPinnedEndpoint(pinned, search);
+    } catch (err) {
+      this.mapCoreError(err, url);
     }
-    for (const ipText of resolvedIps) {
-      if (isIpBlocked(ipText)) {
-        throw new PolicyDeniedError(
-          `Host '${target.host}' resolved to blocked internal/IMDS IP '${ipText}'.`,
-          { ruleId: "SSRF_BLOCKED_IP" },
-        );
-      }
-    }
-    return Object.freeze({
-      scheme: target.scheme,
-      host: target.host,
-      pinned_ip: resolvedIps[0]!,
-      port: target.port,
-      path: target.path,
-    });
   }
 
-  public validateAndPin(url: string): PinnedEndpoint {
-    const target = this.preValidateUrl(url);
-    const literal = this.tryPinLiteral(target);
-    if (literal !== null) {
-      return literal;
+  public async validateAndPinAsync(
+    url: string,
+    options: { hostHeader?: string | null; allowHttpPlain?: boolean } = {},
+  ): Promise<PinnedEndpoint> {
+    const search = this.assertExplicitEmptyAllowlist(url);
+    try {
+      const resolver =
+        this.asyncResolver !== null
+          ? this.asyncResolver
+          : this.resolver !== null
+            ? async (h: string, p: number) => this.resolver!(h, p)
+            : undefined;
+      const pinned = await this.coreGuard.validateAndPinAsync(url, {
+        hostHeader: options.hostHeader,
+        allowHttpPlain: options.allowHttpPlain ?? true,
+        resolver,
+      });
+      return this.toPinnedEndpoint(pinned, search);
+    } catch (err) {
+      this.mapCoreError(err, url);
     }
-    if (this.resolver === null) {
-      throw new PolicyDeniedError(
-        `Synchronous live DNS resolution is not supported for '${target.host}'; use validateAndPinAsync() or supply an explicit sync resolver.`,
-        { ruleId: "SSRF_ASYNC_DNS_REQUIRED" },
-      );
-    }
-    const resolvedIps = this.resolver(target.host, target.port);
-    return this.finalizePin(target, resolvedIps);
   }
 
-  public async validateAndPinAsync(url: string): Promise<PinnedEndpoint> {
-    const target = this.preValidateUrl(url);
-    const literal = this.tryPinLiteral(target);
-    if (literal !== null) {
-      return literal;
-    }
-    let resolvedIps: string[];
-    if (this.asyncResolver !== null) {
-      resolvedIps = await this.asyncResolver(target.host, target.port);
-    } else if (this.resolver !== null) {
-      resolvedIps = this.resolver(target.host, target.port);
-    } else {
-      try {
-        const records = await dns.promises.lookup(target.host, { all: true });
-        resolvedIps = [...new Set(records.map((r) => r.address))].sort();
-      } catch {
-        resolvedIps = [];
-      }
-    }
-    return this.finalizePin(target, resolvedIps);
+  public createPinnedAgent(
+    pinned: PinnedEndpoint,
+    options: {
+      connectTimeoutMs?: number;
+      headersTimeoutMs?: number;
+      bodyTimeoutMs?: number;
+    } = {},
+  ): ReturnType<typeof createPinnedUndiciAgent> {
+    return createPinnedUndiciAgent(
+      {
+        scheme: pinned.scheme,
+        hostname: pinned.host,
+        port: pinned.port,
+        path: pinned.path,
+        pinned_ip: pinned.pinned_ip,
+        sni_host: pinned.host,
+        safe_accept_encoding: "identity, gzip",
+      },
+      options,
+    );
   }
 }
 
@@ -173,38 +237,17 @@ export function scrubCrossOriginRedirectHeaders(options: {
   targetUrl: string;
   headers: Record<string, string>;
 }): Record<string, string> {
-  const s = new URL(options.sourceUrl);
-  const t = new URL(options.targetUrl);
-  const sPort = s.port || (s.protocol === "https:" ? "443" : "80");
-  const tPort = t.port || (t.protocol === "https:" ? "443" : "80");
-  const sameOrigin =
-    s.protocol.toLowerCase() === t.protocol.toLowerCase() &&
-    s.hostname.toLowerCase() === t.hostname.toLowerCase() &&
-    sPort === tPort;
-  if (sameOrigin) {
-    return { ...options.headers };
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(options.headers)) {
-    const lower = k.toLowerCase();
-    if (lower !== "authorization" && lower !== "cookie" && lower !== "proxy-authorization") {
-      out[k] = v;
-    }
-  }
-  return out;
+  return stripCrossHostRedirectHeaders({
+    originalUrl: options.sourceUrl,
+    redirectUrl: options.targetUrl,
+    headers: options.headers,
+  });
 }
 
 export interface ReversedTunnelSession {
   readonly job_id: string;
   readonly uds_path: string;
   readonly ephemeral_token: string;
-}
-
-function timingSafeEqualString(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export class ZeroCredentialEgressProxy {
@@ -218,7 +261,7 @@ export class ZeroCredentialEgressProxy {
   }) {
     this.ssrf_guard = options.ssrfGuard;
     for (const [host, creds] of Object.entries(options.hostCredentials ?? {})) {
-      this.hostCredentials.set(host.toLowerCase(), { ...creds });
+      this.hostCredentials.set(host.trim().toLowerCase().replace(/\.+$/, ""), { ...creds });
     }
   }
 
@@ -226,6 +269,12 @@ export class ZeroCredentialEgressProxy {
     jobId: string,
     options: { udsDir?: string } = {},
   ): ReversedTunnelSession {
+    if (!SAFE_JOB_ID_RE.test(jobId)) {
+      throw new PolicyDeniedError(
+        `Invalid tunnel jobId '${jobId}': must match /^[A-Za-z0-9_-]{1,128}$/.`,
+        { ruleId: "INVALID_JOB_ID" },
+      );
+    }
     const udsDir = options.udsDir ?? "/tmp/meowflow_uds";
     const session: ReversedTunnelSession = Object.freeze({
       job_id: jobId,
@@ -242,7 +291,7 @@ export class ZeroCredentialEgressProxy {
 
   private assertTunnelSession(jobId: string, tunnelToken: string): void {
     const session = this.activeTunnels.get(jobId);
-    if (!session || !timingSafeEqualString(session.ephemeral_token, tunnelToken)) {
+    if (!session || !timingSafeEqualStr(session.ephemeral_token, tunnelToken)) {
       throw new PolicyDeniedError("Invalid or expired zero-credential tunnel token.", {
         ruleId: "TUNNEL_AUTH_DENY",
       });
@@ -253,10 +302,27 @@ export class ZeroCredentialEgressProxy {
     pinned: PinnedEndpoint,
     callerHeaders?: Record<string, string> | null,
   ): readonly [PinnedEndpoint, Record<string, string>] {
-    const merged: Record<string, string> = { ...(callerHeaders ?? {}) };
     const injected = this.hostCredentials.get(pinned.host);
-    if (injected) {
-      Object.assign(merged, injected);
+    const hasInjected = injected !== undefined && Object.keys(injected).length > 0;
+    if (hasInjected && pinned.scheme !== "https") {
+      throw new PolicyDeniedError(
+        `Refusing credential injection over plaintext '${pinned.scheme}://' for host '${pinned.host}'.`,
+        { ruleId: "HTTPS_REQUIRED_FOR_CREDENTIALS" },
+      );
+    }
+    const injectedLowerKeys = new Set(
+      hasInjected ? Object.keys(injected!).map((k) => k.toLowerCase()) : [],
+    );
+    const merged: Record<string, string> = {};
+    for (const [k, v] of Object.entries(callerHeaders ?? {})) {
+      if (!injectedLowerKeys.has(k.toLowerCase())) {
+        merged[k] = v;
+      }
+    }
+    if (hasInjected) {
+      for (const [k, v] of Object.entries(injected!)) {
+        merged[k] = v;
+      }
     }
     return [pinned, merged];
   }
@@ -282,19 +348,59 @@ export class ZeroCredentialEgressProxy {
     const pinned = await this.ssrf_guard.validateAndPinAsync(options.url);
     return this.mergeHostCredentials(pinned, options.callerHeaders);
   }
+
+  public async fetchOutboundAsync(options: {
+    jobId: string;
+    tunnelToken: string;
+    url: string;
+    method?: string;
+    callerHeaders?: Record<string, string> | null;
+    body?: string | Buffer | Uint8Array;
+    timeoutMs?: number;
+  }): Promise<{ response: Response; pinned: PinnedEndpoint; close: () => Promise<void> }> {
+    const [pinned, headers] = await this.prepareOutboundRequestAsync({
+      jobId: options.jobId,
+      tunnelToken: options.tunnelToken,
+      url: options.url,
+      callerHeaders: options.callerHeaders,
+    });
+    const pinnedTarget: PinnedDialTarget = {
+      scheme: pinned.scheme,
+      hostname: pinned.host,
+      port: pinned.port,
+      path: pinned.path,
+      pinned_ip: pinned.pinned_ip,
+      sni_host: pinned.host,
+      safe_accept_encoding: "identity, gzip",
+    };
+    const res = await pinnedFetch(options.url, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body,
+      timeoutMs: options.timeoutMs ?? 15_000,
+      redirect: "manual",
+      pinnedTarget,
+    });
+    return { response: res.response, pinned, close: res.close };
+  }
 }
 
 interface ParsedZipEntry {
   filename: string;
-  fileSize: number;
+  compressionMethod: number;
+  crc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
   externalAttr: number;
+  localHeaderOffset: number;
 }
 
 function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
-  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end of buffer.
   const minEocd = 22;
   if (buf.length < minEocd) {
-    throw new Error("Invalid ZIP archive: too short");
+    throw new PolicyDeniedError("Invalid ZIP archive: too short.", {
+      ruleId: "ZIP_INVALID_ARCHIVE",
+    });
   }
   const searchStart = Math.max(0, buf.length - 65557);
   let eocdOffset = -1;
@@ -305,7 +411,9 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
     }
   }
   if (eocdOffset === -1) {
-    throw new Error("Invalid ZIP archive: EOCD not found");
+    throw new PolicyDeniedError("Invalid ZIP archive: EOCD not found.", {
+      ruleId: "ZIP_INVALID_ARCHIVE",
+    });
   }
   const totalEntries = buf.readUInt16LE(eocdOffset + 10);
   const cdOffset = buf.readUInt32LE(eocdOffset + 16);
@@ -314,18 +422,63 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
   let cursor = cdOffset;
   for (let i = 0; i < totalEntries; i += 1) {
     if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error("Invalid ZIP central directory header");
+      throw new PolicyDeniedError("Invalid ZIP central directory header.", {
+        ruleId: "ZIP_INVALID_ARCHIVE",
+      });
     }
+    const compressionMethod = buf.readUInt16LE(cursor + 10);
+    const crc32 = buf.readUInt32LE(cursor + 16);
+    const compressedSize = buf.readUInt32LE(cursor + 20);
     const uncompressedSize = buf.readUInt32LE(cursor + 24);
     const nameLen = buf.readUInt16LE(cursor + 28);
     const extraLen = buf.readUInt16LE(cursor + 30);
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttr = buf.readUInt32LE(cursor + 38);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
-    entries.push({ filename, fileSize: uncompressedSize, externalAttr });
+    entries.push({
+      filename,
+      compressionMethod,
+      crc32,
+      compressedSize,
+      uncompressedSize,
+      externalAttr,
+      localHeaderOffset,
+    });
     cursor += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
+}
+
+function assertSafeArchiveEntryPath(rawName: string, kind: "ZIP" | "TAR"): void {
+  const slipRule = kind === "ZIP" ? "ZIP_SLIP_DENY" : "TAR_TRAVERSAL_DENY";
+  const label = kind === "ZIP" ? "Zip-Slip traversal" : "TAR path traversal";
+  if (
+    !rawName ||
+    rawName.includes("\0") ||
+    rawName.includes("\\") ||
+    rawName.startsWith("/") ||
+    WINDOWS_DRIVE_RE.test(rawName)
+  ) {
+    throw new PolicyDeniedError(`${label} blocked: '${rawName}'`, { ruleId: slipRule });
+  }
+  const segments = rawName.split("/");
+  if (segments.includes("..")) {
+    throw new PolicyDeniedError(`${label} blocked: '${rawName}'`, { ruleId: slipRule });
+  }
+  for (const seg of segments) {
+    if (PROTECTED_ARCHIVE_SEGMENTS.has(seg.toLowerCase())) {
+      throw new PolicyDeniedError(
+        `${kind} protected path blocked: '${rawName}'`,
+        { ruleId: `${kind}_PROTECTED_PATH_DENY` },
+      );
+    }
+  }
+  if (isProtectedPath(rawName)) {
+    throw new PolicyDeniedError(`${kind} protected path blocked: '${rawName}'`, {
+      ruleId: `${kind}_PROTECTED_PATH_DENY`,
+    });
+  }
 }
 
 function mapTarSecurityError(err: unknown): never {
@@ -391,18 +544,97 @@ export class SafeArchiveGuard {
       );
     }
     for (const info of infos) {
-      if (info.filename.startsWith("/") || info.filename.split("/").includes("..")) {
-        throw new PolicyDeniedError(`Zip-Slip traversal blocked: '${info.filename}'`, {
-          ruleId: "ZIP_SLIP_DENY",
-        });
-      }
+      assertSafeArchiveEntryPath(info.filename, "ZIP");
       const mode = info.externalAttr >>> 16;
       if ((mode & 0o170000) === 0o120000) {
         throw new PolicyDeniedError(`ZIP symlink blocked: '${info.filename}'`, {
           ruleId: "ZIP_SYMLINK_DENY",
         });
       }
-      totalUncompressed += info.fileSize;
+
+      if (info.filename.endsWith("/")) {
+        names.push(info.filename);
+        continue;
+      }
+
+      const lfh = info.localHeaderOffset;
+      if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
+        throw new PolicyDeniedError(`Invalid ZIP local header for '${info.filename}'.`, {
+          ruleId: "ZIP_INVALID_ARCHIVE",
+        });
+      }
+      const lfhNameLen = buf.readUInt16LE(lfh + 26);
+      const lfhExtraLen = buf.readUInt16LE(lfh + 28);
+      const lfhName = buf.subarray(lfh + 30, lfh + 30 + lfhNameLen).toString("utf8");
+      if (lfhName !== info.filename) {
+        throw new PolicyDeniedError(
+          `ZIP local header filename mismatch ('${lfhName}' != '${info.filename}').`,
+          { ruleId: "ZIP_HEADER_MISMATCH" },
+        );
+      }
+      const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
+      const dataEnd = dataStart + info.compressedSize;
+      if (dataEnd > buf.length) {
+        throw new PolicyDeniedError(`Truncated ZIP entry data for '${info.filename}'.`, {
+          ruleId: "ZIP_INVALID_ARCHIVE",
+        });
+      }
+      const rawSlice = buf.subarray(dataStart, dataEnd);
+      const remaining = this.max_uncompressed_bytes - totalUncompressed;
+
+      // Never trust Central Directory uncompressedSize alone: verify actual inflated payload length!
+      let actualPayload: Buffer;
+      if (info.compressionMethod === 0) {
+        if (rawSlice.length > remaining || info.uncompressedSize > remaining) {
+          throw new PolicyDeniedError(
+            "ZIP uncompressed byte limit exceeded (Zip Bomb blocked).",
+            { ruleId: "ZIP_BOMB_BYTES" },
+          );
+        }
+        actualPayload = rawSlice;
+      } else if (info.compressionMethod === 8) {
+        try {
+          actualPayload = zlib.inflateRawSync(rawSlice, {
+            maxOutputLength: Math.max(1, remaining),
+          });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code ?? "";
+          const msg = err instanceof Error ? err.message : "";
+          if (
+            code === "ERR_BUFFER_TOO_LARGE" ||
+            msg.includes("maxOutputLength") ||
+            msg.includes("Cannot create a Buffer")
+          ) {
+            throw new PolicyDeniedError(
+              "ZIP uncompressed byte limit exceeded during bounded inflation (Zip Bomb blocked).",
+              { ruleId: "ZIP_BOMB_BYTES" },
+            );
+          }
+          throw new PolicyDeniedError(`ZIP decompression failed for '${info.filename}'.`, {
+            ruleId: "ZIP_INVALID_ARCHIVE",
+          });
+        }
+        if (actualPayload.length > remaining) {
+          throw new PolicyDeniedError(
+            "ZIP uncompressed byte limit exceeded (Zip Bomb blocked).",
+            { ruleId: "ZIP_BOMB_BYTES" },
+          );
+        }
+      } else {
+        throw new PolicyDeniedError(
+          `Unsupported ZIP compression method ${info.compressionMethod} on '${info.filename}'.`,
+          { ruleId: "ZIP_UNSUPPORTED_METHOD" },
+        );
+      }
+
+      if (info.crc32 !== 0 && (zlib.crc32(actualPayload) >>> 0) !== info.crc32) {
+        throw new PolicyDeniedError(`ZIP CRC-32 mismatch on '${info.filename}'.`, {
+          ruleId: "ZIP_CRC_MISMATCH",
+        });
+      }
+
+      const countedSize = Math.max(info.uncompressedSize, actualPayload.length);
+      totalUncompressed += countedSize;
       if (totalUncompressed > this.max_uncompressed_bytes) {
         throw new PolicyDeniedError(
           "ZIP uncompressed byte limit exceeded (Zip Bomb blocked).",
@@ -417,6 +649,22 @@ export class SafeArchiveGuard {
       names.push(info.filename);
     }
     return names;
+  }
+
+  public extractZipSafe(rawZip: Uint8Array, destRoot: string): string[] {
+    this.validateZipBytes(rawZip);
+    try {
+      return safeExtractZipStreaming(rawZip, destRoot, {
+        maxMembers: this.max_entries,
+        maxExtractedBytes: this.max_uncompressed_bytes,
+      });
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) throw err;
+      throw new PolicyDeniedError(
+        err instanceof Error ? err.message : String(err),
+        { ruleId: "ZIP_EXTRACT_DENY" },
+      );
+    }
   }
 
   public validateTarBytes(rawTar: Uint8Array): string[] {
@@ -452,15 +700,18 @@ export class SafeArchiveGuard {
       );
     }
     for (const m of members) {
-      if (m.name.startsWith("/") || m.name.split("/").includes("..")) {
-        throw new PolicyDeniedError(`TAR path traversal blocked: '${m.name}'`, {
-          ruleId: "TAR_TRAVERSAL_DENY",
-        });
-      }
+      assertSafeArchiveEntryPath(m.name, "TAR");
       if (m.typeflag === "2" || m.typeflag === "1") {
         throw new PolicyDeniedError(
           `TAR symlink/hardlink credential smuggling blocked: '${m.name}'`,
           { ruleId: "TAR_LINK_SMUGGLE_DENY" },
+        );
+      }
+      // Strictly whitelist TAR typeflags to regular files ("0", "\0", "") and directories ("5")
+      if (m.typeflag !== "0" && m.typeflag !== "\0" && m.typeflag !== "" && m.typeflag !== "5") {
+        throw new PolicyDeniedError(
+          `TAR disallowed special entry typeflag '${m.typeflag}' blocked: '${m.name}'`,
+          { ruleId: "TAR_DISALLOWED_TYPEFLAG" },
         );
       }
       totalBytes += m.size;

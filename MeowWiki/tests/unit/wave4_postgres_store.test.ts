@@ -7,19 +7,22 @@ import { describe, expect, it } from "vitest";
 import { RequestContext } from "../../src/domain/context.js";
 import { createWikiFrontmatter, createWikiPageRecord } from "../../src/wiki/models.js";
 import {
-  POSTGRES_WIKI_SCHEMA_SQL,
   PostgresWikiStore,
+  loadPgWikiSchemaSql,
   type PgClientLike,
   type PgPoolLike,
 } from "../../src/wiki/postgres-store.js";
 
 describe("PostgresWikiStore DDL, NOT NULL columns & CJK FTS", () => {
-  it("enforces RLS and CJK FTS in canonical pg_schema.sql and fails closed when not opened", () => {
-    expect(POSTGRES_WIKI_SCHEMA_SQL).toContain("ENABLE ROW LEVEL SECURITY");
-    expect(POSTGRES_WIKI_SCHEMA_SQL).toContain("app.tenant_id");
-    expect(POSTGRES_WIKI_SCHEMA_SQL).toContain("app.acl_roles");
-    expect(POSTGRES_WIKI_SCHEMA_SQL).toContain("search_tokens");
-    expect(POSTGRES_WIKI_SCHEMA_SQL).toContain("fts_tsv");
+  it("enforces FORCE RLS, WITH CHECK and CJK FTS in canonical pg_schema.sql and fails closed when not opened", async () => {
+    const schemaSql = await loadPgWikiSchemaSql();
+    expect(schemaSql).toContain("ENABLE ROW LEVEL SECURITY");
+    expect(schemaSql).toContain("FORCE ROW LEVEL SECURITY");
+    expect(schemaSql).toContain("WITH CHECK");
+    expect(schemaSql).toContain("app.tenant_id");
+    expect(schemaSql).toContain("app.acl_roles");
+    expect(schemaSql).toContain("search_tokens");
+    expect(schemaSql).toContain("fts_tsv");
 
     const store = new PostgresWikiStore("postgresql://user:pass@localhost:5432/meowwiki");
     expect(() => store.requirePool()).toThrow(/not opened/);

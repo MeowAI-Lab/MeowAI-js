@@ -1,28 +1,50 @@
 /**
  * Local filesystem TTL BlobSpillStore (zero-Docker persistent substitute for S3/MinIO).
+ * Uses non-blocking `node:fs/promises` exclusively.
  */
 
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
 import type { BlobSpillStore } from "../../domain/protocols.js";
 
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fsp.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class LocalFileBlobSpillStore implements BlobSpillStore {
-  private readonly root: string;
+  private readonly rawRoot: string;
+  private resolvedRootPromise: Promise<string> | null = null;
 
   public constructor(rootDir: string) {
-    const resolvedRoot = path.resolve(rootDir);
-    fs.mkdirSync(resolvedRoot, { recursive: true });
-    this.root = fs.realpathSync(resolvedRoot);
+    this.rawRoot = path.resolve(rootDir);
   }
 
-  private resolveContained(candidate: string, label: string): string {
+  private async ensureRoot(): Promise<string> {
+    if (!this.resolvedRootPromise) {
+      this.resolvedRootPromise = (async () => {
+        await fsp.mkdir(this.rawRoot, { recursive: true });
+        return fsp.realpath(this.rawRoot);
+      })();
+    }
+    return this.resolvedRootPromise;
+  }
+
+  private async resolveContained(
+    root: string,
+    candidate: string,
+    label: string,
+  ): Promise<string> {
     const tail: string[] = [];
     let cur = candidate;
-    while (!fs.existsSync(cur)) {
+    while (!(await pathExists(cur))) {
       try {
-        const lst = fs.lstatSync(cur);
+        const lst = await fsp.lstat(cur);
         if (lst.isSymbolicLink()) {
           throw new Error(`Symlink escape blocked for key: ${JSON.stringify(label)}`);
         }
@@ -38,15 +60,15 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
       tail.unshift(path.basename(cur));
       cur = parent;
     }
-    const realAncestor = fs.realpathSync(cur);
+    const realAncestor = await fsp.realpath(cur);
     const realTarget = tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor;
-    if (path.dirname(realTarget) !== this.root) {
+    if (path.dirname(realTarget) !== root) {
       throw new Error(`Path traversal or symlink escape blocked for key: ${JSON.stringify(label)}`);
     }
     return realTarget;
   }
 
-  private safePath(key: string): string {
+  private async safePath(key: string): Promise<{ root: string; target: string }> {
     if (
       !key ||
       key === "." ||
@@ -57,11 +79,13 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
     ) {
       throw new Error(`Unsafe single-segment spill key: ${JSON.stringify(key)}`);
     }
-    const candidate = path.resolve(this.root, key);
-    if (path.dirname(candidate) !== this.root) {
+    const root = await this.ensureRoot();
+    const candidate = path.resolve(root, key);
+    if (path.dirname(candidate) !== root) {
       throw new Error(`Path traversal blocked for key: ${JSON.stringify(key)}`);
     }
-    return this.resolveContained(candidate, key);
+    const target = await this.resolveContained(root, candidate, key);
+    return { root, target };
   }
 
   public async putSpill(
@@ -70,8 +94,8 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
     options: { ttlSeconds?: number } = {},
   ): Promise<string> {
     const ttlSeconds = options.ttlSeconds ?? 604800;
-    const target = this.safePath(key);
-    const meta = this.resolveContained(`${target}.meta.json`, `${key}.meta.json`);
+    const { root, target } = await this.safePath(key);
+    const meta = await this.resolveContained(root, `${target}.meta.json`, `${key}.meta.json`);
     await fsp.writeFile(target, content, "utf8");
     await fsp.writeFile(
       meta,
@@ -87,12 +111,12 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
       return null;
     }
     const key = spillUri.slice(prefix.length);
-    const target = this.safePath(key);
-    const meta = this.resolveContained(`${target}.meta.json`, `${key}.meta.json`);
-    if (!fs.existsSync(target)) {
+    const { root, target } = await this.safePath(key);
+    const meta = await this.resolveContained(root, `${target}.meta.json`, `${key}.meta.json`);
+    if (!(await pathExists(target))) {
       return null;
     }
-    if (fs.existsSync(meta)) {
+    if (await pathExists(meta)) {
       const info = JSON.parse(await fsp.readFile(meta, "utf8")) as { expires_at?: number };
       if (Date.now() / 1000 > Number(info.expires_at ?? 0)) {
         await fsp.rm(target, { force: true });
@@ -104,14 +128,15 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
   }
 
   public async cleanupExpired(): Promise<number> {
+    const root = await this.ensureRoot();
     let removed = 0;
     const now = Date.now() / 1000;
-    const entries = await fsp.readdir(this.root);
+    const entries = await fsp.readdir(root);
     for (const name of entries) {
       if (!name.endsWith(".meta.json")) {
         continue;
       }
-      const metaPath = path.join(this.root, name);
+      const metaPath = path.join(root, name);
       try {
         const info = JSON.parse(await fsp.readFile(metaPath, "utf8")) as { expires_at?: number };
         if (now > Number(info.expires_at ?? 0)) {

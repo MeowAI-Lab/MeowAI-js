@@ -35,6 +35,8 @@ describe("Wave 4 P8 Live Egress Proxy & P9 Subprocess CLI Bridge", () => {
   it("P8: live HTTP egress proxy swaps placeholder, DLP scrubs echo & blocks 302 redirect", async () => {
     const seenAuthHeaders: string[] = [];
     const app = createEgressProxyApp({
+      control_token: "meowhub-dev-admin-token",
+      tunnel_tokens: ["mhtun_wave4_test"],
       http_fetcher: async (req): Promise<EgressUpstreamResponse> => {
         const auth = req.headers["Authorization"] ?? req.headers["authorization"] ?? "";
         seenAuthHeaders.push(auth);
@@ -53,11 +55,14 @@ describe("Wave 4 P8 Live Egress Proxy & P9 Subprocess CLI Bridge", () => {
         };
       },
     });
+    const controlHdr = { authorization: "Bearer meowhub-dev-admin-token" };
+    const tunnelHdr = { "x-meowhub-tunnel-token": "mhtun_wave4_test" };
 
     try {
       const reg = await app.inject({
         method: "POST",
         url: "/proxy/bindings",
+        headers: controlHdr,
         payload: {
           binding_id: "openai_live",
           real_secret: "sk-live-super-secret-998877",
@@ -74,6 +79,7 @@ describe("Wave 4 P8 Live Egress Proxy & P9 Subprocess CLI Bridge", () => {
       const fwd = await app.inject({
         method: "POST",
         url: "/proxy/forward",
+        headers: tunnelHdr,
         payload: {
           method: "POST",
           url: "https://api.openai.com/v1/chat/completions",
@@ -95,6 +101,7 @@ describe("Wave 4 P8 Live Egress Proxy & P9 Subprocess CLI Bridge", () => {
       const redir = await app.inject({
         method: "POST",
         url: "/proxy/forward",
+        headers: tunnelHdr,
         payload: {
           method: "POST",
           url: "https://api.openai.com/v1/redirect",

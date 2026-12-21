@@ -29,14 +29,22 @@ export class PciPauseRecordingGate {
   public stored_audio_bytes = 0;
   public blocked_pci_bytes = 0;
   private readonly _audit_events: string[] = [];
+  private readonly _max_audit_events = 2_000;
 
   public constructor(sessionId: string) {
     this.session_id = sessionId;
   }
 
+  private recordAuditEvent(event: string): void {
+    this._audit_events.push(event);
+    if (this._audit_events.length > this._max_audit_events) {
+      this._audit_events.splice(0, this._audit_events.length - this._max_audit_events);
+    }
+  }
+
   public grantRecordingConsent(): void {
     this.recording_consented = true;
-    this._audit_events.push("recording_consent_granted");
+    this.recordAuditEvent("recording_consent_granted");
   }
 
   /** Automatically engage PCI-DSS pause gate when sensitive financial/ID data is mentioned. */
@@ -51,13 +59,13 @@ export class PciPauseRecordingGate {
   public pause(reason = "pci_sensitive_capture"): void {
     this.paused_for_pci = true;
     this.paused_reason = reason;
-    this._audit_events.push(`pci_recording_paused:${reason}`);
+    this.recordAuditEvent(`pci_recording_paused:${reason}`);
   }
 
   public resume(): void {
     this.paused_for_pci = false;
     this.paused_reason = "";
-    this._audit_events.push("pci_recording_resumed");
+    this.recordAuditEvent("pci_recording_resumed");
   }
 
   /** Write audio chunk ONLY when consent is granted AND PCI pause gate is inactive. */
@@ -75,12 +83,14 @@ export class PciPauseRecordingGate {
   }
 }
 
+const SHARED_CORE_PII_REDACTOR = new CorePiiRedactor();
+
 /**
- * Streaming Fail-Closed PII redactor delegated to `@meowai/core` FailClosedPiiRedactor.
+ * Streaming Fail-Closed PII redactor delegated to singleton `@meowai/core` FailClosedPiiRedactor.
  */
 export class FailClosedPiiRedactor {
   public static redact(text: string): string {
-    return new CorePiiRedactor().redact(text).redacted_text;
+    return SHARED_CORE_PII_REDACTOR.redact(text).redacted_text;
   }
 }
 

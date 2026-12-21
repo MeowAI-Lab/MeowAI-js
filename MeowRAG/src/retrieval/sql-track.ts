@@ -25,24 +25,97 @@ export class SQLGuardViolationError extends MeowRAGError {
 }
 
 const FORBIDDEN_KEYWORDS_RE =
-  /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|COPY|GRANT|REVOKE|TRUNCATE|MERGE|CALL|EXEC|EXECUTE|INTO\s+OUTFILE)\b/i;
+  /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|COPY|GRANT|REVOKE|TRUNCATE|MERGE|CALL|EXEC|EXECUTE|EXPLAIN|VALUES|ANALYZE|SAVEPOINT|RELEASE|BEGIN|COMMIT|ROLLBACK|INTO\s+OUTFILE)\b/i;
+const FORBIDDEN_COMPOUND_RE = /\b(WITH|UNION|INTERSECT|EXCEPT)\b/i;
 const FORBIDDEN_FUNCTIONS_RE =
-  /\b(load_extension|pg_read_file|pg_ls_dir|pg_sleep|dblink|lo_import|lo_export|randomblob|zeroblob|sqlite_master|sqlite_schema|pg_catalog|information_schema)\b/i;
-const TABLE_REF_RE = /\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_.]*)/gi;
+  /\b(load_extension|pg_read_file|pg_ls_dir|pg_sleep|dblink|lo_import|lo_export|randomblob|zeroblob|sqlite_master|sqlite_schema|sqlite_temp_master|sqlite_temp_schema|pg_catalog|information_schema|meow_active_tenant_id|_raw_sku_catalog|pragma_[a-z0-9_]+)\b/i;
+const PAREN_TABLE_REF_RE = /\b(?:FROM|JOIN)\s*\(/i;
+const TABLE_FUNC_REF_RE = /\b(?:FROM|JOIN)\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(/i;
+const TABLE_REF_TOKEN_RE = /\b(?:FROM|JOIN)\s+([^\s,;()]+)/gi;
 const FROM_CLAUSE_RE =
-  /\bFROM\s+([\s\S]*?)(?=\bWHERE\b|\bGROUP\b|\bHAVING\b|\bORDER\b|\bLIMIT\b|\bUNION\b|\bINTERSECT\b|\bEXCEPT\b|\)|$)/gi;
-const QUOTED_IDENT_RE = /["`[]\s*[a-zA-Z_][a-zA-Z0-9_.]*\s*["`\]]/;
-const LIMIT_RE = /\bLIMIT\s+(\d+)\b/i;
-const SELECT_STAR_RE = /\bSELECT\s+(?:DISTINCT\s+)?(?:\w+\.)?\*/i;
+  /\bFROM\s+([\s\S]*?)(?=\bWHERE\b|\bGROUP\b|\bHAVING\b|\bORDER\b|\bLIMIT\b|$)/gi;
+const QUOTED_IDENT_CHAR_RE = /["`[\]]/;
+const LIMIT_KEYWORD_RE = /\bLIMIT\b/gi;
+const LIMIT_COMMA_RE = /\bLIMIT\s+[^,\s]+\s*,/i;
+const OUTER_LIMIT_RE = /\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?\s*$/i;
+const SELECT_KEYWORD_RE = /\bSELECT\b/gi;
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripSingleQuotedLiterals(sql: string): string {
+  let out = "";
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        if (i + 1 < sql.length && sql[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        inSingle = false;
+        out += "''";
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    out += ch;
+  }
+  if (inSingle) {
+    throw new SQLGuardViolationError("Check 1 failed: unterminated SQL string literal.");
+  }
+  return out;
+}
+
+function splitTopLevelCommas(segment: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of segment) {
+    if (ch === "(") {
+      depth += 1;
+      current += ch;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if (ch === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
+}
+
+function hasWildcardProjection(unquotedSql: string): boolean {
+  const fromIdx = unquotedSql.search(/\bFROM\b/i);
+  const selectHeader = (fromIdx >= 0 ? unquotedSql.slice(0, fromIdx) : unquotedSql)
+    .replace(/^\s*SELECT\b/i, "")
+    .trim();
+  const withoutQuantifier = selectHeader.replace(/^(?:DISTINCT|ALL)\b\s*/i, "");
+  for (const rawItem of splitTopLevelCommas(withoutQuantifier)) {
+    const item = rawItem.trim();
+    if (!item) continue;
+    const stripped = item.replace(/^(?:DISTINCT|ALL)\b\s*/i, "").trim();
+    if (stripped === "*" || /^[a-zA-Z_][a-zA-Z0-9_]*\.\*$/.test(stripped)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
   private readonly allowedTables: Set<string>;
   private readonly maxLimit: number;
   private readonly conn: DatabaseSync;
+  private activeTenantId = "";
 
   public constructor(
     options: {
@@ -56,6 +129,8 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     );
     this.maxLimit = options.maxLimit ?? 100;
     this.conn = new DatabaseSync(":memory:");
+    this.conn.exec("PRAGMA busy_timeout = 5000;");
+    this.conn.function("meow_active_tenant_id", { deterministic: false }, () => this.activeTenantId);
     this.initAndSeed(options.seedRows ?? []);
     // Lock SQLite connection to read-only mode AFTER seeding!
     this.conn.exec("PRAGMA query_only = ON;");
@@ -63,7 +138,7 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
 
   private initAndSeed(rows: Iterable<Record<string, unknown>>): void {
     this.conn.exec(`
-      CREATE TABLE sku_catalog (
+      CREATE TABLE _raw_sku_catalog (
           tenant_id      TEXT NOT NULL,
           sku            TEXT NOT NULL,
           name           TEXT NOT NULL,
@@ -73,9 +148,13 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
           warranty_years INTEGER NOT NULL,
           PRIMARY KEY (tenant_id, sku)
       );
+      CREATE VIEW sku_catalog AS
+      SELECT tenant_id, sku, name, category, list_price_cny, stock_qty, warranty_years
+      FROM _raw_sku_catalog
+      WHERE tenant_id = meow_active_tenant_id();
     `);
     const insert = this.conn.prepare(`
-      INSERT INTO sku_catalog (
+      INSERT INTO _raw_sku_catalog (
           tenant_id, sku, name, category, list_price_cny, stock_qty, warranty_years
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
@@ -96,6 +175,10 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     this.conn.close();
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   public async validateSql(sql: string): Promise<void> {
     const cleaned = sql.trim();
     if (!cleaned) {
@@ -111,35 +194,60 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
       throw new SQLGuardViolationError("Check 1 failed: stacked multi-statement SQL is forbidden.");
     }
 
-    // Check 2: Strictly SELECT (or WITH ... SELECT)
-    const upper = strippedTrailing.toUpperCase();
-    if (!upper.startsWith("SELECT ") && !upper.startsWith("WITH ")) {
-      throw new SQLGuardViolationError("Check 2 failed: only SELECT statements are permitted.");
+    const unquoted = stripSingleQuotedLiterals(strippedTrailing);
+
+    // Check 2: Strictly a single flat SELECT statement (block WITH CTEs, UNION/INTERSECT/EXCEPT, and subqueries)
+    if (!/^SELECT\s+/i.test(unquoted)) {
+      throw new SQLGuardViolationError(
+        "Check 2 failed: only single flat SELECT statements are permitted.",
+      );
+    }
+    const compoundMatch = FORBIDDEN_COMPOUND_RE.exec(unquoted);
+    if (compoundMatch) {
+      throw new SQLGuardViolationError(
+        `Check 2 failed: compound/CTE clause ${JSON.stringify(compoundMatch[0])} is forbidden.`,
+      );
+    }
+    const selectMatches = [...unquoted.matchAll(SELECT_KEYWORD_RE)];
+    if (selectMatches.length !== 1) {
+      throw new SQLGuardViolationError(
+        "Check 2 failed: subqueries / nested SELECT statements are forbidden.",
+      );
     }
 
     // Check 3: No DDL/DML/admin keywords
-    const kw = FORBIDDEN_KEYWORDS_RE.exec(strippedTrailing);
+    const kw = FORBIDDEN_KEYWORDS_RE.exec(unquoted);
     if (kw) {
       throw new SQLGuardViolationError(
         `Check 3 failed: forbidden keyword ${JSON.stringify(kw[0])}.`,
       );
     }
 
-    // Check 4: No dangerous functions or system catalogs
-    const fn = FORBIDDEN_FUNCTIONS_RE.exec(strippedTrailing);
+    // Check 4: No dangerous functions, system catalogs, or internal backing tables
+    const fn = FORBIDDEN_FUNCTIONS_RE.exec(unquoted);
     if (fn) {
       throw new SQLGuardViolationError(
         `Check 4 failed: forbidden function/catalog ${JSON.stringify(fn[0])}.`,
       );
     }
 
-    // Check 5: Table whitelist + forbid quoted identifiers & implicit comma joins
-    if (QUOTED_IDENT_RE.test(strippedTrailing)) {
+    // Check 5: Table whitelist + forbid quoted identifiers, parenthesized table refs, table functions & comma joins
+    if (QUOTED_IDENT_CHAR_RE.test(unquoted)) {
       throw new SQLGuardViolationError(
         "Check 5 failed: quoted table/column identifiers are forbidden in read-only SQL track.",
       );
     }
-    for (const fromMatch of strippedTrailing.matchAll(FROM_CLAUSE_RE)) {
+    if (PAREN_TABLE_REF_RE.test(unquoted)) {
+      throw new SQLGuardViolationError(
+        "Check 5 failed: parenthesized table references (FROM (/JOIN () are forbidden.",
+      );
+    }
+    if (TABLE_FUNC_REF_RE.test(unquoted)) {
+      throw new SQLGuardViolationError(
+        "Check 5 failed: table-valued functions in FROM/JOIN are forbidden.",
+      );
+    }
+    for (const fromMatch of unquoted.matchAll(FROM_CLAUSE_RE)) {
       const fromSegment = fromMatch[1] ?? "";
       let depth = 0;
       let topLevel = "";
@@ -160,10 +268,14 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     }
 
     const referenced: string[] = [];
-    for (const m of strippedTrailing.matchAll(TABLE_REF_RE)) {
-      if (m[1]) {
-        referenced.push(m[1].toLowerCase());
+    for (const m of unquoted.matchAll(TABLE_REF_TOKEN_RE)) {
+      const rawToken = (m[1] ?? "").trim();
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rawToken)) {
+        throw new SQLGuardViolationError(
+          `Check 5 failed: invalid table reference ${JSON.stringify(rawToken)}.`,
+        );
       }
+      referenced.push(rawToken.toLowerCase());
     }
     if (referenced.length === 0) {
       throw new SQLGuardViolationError("Check 5 failed: SELECT must reference an allowed table.");
@@ -176,29 +288,45 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
       }
     }
 
-    // Check 6: Forbid SELECT *
-    if (SELECT_STAR_RE.test(strippedTrailing)) {
+    // Check 6: Forbid SELECT * / SELECT ALL * / SELECT ..., * / SELECT t.*
+    if (hasWildcardProjection(unquoted)) {
       throw new SQLGuardViolationError(
-        "Check 6 failed: SELECT * is forbidden; name explicit columns.",
+        "Check 6 failed: wildcard SELECT * projections are forbidden; name explicit columns.",
       );
     }
 
-    // Check 7: Explicit LIMIT <= maxLimit
-    const limMatch = LIMIT_RE.exec(strippedTrailing);
-    if (!limMatch) {
+    // Check 7: Enforce exactly one outer trailing LIMIT <= maxLimit across ALL LIMIT clauses
+    if (LIMIT_COMMA_RE.test(unquoted)) {
       throw new SQLGuardViolationError(
-        `Check 7 failed: explicit LIMIT (<= ${this.maxLimit}) is required.`,
+        "Check 7 failed: comma-separated LIMIT syntax is forbidden; use LIMIT <n> [OFFSET <m>].",
       );
     }
-    const limVal = Number(limMatch[1]);
-    if (limVal <= 0 || limVal > this.maxLimit) {
+    const allLimitMatches = [...unquoted.matchAll(LIMIT_KEYWORD_RE)];
+    if (allLimitMatches.length === 0) {
+      throw new SQLGuardViolationError(
+        `Check 7 failed: explicit outer LIMIT (<= ${this.maxLimit}) is required.`,
+      );
+    }
+    if (allLimitMatches.length > 1) {
+      throw new SQLGuardViolationError(
+        "Check 7 failed: multiple LIMIT clauses are forbidden.",
+      );
+    }
+    const outerLimMatch = OUTER_LIMIT_RE.exec(unquoted);
+    if (!outerLimMatch) {
+      throw new SQLGuardViolationError(
+        `Check 7 failed: outer trailing integer LIMIT (1..${this.maxLimit}) is required.`,
+      );
+    }
+    const limVal = Number(outerLimMatch[1]);
+    if (!Number.isSafeInteger(limVal) || limVal <= 0 || limVal > this.maxLimit) {
       throw new SQLGuardViolationError(
         `Check 7 failed: LIMIT ${limVal} exceeds allowed range 1..${this.maxLimit}.`,
       );
     }
 
     // Check 8: Reject attempts to reference internal tenant parameter directly
-    if (strippedTrailing.includes("_ctx_tenant_id")) {
+    if (unquoted.includes("_ctx_tenant_id") || strippedTrailing.includes("_ctx_tenant_id")) {
       throw new SQLGuardViolationError("Check 8 failed: reserved tenant bind parameter referenced.");
     }
   }
@@ -211,7 +339,7 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     await this.validateSql(sql);
     const normalizedSql = sql.trim().replace(/;+$/, "").trim();
 
-    // Check 8 runtime enforcement: rewrite EVERY table reference to a tenant-scoped subquery
+    // Check 8 runtime enforcement (dual layer: tenant-scoped SQLite VIEW + explicit subquery rewrite)
     let scopedSql = normalizedSql;
     for (const tbl of this.allowedTables) {
       const re = new RegExp(
@@ -249,9 +377,14 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     }
     bindParams["_ctx_tenant_id"] = ctx.tenant_id;
 
-    const stmt = this.conn.prepare(scopedSql);
-    stmt.setAllowUnknownNamedParameters(true);
-    const rows = stmt.all(bindParams) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({ ...r }));
+    this.activeTenantId = ctx.tenant_id;
+    try {
+      const stmt = this.conn.prepare(scopedSql);
+      stmt.setAllowUnknownNamedParameters(true);
+      const rows = stmt.all(bindParams) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({ ...r }));
+    } finally {
+      this.activeTenantId = "";
+    }
   }
 }

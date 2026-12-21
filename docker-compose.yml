@@ -7,6 +7,10 @@
 #   docker compose --profile voice up --build                    # Realtime Voice Kit
 #   docker compose --profile hub up --build                      # Multi-Harness Platform Kit
 #   docker compose --profile all up --build                      # Full Enterprise Suite
+#
+# Note: All published host ports bind to 127.0.0.1 by default (override BIND_ADDR only behind TLS/firewall).
+# To connect containers to `--profile infra`, set COMPOSE_DATABASE_URL and COMPOSE_REDIS_URL in `.env`
+# using Docker service hostnames (`postgres:5432` and `redis:6379`) — never `localhost`.
 
 x-logging: &default-logging
   driver: json-file
@@ -30,6 +34,7 @@ x-app-hardening: &app-hardening
 
 x-shared-env: &shared-env
   MEOW_ENV: ${MEOW_ENV:-dev}
+  MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
   MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -49,7 +54,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowai-dev-password}
       POSTGRES_DB: ${POSTGRES_DB:-meowai}
     ports:
-      - "5432:5432"
+      - "${BIND_ADDR:-127.0.0.1}:5432:5432"
     volumes:
       - meowai_js_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -62,8 +67,16 @@ services:
     <<: *infra-hardening
     image: redis:8-alpine
     profiles: ["infra", "all"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-meowai-dev-redis-pass}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-meowai-dev-redis-pass}
     ports:
-      - "6379:6379"
+      - "${BIND_ADDR:-127.0.0.1}:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -79,12 +92,12 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meowai}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-meowai-minio-secret}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${BIND_ADDR:-127.0.0.1}:9000:9000"
+      - "${BIND_ADDR:-127.0.0.1}:9001:9001"
     volumes:
       - meowai_js_minio:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      test: ["CMD", "mc", "ready", "local"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -108,11 +121,11 @@ services:
       meowwiki:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${BIND_ADDR:-127.0.0.1}:8000:8000"
     environment:
       <<: *shared-env
-      DATABASE_URL: ${DATABASE_URL:-}
-      REDIS_URL: ${REDIS_URL:-}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWWIKI_URL: http://meowwiki:8020
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowrag
       MEOWRAG_SQLITE_PATH: /data/meowrag.db
@@ -141,11 +154,11 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8020:8020"
+      - "${BIND_ADDR:-127.0.0.1}:8020:8020"
     environment:
       <<: *shared-env
-      DATABASE_URL: ${DATABASE_URL:-}
-      REDIS_URL: ${REDIS_URL:-}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowwiki
       MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
@@ -166,15 +179,16 @@ services:
     build:
       context: .
       dockerfile: MeowGate/Dockerfile
-    profiles: ["gate", "sop", "harness", "all"]
+    profiles: ["gate", "sop", "harness", "voice", "all"]
     depends_on:
       redis:
         condition: service_healthy
         required: false
     ports:
-      - "8095:8095"
+      - "${BIND_ADDR:-127.0.0.1}:8095:8095"
     environment:
       <<: *shared-env
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowgate
       MEOWGATE_SQLITE_PATH: /data/meowgate.db
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
@@ -202,9 +216,11 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8010:8010"
+      - "${BIND_ADDR:-127.0.0.1}:8010:8010"
     environment:
       <<: *shared-env
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowflow
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
@@ -229,9 +245,10 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8090:8090"
+      - "${BIND_ADDR:-127.0.0.1}:8090:8090"
     environment:
       <<: *shared-env
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowharness
       MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
       MEOWHARNESS_DEV_TOKEN: ${MEOWHARNESS_DEV_TOKEN:-dev-eng-token}
@@ -259,15 +276,19 @@ services:
         condition: service_healthy
       meowwiki:
         condition: service_healthy
+      meowgate:
+        condition: service_healthy
       meowflow:
         condition: service_healthy
       redis:
         condition: service_healthy
         required: false
     ports:
-      - "8030:8030"
+      - "${BIND_ADDR:-127.0.0.1}:8030:8030"
     environment:
       <<: *shared-env
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWVOICE_MEOWRAG_URL: http://meowrag:8000
       MEOWVOICE_MEOWWIKI_URL: http://meowwiki:8020
       MEOWVOICE_MEOWFLOW_URL: http://meowflow:8010
@@ -301,9 +322,11 @@ services:
       meowhub-proxy:
         condition: service_healthy
     ports:
-      - "8040:8040"
+      - "${BIND_ADDR:-127.0.0.1}:8040:8040"
     environment:
       <<: *shared-env
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWHUB_MEOWHARNESS_URL: http://meowharness:8090
       MEOWHUB_MEOWRAG_URL: http://meowrag:8000
       MEOWHUB_MEOWWIKI_URL: http://meowwiki:8020
@@ -314,7 +337,9 @@ services:
       MEOWHUB_EGRESS_PROXY_PORT: "8041"
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_SCIM_BEARER_TOKEN: ${MEOWHUB_SCIM_BEARER_TOKEN:-meowhub-dev-scim-token}
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
+      MEOWHUB_VAULT_MASTER_KEY_HEX: ${MEOWHUB_VAULT_MASTER_KEY_HEX:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8040/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -330,9 +355,13 @@ services:
     profiles: ["hub", "all"]
     command: ["serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
     ports:
-      - "8041:8041"
+      - "${BIND_ADDR:-127.0.0.1}:8041:8041"
     environment:
       MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub-proxy
+      MEOWHUB_HEALTH_PORT: "8041"
+      MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8041/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -342,12 +371,16 @@ services:
 
   # ============================================================================
   # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000 / :3001)
+  # Note: MeowConsole runs Next.js in NODE_ENV=production; supply strong secrets
+  # via `.env` when running containerized production deployments.
   # ============================================================================
   meowconsole:
     <<: *app-hardening
     build:
       context: ./MeowConsole
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
     profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
     depends_on:
       meowrag:
@@ -375,7 +408,7 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "3000:3000"
+      - "${BIND_ADDR:-127.0.0.1}:3000:3000"
     environment:
       MEOWRAG_URL: http://meowrag:8000
       MEOWWIKI_URL: http://meowwiki:8020
@@ -384,7 +417,9 @@ services:
       MEOWGATE_URL: http://meowgate:8095
       MEOWVOICE_URL: http://meowvoice:8030
       MEOWHUB_URL: http://meowhub:8040
-      NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: http://127.0.0.1:3001
+      NEXT_PUBLIC_APP_ORIGIN: ${NEXT_PUBLIC_APP_ORIGIN:-http://127.0.0.1:3000}
+      NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
+      MEOWCONSOLE_SQLITE_PATH: /data/meowconsole.db
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
@@ -400,6 +435,8 @@ services:
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
       MEOWCONSOLE_SESSION_SECRET: ${MEOWCONSOLE_SESSION_SECRET:-meowconsole-dev-session-secret-change-in-prod-32b}
       MEOWCONSOLE_HMAC_SECRET: ${MEOWCONSOLE_HMAC_SECRET:-meowconsole-dev-approval-hmac-secret-change-in-prod-32b}
+    volumes:
+      - meowai_js_console_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/ops/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -415,7 +452,7 @@ services:
     profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
     command: ["node", "sandbox-proxy/server.mjs"]
     ports:
-      - "3001:3001"
+      - "${BIND_ADDR:-127.0.0.1}:3001:3001"
     environment:
       SANDBOX_PROXY_HOST: 0.0.0.0
       SANDBOX_PROXY_PORT: "3001"
@@ -431,3 +468,4 @@ volumes:
   meowai_js_pgdata:
   meowai_js_minio:
   meowai_js_state:
+  meowai_js_console_state:

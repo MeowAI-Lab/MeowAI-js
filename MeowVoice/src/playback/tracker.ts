@@ -24,15 +24,26 @@ interface ItemPlaybackState {
 export class PlaybackTracker {
   public readonly carrier_mark_interval_ms: number;
   public readonly fade_out_ms: number;
+  private readonly maxTrackedItems: number;
+  private readonly maxTruncationHistory: number;
   private readonly items = new Map<string, ItemPlaybackState>();
   private activeItemId: string | null = null;
   private playing = false;
   private provisionallyPaused = false;
   private readonly truncationHistoryList: PlaybackTruncationRecord[] = [];
 
-  public constructor(options: { carrierMarkIntervalMs?: number; fadeOutMs?: number } = {}) {
+  public constructor(
+    options: {
+      carrierMarkIntervalMs?: number;
+      fadeOutMs?: number;
+      maxTrackedItems?: number;
+      maxTruncationHistory?: number;
+    } = {},
+  ) {
     this.carrier_mark_interval_ms = options.carrierMarkIntervalMs ?? 160;
     this.fade_out_ms = options.fadeOutMs ?? 30;
+    this.maxTrackedItems = Math.max(1, options.maxTrackedItems ?? 16);
+    this.maxTruncationHistory = Math.max(1, options.maxTruncationHistory ?? 500);
   }
 
   public registerSentAudio(options: {
@@ -60,6 +71,11 @@ export class PlaybackTracker {
         mark_counter: 0,
         last_pcm_tail: Buffer.alloc(0),
       };
+      while (this.items.size >= this.maxTrackedItems) {
+        const oldestId = this.items.keys().next().value;
+        if (oldestId === undefined) break;
+        this.items.delete(oldestId);
+      }
       this.items.set(options.itemId, state);
     } else {
       state.content_index = options.contentIndex;
@@ -107,11 +123,23 @@ export class PlaybackTracker {
   }): number {
     const state = this.items.get(options.itemId);
     if (!state) return 0.0;
+    if (
+      !Number.isFinite(options.renderedSamples) ||
+      !Number.isFinite(options.sampleRateHz) ||
+      options.sampleRateHz <= 0
+    ) {
+      return state.client_played_ms;
+    }
+    const baseLat =
+      options.baseLatencyS !== undefined && Number.isFinite(options.baseLatencyS)
+        ? options.baseLatencyS
+        : 0.0;
+    const outputLat =
+      options.outputLatencyS !== undefined && Number.isFinite(options.outputLatencyS)
+        ? options.outputLatencyS
+        : 0.0;
     const renderedMs = (options.renderedSamples / Math.max(1, options.sampleRateHz)) * 1000.0;
-    const hardwareLatencyMs = Math.max(
-      0.0,
-      ((options.baseLatencyS ?? 0.0) + (options.outputLatencyS ?? 0.0)) * 1000.0,
-    );
+    const hardwareLatencyMs = Math.max(0.0, (baseLat + outputLat) * 1000.0);
     const calibrated = Math.max(0.0, Math.min(state.server_sent_ms, renderedMs - hardwareLatencyMs));
     state.client_played_ms = Number(calibrated.toFixed(3));
     return state.client_played_ms;
@@ -188,6 +216,12 @@ export class PlaybackTracker {
       revision: options.revision,
     });
     this.truncationHistoryList.push(record);
+    if (this.truncationHistoryList.length > this.maxTruncationHistory) {
+      this.truncationHistoryList.splice(
+        0,
+        this.truncationHistoryList.length - this.maxTruncationHistory,
+      );
+    }
     this.items.delete(targetId);
     this.stopPlayback();
     return [record, fadeTail];
@@ -197,6 +231,11 @@ export class PlaybackTracker {
     this.activeItemId = null;
     this.playing = false;
     this.provisionallyPaused = false;
+  }
+
+  public clearAll(): void {
+    this.items.clear();
+    this.stopPlayback();
   }
 
   public get is_playing(): boolean {

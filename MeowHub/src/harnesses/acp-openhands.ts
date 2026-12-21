@@ -94,6 +94,9 @@ export class AcpOpenHandsAdapter extends BaseHarnessV1Adapter {
     handle: HarnessSessionHandle,
     options: { prompt: string },
   ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
     const itemId = `acp_${crypto.randomBytes(5).toString("hex")}`;
     return [
       handle.emit("item_started", { item_id: itemId, harness: "acp-openhands" }),

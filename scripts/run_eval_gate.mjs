@@ -101,6 +101,18 @@ async function runGate({ fixturePath, trials, minPassAt1, minPassHatK, live }) {
     mutantScore: mutantHits / denom,
   });
 
+  const gateFailures = [...report.gate_failures];
+  if (!probeSuite.probes_healthy) {
+    gateFailures.push(
+      `verifier_probes_unhealthy:${JSON.stringify({
+        oracle: oracleHits / denom,
+        nop: nopHits / denom,
+        variant: variantHits / denom,
+        mutant: mutantHits / denom,
+      })}`,
+    );
+  }
+
   const summary = {
     fixture: path.relative(ROOT, fixturePath),
     mode: live ? "live" : "deterministic_offline",
@@ -113,7 +125,7 @@ async function runGate({ fixturePath, trials, minPassAt1, minPassHatK, live }) {
     total_cost_usd: report.total_cost_usd_float,
     verifier_probes_healthy: probeSuite.probes_healthy,
     gate_passed: report.gate_passed && probeSuite.probes_healthy,
-    gate_failures: [...report.gate_failures],
+    gate_failures: gateFailures,
   };
 
   console.log(JSON.stringify(summary, null, 2));
@@ -130,11 +142,38 @@ const { values } = parseArgs({
   },
 });
 
+function parseStrictPositiveInt(raw, flagName) {
+  if (!/^\d+$/.test(String(raw).trim())) {
+    throw new Error(`INVALID_CLI_ARG:${flagName}=${raw} (expected positive integer)`);
+  }
+  const n = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`INVALID_CLI_ARG:${flagName}=${raw} (expected >= 1)`);
+  }
+  return n;
+}
+
+function parseStrictProbability(raw, flagName) {
+  const trimmed = String(raw).trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new Error(`INVALID_CLI_ARG:${flagName}=${raw} (expected number in [0, 1])`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > 1) {
+    throw new Error(`INVALID_CLI_ARG:${flagName}=${raw} (expected number in [0, 1])`);
+  }
+  return n;
+}
+
+const trials = parseStrictPositiveInt(values.trials, "--trials");
+const minPassAt1 = parseStrictProbability(values["min-pass-at-1"], "--min-pass-at-1");
+const minPassHatK = parseStrictProbability(values["min-pass-hat-k"], "--min-pass-hat-k");
+
 const exitCode = await runGate({
   fixturePath: path.resolve(values.fixture),
-  trials: Number.parseInt(values.trials, 10),
-  minPassAt1: Number.parseFloat(values["min-pass-at-1"]),
-  minPassHatK: Number.parseFloat(values["min-pass-hat-k"]),
+  trials,
+  minPassAt1,
+  minPassHatK,
   live: Boolean(values.live),
 });
 process.exit(exitCode);

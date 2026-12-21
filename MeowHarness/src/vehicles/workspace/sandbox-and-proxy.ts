@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 
 import {
   type ParsedTarEntry,
@@ -30,6 +31,7 @@ import type {
   SandboxRuntimeProtocol,
   ToolProtocol,
 } from "../../domain/protocols.js";
+import { assertPathContained, assertSafeStorageId } from "./fs-and-repomap.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -99,9 +101,16 @@ function defaultWhich(bin: string): string | null {
   return null;
 }
 
+const DEFAULT_MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024;
+
 function execSubprocessWithTimeout(
   argv: readonly string[],
-  options: { cwd?: string; env: Record<string, string>; timeoutSeconds: number },
+  options: {
+    cwd?: string;
+    env: Record<string, string>;
+    timeoutSeconds: number;
+    maxOutputBytes?: number;
+  },
 ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve, reject) => {
     const cmd = argv[0];
@@ -109,6 +118,7 @@ function execSubprocessWithTimeout(
       resolve({ exitCode: 1, stdout: "", stderr: "Empty command", timedOut: false });
       return;
     }
+    const maxBytes = Math.max(1024, options.maxOutputBytes ?? DEFAULT_MAX_SUBPROCESS_OUTPUT_BYTES);
     const child = spawn(cmd, argv.slice(1), {
       cwd: options.cwd,
       env: options.env,
@@ -117,11 +127,25 @@ function execSubprocessWithTimeout(
     });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let timedOut = false;
     let settled = false;
 
-    child.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (outBytes >= maxBytes) return;
+      const rem = maxBytes - outBytes;
+      const slice = chunk.length <= rem ? chunk : chunk.subarray(0, rem);
+      outChunks.push(slice);
+      outBytes += slice.length;
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (errBytes >= maxBytes) return;
+      const rem = maxBytes - errBytes;
+      const slice = chunk.length <= rem ? chunk : chunk.subarray(0, rem);
+      errChunks.push(slice);
+      errBytes += slice.length;
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -143,12 +167,23 @@ function execSubprocessWithTimeout(
       reject(err);
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const sigNum =
+        signal && Object.hasOwn(os.constants.signals, signal)
+          ? os.constants.signals[signal as keyof typeof os.constants.signals]
+          : null;
+      const exitCode = timedOut
+        ? 124
+        : code !== null
+          ? code
+          : sigNum !== null
+            ? 128 + sigNum
+            : 137;
       resolve({
-        exitCode: timedOut ? 124 : (code ?? 0),
+        exitCode,
         stdout: timedOut ? "" : Buffer.concat(outChunks).toString("utf8"),
         stderr: timedOut
           ? "Timed out and process group killed"
@@ -170,7 +205,8 @@ export class PendingStartJournal {
   }
 
   private entryPath(sandboxId: string): string {
-    return path.join(this.journal_dir, `pending_${sandboxId}.json`);
+    const safeId = assertSafeStorageId(sandboxId, "sandbox_id");
+    return assertPathContained(this.journal_dir, path.join(this.journal_dir, `pending_${safeId}.json`));
   }
 
   public recordSync(sandboxId: string, meta: Record<string, unknown>): void {
@@ -239,6 +275,10 @@ export class NoSandboxBackend implements SandboxRuntimeProtocol {
 
   public async close(): Promise<void> {
     this.closed = true;
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -320,7 +360,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       return [...argv];
     }
     throw new PolicyDeniedError(
-      `Unsupported OS '${osName}' for LocalOSSandboxBackend without explicit allow_unsandboxed_dev=True.`,
+      `Unsupported OS '${osName}' for LocalOSSandboxBackend without explicit allowUnsandboxedDev=true.`,
       { ruleId: "SANDBOX_OS_UNSUPPORTED" },
     );
   }
@@ -356,6 +396,10 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
 
   public async close(): Promise<void> {
     this.closed = true;
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -394,6 +438,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
 export class DockerCliSandboxRunner {
   public readonly docker_bin: string;
   private readonly whichFn: (bin: string) => string | null;
+  private readonly activeContainers = new Set<string>();
 
   public constructor(
     options: {
@@ -409,6 +454,29 @@ export class DockerCliSandboxRunner {
     return this.whichFn(this.docker_bin) !== null;
   }
 
+  public async forceRemoveContainer(containerName: string): Promise<void> {
+    const resolved = this.whichFn(this.docker_bin);
+    this.activeContainers.delete(containerName);
+    if (resolved === null || !containerName) return;
+    try {
+      await execFileAsync(resolved, ["rm", "-f", containerName], { timeout: 5000 });
+    } catch {
+      // ignore cleanup failure if container already removed
+    }
+  }
+
+  public async close(): Promise<void> {
+    const remaining = [...this.activeContainers];
+    this.activeContainers.clear();
+    for (const name of remaining) {
+      await this.forceRemoveContainer(name);
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   public async run(
     argv: readonly string[],
     env: Record<string, string>,
@@ -421,35 +489,51 @@ export class DockerCliSandboxRunner {
         { ruleId: "DOCKER_CLI_NOT_FOUND" },
       );
     }
-    const cmd = argv.length > 0 && argv[0] === "docker" ? [resolved, ...argv.slice(1)] : [...argv];
+    if (
+      argv.length === 0 ||
+      (argv[0] !== "docker" && argv[0] !== this.docker_bin && argv[0] !== resolved)
+    ) {
+      throw new PolicyDeniedError(
+        `DockerCliSandboxRunner refuses non-docker executable '${argv[0] ?? ""}'.`,
+        { ruleId: "DOCKER_CLI_INVALID_ARGV" },
+      );
+    }
+    const cmd = [resolved, ...argv.slice(1)];
     let containerName: string | null = null;
     const nameIdx = cmd.indexOf("--name");
     if (nameIdx !== -1 && nameIdx + 1 < cmd.length) {
       containerName = cmd[nameIdx + 1]!;
+      this.activeContainers.add(containerName);
     }
 
-    const res = await execSubprocessWithTimeout(cmd, { env, timeoutSeconds });
-    if (res.timedOut) {
-      if (containerName !== null) {
-        try {
-          await execFileAsync(resolved, ["rm", "-f", containerName], { timeout: 5000 });
-        } catch {
-          // ignore cleanup failure
+    try {
+      const res = await execSubprocessWithTimeout(cmd, { env, timeoutSeconds });
+      if (res.timedOut) {
+        if (containerName !== null) {
+          await this.forceRemoveContainer(containerName);
         }
+        return {
+          exit_code: 124,
+          stdout: "",
+          stderr: `Container '${containerName ?? "unknown"}' timed out and was force-removed.`,
+          timed_out: true,
+        };
+      }
+      if (containerName !== null) {
+        this.activeContainers.delete(containerName);
       }
       return {
-        exit_code: 124,
-        stdout: "",
-        stderr: `Container '${containerName ?? "unknown"}' timed out and was force-removed.`,
-        timed_out: true,
+        exit_code: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timed_out: false,
       };
+    } catch (err) {
+      if (containerName !== null) {
+        await this.forceRemoveContainer(containerName);
+      }
+      throw err;
     }
-    return {
-      exit_code: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      timed_out: false,
-    };
   }
 
   public asRunner(): SandboxExecRunner {
@@ -467,6 +551,7 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
   public readonly workspace_mount: string | null;
   private readonly journal: PendingStartJournal | null;
   private readonly runner: SandboxExecRunner | null;
+  private readonly dockerCliRunner: DockerCliSandboxRunner | null;
   private closed = false;
   private steps = 0;
 
@@ -476,17 +561,20 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
     workspaceMount?: string | null;
     journal?: PendingStartJournal | null;
     runner?: SandboxExecRunner | null;
+    dockerCliRunner?: DockerCliSandboxRunner | null;
     useRealDockerCli?: boolean;
   }) {
-    this.sandbox_id = options.sandboxId;
+    this.sandbox_id = assertSafeStorageId(options.sandboxId, "sandbox_id");
     this.image = options.image ?? "meowharness-sandbox:0.1.0";
     this.workspace_mount = options.workspaceMount
       ? resolveWithExistingRealpath(options.workspaceMount)
       : null;
     this.journal = options.journal ?? null;
+    this.dockerCliRunner =
+      options.dockerCliRunner ??
+      (options.useRealDockerCli && !options.runner ? new DockerCliSandboxRunner() : null);
     this.runner =
-      options.runner ??
-      (options.useRealDockerCli ? new DockerCliSandboxRunner().asRunner() : null);
+      options.runner ?? (this.dockerCliRunner ? this.dockerCliRunner.asRunner() : null);
   }
 
   public buildDockerArgv(innerArgv: readonly string[]): string[] {
@@ -534,9 +622,16 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
 
   public async close(): Promise<void> {
     this.closed = true;
+    if (this.dockerCliRunner !== null) {
+      await this.dockerCliRunner.forceRemoveContainer(`mh_${this.sandbox_id}`);
+    }
     if (this.journal !== null) {
       await this.journal.clear(this.sandbox_id);
     }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -644,6 +739,10 @@ export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
       }
       this.leased_vm_id = null;
     }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -882,8 +981,20 @@ export class ZeroCredentialEgressProxy {
 
 interface ParsedZipEntry {
   filename: string;
+  compressionMethod: number;
+  compressedSize: number;
   fileSize: number;
   externalAttr: number;
+  localHeaderOffset: number;
+}
+
+const ALLOWED_TAR_TYPEFLAGS = new Set(["0", "\0", "5"]);
+
+function hasUnsafeArchivePath(name: string): boolean {
+  if (!name || name.includes("\0") || name.includes("\\") || /^[A-Za-z]:/.test(name)) {
+    return true;
+  }
+  return name.startsWith("/") || name.split("/").includes("..");
 }
 
 function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
@@ -911,13 +1022,23 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
     if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
       throw new Error("Invalid ZIP central directory header");
     }
+    const compressionMethod = buf.readUInt16LE(cursor + 10);
+    const compressedSize = buf.readUInt32LE(cursor + 20);
     const uncompressedSize = buf.readUInt32LE(cursor + 24);
     const nameLen = buf.readUInt16LE(cursor + 28);
     const extraLen = buf.readUInt16LE(cursor + 30);
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttr = buf.readUInt32LE(cursor + 38);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
-    entries.push({ filename, fileSize: uncompressedSize, externalAttr });
+    entries.push({
+      filename,
+      compressionMethod,
+      compressedSize,
+      fileSize: uncompressedSize,
+      externalAttr,
+      localHeaderOffset,
+    });
     cursor += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -954,6 +1075,8 @@ export class SafeArchiveGuard {
   public validateZipBytes(rawZip: Uint8Array): string[] {
     const buf = Buffer.from(rawZip);
     const comp = Math.max(1, buf.length);
+    const maxByRatio = Math.floor(comp * this.max_expansion_ratio);
+    const effectiveCap = Math.min(this.max_uncompressed_bytes, Math.max(0, maxByRatio));
     let total = 0;
     const names: string[] = [];
     const infos = parseZipCentralDirectory(buf);
@@ -961,7 +1084,7 @@ export class SafeArchiveGuard {
       throw new PolicyDeniedError("ZIP entry cap exceeded", { ruleId: "ZIP_ENTRY_CAP" });
     }
     for (const info of infos) {
-      if (info.filename.startsWith("/") || info.filename.split("/").includes("..")) {
+      if (hasUnsafeArchivePath(info.filename)) {
         throw new PolicyDeniedError(`Zip-Slip blocked: ${info.filename}`, {
           ruleId: "ZIP_SLIP_DENY",
         });
@@ -971,7 +1094,68 @@ export class SafeArchiveGuard {
           ruleId: "ZIP_SYMLINK_DENY",
         });
       }
-      total += info.fileSize;
+      if (info.filename.endsWith("/")) {
+        names.push(info.filename);
+        continue;
+      }
+
+      // Fast reject if declared CD size already exceeds cap, but NEVER trust CD size alone!
+      if (total + info.fileSize > effectiveCap) {
+        throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
+      }
+
+      const lfh = info.localHeaderOffset;
+      if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
+        throw new PolicyDeniedError(`Invalid ZIP local header: ${info.filename}`, {
+          ruleId: "ZIP_MALFORMED_DENY",
+        });
+      }
+      const lfhNameLen = buf.readUInt16LE(lfh + 26);
+      const lfhExtraLen = buf.readUInt16LE(lfh + 28);
+      const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
+      const dataEnd = dataStart + info.compressedSize;
+      if (dataEnd > buf.length) {
+        throw new PolicyDeniedError(`Invalid ZIP data range: ${info.filename}`, {
+          ruleId: "ZIP_MALFORMED_DENY",
+        });
+      }
+      const rawSlice = buf.subarray(dataStart, dataEnd);
+      const remaining = effectiveCap - total;
+      let actualLen: number;
+
+      if (info.compressionMethod === 0) {
+        if (rawSlice.length > remaining) {
+          throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
+        }
+        actualLen = rawSlice.length;
+      } else if (info.compressionMethod === 8) {
+        let inflated: Buffer;
+        try {
+          inflated = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, remaining) });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code ?? "";
+          const msg = err instanceof Error ? err.message : "";
+          if (
+            err instanceof RangeError ||
+            code === "ERR_BUFFER_TOO_LARGE" ||
+            msg.includes("maxOutputLength") ||
+            msg.includes("Cannot create a Buffer")
+          ) {
+            throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
+          }
+          throw new PolicyDeniedError(`ZIP decompression failed: ${info.filename}`, {
+            ruleId: "ZIP_MALFORMED_DENY",
+          });
+        }
+        actualLen = inflated.length;
+      } else {
+        throw new PolicyDeniedError(
+          `Unsupported ZIP compression method ${info.compressionMethod}: ${info.filename}`,
+          { ruleId: "ZIP_UNSUPPORTED_METHOD" },
+        );
+      }
+
+      total += actualLen;
       if (total > this.max_uncompressed_bytes || total / comp > this.max_expansion_ratio) {
         throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
       }
@@ -991,10 +1175,13 @@ export class SafeArchiveGuard {
       }
       throw err;
     }
+    if (members.length > this.max_entries) {
+      throw new PolicyDeniedError("TAR entry cap exceeded", { ruleId: "TAR_ENTRY_CAP" });
+    }
     const names: string[] = [];
     let total = 0;
     for (const m of members) {
-      if (m.name.startsWith("/") || m.name.split("/").includes("..")) {
+      if (hasUnsafeArchivePath(m.name)) {
         throw new PolicyDeniedError(`TAR traversal blocked: ${m.name}`, {
           ruleId: "TAR_TRAVERSAL_DENY",
         });
@@ -1002,6 +1189,11 @@ export class SafeArchiveGuard {
       if (m.typeflag === "2" || m.typeflag === "1") {
         throw new PolicyDeniedError(`TAR link smuggling blocked: ${m.name}`, {
           ruleId: "TAR_LINK_DENY",
+        });
+      }
+      if (!ALLOWED_TAR_TYPEFLAGS.has(m.typeflag)) {
+        throw new PolicyDeniedError(`TAR unsupported typeflag '${m.typeflag}' blocked: ${m.name}`, {
+          ruleId: "TAR_TYPEFLAG_DENY",
         });
       }
       total += m.size;

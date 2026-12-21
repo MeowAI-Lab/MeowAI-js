@@ -80,20 +80,27 @@ export class VoiceSlaGovernor {
 
   public readonly target_e2e_ms: number;
   public readonly enable_first_turn_prefetch: boolean;
+  public readonly max_waterfalls: number;
+  private readonly _complex_hints: readonly string[];
   private readonly _waterfalls: LatencyWaterfall[] = [];
 
   public constructor(options: {
     target_e2e_ms?: number;
     enable_first_turn_prefetch?: boolean;
+    max_waterfalls?: number;
+    complex_troubleshoot_hints?: readonly string[];
   } = {}) {
     this.target_e2e_ms = options.target_e2e_ms ?? 800;
     this.enable_first_turn_prefetch = options.enable_first_turn_prefetch ?? false;
+    this.max_waterfalls = Math.max(1, options.max_waterfalls ?? 5_000);
+    this._complex_hints =
+      options.complex_troubleshoot_hints ?? VoiceSlaGovernor.COMPLEX_TROUBLESHOOT_HINTS;
   }
 
   /** Choose per-message effort while keeping top-level prompt cache immutable. */
   public chooseMessageEffort(utterance: string): MessageEffort {
     const lower = utterance.toLowerCase();
-    if (VoiceSlaGovernor.COMPLEX_TROUBLESHOOT_HINTS.some((h) => lower.includes(h))) {
+    if (this._complex_hints.some((h) => lower.includes(h.toLowerCase()))) {
       return "medium";
     }
     return "low";
@@ -134,6 +141,9 @@ export class VoiceSlaGovernor {
       within_800ms_sla: e2e <= this.target_e2e_ms,
     };
     this._waterfalls.push(wf);
+    if (this._waterfalls.length > this.max_waterfalls) {
+      this._waterfalls.splice(0, this._waterfalls.length - this.max_waterfalls);
+    }
     return wf;
   }
 

@@ -47,13 +47,13 @@ export class ToolResultEnvelope {
 
     if (this.status === "error") {
       if (this.ok) {
-        throw new Error("Error envelope must have ok=False");
+        throw new Error("Error envelope must have ok=false");
       }
       if (!this.error_code || !this.hint || !this.hint.trim()) {
         throw new Error("Error envelope must include non-empty error_code and self-healing hint");
       }
     } else if (!this.ok) {
-      throw new Error("Non-error envelope must have ok=True");
+      throw new Error("Non-error envelope must have ok=true");
     }
   }
 

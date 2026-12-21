@@ -156,15 +156,14 @@ describe("MeowHarness <-> Standalone MeowWiki connector", () => {
       expect((zipBombErr as PolicyDeniedError).error_code).toBe("SKILL_ZIP_BOMB");
 
       // 5. HTTP MeowWikiSkillPuller uses POST /v1/wiki/export/skill-pack with JSON { skill_name },
-      //    and MeowWikiKnowledgeTool falls back empty snippet "" to title.
-      const calls: Array<{ url: string; method: string; body: string | undefined }> = [];
-      const origFetch = globalThis.fetch;
-      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      //    enforces redirect="manual" & SSRF validation, and MeowWikiKnowledgeTool falls back empty snippet "" to title.
+      const calls: Array<{ url: string; method: string; body: string | undefined; redirect: string | undefined }> = [];
+      const mockFetch = async (urlStr: string, init: RequestInit): Promise<Response> => {
         calls.push({
           url: urlStr,
-          method: init?.method ?? "GET",
-          body: typeof init?.body === "string" ? init.body : undefined,
+          method: init.method ?? "GET",
+          body: typeof init.body === "string" ? init.body : undefined,
+          redirect: init.redirect,
         });
         if (urlStr.endsWith("/v1/wiki/export/skill-pack")) {
           return new Response(new Uint8Array(validZip), {
@@ -178,34 +177,37 @@ describe("MeowHarness <-> Standalone MeowWiki connector", () => {
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
-      }) as typeof globalThis.fetch;
-      try {
-        const httpPuller = new MeowWikiSkillPuller({
-          skillsRoot: skillsDir,
-          wikiBaseUrl: "http://meowwiki.internal:8020",
-          serviceToken: "wiki-svc-tok",
-        });
-        await httpPuller.pullAndInstall({ principal, skillName: "http-post-skill" });
-        expect(calls[0]!.url).toBe("http://meowwiki.internal:8020/v1/wiki/export/skill-pack");
-        expect(calls[0]!.method).toBe("POST");
-        expect(JSON.parse(calls[0]!.body ?? "{}")).toEqual({ skill_name: "http-post-skill" });
+      };
+      const publicResolver = async (): Promise<string[]> => ["93.184.216.34"];
 
-        const httpReg = new ModelContextHandleRegistry();
-        const httpTool = new MeowWikiKnowledgeTool({
-          registry: httpReg,
-          wikiBaseUrl: "http://meowwiki.internal:8020",
-          serviceToken: "wiki-svc-tok",
-        });
-        const searchRes = await httpTool.execute({
-          arguments: { query: "fallback", top_k: 3 },
-          principal,
-        });
-        const ev = (searchRes.data as { evidence: Array<Record<string, unknown>> }).evidence;
-        expect(ev).toHaveLength(1);
-        expect(ev[0]!["verbatim_text"]).toBe("Fallback Title");
-      } finally {
-        globalThis.fetch = origFetch;
-      }
+      const httpPuller = new MeowWikiSkillPuller({
+        skillsRoot: skillsDir,
+        wikiBaseUrl: "https://wiki.example.org",
+        serviceToken: "wiki-svc-tok",
+        ssrfResolver: publicResolver,
+        fetchImpl: mockFetch,
+      });
+      await httpPuller.pullAndInstall({ principal, skillName: "http-post-skill" });
+      expect(calls[0]!.url).toBe("https://wiki.example.org/v1/wiki/export/skill-pack");
+      expect(calls[0]!.method).toBe("POST");
+      expect(calls[0]!.redirect).toBe("manual");
+      expect(JSON.parse(calls[0]!.body ?? "{}")).toEqual({ skill_name: "http-post-skill" });
+
+      const httpReg = new ModelContextHandleRegistry();
+      const httpTool = new MeowWikiKnowledgeTool({
+        registry: httpReg,
+        wikiBaseUrl: "https://wiki.example.org",
+        serviceToken: "wiki-svc-tok",
+        ssrfResolver: publicResolver,
+        fetchImpl: mockFetch,
+      });
+      const searchRes = await httpTool.execute({
+        arguments: { query: "fallback", top_k: 3 },
+        principal,
+      });
+      const ev = (searchRes.data as { evidence: Array<Record<string, unknown>> }).evidence;
+      expect(ev).toHaveLength(1);
+      expect(ev[0]!["verbatim_text"]).toBe("Fallback Title");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

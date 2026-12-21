@@ -66,6 +66,7 @@ export const PROVIDER_PROFILES: Readonly<Record<S2SProviderKind, S2SProviderProf
 
 export class ParallelAuditLog {
   public readonly entries: Array<Record<string, unknown>> = [];
+  private readonly maxEntries = 2_000;
 
   public record(options: {
     itemId: string;
@@ -79,6 +80,9 @@ export class ParallelAuditLog {
       transcript: options.transcript,
       revision: options.revision,
     });
+    if (this.entries.length > this.maxEntries) {
+      this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
   }
 }
 
@@ -147,6 +151,10 @@ export class NativeS2SEngine implements RealtimeVoiceEngine {
     transcript: string;
     revision: number;
   }): string {
+    if (this.transcriptionsByItemId.size >= 2_000) {
+      const oldestKey = this.transcriptionsByItemId.keys().next().value;
+      if (oldestKey !== undefined) this.transcriptionsByItemId.delete(oldestKey);
+    }
     this.transcriptionsByItemId.set(options.itemId, options.transcript);
     this.audit_log.record({
       itemId: options.itemId,
@@ -242,6 +250,9 @@ export class NativeS2SEngine implements RealtimeVoiceEngine {
       audio_end_ms: Math.round(options.audioEndMs),
     };
     this.cancelledItemsList.push(event);
+    if (this.cancelledItemsList.length > 500) {
+      this.cancelledItemsList.splice(0, this.cancelledItemsList.length - 500);
+    }
     return event;
   }
 

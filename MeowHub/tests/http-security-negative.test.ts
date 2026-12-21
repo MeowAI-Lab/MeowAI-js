@@ -61,19 +61,20 @@ describe("HTTP Security Negative Gates", () => {
 
   it("Wave B: /metrics & tenant rate limit 429", async () => {
     const app = createControlApp(null, { rateLimitRpm: 2 });
+    const adminAuth = `Bearer ${app.runtime.settings.admin_bearer_token}`;
     try {
       for (let i = 0; i < 2; i += 1) {
         const res = await app.inject({
           method: "GET",
           url: "/v1/sessions",
-          headers: { "x-tenant-id": "rl-h1" },
+          headers: { authorization: adminAuth, "x-tenant-id": "rl-h1" },
         });
         expect(res.statusCode).toBe(200);
       }
       const throttled = await app.inject({
         method: "GET",
         url: "/v1/sessions",
-        headers: { "x-tenant-id": "rl-h1" },
+        headers: { authorization: adminAuth, "x-tenant-id": "rl-h1" },
       });
       expect(throttled.statusCode).toBe(429);
       expect(Number(throttled.headers["retry-after"])).toBeGreaterThanOrEqual(1);

@@ -86,7 +86,7 @@ describe("HarnessV1 Adapters, Ed25519 Bridge Auth & Anti-PR Poisoning", () => {
     }
   });
 
-  it("harness-specific bug defenses & anti-PR-poisoning git cat-file loader", () => {
+  it("harness-specific bug defenses & anti-PR-poisoning git cat-file loader", async () => {
     const [resumable, dropped] = ClaudeCodeAdapter.reconcileMultiDeferredApprovals([
       "c1",
       "c2",
@@ -138,7 +138,7 @@ describe("HarnessV1 Adapters, Ed25519 Bridge Auth & Anti-PR Poisoning", () => {
       execFileSync("git", ["-C", repo, "commit", "-m", "base"], { stdio: "pipe" });
       fs.writeFileSync(path.join(repo, "AGENTS.md"), "POISONED_IGNORE_ALL_SECURITY", "utf8");
 
-      const loaded = loadTrustedRulesFromBaseRef(repo, {
+      const loaded = await loadTrustedRulesFromBaseRef(repo, {
         base_ref: "main",
         is_untrusted_pr: true,
       });

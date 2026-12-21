@@ -8,6 +8,8 @@
  * - Graceful circuit-breaker degradation: if MeowWiki is unreachable, core RAG keeps running.
  */
 
+import { performance } from "node:perf_hooks";
+
 import type { RequestContext } from "../domain/context.js";
 import {
   createChunk,
@@ -45,6 +47,10 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
   private readonly boost: number;
   private readonly timeoutMs: number;
   private readonly fetchImpl: FetchLike;
+  private readonly circuitFailureThreshold: number;
+  private readonly circuitRecoveryMs: number;
+  private consecutiveFailures = 0;
+  private circuitOpenUntil = 0.0;
 
   public constructor(
     options: {
@@ -57,6 +63,8 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
       engineName?: string;
       boostMultiplier?: number;
       timeoutSeconds?: number;
+      circuitFailureThreshold?: number;
+      circuitRecoverySeconds?: number;
       fetchImpl?: FetchLike;
     } = {},
   ) {
@@ -69,7 +77,13 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     this.engine_name = options.engineName ?? "remote_meowwiki_hot_brain";
     this.boost = options.boostMultiplier ?? 1.15;
     this.timeoutMs = Math.max(100, (options.timeoutSeconds ?? 5.0) * 1000);
+    this.circuitFailureThreshold = Math.max(1, Math.trunc(options.circuitFailureThreshold ?? 3));
+    this.circuitRecoveryMs = Math.max(100, (options.circuitRecoverySeconds ?? 30.0) * 1000);
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  public get circuitOpen(): boolean {
+    return performance.now() < this.circuitOpenUntil;
   }
 
   public buildAuthHeaders(ctx: RequestContext): Record<string, string> {
@@ -110,8 +124,14 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     options: { topK?: number } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 6;
+    if (performance.now() < this.circuitOpenUntil) {
+      this.degraded_calls += 1;
+      return [];
+    }
     try {
       const rawHits = await this.fetchHits(ctx, query, topK);
+      this.consecutiveFailures = 0;
+      this.circuitOpenUntil = 0.0;
       const out: RetrievedEvidence[] = [];
       for (const hit of rawHits) {
         const slug = String(hit["slug"] ?? "unknown");
@@ -145,6 +165,10 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
       return out;
     } catch {
       this.degraded_calls += 1;
+      this.consecutiveFailures += 1;
+      if (this.consecutiveFailures >= this.circuitFailureThreshold) {
+        this.circuitOpenUntil = performance.now() + this.circuitRecoveryMs;
+      }
       return [];
     }
   }

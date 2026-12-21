@@ -175,6 +175,10 @@ export class SevenStagePreRouter {
     this.conflict_margin_threshold = options.conflictMarginThreshold ?? 0.15;
   }
 
+  public close(): void {
+    this.fts?.close();
+  }
+
   public async route(options: {
     text: string;
     principal: Principal;
@@ -315,8 +319,9 @@ export class SevenStagePreRouter {
         stateText: stripped,
         options: cats,
         abstainLabel: "insufficient_evidence",
-        minConfidence: this.high_conf_threshold,
-        minMargin: this.conflict_margin_threshold,
+        minConfidence: this.low_conf_threshold,
+        minMargin: 0.0,
+        tenantId: options.principal.tenant_id,
       });
       const calP = verdict.calibrated_probability;
       const margin = verdict.margin_top2;
@@ -359,7 +364,7 @@ export class SevenStagePreRouter {
           model_tier: verdict.model_used,
           effort: "low",
           direct_payload: null,
-          requires_clarification: margin < this.conflict_margin_threshold,
+          requires_clarification: true,
           escalation: null,
         });
       }

@@ -35,7 +35,11 @@ export interface RerankerProvider {
 }
 
 export interface DocumentStore {
-  upsertDocument(doc: Document, chunks: readonly Chunk[]): Promise<void>;
+  upsertDocument(
+    doc: Document,
+    chunks: readonly Chunk[],
+    options?: { callerCtx?: RequestContext | null },
+  ): Promise<void>;
   deleteDocument(ctx: RequestContext, docId: string): Promise<boolean>;
   getDocument(ctx: RequestContext, docId: string): Promise<Document | null>;
   listDocuments(
@@ -56,7 +60,10 @@ export interface DocumentStore {
 }
 
 export interface VectorIndex {
-  upsertChunks(chunks: readonly Chunk[]): Promise<void>;
+  upsertChunks(
+    chunks: readonly Chunk[],
+    options?: { callerCtx?: RequestContext | null },
+  ): Promise<void>;
   deleteDocumentChunks(ctx: RequestContext, docId: string): Promise<number>;
   searchHybrid(
     ctx: RequestContext,

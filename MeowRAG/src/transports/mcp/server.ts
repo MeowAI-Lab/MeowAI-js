@@ -114,9 +114,12 @@ export function buildMcpServer(
           topK: Math.max(safeK * 3, 15),
           category,
         });
-        const ranked = await container.rerank_pipeline.execute(query, [[1.0, candidates]], {
-          topK: safeK,
-        });
+        const rerankRes = await container.rerank_pipeline.executeWithMeta(
+          query,
+          [[1.0, candidates]],
+          { topK: safeK },
+        );
+        const ranked = rerankRes.items;
         const items: Array<Record<string, unknown>> = [];
         let budgetBytes = maxResponseBytes;
         for (const ev of ranked) {
@@ -269,7 +272,7 @@ export function buildMcpServer(
         let token: string;
         let task: Promise<import("../../domain/models.js").QueryResponse>;
         if (continuation_token) {
-          const existing = container.active_runs.getTask(continuation_token);
+          const existing = container.active_runs.getTask(continuation_token, ctx);
           if (!existing) {
             throw new McpError(
               ErrorCode.InvalidParams,
@@ -279,11 +282,14 @@ export function buildMcpServer(
           token = continuation_token;
           task = existing;
         } else {
-          token = `cont_${crypto.randomBytes(6).toString("hex")}`;
+          token = `cont_${crypto.randomBytes(16).toString("base64url")}`;
           const req = QueryRequestSchema.parse({ question, mode });
           task = container.executeQuery(ctx, req);
           task.catch(() => undefined);
-          container.active_runs.registerTask(token, task);
+          container.active_runs.registerTask(token, task, {
+            tenantId: ctx.tenant_id,
+            userId: ctx.user_id,
+          });
         }
 
         let race:
@@ -292,7 +298,7 @@ export function buildMcpServer(
         try {
           race = await raceWithTimeout(task, timeoutMs);
         } catch (err) {
-          container.active_runs.popTask(token);
+          container.active_runs.popTask(token, ctx);
           throw err;
         }
         if (race.timedOut) {
@@ -303,9 +309,18 @@ export function buildMcpServer(
           });
         }
 
-        container.active_runs.popTask(token);
+        container.active_runs.popTask(token, ctx);
         const result = race.value;
-        const [safeAnswer, truncated] = truncateUtf8Bytes(result.answer, {
+        const redactedAnswer = (await container.pii_gateway.redactForHumanUi(result.answer))
+          .redacted_text;
+        const redactedCitations = await Promise.all(
+          result.citations.map(async (c) => ({
+            ...c,
+            verbatim_quote: (await container.pii_gateway.redactForHumanUi(c.verbatim_quote))
+              .redacted_text,
+          })),
+        );
+        const [safeAnswer, truncated] = truncateUtf8Bytes(redactedAnswer, {
           maxBytes: maxResponseBytes,
         });
         return toolJsonResult({
@@ -317,7 +332,7 @@ export function buildMcpServer(
           refusal_reason: result.refusal_reason,
           turns_used: result.turns_used,
           cost_usd_exact: result.cost_usd_exact,
-          citations: result.citations,
+          citations: redactedCitations,
         });
       } catch (err) {
         if (err instanceof McpError) {
@@ -342,15 +357,23 @@ export function buildMcpServer(
       mimeType: "text/markdown",
     },
     async (uri, variables) => {
-      const ctx = activeCtx();
-      const docId = String(variables["doc_id"] ?? "");
-      const doc = await container.doc_store.getDocument(ctx, docId);
-      const text = doc
-        ? truncateUtf8Bytes(doc.content, { maxBytes: maxResponseBytes })[0]
-        : `Document '${docId}' not found or access denied.`;
-      return {
-        contents: [{ uri: uri.href, mimeType: "text/markdown", text }],
-      };
+      try {
+        container.control_plane.assertServiceAvailable();
+        const ctx = activeCtx();
+        const docId = String(variables["doc_id"] ?? "");
+        const doc = await container.doc_store.getDocument(ctx, docId);
+        const text = doc
+          ? truncateUtf8Bytes(doc.content, { maxBytes: maxResponseBytes })[0]
+          : `Document '${docId}' not found or access denied.`;
+        return {
+          contents: [{ uri: uri.href, mimeType: "text/markdown", text }],
+        };
+      } catch (err) {
+        if (err instanceof MeowRAGError) {
+          throw new McpError(ErrorCode.InvalidRequest, err.safePublicMessage);
+        }
+        throw new McpError(ErrorCode.InternalError, "Resource read failed.");
+      }
     },
   );
 

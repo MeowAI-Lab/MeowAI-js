@@ -3,12 +3,12 @@
  */
 
 import crypto from "node:crypto";
-import { Rational } from "@meowai/core";
+import { isDevEnvironment, Rational } from "@meowai/core";
 
 import { createTeamBudgetPolicy, TeamFinOpsLedger } from "./billing/ledger.js";
 import { UnifiedModelRouter } from "./billing/llm-router.js";
 import { AtomicBoundedRateLimiter, DrfFairScheduler } from "./billing/rate-limit-drf.js";
-import { HubSettings } from "./config.js";
+import { HubSettings, RuntimeProfile } from "./config.js";
 import { createBridgeAuthKeypair, type HostBridgeKeyPair } from "./crypto/bridge-auth.js";
 import { Aes256GcmVaultCipher, PinnedKeyRegistry } from "./crypto/jcs-receipts.js";
 import { AuthzDeniedError, EnterpriseIdentityAndScimManager } from "./governance/auth-scim.js";
@@ -53,6 +53,7 @@ export interface HostedSessionRecord {
   readonly principal_id: string;
   readonly attribution: BillingAttribution;
   readonly harness_kind: HarnessKind;
+  readonly requested_sandbox_backend: SandboxBackendKind;
   readonly sandbox: NetworkSandboxSession;
   readonly sandbox_env: Record<string, string>;
   readonly bridge_keypair: HostBridgeKeyPair;
@@ -102,6 +103,9 @@ export class MeowHubRuntime {
     );
     this.key_registry = PinnedKeyRegistry.createDefaultDevRegistry();
 
+    const isProd =
+      this.settings.profile === RuntimeProfile.PRODUCTION ||
+      !isDevEnvironment(this.settings.environment);
     this.dns_guard = new DialTimeDnsPinningGuard({
       allowedDomains: [
         "api.openai.com",
@@ -110,13 +114,15 @@ export class MeowHubRuntime {
         "api.github.com",
         "s3.cn-shanghai.amazonaws.com",
       ],
-      resolverOverride: {
-        "api.openai.com": ["104.18.7.192"],
-        "api.anthropic.com": ["160.79.104.10"],
-        "generativelanguage.googleapis.com": ["142.250.72.202"],
-        "api.github.com": ["140.82.121.6"],
-        "s3.cn-shanghai.amazonaws.com": ["52.219.88.10"],
-      },
+      resolverOverride: isProd
+        ? {}
+        : {
+            "api.openai.com": ["104.18.7.192"],
+            "api.anthropic.com": ["160.79.104.10"],
+            "generativelanguage.googleapis.com": ["142.250.72.202"],
+            "api.github.com": ["140.82.121.6"],
+            "s3.cn-shanghai.amazonaws.com": ["52.219.88.10"],
+          },
     });
     this.broker = new ZeroCredentialBroker({
       max_body_bytes: this.settings.proxy_max_body_sub_bytes,
@@ -274,38 +280,56 @@ export class MeowHubRuntime {
 
     const sid = `mhs_${crypto.randomBytes(6).toString("hex")}`;
     const bridgeKp = createBridgeAuthKeypair(sid);
+    const createdBindingIds: string[] = [];
 
-    const bGh = this.broker.registerBinding({
-      binding_id: `gh_${sid}`,
-      real_secret:
-        process.env["MEOWHUB_UPSTREAM_GITHUB_TOKEN"] || `meowhub-dev-scoped-gh-${sid}`,
-      allowed_host: "api.github.com",
-      allowed_path_prefix: "/repos/org-default/",
-    });
-    const bLlm = this.broker.registerBinding({
-      binding_id: `llm_${sid}`,
-      real_secret:
-        process.env["MEOWHUB_UPSTREAM_LLM_KEY"] || `meowhub-dev-upstream-llm-${sid}`,
-      allowed_host: "api.anthropic.com",
-      allowed_path_prefix: "/v1/",
-    });
-    this.dlp.registerSecret(bGh.real_secret);
-    this.dlp.registerSecret(bLlm.real_secret);
-    const placeholders = {
-      GITHUB_TOKEN: bGh.placeholder,
-      ANTHROPIC_API_KEY: bLlm.placeholder,
-    };
+    let bGh;
+    let bLlm;
+    let sbx: NetworkSandboxSession;
+    let sbxEnv: Record<string, string>;
+    try {
+      bGh = this.broker.registerBinding({
+        binding_id: `gh_${sid}`,
+        real_secret:
+          process.env["MEOWHUB_UPSTREAM_GITHUB_TOKEN"] || `meowhub-dev-scoped-gh-${sid}`,
+        allowed_host: "api.github.com",
+        allowed_path_prefix: `/repos/${orgId}/`,
+      });
+      createdBindingIds.push(bGh.binding_id);
 
-    const proxyUrl = `http://${this.settings.egress_proxy_host}:${this.settings.egress_proxy_port}`;
-    const [sbx, sbxEnv] = createLocalIsolatedSandbox({
-      session_id: sid,
-      egress_proxy_url: proxyUrl,
-      bridge_public_key_env: bridgeKp.sandboxEnvFragment(),
-      placeholders,
-    });
-    (sbx as { backend_kind: SandboxBackendKind }).backend_kind = sandboxBackend;
-    sbx.setNetworkPolicy(["api.github.com", "api.anthropic.com", "api.openai.com"]);
-    this.reaper.track(sbx, { session_id: sid });
+      bLlm = this.broker.registerBinding({
+        binding_id: `llm_${sid}`,
+        real_secret:
+          process.env["MEOWHUB_UPSTREAM_LLM_KEY"] || `meowhub-dev-upstream-llm-${sid}`,
+        allowed_host: "api.anthropic.com",
+        allowed_path_prefix: "/v1/",
+      });
+      createdBindingIds.push(bLlm.binding_id);
+
+      this.dlp.registerSecret(bGh.real_secret);
+      this.dlp.registerSecret(bLlm.real_secret);
+      const placeholders = {
+        GITHUB_TOKEN: bGh.placeholder,
+        ANTHROPIC_API_KEY: bLlm.placeholder,
+      };
+
+      const proxyUrl = `http://${this.settings.egress_proxy_host}:${this.settings.egress_proxy_port}`;
+      [sbx, sbxEnv] = createLocalIsolatedSandbox({
+        session_id: sid,
+        egress_proxy_url: proxyUrl,
+        bridge_public_key_env: bridgeKp.sandboxEnvFragment(),
+        placeholders,
+      });
+      // Keep sbx.backend_kind truthful (LOCAL_ISOLATED); record requested_sandbox_backend separately
+      sbx.setNetworkPolicy(["api.github.com", "api.anthropic.com", "api.openai.com"]);
+      this.reaper.track(sbx, { session_id: sid });
+    } catch (err) {
+      this.reaper.killForSession(sid);
+      for (const bid of createdBindingIds) {
+        this.broker.revokeBinding(bid);
+      }
+      this.drf.releaseSandbox(tenantKey, { vcpus: 2.0, ramGb: 4.0 });
+      throw err;
+    }
 
     const adapter = ADAPTER_REGISTRY[harnessKind];
     let handle: HarnessSessionHandle;
@@ -321,6 +345,9 @@ export class MeowHubRuntime {
       });
     } catch (err) {
       this.reaper.killForSession(sid);
+      for (const bid of createdBindingIds) {
+        this.broker.revokeBinding(bid);
+      }
       this.drf.releaseSandbox(tenantKey, { vcpus: 2.0, ramGb: 4.0 });
       throw err;
     }
@@ -347,7 +374,7 @@ export class MeowHubRuntime {
       principalId,
       action: "sessions:create",
       outcome: "allow",
-      detail: `session=${sid} harness=${harnessKind} sandbox=${sbx.sandbox_id}`,
+      detail: `session=${sid} harness=${harnessKind} sandbox=${sbx.sandbox_id} effective_backend=${sbx.backend_kind} requested_backend=${sandboxBackend}`,
     });
 
     const rec: HostedSessionRecord = {
@@ -355,6 +382,7 @@ export class MeowHubRuntime {
       principal_id: principalId,
       attribution: attr,
       harness_kind: harnessKind,
+      requested_sandbox_backend: sandboxBackend,
       sandbox: sbx,
       sandbox_env: sbxEnv,
       bridge_keypair: bridgeKp,
@@ -363,7 +391,7 @@ export class MeowHubRuntime {
       trace_snapshot: traceSnap,
       created_at: utcNowIso(),
       status: "active",
-      binding_ids: [bGh.binding_id, bLlm.binding_id],
+      binding_ids: createdBindingIds,
     };
     this._sessions.set(sid, rec);
     return rec;
@@ -386,53 +414,65 @@ export class MeowHubRuntime {
     const effectiveModel =
       softWarn && downgradeModel ? downgradeModel : rec.attribution.model_id;
 
-    const routed = this.router.prepareRequest({
-      orgId: rec.attribution.org_id,
-      targetProvider: effectiveModel.includes("claude") ? "anthropic" : "openai",
-      modelId: effectiveModel,
-      systemPrefix: "MeowHub-Enterprise-System-Prefix",
-      frozenTools: ["read", "write", "edit", "bash", "grep", "glob"],
-    });
-
-    const kbHits = this.mcp_gateway.queryEnterpriseKnowledge({
-      tenant_id: rec.attribution.org_id,
-      question: input.prompt,
-    });
-
-    const adapter = ADAPTER_REGISTRY[rec.harness_kind];
-    const frames = await adapter.doPromptTurn(rec.handle, { prompt: input.prompt });
-
+    let routed;
+    let kbHits;
+    let frames;
     let pendingTicketDict: Record<string, unknown> | null = null;
-    if (
-      input.trigger_prod_release_approval ||
-      input.prompt.includes("发布") ||
-      input.prompt.toLowerCase().includes("prod")
-    ) {
-      const opaRes = this.opa.evaluateToolCall({
-        responseTurnId: `turn_${rec.handle.seq}`,
-        toolName: "deploy_prod_release",
-        args: { release: "service-v1.0.0", target: "prod-cluster" },
+    try {
+      routed = this.router.prepareRequest({
+        orgId: rec.attribution.org_id,
+        targetProvider: effectiveModel.includes("claude") ? "anthropic" : "openai",
+        modelId: effectiveModel,
+        systemPrefix: "MeowHub-Enterprise-System-Prefix",
+        frozenTools: ["read", "write", "edit", "bash", "grep", "glob"],
       });
-      if (opaRes.decision === "user_approval") {
-        const ticket = this.hitl.createTicket({
-          session_id: sessionId,
-          org_id: rec.attribution.org_id,
-          tool_call_id: `tc_${crypto.randomBytes(4).toString("hex")}`,
-          tool_name: "deploy_prod_release",
+
+      kbHits = this.mcp_gateway.queryEnterpriseKnowledge({
+        tenant_id: rec.attribution.org_id,
+        question: input.prompt,
+      });
+
+      const adapter = ADAPTER_REGISTRY[rec.harness_kind];
+      frames = await adapter.doPromptTurn(rec.handle, { prompt: input.prompt });
+
+      if (
+        input.trigger_prod_release_approval ||
+        input.prompt.includes("发布") ||
+        input.prompt.toLowerCase().includes("prod")
+      ) {
+        const opaRes = this.opa.evaluateToolCall({
+          responseTurnId: `turn_${rec.handle.seq}`,
+          toolName: "deploy_prod_release",
           args: { release: "service-v1.0.0", target: "prod-cluster" },
         });
-        rec.status = "awaiting_approval";
-        const payload = {
-          ticket_id: ticket.ticket_id,
-          tool_name: ticket.tool_name,
-          plan_hash: ticket.plan_hash,
-          action_digest: ticket.action_digest,
-          hmac_signature: ticket.hmac_signature,
-          args: ticket.args,
-        };
-        rec.handle.emit("tool_approval_request", payload);
-        pendingTicketDict = payload;
+        if (opaRes.decision === "user_approval") {
+          const ticket = this.hitl.createTicket({
+            session_id: sessionId,
+            org_id: rec.attribution.org_id,
+            tool_call_id: `tc_${crypto.randomBytes(4).toString("hex")}`,
+            tool_name: "deploy_prod_release",
+            args: { release: "service-v1.0.0", target: "prod-cluster" },
+          });
+          rec.status = "awaiting_approval";
+          // Security invariant: NEVER emit hmac_signature in SSE/history frames or prompt response!
+          // Authorized approver clients (MeowConsole) compute the HMAC independently using MEOWHUB_HMAC_SIGNING_SECRET.
+          const payload = {
+            ticket_id: ticket.ticket_id,
+            session_id: ticket.session_id,
+            tool_call_id: ticket.tool_call_id,
+            tool_name: ticket.tool_name,
+            input_digest: ticket.input_digest,
+            plan_hash: ticket.plan_hash,
+            action_digest: ticket.action_digest,
+            args: ticket.args,
+          };
+          rec.handle.emit("tool_approval_request", payload);
+          pendingTicketDict = payload;
+        }
       }
+    } catch (err) {
+      this.finops.lockReservationFailClosed(reservation.reservation_id);
+      throw err;
     }
 
     const actualLlm = this.finops.commitLlmUsage(reservation.reservation_id, {
@@ -483,6 +523,7 @@ export class MeowHubRuntime {
       decision: string;
       hmac_signature: string;
       presented_args?: Record<string, unknown> | null;
+      approver_principal_id?: string | null;
     },
   ): Record<string, unknown> {
     const rec = this.requireSession(sessionId);
@@ -490,14 +531,15 @@ export class MeowHubRuntime {
       ticket_id: input.ticket_id,
       decision: input.decision,
       hmac_signature: input.hmac_signature,
+      expected_session_id: sessionId,
       presented_args: input.presented_args ?? null,
     });
     this.audit.appendPolicyMutation({
       orgId: rec.attribution.org_id,
-      principalId: rec.principal_id,
+      principalId: input.approver_principal_id ?? rec.principal_id,
       action: "sessions:approve",
       outcome: ok ? "allow" : "deny",
-      detail: `ticket=${input.ticket_id} code=${code}`,
+      detail: `session=${sessionId} ticket=${input.ticket_id} code=${code}`,
     });
     if (!ok || !ticket) {
       return { ok: false, code };
@@ -520,12 +562,13 @@ export class MeowHubRuntime {
     };
   }
 
-  /** Instant SCIM 2.0 offboarding: tombstone + cascade revoke keys/bindings + kill sandboxes. */
+  /** Instant SCIM 2.0 offboarding: tombstone + cascade to sponsored service accounts + revoke keys/bindings + kill sandboxes. */
   public scimOffboardUser(principalId: string): Record<string, unknown> {
+    const principal = this.identity.getPrincipal(principalId);
     const killSandboxes = (pid: string): string[] => {
       const killed: string[] = [];
       for (const rec of this._sessions.values()) {
-        if (rec.principal_id === pid && rec.status !== "killed") {
+        if (rec.principal_id === pid && rec.status !== "killed" && rec.status !== "closed") {
           killed.push(...this.reaper.killForSession(rec.session_id));
           for (const bid of rec.binding_ids) {
             this.broker.revokeBinding(bid);
@@ -541,8 +584,9 @@ export class MeowHubRuntime {
       on_revoke_vault_binding: (bid) => this.broker.revokeBinding(bid),
       on_kill_user_sandboxes: killSandboxes,
     });
+    const effectiveOrgId = String(res["org_id"] ?? principal?.org_id ?? "org-default");
     this.audit.appendPolicyMutation({
-      orgId: "org-default",
+      orgId: effectiveOrgId,
       principalId: "scim-idp",
       action: "scim:offboard_instant_kill",
       outcome: "executed",
@@ -553,6 +597,9 @@ export class MeowHubRuntime {
 
   public closeSession(sessionId: string): SessionSummary {
     const rec = this.requireSession(sessionId);
+    if (rec.status === "closed" || rec.status === "killed") {
+      return this.summarizeSession(sessionId);
+    }
     this.reaper.killForSession(sessionId);
     for (const bid of rec.binding_ids) {
       this.broker.revokeBinding(bid);
@@ -561,6 +608,18 @@ export class MeowHubRuntime {
     rec.status = "closed";
     rec.handle.emit("durable", { event: "run_completed", reason: "closed" });
     return this.summarizeSession(sessionId);
+  }
+
+  public close(): void {
+    for (const rec of this._sessions.values()) {
+      if (rec.status !== "closed" && rec.status !== "killed") {
+        this.closeSession(rec.session_id);
+      }
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   public summarizeSession(sessionId: string): SessionSummary {
@@ -573,6 +632,7 @@ export class MeowHubRuntime {
       session_id: rec.session_id,
       harness_kind: rec.harness_kind,
       sandbox_backend: rec.sandbox.backend_kind,
+      requested_sandbox_backend: rec.requested_sandbox_backend,
       sandbox_id: rec.sandbox.sandbox_id,
       token_in_sandbox: rec.sandbox.token_in_sandbox,
       permission_tier: rec.handle.permission_tier,
@@ -585,8 +645,15 @@ export class MeowHubRuntime {
     };
   }
 
-  public listSessions(): SessionSummary[] {
-    return Array.from(this._sessions.keys(), (sid) => this.summarizeSession(sid));
+  public listSessions(options: { org_id?: string | null } = {}): SessionSummary[] {
+    const out: SessionSummary[] = [];
+    for (const rec of this._sessions.values()) {
+      if (options.org_id != null && rec.attribution.org_id !== options.org_id) {
+        continue;
+      }
+      out.push(this.summarizeSession(rec.session_id));
+    }
+    return out;
   }
 
   public readHistory(sessionId: string, options: { since_seq?: number } = {}): HarnessEventFrame[] {

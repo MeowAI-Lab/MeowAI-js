@@ -18,11 +18,11 @@ function validateStrictSchemaNode(schema: Record<string, unknown>, depth = 0): v
   const nodeType = schema["type"];
   if (nodeType === "object") {
     if (schema["additionalProperties"] !== false) {
-      throw new Error("Strict JSON Schema object must set additionalProperties=False");
+      throw new Error("Strict JSON Schema object must set additionalProperties=false");
     }
     const props = schema["properties"] ?? {};
     if (!props || typeof props !== "object" || Array.isArray(props)) {
-      throw new Error("Schema 'properties' must be a dict");
+      throw new Error("Schema 'properties' must be a plain object");
     }
     const reqArr = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : [];
     const req = new Set(reqArr);
@@ -78,6 +78,7 @@ export class ToolSpec implements ToolSpecData {
   public readonly idempotent: boolean;
   public readonly defer_loading: boolean;
   public readonly timeout_seconds: number;
+  public readonly has_explicit_schema: boolean;
 
   public constructor(input: {
     name: string;
@@ -121,6 +122,7 @@ export class ToolSpec implements ToolSpecData {
     this.idempotent = input.idempotent ?? true;
     this.defer_loading = input.defer_loading ?? false;
     this.timeout_seconds = timeout;
+    this.has_explicit_schema = input.input_schema !== undefined;
     Object.freeze(this);
   }
 }

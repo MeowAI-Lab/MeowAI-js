@@ -106,7 +106,8 @@ export interface VoiceSettingsInput extends MeowBaseSettingsInput {
   media_worker_max_inflight_packets?: number;
   media_worker_max_inflight_bytes?: number;
   media_worker_rss_restart_mb?: number;
-  openblas_num_threads?: number;
+  media_worker_use_worker_thread?: boolean;
+  media_worker_job_timeout_ms?: number;
   reconnect_max_attempts?: number;
   reconnect_max_session_reconnects?: number;
   reconnect_base_delay_s?: number;
@@ -176,7 +177,8 @@ export class VoiceSettings extends MeowBaseSettings {
   public readonly media_worker_max_inflight_packets: number;
   public readonly media_worker_max_inflight_bytes: number;
   public readonly media_worker_rss_restart_mb: number;
-  public readonly openblas_num_threads: number;
+  public readonly media_worker_use_worker_thread: boolean;
+  public readonly media_worker_job_timeout_ms: number;
 
   public readonly reconnect_max_attempts: number;
   public readonly reconnect_max_session_reconnects: number;
@@ -400,8 +402,18 @@ export class VoiceSettings extends MeowBaseSettings {
     this.media_worker_rss_restart_mb =
       init.media_worker_rss_restart_mb ??
       readEnvInt(env, "MEOWVOICE_MEDIA_WORKER_RSS_RESTART_MB", 400);
-    this.openblas_num_threads =
-      init.openblas_num_threads ?? readEnvInt(env, "MEOWVOICE_OPENBLAS_NUM_THREADS", 1);
+    this.media_worker_use_worker_thread =
+      init.media_worker_use_worker_thread ??
+      readEnvBool(
+        env,
+        "MEOWVOICE_MEDIA_WORKER_USE_WORKER_THREAD",
+        profile === RuntimeProfile.PRODUCTION,
+      );
+    this.media_worker_job_timeout_ms = Math.max(
+      100,
+      init.media_worker_job_timeout_ms ??
+        readEnvInt(env, "MEOWVOICE_MEDIA_WORKER_JOB_TIMEOUT_MS", 10_000),
+    );
 
     this.reconnect_max_attempts =
       init.reconnect_max_attempts ?? readEnvInt(env, "MEOWVOICE_RECONNECT_MAX_ATTEMPTS", 3);

@@ -13,13 +13,15 @@ COPY MeowHarness/.agents /workspace/MeowHarness/.agents
 RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build \
     && cd /workspace/MeowHarness && npm ci --no-audit --no-fund && npm run build \
     && cd /workspace/MeowCore && npm prune --omit=dev --no-audit --no-fund \
-    && cd /workspace/MeowHarness && npm prune --omit=dev --no-audit --no-fund
+    && cd /workspace/MeowHarness && npm prune --omit=dev --no-audit --no-fund \
+    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 
 ENV NODE_ENV=production \
     MEOWHARNESS_HOST=0.0.0.0 \
-    MEOWHARNESS_PORT=8090
+    MEOWHARNESS_PORT=8090 \
+    MEOWHARNESS_SQLITE_PATH=/data/meowharness.db
 
 RUN groupadd -g 10001 meowharness \
     && useradd -u 10001 -g 10001 -m meowharness \

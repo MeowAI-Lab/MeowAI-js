@@ -123,7 +123,8 @@ describe("H3 & H4 security governance, skills, MCP, subagents & verifier probes"
     expect(astG.inspectCommand('rm ".env"').action).toBe(PolicyAction.DENY);
     expect(astG.inspectCommand("ls && sed -i 's/a/b/' x.py").action).toBe(PolicyAction.DENY);
     expect(astG.inspectCommand("lsof -i :80").action).toBe(PolicyAction.ASK);
-    expect(astG.inspectCommand("ls -la && pytest").action).toBe(PolicyAction.ALLOW);
+    expect(astG.inspectCommand("ls -la && wc -l package.json").action).toBe(PolicyAction.ALLOW);
+    expect(astG.inspectCommand("ls -la && vitest").action).toBe(PolicyAction.ASK);
 
     const opa = new OpaPolicyAdapter({
       mode: "shadow",
@@ -237,10 +238,9 @@ describe("H3 & H4 security governance, skills, MCP, subagents & verifier probes"
     expect(protoErr).toBeInstanceOf(ReceiptVerificationError);
     expect((protoErr as ReceiptVerificationError).error_code).toBe("UNPINNED_KEY");
 
-    // SignedReceipt signableBytes matches Python isoformat() (+00:00 without .000 on whole seconds)
+    // SignedReceipt signableBytes uses standard RFC 3339 / ISO-8601 UTC timestamps
     const signableText = apvR.signableBytes().toString("utf8");
-    expect(signableText).toContain("+00:00");
-    expect(signableText).not.toContain(".000");
+    expect(signableText).toContain("Z\"");
 
     ver.verifyAndConsume({
       approval: apvR,
@@ -406,7 +406,7 @@ describe("H3 & H4 security governance, skills, MCP, subagents & verifier probes"
         parentTools: tools,
         brief: "Sub",
       });
-      expect(fk.tools).toEqual(tools);
+      expect(fk.tools.map((t) => t.name)).toEqual(["read_file"]);
       expect(fk.child_principal.delegation_depth).toBe(1);
 
       const dag = new TaskDag();

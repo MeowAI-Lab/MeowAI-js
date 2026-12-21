@@ -10,11 +10,13 @@ COPY MeowGate/package.json MeowGate/package-lock.json MeowGate/tsconfig.json /wo
 COPY MeowGate/src /workspace/MeowGate/src
 
 RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
-    && cd /workspace/MeowGate && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
+    && cd /workspace/MeowGate && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    MEOWGATE_SQLITE_PATH=/data/meowgate.db
 RUN groupadd -g 10001 meowgate && useradd -u 10001 -g 10001 -m meowgate \
     && mkdir -p /data && chown -R 10001:10001 /data
 

@@ -204,11 +204,17 @@ function validateFilterBounds(group: FilterGroup, depth = 0, counter: { count: n
   }
 }
 
+export function escapeSqlLikeWildcards(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 function extractEvidenceField(ev: RetrievedEvidence, fieldName: FilterField): string {
   const chunk = ev.chunk;
   switch (fieldName) {
-    case "category":
-      return String(chunk.metadata["category"] ?? "");
+    case "category": {
+      const direct = chunk.metadata["category"] ?? chunk.metadata["doc_category"];
+      return typeof direct === "string" ? direct : direct != null ? String(direct) : "";
+    }
     case "doc_id":
       return chunk.doc_id;
     case "title":
@@ -290,11 +296,11 @@ export function compileFilterAstSql(
         params.push(String(pred.value));
         clauses.push(`${col} <> ${nextPlaceholder()}`);
       } else if (pred.op === "contains") {
-        params.push(`%${String(pred.value)}%`);
+        params.push(`%${escapeSqlLikeWildcards(String(pred.value))}%`);
         if (dialect === "postgres") {
-          clauses.push(`${col} ILIKE ${nextPlaceholder()}`);
+          clauses.push(`${col} ILIKE ${nextPlaceholder()} ESCAPE '\\'`);
         } else {
-          clauses.push(`LOWER(${col}) LIKE LOWER(${nextPlaceholder()})`);
+          clauses.push(`LOWER(${col}) LIKE LOWER(${nextPlaceholder()}) ESCAPE '\\'`);
         }
       } else if (pred.op === "in") {
         const vals = Array.isArray(pred.value) ? pred.value : [String(pred.value)];

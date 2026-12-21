@@ -1,12 +1,12 @@
 "use client";
 
 /**
- * Admin 3-Level Emergency Stop-Loss, 5-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
+ * Admin 3-Level Emergency Stop-Loss, 7-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
  */
 
 import React, { useCallback, useEffect, useState } from "react";
 import { Activity, RefreshCw, ShieldAlert } from "lucide-react";
-import { formatMicroUsd } from "@/shared/cost-math";
+import { formatMicroUsd, parseFractionOrDecimalToMicroUsd } from "@/shared/cost-math";
 import type { KillSwitchLevel } from "@/shared/protocol";
 import type { BackendHealthStatus } from "@/server/adapters/backend-adapters";
 import type { FeedbackScoreRecord, GenAiSpanRecord } from "@/server/telemetry/otel";
@@ -40,18 +40,18 @@ export default function OpsControlPage() {
 
   const loadAll = useCallback(async (probe = false) => {
     setProbing(probe);
-    const [authRes, opsRes] = await Promise.all([
-      fetch("/api/auth/persona"),
-      fetch(`/api/ops/health${probe ? "?probe=1" : ""}`),
-    ]);
+    const authRes = await fetch("/api/auth/persona");
     if (authRes.ok) {
       const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
     }
+    const opsRes = await fetch(`/api/ops/health?${probe ? "probe=1" : "detail=1"}`);
     if (opsRes.ok) {
-      const d = (await opsRes.json()) as OpsHealthPayload;
-      setData(d);
+      const d = (await opsRes.json()) as Partial<OpsHealthPayload>;
+      if (d.ops) {
+        setData(d as OpsHealthPayload);
+      }
     }
     setProbing(false);
   }, []);
@@ -59,10 +59,7 @@ export default function OpsControlPage() {
   useEffect(() => {
     let active = true;
     const run = async () => {
-      const [authRes, opsRes] = await Promise.all([
-        fetch("/api/auth/persona"),
-        fetch("/api/ops/health"),
-      ]);
+      const authRes = await fetch("/api/auth/persona");
       if (!active) return;
       if (authRes.ok) {
         const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
@@ -71,10 +68,12 @@ export default function OpsControlPage() {
           setCsrfToken(a.csrfToken);
         }
       }
+      const opsRes = await fetch("/api/ops/health?detail=1");
+      if (!active) return;
       if (opsRes.ok) {
-        const d = (await opsRes.json()) as OpsHealthPayload;
-        if (active) {
-          setData(d);
+        const d = (await opsRes.json()) as Partial<OpsHealthPayload>;
+        if (active && d.ops) {
+          setData(d as OpsHealthPayload);
         }
       }
     };
@@ -142,7 +141,7 @@ export default function OpsControlPage() {
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>探测 5 大后端实况</span>
+            <span>探测 7 大后端实况</span>
           </button>
         </div>
 
@@ -250,8 +249,17 @@ export default function OpsControlPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      const micro = BigInt(Math.round(Number(capInputUsd || "5") * 1_000_000));
-                      void mutateControl({ action: "update_spend_cap", capMicroUsd: micro.toString() });
+                      try {
+                        const raw = capInputUsd.trim();
+                        if (!raw) {
+                          setActionMsg("请输入合法的非负 USD 金额（例如 5.00）。");
+                          return;
+                        }
+                        const micro = parseFractionOrDecimalToMicroUsd(raw);
+                        void mutateControl({ action: "update_spend_cap", capMicroUsd: micro.toString() });
+                      } catch {
+                        setActionMsg("无效 USD 上限格式：请输入非负十进制数字或精确分数（例如 5.00 或 15/2）。");
+                      }
                     }}
                     className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
                   >
@@ -277,11 +285,11 @@ export default function OpsControlPage() {
               </div>
             </section>
 
-            {/* 5-Backend Health Probe Matrix */}
+            {/* 7-Backend Health Probe Matrix */}
             {data.backends.length > 0 && (
               <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <h2 className="mb-3 text-sm font-semibold text-white">5 大兄弟后端实况探针</h2>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+                <h2 className="mb-3 text-sm font-semibold text-white">7 大兄弟后端实况探针</h2>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                   {data.backends.map((b) => (
                     <div
                       key={b.kind}
@@ -294,7 +302,7 @@ export default function OpsControlPage() {
                       <div className="font-semibold text-white">{b.kind}</div>
                       <div className="text-[11px] text-slate-400">{b.baseUrl}</div>
                       <div className={`mt-1 font-mono text-[11px] ${b.online ? "text-emerald-300" : "text-slate-500"}`}>
-                        {b.online ? `ONLINE (${b.latencyMs}ms)` : "OFFLINE (Demo Mode Available)"}
+                        {b.online ? `ONLINE (${b.latencyMs}ms)` : "OFFLINE"}
                       </div>
                     </div>
                   ))}

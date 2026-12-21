@@ -391,20 +391,9 @@ export class ApprovalManager {
         );
       }
 
-      this.control.assertToolAvailable(ticket.action_type);
-
-      if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
-        return { ...ticket.execution_result, deduplicated: true };
-      }
+      this.control.assertWriteAllowed(ticket.action_type);
 
       const refNow = options.now ?? new Date();
-      if (refNow.getTime() > ticket.expires_at.getTime()) {
-        ticket.status = "EXPIRED";
-        throw new ReceiptVerificationError(
-          `Approval ticket ${JSON.stringify(options.ticketId)} has expired.`,
-        );
-      }
-
       verifyReceipt(options.humanReceipt, {
         registry: this.registry,
         expectedSchema: "human.approval.v1",
@@ -419,6 +408,17 @@ export class ApprovalManager {
         ticket,
         now: refNow,
       });
+
+      if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
+        return { ...ticket.execution_result, deduplicated: true };
+      }
+
+      if (refNow.getTime() > ticket.expires_at.getTime()) {
+        ticket.status = "EXPIRED";
+        throw new ReceiptVerificationError(
+          `Approval ticket ${JSON.stringify(options.ticketId)} has expired.`,
+        );
+      }
 
       const currentVersion = await options.getCurrentVersion(
         ctx.tenant_id,

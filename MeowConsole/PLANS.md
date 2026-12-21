@@ -17,6 +17,6 @@
 
 - `npm run typecheck`（`tsc --noEmit`，`strict: true` + `noUncheckedIndexedAccess`）：**0 errors**
 - `npm run lint`（ESLint + `react/no-danger: error`）：**0 errors, 0 warnings**
-- `npm run test`（Vitest 4 测试套件：单测 / React DOM 渲染 / 安全攻防 / 5 后端契约）：**22/22 passed (728ms)**
+- `npm run test`（Vitest 测试套件：单测 / React DOM 渲染 / 安全攻防 / 7 后端契约）：**全量通过**
 - `npm run build`（Next.js 15.5.31 生产构建）：**Compiled in 1.34s，7 页面 + 14 BFF Route Handlers 全绿**
 - **双源实时端到端冒烟实测（`:3000` 主站 + `:3001` 独立外层沙箱代理）**：**8/8 全通过**（`:3001` CSP 隔离代理、4 页面 `X-Frame-Options: DENY`、`HttpOnly` 会话 Cookie、SSE `X-Accel-Buffering: no` 首帧 ping 与 `Last-Event-ID: 3` 无丢帧补发、SoD 自批拦截 `403` → 独立审批人双权威 Ed25519 签批 `200` → 重放拦截 `409`、MCP App 未授权工具 `403` 与合法 L2 报价单转 HITL、Admin Kill Switch Pre-Stream `503`）。

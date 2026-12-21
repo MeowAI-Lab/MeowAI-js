@@ -135,6 +135,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const logger = configureRuntimeLogging("MeowHub");
     const host = parsed.host ?? settings.control_host;
     const app = createControlApp();
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`Received ${signal}; shutting down MeowHub control plane cleanly`);
+      void app.close().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", () => shutdown("SIGINT"));
+    process.once("SIGTERM", () => shutdown("SIGTERM"));
     await app.listen({ host, port });
     logger.info(`MeowHub control plane listening on http://${host}:${port}`);
     return 0;
@@ -150,7 +161,20 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     const logger = configureRuntimeLogging("MeowHubProxy");
     const host = parsed.host ?? settings.egress_proxy_host;
-    const app = createEgressProxyApp();
+    const app = createEgressProxyApp({
+      control_token: settings.admin_bearer_token,
+    });
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`Received ${signal}; shutting down MeowHub egress proxy cleanly`);
+      void app.close().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", () => shutdown("SIGINT"));
+    process.once("SIGTERM", () => shutdown("SIGTERM"));
     await app.listen({ host, port });
     logger.info(`MeowHub egress proxy listening on http://${host}:${port}`);
     return 0;
@@ -160,6 +184,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     configureRuntimeLogging("MeowHub");
     const server = buildMcpServer();
     const transport = new StdioServerTransport();
+    const shutdown = () => {
+      void server.close().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
     await server.connect(transport);
     return 0;
   }

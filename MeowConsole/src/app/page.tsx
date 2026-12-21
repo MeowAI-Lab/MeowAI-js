@@ -74,22 +74,23 @@ export default function WorkspacePage() {
   const [feedbackSent, setFeedbackSent] = useState<Record<string, "up" | "down">>({});
 
   const abortCtrlRef = useRef<AbortController | null>(null);
+  const liveRunRef = useRef<StreamingRunState | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
 
   const refreshMetadata = useCallback(async () => {
-    const [authRes, sessRes, provRes, aprRes, opsRes] = await Promise.all([
-      fetch("/api/auth/persona"),
-      fetch("/api/sessions"),
-      fetch("/api/provenance"),
-      fetch("/api/approvals"),
-      fetch("/api/ops/health"),
-    ]);
+    const authRes = await fetch("/api/auth/persona");
     if (authRes.ok) {
       const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
     }
+    const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
+      fetch("/api/sessions"),
+      fetch("/api/provenance"),
+      fetch("/api/approvals"),
+      fetch("/api/ops/health?detail=1"),
+    ]);
     if (sessRes.ok) {
       const s = (await sessRes.json()) as { items: SessionSummary[] };
       setSessions(s.items);
@@ -105,10 +106,12 @@ export default function WorkspacePage() {
     }
     if (opsRes.ok) {
       const op = (await opsRes.json()) as {
-        ops: { killSwitchLevel: string; totalServerCostMicroUsd: string };
+        ops?: { killSwitchLevel: string; totalServerCostMicroUsd: string };
       };
-      setKillSwitchLevel(op.ops.killSwitchLevel);
-      setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+      if (op.ops) {
+        setKillSwitchLevel(op.ops.killSwitchLevel);
+        setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+      }
     }
   }, []);
 
@@ -123,13 +126,7 @@ export default function WorkspacePage() {
   useEffect(() => {
     let active = true;
     const run = async () => {
-      const [authRes, sessRes, provRes, aprRes, opsRes] = await Promise.all([
-        fetch("/api/auth/persona"),
-        fetch("/api/sessions"),
-        fetch("/api/provenance"),
-        fetch("/api/approvals"),
-        fetch("/api/ops/health"),
-      ]);
+      const authRes = await fetch("/api/auth/persona");
       if (!active) return;
       if (authRes.ok) {
         const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
@@ -138,6 +135,13 @@ export default function WorkspacePage() {
           setCsrfToken(a.csrfToken);
         }
       }
+      const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
+        fetch("/api/sessions"),
+        fetch("/api/provenance"),
+        fetch("/api/approvals"),
+        fetch("/api/ops/health?detail=1"),
+      ]);
+      if (!active) return;
       if (sessRes.ok) {
         const s = (await sessRes.json()) as { items: SessionSummary[] };
         if (active) setSessions(s.items);
@@ -161,9 +165,9 @@ export default function WorkspacePage() {
       }
       if (opsRes.ok) {
         const op = (await opsRes.json()) as {
-          ops: { killSwitchLevel: string; totalServerCostMicroUsd: string };
+          ops?: { killSwitchLevel: string; totalServerCostMicroUsd: string };
         };
-        if (active) {
+        if (active && op.ops) {
           setKillSwitchLevel(op.ops.killSwitchLevel);
           setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
         }
@@ -245,13 +249,14 @@ export default function WorkspacePage() {
     };
     setActiveSessionId(started.sessionId);
 
-    let currentState = createInitialRunState({
+    const initialState = createInitialRunState({
       runId: started.runId,
       sessionId: started.sessionId,
       backend,
       traceId: started.traceId,
     });
-    setLiveRun(currentState);
+    liveRunRef.current = initialState;
+    setLiveRun(initialState);
 
     try {
       await consumeGaplessSseStream({
@@ -259,10 +264,12 @@ export default function WorkspacePage() {
         signal: ctrl.signal,
         onStatusChange: (s) => setSseStatus(s),
         onEvent: (ev) => {
-          currentState = applyCanonicalStreamEvent(currentState, ev);
-          setLiveRun(currentState);
-          if (currentState.message.usage) {
-            setLastCacheRatio(currentState.message.usage.cacheHitRatio);
+          const base = liveRunRef.current ?? initialState;
+          const next = applyCanonicalStreamEvent(base, ev);
+          liveRunRef.current = next;
+          setLiveRun(next);
+          if (next.message.usage) {
+            setLastCacheRatio(next.message.usage.cacheHitRatio);
           }
           if (stickyBottomRef.current) {
             scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -274,16 +281,23 @@ export default function WorkspacePage() {
         setErrorBanner(err instanceof Error ? err.message : "SSE 连接中断");
       }
     } finally {
-      setMessages((prev) => [...prev, currentState.message]);
+      const settled = liveRunRef.current;
+      liveRunRef.current = null;
+      if (settled) {
+        setMessages((prev) => [...prev, settled.message]);
+      }
       setLiveRun(null);
       void refreshMetadata();
     }
   }
 
   async function handleHardAbort() {
-    if (!liveRun) return;
-    setLiveRun((prev) => (prev ? bumpRunRevision(prev) : prev));
-    await fetch(`/api/runs/${encodeURIComponent(liveRun.runId)}/abort`, {
+    const active = liveRunRef.current ?? liveRun;
+    if (!active) return;
+    const bumped = bumpRunRevision(active);
+    liveRunRef.current = bumped;
+    setLiveRun(bumped);
+    await fetch(`/api/runs/${encodeURIComponent(active.runId)}/abort`, {
       method: "POST",
       headers: { "x-csrf-token": csrfToken },
     });
@@ -291,9 +305,12 @@ export default function WorkspacePage() {
   }
 
   async function handleSteer() {
-    if (!liveRun || !steerInput.trim()) return;
-    setLiveRun((prev) => (prev ? bumpRunRevision(prev) : prev));
-    await fetch(`/api/runs/${encodeURIComponent(liveRun.runId)}/steer`, {
+    const active = liveRunRef.current ?? liveRun;
+    if (!active || !steerInput.trim()) return;
+    const bumped = bumpRunRevision(active);
+    liveRunRef.current = bumped;
+    setLiveRun(bumped);
+    await fetch(`/api/runs/${encodeURIComponent(active.runId)}/steer`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
       body: JSON.stringify({ instruction: steerInput.trim() }),

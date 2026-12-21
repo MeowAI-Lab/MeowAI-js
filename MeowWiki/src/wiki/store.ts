@@ -4,12 +4,14 @@
  * Uses Node.js 24+ native `node:sqlite` (`DatabaseSync`, WAL + FTS5, zero native C++ addons).
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import { ensureSqliteSchemaVersion, type SchemaVersionInfo } from "@meowai/core";
 
 import type { RequestContext } from "../domain/context.js";
-import { OptimisticLockConflictError } from "../domain/errors.js";
+import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
 import type { TaintLevel } from "../domain/models.js";
 import { utf8TruncateLines } from "../storage/memory-store.js";
 import {
@@ -116,6 +118,7 @@ export function buildFts5MatchQuery(query: string): string {
 }
 
 const SQLITE_WIKI_DDL = `
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
@@ -217,6 +220,7 @@ CREATE TABLE IF NOT EXISTS wiki_review_queue (
     summary      TEXT NOT NULL,
     diff_preview TEXT NOT NULL,
     status       TEXT NOT NULL,
+    acl_roles    TEXT NOT NULL DEFAULT '["public"]',
     created_at   TEXT NOT NULL,
     resolved_at  TEXT,
     PRIMARY KEY (tenant_id, review_id)
@@ -228,6 +232,7 @@ CREATE TABLE IF NOT EXISTS wiki_log_entries (
     operation      TEXT NOT NULL,
     summary        TEXT NOT NULL,
     affected_slugs TEXT NOT NULL,
+    acl_roles      TEXT NOT NULL DEFAULT '["public"]',
     created_at     TEXT NOT NULL,
     PRIMARY KEY (tenant_id, entry_id)
 );
@@ -258,6 +263,10 @@ function formatUtcMinute(d: Date): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
 }
 
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export class SQLiteWikiStore {
   public readonly db_path: string;
   public readonly schema_info: SchemaVersionInfo;
@@ -268,13 +277,45 @@ export class SQLiteWikiStore {
 
   public constructor(dbPath = ":memory:") {
     this.db_path = dbPath;
+    if (this.db_path !== ":memory:" && !this.db_path.startsWith("file:")) {
+      fs.mkdirSync(path.dirname(path.resolve(this.db_path)), { recursive: true });
+    }
     this.conn = new DatabaseSync(this.db_path);
     this.conn.exec(SQLITE_WIKI_DDL);
+    this.ensureAclColumns();
     this.schema_info = ensureSqliteSchemaVersion(this.conn, {
       component: "meowwiki_sqlite",
       expectedVersion: 2,
       description: "Zero-vector Wiki raw sources, pages, CJK FTS5, revisions, and audit ledger",
     });
+  }
+
+  private ensureAclColumns(): void {
+    for (const table of ["wiki_review_queue", "wiki_log_entries"] as const) {
+      const cols = this.conn.prepare(`PRAGMA table_info(${table})`).all() as DbRow[];
+      const hasAcl = cols.some((c) => String(c["name"]) === "acl_roles");
+      if (!hasAcl) {
+        this.conn.exec(
+          `ALTER TABLE ${table} ADD COLUMN acl_roles TEXT NOT NULL DEFAULT '["public"]'`,
+        );
+      }
+    }
+  }
+
+  private runImmediateTx<T>(fn: () => T): T {
+    this.conn.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.conn.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.conn.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   public get connection(): DatabaseSync {
@@ -286,6 +327,10 @@ export class SQLiteWikiStore {
       this.closed = true;
       this.conn.close();
     }
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   private lockFor(tenantId: string): AsyncMutex {
@@ -356,58 +401,82 @@ export class SQLiteWikiStore {
   // ------------------------------------------------------------------
   // Immutable `raw/` Sources
   // ------------------------------------------------------------------
-  public async putRawSource(source: RawSource): Promise<[RawSource, boolean]> {
+  public async putRawSource(
+    source: RawSource,
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<[RawSource, boolean]> {
     if (isSensitiveOrExcludedPath(source.rel_path)) {
       throw new RawPathSecurityError(
         `Sensitive/excluded raw path rejected: ${JSON.stringify(source.rel_path)}`,
       );
     }
+    const callerCtx = options.callerCtx ?? null;
+    if (callerCtx !== null) {
+      if (source.tenant_id !== callerCtx.tenant_id || !callerCtx.canAccessRoles(source.acl_roles)) {
+        throw new TenantAccessDeniedError(
+          `Caller lacks tenant/ACL permission to write raw source '${source.source_id}'.`,
+        );
+      }
+    }
 
     return this.lockFor(source.tenant_id).run(() =>
-      this.globalLock.run(() => {
-        const existing = this.conn
-          .prepare(
-            "SELECT content_hash FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
-          )
-          .get(source.tenant_id, source.source_id) as DbRow | undefined;
+      this.globalLock.run(() =>
+        this.runImmediateTx(() => {
+          const existing = this.conn
+            .prepare(
+              "SELECT content_hash, acl_roles FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
+            )
+            .get(source.tenant_id, source.source_id) as DbRow | undefined;
 
-        if (existing && String(existing["content_hash"]) === source.content_hash) {
-          return [source, false] as [RawSource, boolean];
-        }
+          if (existing && callerCtx !== null) {
+            const existingRoles = new Set<string>(
+              JSON.parse(String(existing["acl_roles"])) as string[],
+            );
+            if (!callerCtx.canAccessRoles(existingRoles)) {
+              throw new TenantAccessDeniedError(
+                `Caller lacks ACL permission to overwrite existing raw source '${source.source_id}'.`,
+              );
+            }
+          }
 
-        this.conn
-          .prepare(
-            `
-            INSERT INTO wiki_raw_sources (
-                tenant_id, source_id, title, rel_path, category, content,
-                acl_roles, content_hash, taint_level, metadata, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (tenant_id, source_id) DO UPDATE SET
-                title = excluded.title,
-                rel_path = excluded.rel_path,
-                category = excluded.category,
-                content = excluded.content,
-                acl_roles = excluded.acl_roles,
-                content_hash = excluded.content_hash,
-                taint_level = excluded.taint_level,
-                metadata = excluded.metadata
-            `,
-          )
-          .run(
-            source.tenant_id,
-            source.source_id,
-            source.title,
-            source.rel_path,
-            source.category,
-            source.content,
-            JSON.stringify([...source.acl_roles].sort()),
-            source.content_hash,
-            source.taint_level,
-            JSON.stringify(source.metadata),
-            source.created_at.toISOString(),
-          );
-        return [source, true] as [RawSource, boolean];
-      }),
+          if (existing && String(existing["content_hash"]) === source.content_hash) {
+            return [source, false] as [RawSource, boolean];
+          }
+
+          this.conn
+            .prepare(
+              `
+              INSERT INTO wiki_raw_sources (
+                  tenant_id, source_id, title, rel_path, category, content,
+                  acl_roles, content_hash, taint_level, metadata, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (tenant_id, source_id) DO UPDATE SET
+                  title = excluded.title,
+                  rel_path = excluded.rel_path,
+                  category = excluded.category,
+                  content = excluded.content,
+                  acl_roles = excluded.acl_roles,
+                  content_hash = excluded.content_hash,
+                  taint_level = excluded.taint_level,
+                  metadata = excluded.metadata
+              `,
+            )
+            .run(
+              source.tenant_id,
+              source.source_id,
+              source.title,
+              source.rel_path,
+              source.category,
+              source.content,
+              JSON.stringify([...source.acl_roles].sort()),
+              source.content_hash,
+              source.taint_level,
+              JSON.stringify(source.metadata),
+              source.created_at.toISOString(),
+            );
+          return [source, true] as [RawSource, boolean];
+        }),
+      ),
     );
   }
 
@@ -507,22 +576,53 @@ export class SQLiteWikiStore {
     delete_candidates: string[];
     recompile_candidates: string[];
   }> {
-    const src = await this.getRawSource(ctx, sourceId);
-    if (!src) {
-      return { deleted: false, delete_candidates: [], recompile_candidates: [] };
-    }
-    const fate = await this.decidePageFate(ctx, sourceId);
-    await this.lockFor(ctx.tenant_id).run(() =>
-      this.globalLock.run(() => {
-        this.conn
-          .prepare("DELETE FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?")
-          .run(ctx.tenant_id, sourceId);
-        this.conn
-          .prepare("DELETE FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
-          .run(ctx.tenant_id, sourceId);
-      }),
+    return this.lockFor(ctx.tenant_id).run(() =>
+      this.globalLock.run(() =>
+        this.runImmediateTx(() => {
+          const row = this.conn
+            .prepare("SELECT acl_roles FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
+            .get(ctx.tenant_id, sourceId) as DbRow | undefined;
+          if (!row) {
+            return { deleted: false, delete_candidates: [], recompile_candidates: [] };
+          }
+          const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
+          if (!ctx.canAccessRoles(roles)) {
+            return { deleted: false, delete_candidates: [], recompile_candidates: [] };
+          }
+
+          const affectedRows = this.conn
+            .prepare("SELECT page_slug FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?")
+            .all(ctx.tenant_id, sourceId) as DbRow[];
+          const deleteCandidates: string[] = [];
+          const recompileCandidates: string[] = [];
+          for (const affected of affectedRows) {
+            const slug = String(affected["page_slug"]);
+            const others = this.conn
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM wiki_contributions WHERE tenant_id = ? AND page_slug = ? AND source_id != ?",
+              )
+              .get(ctx.tenant_id, slug, sourceId) as DbRow;
+            if (Number(others["cnt"]) === 0) {
+              deleteCandidates.push(slug);
+            } else {
+              recompileCandidates.push(slug);
+            }
+          }
+
+          this.conn
+            .prepare("DELETE FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?")
+            .run(ctx.tenant_id, sourceId);
+          this.conn
+            .prepare("DELETE FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
+            .run(ctx.tenant_id, sourceId);
+          return {
+            deleted: true,
+            delete_candidates: deleteCandidates.sort(),
+            recompile_candidates: recompileCandidates.sort(),
+          };
+        }),
+      ),
     );
-    return { deleted: true, ...fate };
   }
 
   // ------------------------------------------------------------------
@@ -536,6 +636,7 @@ export class SQLiteWikiStore {
       authorId?: string;
       allowHumanOverride?: boolean;
       contributions?: readonly WikiContribution[] | null;
+      callerCtx?: RequestContext | null;
     } = {},
   ): Promise<WikiPageRecord> {
     const fm = page.frontmatter;
@@ -543,55 +644,73 @@ export class SQLiteWikiStore {
     const reason = options.reason ?? "compile";
     const authorId = options.authorId ?? "system";
     const allowHumanOverride = options.allowHumanOverride ?? false;
+    const callerCtx = options.callerCtx ?? null;
+
+    if (callerCtx !== null) {
+      if (fm.tenant_id !== callerCtx.tenant_id || !callerCtx.canAccessRoles(new Set(fm.acl_roles))) {
+        throw new TenantAccessDeniedError(
+          `Caller lacks tenant/ACL permission to write wiki page '${fm.slug}'.`,
+        );
+      }
+    }
 
     return this.lockFor(fm.tenant_id).run(() =>
-      this.globalLock.run(() => {
-        const existingRow = this.conn
-          .prepare(
-            "SELECT version, markdown, locked_by_human FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
-          )
-          .get(fm.tenant_id, fm.slug) as DbRow | undefined;
+      this.globalLock.run(() =>
+        this.runImmediateTx(() => {
+          const existingRow = this.conn
+            .prepare(
+              "SELECT version, markdown, locked_by_human, acl_roles FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
+            )
+            .get(fm.tenant_id, fm.slug) as DbRow | undefined;
 
-        let nextVersion: number;
-        if (existingRow) {
-          const curVer = Number(existingRow["version"]);
-          if (expectedVersion !== null && curVer !== expectedVersion) {
-            throw new OptimisticLockConflictError(
-              `Wiki page '${fm.slug}' version mismatch: expected ${expectedVersion}, actual ${curVer}.`,
-            );
+          let nextVersion: number;
+          if (existingRow) {
+            if (callerCtx !== null) {
+              const existingRoles = new Set<string>(
+                JSON.parse(String(existingRow["acl_roles"])) as string[],
+              );
+              if (!callerCtx.canAccessRoles(existingRoles)) {
+                throw new TenantAccessDeniedError(
+                  `Caller lacks ACL permission to overwrite existing wiki page '${fm.slug}'.`,
+                );
+              }
+            }
+            const curVer = Number(existingRow["version"]);
+            if (expectedVersion !== null && curVer !== expectedVersion) {
+              throw new OptimisticLockConflictError(
+                `Wiki page '${fm.slug}' version mismatch: expected ${expectedVersion}, actual ${curVer}.`,
+              );
+            }
+            if (Boolean(Number(existingRow["locked_by_human"])) && !allowHumanOverride) {
+              throw new OptimisticLockConflictError(
+                `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
+              );
+            }
+            assertHumanLockedBlocksIntact({
+              slug: fm.slug,
+              existingMarkdown: String(existingRow["markdown"]),
+              candidateMarkdown: page.markdown,
+              allowHumanOverride,
+            });
+            nextVersion = curVer + 1;
+          } else {
+            if (expectedVersion !== null && expectedVersion !== 0) {
+              throw new OptimisticLockConflictError(
+                `Wiki page '${fm.slug}' does not exist yet (expected_version=${expectedVersion}).`,
+              );
+            }
+            nextVersion = 1;
           }
-          if (Boolean(Number(existingRow["locked_by_human"])) && !allowHumanOverride) {
-            throw new OptimisticLockConflictError(
-              `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
-            );
-          }
-          assertHumanLockedBlocksIntact({
-            slug: fm.slug,
-            existingMarkdown: String(existingRow["markdown"]),
-            candidateMarkdown: page.markdown,
-            allowHumanOverride,
+
+          const now = new Date();
+          const updatedFm = { ...fm, version: nextVersion, updated_at: now };
+          const renderedMd = renderWikiMarkdown(updatedFm, page.body);
+          const finalPage = createWikiPageRecord({
+            frontmatter: updatedFm,
+            body: page.body,
+            markdown: renderedMd,
           });
-          nextVersion = curVer + 1;
-        } else {
-          if (expectedVersion !== null && expectedVersion !== 0) {
-            throw new OptimisticLockConflictError(
-              `Wiki page '${fm.slug}' does not exist yet (expected_version=${expectedVersion}).`,
-            );
-          }
-          nextVersion = 1;
-        }
 
-        const now = new Date();
-        const updatedFm = { ...fm, version: nextVersion, updated_at: now };
-        const renderedMd = renderWikiMarkdown(updatedFm, page.body);
-        const finalPage = createWikiPageRecord({
-          frontmatter: updatedFm,
-          body: page.body,
-          markdown: renderedMd,
-        });
-
-        this.conn.exec("BEGIN IMMEDIATE");
-        try {
           this.conn
             .prepare(
               `
@@ -735,13 +854,9 @@ export class SQLiteWikiStore {
               rev.created_at.toISOString(),
             );
 
-          this.conn.exec("COMMIT");
           return finalPage;
-        } catch (err) {
-          this.conn.exec("ROLLBACK");
-          throw err;
-        }
-      }),
+        }),
+      ),
     );
   }
 
@@ -789,8 +904,8 @@ export class SQLiteWikiStore {
       params.push(options.status);
     }
     if (options.domainPrefix != null) {
-      clauses.push("slug LIKE ?");
-      params.push(`${options.domainPrefix.replace(/\/+$/, "")}/%`);
+      clauses.push("slug LIKE ? ESCAPE '\\'");
+      params.push(`${escapeSqlLikePattern(options.domainPrefix.replace(/\/+$/, ""))}/%`);
     }
 
     const sql = `SELECT * FROM wiki_pages WHERE ${clauses.join(" AND ")} ORDER BY slug`;
@@ -814,20 +929,28 @@ export class SQLiteWikiStore {
   }
 
   public async deletePage(ctx: RequestContext, slug: string): Promise<boolean> {
-    const page = await this.getPage(ctx, slug);
-    if (!page) {
-      return false;
-    }
     return this.lockFor(ctx.tenant_id).run(() =>
-      this.globalLock.run(() => {
-        this.conn
-          .prepare("DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?")
-          .run(ctx.tenant_id, slug);
-        const res = this.conn
-          .prepare("DELETE FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
-          .run(ctx.tenant_id, slug);
-        return Number(res.changes) > 0;
-      }),
+      this.globalLock.run(() =>
+        this.runImmediateTx(() => {
+          const row = this.conn
+            .prepare("SELECT acl_roles FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
+            .get(ctx.tenant_id, slug) as DbRow | undefined;
+          if (!row) {
+            return false;
+          }
+          const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
+          if (!ctx.canAccessRoles(roles)) {
+            return false;
+          }
+          this.conn
+            .prepare("DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?")
+            .run(ctx.tenant_id, slug);
+          const res = this.conn
+            .prepare("DELETE FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
+            .run(ctx.tenant_id, slug);
+          return Number(res.changes) > 0;
+        }),
+      ),
     );
   }
 
@@ -925,6 +1048,7 @@ export class SQLiteWikiStore {
       reason: `rollback_to_v${options.targetVersion}`,
       authorId: options.authorId ?? ctx.user_id,
       allowHumanOverride: true,
+      callerCtx: ctx,
     });
   }
 
@@ -1090,8 +1214,8 @@ export class SQLiteWikiStore {
           .prepare(
             `
             INSERT INTO wiki_log_entries (
-                tenant_id, entry_id, operation, summary, affected_slugs, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                tenant_id, entry_id, operation, summary, affected_slugs, acl_roles, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             `,
           )
           .run(
@@ -1100,6 +1224,7 @@ export class SQLiteWikiStore {
             entry.operation,
             entry.summary,
             JSON.stringify(entry.affected_slugs),
+            JSON.stringify([...new Set(entry.acl_roles)].sort()),
             entry.created_at.toISOString(),
           );
       }),
@@ -1112,6 +1237,8 @@ export class SQLiteWikiStore {
     options: { limit?: number } = {},
   ): Promise<WikiLogEntry[]> {
     const limit = options.limit ?? 50;
+    const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
+    const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
     const rows = await this.globalLock.run(
       () =>
         this.conn
@@ -1119,21 +1246,34 @@ export class SQLiteWikiStore {
             `
             SELECT * FROM wiki_log_entries
             WHERE tenant_id = ?
+              AND (
+                json_array_length(acl_roles) = 0
+                OR EXISTS (SELECT 1 FROM json_each(acl_roles) AS r WHERE r.value IN (${rolePlaceholders}))
+              )
             ORDER BY created_at DESC LIMIT ?
             `,
           )
-          .all(ctx.tenant_id, limit) as DbRow[],
+          .all(ctx.tenant_id, ...allowedRoles, limit) as DbRow[],
     );
-    return rows.map((r) =>
-      createWikiLogEntry({
-        entry_id: String(r["entry_id"]),
-        tenant_id: String(r["tenant_id"]),
-        operation: String(r["operation"]) as WikiLogEntry["operation"],
-        summary: String(r["summary"]),
-        affected_slugs: JSON.parse(String(r["affected_slugs"])) as string[],
-        created_at: new Date(String(r["created_at"])),
-      }),
-    );
+    const out: WikiLogEntry[] = [];
+    for (const r of rows) {
+      const roles = r["acl_roles"] ? (JSON.parse(String(r["acl_roles"])) as string[]) : ["public"];
+      if (!ctx.canAccessRoles(new Set(roles))) {
+        continue;
+      }
+      out.push(
+        createWikiLogEntry({
+          entry_id: String(r["entry_id"]),
+          tenant_id: String(r["tenant_id"]),
+          operation: String(r["operation"]) as WikiLogEntry["operation"],
+          summary: String(r["summary"]),
+          affected_slugs: JSON.parse(String(r["affected_slugs"])) as string[],
+          acl_roles: roles,
+          created_at: new Date(String(r["created_at"])),
+        }),
+      );
+    }
+    return out;
   }
 
   public async renderLogMd(ctx: RequestContext, options: { limit?: number } = {}): Promise<string> {
@@ -1162,8 +1302,8 @@ export class SQLiteWikiStore {
             `
             INSERT INTO wiki_review_queue (
                 tenant_id, review_id, kind, slug, severity, summary,
-                diff_preview, status, created_at, resolved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                diff_preview, status, acl_roles, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `,
           )
           .run(
@@ -1175,6 +1315,7 @@ export class SQLiteWikiStore {
             item.summary,
             item.diff_preview,
             item.status,
+            JSON.stringify([...new Set(item.acl_roles)].sort()),
             item.created_at.toISOString(),
             item.resolved_at ? item.resolved_at.toISOString() : null,
           );
@@ -1187,8 +1328,12 @@ export class SQLiteWikiStore {
     ctx: RequestContext,
     options: { status?: string | null } = { status: "open" },
   ): Promise<WikiReviewItem[]> {
-    let sql = "SELECT * FROM wiki_review_queue WHERE tenant_id = ?";
-    const params: SQLInputValue[] = [ctx.tenant_id];
+    const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
+    const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
+    let sql =
+      `SELECT * FROM wiki_review_queue WHERE tenant_id = ? ` +
+      `AND (json_array_length(acl_roles) = 0 OR EXISTS (SELECT 1 FROM json_each(acl_roles) AS r WHERE r.value IN (${rolePlaceholders})))`;
+    const params: SQLInputValue[] = [ctx.tenant_id, ...allowedRoles];
     const status = options.status === undefined ? "open" : options.status;
     if (status !== null) {
       sql += " AND status = ?";
@@ -1198,20 +1343,29 @@ export class SQLiteWikiStore {
     const rows = await this.globalLock.run(
       () => this.conn.prepare(sql).all(...params) as DbRow[],
     );
-    return rows.map((r) =>
-      createWikiReviewItem({
-        review_id: String(r["review_id"]),
-        tenant_id: String(r["tenant_id"]),
-        kind: String(r["kind"]) as WikiReviewItem["kind"],
-        slug: String(r["slug"]),
-        severity: String(r["severity"]) as WikiReviewItem["severity"],
-        summary: String(r["summary"]),
-        diff_preview: String(r["diff_preview"]),
-        status: String(r["status"]) as WikiReviewItem["status"],
-        created_at: new Date(String(r["created_at"])),
-        resolved_at: r["resolved_at"] ? new Date(String(r["resolved_at"])) : null,
-      }),
-    );
+    const out: WikiReviewItem[] = [];
+    for (const r of rows) {
+      const roles = r["acl_roles"] ? (JSON.parse(String(r["acl_roles"])) as string[]) : ["public"];
+      if (!ctx.canAccessRoles(new Set(roles))) {
+        continue;
+      }
+      out.push(
+        createWikiReviewItem({
+          review_id: String(r["review_id"]),
+          tenant_id: String(r["tenant_id"]),
+          kind: String(r["kind"]) as WikiReviewItem["kind"],
+          slug: String(r["slug"]),
+          severity: String(r["severity"]) as WikiReviewItem["severity"],
+          summary: String(r["summary"]),
+          diff_preview: String(r["diff_preview"]),
+          status: String(r["status"]) as WikiReviewItem["status"],
+          acl_roles: roles,
+          created_at: new Date(String(r["created_at"])),
+          resolved_at: r["resolved_at"] ? new Date(String(r["resolved_at"])) : null,
+        }),
+      );
+    }
+    return out;
   }
 
   public async resolveReview(
@@ -1222,17 +1376,31 @@ export class SQLiteWikiStore {
     const now = new Date().toISOString();
     const status = options.status ?? "resolved";
     return this.lockFor(ctx.tenant_id).run(() =>
-      this.globalLock.run(() => {
-        const res = this.conn
-          .prepare(
-            `
-            UPDATE wiki_review_queue SET status = ?, resolved_at = ?
-            WHERE tenant_id = ? AND review_id = ?
-            `,
-          )
-          .run(status, now, ctx.tenant_id, reviewId);
-        return Number(res.changes) > 0;
-      }),
+      this.globalLock.run(() =>
+        this.runImmediateTx(() => {
+          const row = this.conn
+            .prepare("SELECT acl_roles FROM wiki_review_queue WHERE tenant_id = ? AND review_id = ?")
+            .get(ctx.tenant_id, reviewId) as DbRow | undefined;
+          if (!row) {
+            return false;
+          }
+          const roles = row["acl_roles"]
+            ? (JSON.parse(String(row["acl_roles"])) as string[])
+            : ["public"];
+          if (!ctx.canAccessRoles(new Set(roles))) {
+            return false;
+          }
+          const res = this.conn
+            .prepare(
+              `
+              UPDATE wiki_review_queue SET status = ?, resolved_at = ?
+              WHERE tenant_id = ? AND review_id = ?
+              `,
+            )
+            .run(status, now, ctx.tenant_id, reviewId);
+          return Number(res.changes) > 0;
+        }),
+      ),
     );
   }
 }

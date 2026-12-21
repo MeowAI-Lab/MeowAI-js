@@ -7,12 +7,19 @@
  * 2. `MeowWikiSkillPuller`     : Downloads/unpacks MeowWiki exported `SKILL.md` ZIP packs with
  *                                strict Zip-Slip + Zip-Bomb + YAML Alias-Bomb defense.
  * 3. `MeowWikiPostmortemWriter`: Clean-session writeback gate — strictly blocks
- *                                `thread_polluted=True` or `verifier_passed=False` (anti-ASI06).
+ *                                `thread_polluted=true` or `verifier_passed=false` (anti-ASI06).
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+
+import {
+  type AsyncIpResolver,
+  SsrfBlockedError,
+  pinnedFetch,
+  validateUrlSsrfAsync,
+} from "@meowai/core";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import { PermissionTier, type Principal } from "../../domain/models.js";
@@ -43,13 +50,140 @@ export type WikiWritebackFn = (
   payload: Record<string, unknown>,
 ) => Promise<Record<string, unknown>>;
 
+const SKILL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const DEFAULT_MAX_WIKI_JSON_BYTES = 2 * 1024 * 1024;
+
+export type WikiHttpFetchFn = (url: string, init: RequestInit) => Promise<Response>;
+
+async function readResponseBytesCapped(resp: Response, maxBytes: number): Promise<Uint8Array> {
+  const rawCl = resp.headers.get("content-length");
+  if (rawCl !== null) {
+    const parsedCl = Number.parseInt(rawCl, 10);
+    if (Number.isFinite(parsedCl) && parsedCl > maxBytes) {
+      throw new PolicyDeniedError(
+        `MeowWiki response Content-Length ${parsedCl} exceeds cap ${maxBytes}.`,
+        { ruleId: "WIKI_RESPONSE_TOO_LARGE" },
+      );
+    }
+  }
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new PolicyDeniedError(
+        `MeowWiki response size ${buf.byteLength} exceeds cap ${maxBytes}.`,
+        { ruleId: "WIKI_RESPONSE_TOO_LARGE" },
+      );
+    }
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new PolicyDeniedError(
+            `MeowWiki streamed response exceeded cap ${maxBytes} bytes.`,
+            { ruleId: "WIKI_RESPONSE_TOO_LARGE" },
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function wikiSsrfPost(options: {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  timeoutSeconds: number;
+  maxResponseBytes: number;
+  allowedHosts?: Iterable<string> | null;
+  ssrfResolver?: AsyncIpResolver | null;
+  fetchImpl?: WikiHttpFetchFn | null;
+}): Promise<{ status: number; ok: boolean; bytes: Uint8Array }> {
+  let pinned;
+  try {
+    pinned = await validateUrlSsrfAsync(options.url, {
+      allowedHosts: options.allowedHosts,
+      resolver: options.ssrfResolver,
+    });
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) {
+      throw new PolicyDeniedError(`MeowWiki SSRF blocked: ${err.message}`, {
+        ruleId: "WIKI_SSRF_BLOCKED",
+      });
+    }
+    throw err;
+  }
+
+  const timeoutMs = Math.max(100, Math.round(options.timeoutSeconds * 1000));
+  if (options.fetchImpl) {
+    const resp = await options.fetchImpl(options.url, {
+      method: "POST",
+      headers: options.headers,
+      body: options.body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new PolicyDeniedError(
+        `MeowWiki HTTP redirect (${resp.status}) blocked fail-closed.`,
+        { ruleId: "WIKI_REDIRECT_DENY" },
+      );
+    }
+    const bytes = await readResponseBytesCapped(resp, options.maxResponseBytes);
+    return { status: resp.status, ok: resp.ok, bytes };
+  }
+
+  const { response, close } = await pinnedFetch(options.url, {
+    method: "POST",
+    headers: options.headers,
+    body: options.body,
+    timeoutMs,
+    redirect: "manual",
+    pinnedTarget: pinned,
+  });
+  try {
+    if (response.status >= 300 && response.status < 400) {
+      throw new PolicyDeniedError(
+        `MeowWiki HTTP redirect (${response.status}) blocked fail-closed.`,
+        { ruleId: "WIKI_REDIRECT_DENY" },
+      );
+    }
+    const bytes = await readResponseBytesCapped(response, options.maxResponseBytes);
+    return { status: response.status, ok: response.ok, bytes };
+  } finally {
+    await close();
+  }
+}
+
 interface ExtractedZipEntry {
   filename: string;
   isDir: boolean;
   data: Buffer;
 }
 
-function readZipEntries(rawZip: Uint8Array, maxUncompressedBytes: number): ExtractedZipEntry[] {
+function readZipEntries(
+  rawZip: Uint8Array,
+  maxUncompressedBytes: number,
+  maxEntries = 200,
+): ExtractedZipEntry[] {
   const buf = Buffer.from(rawZip);
   const minEocd = 22;
   if (buf.length < minEocd) {
@@ -67,6 +201,12 @@ function readZipEntries(rawZip: Uint8Array, maxUncompressedBytes: number): Extra
     throw new Error("Invalid ZIP archive: EOCD not found");
   }
   const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > maxEntries) {
+    throw new PolicyDeniedError(
+      `Skill ZIP entry count ${totalEntries} exceeds cap ${maxEntries}.`,
+      { ruleId: "SKILL_ZIP_ENTRY_CAP" },
+    );
+  }
   const cdOffset = buf.readUInt32LE(eocdOffset + 16);
 
   const entries: ExtractedZipEntry[] = [];
@@ -83,9 +223,16 @@ function readZipEntries(rawZip: Uint8Array, maxUncompressedBytes: number): Extra
     const nameLen = buf.readUInt16LE(cursor + 28);
     const extraLen = buf.readUInt16LE(cursor + 30);
     const commentLen = buf.readUInt16LE(cursor + 32);
+    const externalAttr = buf.readUInt32LE(cursor + 38);
     const localHeaderOffset = buf.readUInt32LE(cursor + 42);
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     cursor += 46 + nameLen + extraLen + commentLen;
+
+    if (((externalAttr >>> 16) & 0o170000) === 0o120000) {
+      throw new PolicyDeniedError(`Skill ZIP symlink blocked: '${filename}'.`, {
+        ruleId: "SKILL_ZIP_SYMLINK",
+      });
+    }
 
     const isDir = filename.endsWith("/");
     if (isDir) {
@@ -109,6 +256,9 @@ function readZipEntries(rawZip: Uint8Array, maxUncompressedBytes: number): Extra
     const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compressedSize > buf.length) {
+      throw new Error("Invalid ZIP entry data range");
+    }
     const rawSlice = buf.subarray(dataStart, dataStart + compressedSize);
 
     const remaining = maxUncompressedBytes - totalBytes;
@@ -164,6 +314,10 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
   private readonly timeoutSeconds: number;
+  private readonly maxResponseBytes: number;
+  private readonly allowedHosts: Iterable<string> | null;
+  private readonly ssrfResolver: AsyncIpResolver | null;
+  private readonly fetchImpl: WikiHttpFetchFn | null;
   private toolSpec: ToolSpec;
   public pinned_fingerprint: string;
 
@@ -173,12 +327,20 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     wikiBaseUrl?: string | null;
     serviceToken?: string | null;
     timeoutSeconds?: number;
+    maxResponseBytes?: number;
+    allowedHosts?: Iterable<string> | null;
+    ssrfResolver?: AsyncIpResolver | null;
+    fetchImpl?: WikiHttpFetchFn | null;
   }) {
     this.registry = options.registry;
     this.backend = options.backend ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
+    this.allowedHosts = options.allowedHosts ?? null;
+    this.ssrfResolver = options.ssrfResolver ?? null;
+    this.fetchImpl = options.fetchImpl ?? null;
     this.toolSpec = new ToolSpec({
       name: "meowwiki_search_knowledge",
       description:
@@ -266,16 +428,20 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
       if (this.serviceToken) {
         headers["Authorization"] = `Bearer ${this.serviceToken}`;
       }
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/search`, {
-        method: "POST",
+      const resp = await wikiSsrfPost({
+        url: `${this.baseUrl}/v1/wiki/search`,
         headers,
         body: JSON.stringify({ query, top_k: topK }),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
+        timeoutSeconds: this.timeoutSeconds,
+        maxResponseBytes: this.maxResponseBytes,
+        allowedHosts: this.allowedHosts,
+        ssrfResolver: this.ssrfResolver,
+        fetchImpl: this.fetchImpl,
       });
       if (!resp.ok) {
         throw new Error(`MeowWiki search HTTP ${resp.status}`);
       }
-      const body = (await resp.json()) as Record<string, unknown>;
+      const body = JSON.parse(Buffer.from(resp.bytes).toString("utf8")) as Record<string, unknown>;
       const hits = Array.isArray(body["hits"]) ? body["hits"] : [];
       const out: EvidenceItem[] = [];
       for (const h of hits) {
@@ -311,7 +477,11 @@ export class MeowWikiSkillPuller {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
   private readonly maxBytes: number;
+  private readonly maxEntries: number;
   private readonly timeoutSeconds: number;
+  private readonly allowedHosts: Iterable<string> | null;
+  private readonly ssrfResolver: AsyncIpResolver | null;
+  private readonly fetchImpl: WikiHttpFetchFn | null;
 
   public constructor(options: {
     skillsRoot: string;
@@ -319,14 +489,22 @@ export class MeowWikiSkillPuller {
     wikiBaseUrl?: string | null;
     serviceToken?: string | null;
     maxUncompressedBytes?: number;
+    maxEntries?: number;
     timeoutSeconds?: number;
+    allowedHosts?: Iterable<string> | null;
+    ssrfResolver?: AsyncIpResolver | null;
+    fetchImpl?: WikiHttpFetchFn | null;
   }) {
     this.skillsRoot = path.resolve(options.skillsRoot);
     this.fetchZipFn = options.fetchZipFn ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
     this.maxBytes = options.maxUncompressedBytes ?? 5 * 1024 * 1024;
+    this.maxEntries = options.maxEntries ?? 200;
     this.timeoutSeconds = options.timeoutSeconds ?? 10.0;
+    this.allowedHosts = options.allowedHosts ?? null;
+    this.ssrfResolver = options.ssrfResolver ?? null;
+    this.fetchImpl = options.fetchImpl ?? null;
   }
 
   public async pullAndInstall(options: {
@@ -334,6 +512,12 @@ export class MeowWikiSkillPuller {
     skillName: string;
     catalog?: SkillCatalog | null;
   }): Promise<SkillEntry[]> {
+    if (!SKILL_NAME_RE.test(options.skillName)) {
+      throw new PolicyDeniedError(
+        `Invalid skillName '${options.skillName}': must match /^[a-zA-Z0-9_-]{1,64}$/.`,
+        { ruleId: "SKILL_PATH_ESCAPE" },
+      );
+    }
     const zipBytes = await this.download(options.principal, options.skillName);
     const safeSkillDir = path.resolve(this.skillsRoot, options.skillName);
     const rootRel = path.relative(this.skillsRoot, safeSkillDir);
@@ -343,11 +527,17 @@ export class MeowWikiSkillPuller {
       });
     }
 
-    const entries = readZipEntries(zipBytes, this.maxBytes);
+    const entries = readZipEntries(zipBytes, this.maxBytes, this.maxEntries);
     const staged: Array<readonly [string, Buffer]> = [];
     for (const ent of entries) {
       if (ent.isDir) continue;
-      if (ent.filename.startsWith("/") || ent.filename.split("/").includes("..")) {
+      if (
+        ent.filename.includes("\\") ||
+        ent.filename.includes("\0") ||
+        /^[A-Za-z]:/.test(ent.filename) ||
+        ent.filename.startsWith("/") ||
+        ent.filename.split("/").includes("..")
+      ) {
         throw new PolicyDeniedError(`Zip-Slip traversal blocked for entry '${ent.filename}'.`, {
           ruleId: "SKILL_ZIP_SLIP",
         });
@@ -359,7 +549,7 @@ export class MeowWikiSkillPuller {
           ruleId: "SKILL_ZIP_SLIP",
         });
       }
-      if (path.basename(target) === "SKILL.md") {
+      if (path.basename(target).toLowerCase() === "skill.md") {
         parseSafeFrontmatter(ent.data.toString("utf8"));
       }
       staged.push([target, ent.data]);
@@ -387,16 +577,20 @@ export class MeowWikiSkillPuller {
       if (this.serviceToken) {
         headers["Authorization"] = `Bearer ${this.serviceToken}`;
       }
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/export/skill-pack`, {
-        method: "POST",
+      const resp = await wikiSsrfPost({
+        url: `${this.baseUrl}/v1/wiki/export/skill-pack`,
         headers,
         body: JSON.stringify({ skill_name: skillName }),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
+        timeoutSeconds: this.timeoutSeconds,
+        maxResponseBytes: this.maxBytes,
+        allowedHosts: this.allowedHosts,
+        ssrfResolver: this.ssrfResolver,
+        fetchImpl: this.fetchImpl,
       });
       if (!resp.ok) {
         throw new Error(`MeowWiki skill pack HTTP ${resp.status}`);
       }
-      return new Uint8Array(await resp.arrayBuffer());
+      return resp.bytes;
     }
     throw new PolicyDeniedError("MeowWiki skill pack endpoint is not configured.", {
       ruleId: "WIKI_SKILL_UNCONFIGURED",
@@ -412,6 +606,10 @@ export class MeowWikiPostmortemWriter {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
   private readonly timeoutSeconds: number;
+  private readonly maxResponseBytes: number;
+  private readonly allowedHosts: Iterable<string> | null;
+  private readonly ssrfResolver: AsyncIpResolver | null;
+  private readonly fetchImpl: WikiHttpFetchFn | null;
 
   public constructor(
     options: {
@@ -419,12 +617,20 @@ export class MeowWikiPostmortemWriter {
       wikiBaseUrl?: string | null;
       serviceToken?: string | null;
       timeoutSeconds?: number;
+      maxResponseBytes?: number;
+      allowedHosts?: Iterable<string> | null;
+      ssrfResolver?: AsyncIpResolver | null;
+      fetchImpl?: WikiHttpFetchFn | null;
     } = {},
   ) {
     this.writebackFn = options.writebackFn ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
+    this.allowedHosts = options.allowedHosts ?? null;
+    this.ssrfResolver = options.ssrfResolver ?? null;
+    this.fetchImpl = options.fetchImpl ?? null;
   }
 
   public async writePostmortem(options: {
@@ -438,13 +644,13 @@ export class MeowWikiPostmortemWriter {
   }): Promise<Record<string, unknown>> {
     if (options.threadPolluted) {
       throw new PolicyDeniedError(
-        "Refusing Wiki writeback: harness session is marked thread_polluted=True (anti-ASI06).",
+        "Refusing Wiki writeback: harness session is marked thread_polluted=true (anti-ASI06).",
         { ruleId: "WIKI_WRITEBACK_POLLUTED_SESSION" },
       );
     }
     if (!options.verifierPassed) {
       throw new PolicyDeniedError(
-        "Refusing Wiki writeback: mandatory Verifier did not pass (verifier_passed=False).",
+        "Refusing Wiki writeback: mandatory Verifier did not pass (verifier_passed=false).",
         { ruleId: "WIKI_WRITEBACK_UNVERIFIED" },
       );
     }
@@ -471,16 +677,20 @@ export class MeowWikiPostmortemWriter {
       if (options.traceparent) {
         headers["traceparent"] = options.traceparent;
       }
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/raw/sessions`, {
-        method: "POST",
+      const resp = await wikiSsrfPost({
+        url: `${this.baseUrl}/v1/wiki/raw/sessions`,
         headers,
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
+        timeoutSeconds: this.timeoutSeconds,
+        maxResponseBytes: this.maxResponseBytes,
+        allowedHosts: this.allowedHosts,
+        ssrfResolver: this.ssrfResolver,
+        fetchImpl: this.fetchImpl,
       });
       if (!resp.ok) {
         throw new Error(`MeowWiki writeback HTTP ${resp.status}`);
       }
-      return (await resp.json()) as Record<string, unknown>;
+      return JSON.parse(Buffer.from(resp.bytes).toString("utf8")) as Record<string, unknown>;
     }
     return { accepted: false, reason: "wiki_not_configured" };
   }

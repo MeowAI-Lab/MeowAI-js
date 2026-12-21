@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { StartRunRequestSchema } from "@/shared/protocol";
 import {
+  attachSessionCookies,
   buildBackendAuthHeaders,
   resolvePrincipalFromRequest,
-  SESSION_COOKIE_NAME,
   verifyMutationSecurity,
 } from "@/server/auth/session";
 import {
@@ -18,15 +18,30 @@ import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function validateExternalAguiUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`SSRF_BLOCKED: External AG-UI URL must use http or https.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`SSRF_BLOCKED: External AG-UI URL must not contain userinfo credentials.`);
+  }
+  return parsed.toString();
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const { principal, newlyIssuedCookie } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal, newlyIssuedCookie } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) {
     return NextResponse.json({ error: sec.error }, { status: sec.status });
   }
 
   const runtimeSvc = getConsoleRuntime();
-  const ops = runtimeSvc.getOpsSnapshot();
+  const ops = runtimeSvc.getOpsSnapshot(principal.tenantId);
 
   // Pre-Stream Security & Ops Gate (returns true HTTP 503/429 BEFORE opening SSE!)
   if (ops.killSwitchLevel === "global_kill") {
@@ -85,12 +100,34 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     runId,
     sessionId: session.sessionId,
     tenantId: principal.tenantId,
+    ownerId: principal.userId,
     backend,
   });
 
+  const persistAssistantMessage = (text: string): void => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    runtimeSvc.appendSessionMessage(principal, session.sessionId, {
+      id: `msg_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
+      role: "assistant",
+      createdAt: new Date().toISOString(),
+      runId,
+      backend,
+      traceId: trace.traceId,
+      parts: [{ type: "text", partId: `txt_${runId}`, text: trimmed, phase: "final" }],
+      citations: [],
+      conflicts: [],
+      finishReason: "stop",
+      refused: false,
+      reasoningOnlyEmptyAnswer: false,
+      needsHumanVerification: false,
+      degradedBadges: [],
+    });
+  };
+
   if (backend === "agui_external") {
-    const extUrl = process.env.AGUI_EXTERNAL_URL;
-    if (!extUrl) {
+    const extUrlRaw = (process.env.AGUI_EXTERNAL_URL ?? "").trim();
+    if (!extUrlRaw) {
       runtimeSvc.eventLog.append({
         runId,
         sessionId: session.sessionId,
@@ -103,18 +140,24 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         },
         revision: activeRun.revision,
         traceparent: trace.traceparent,
+        tenantId: principal.tenantId,
+        ownerId: principal.userId,
       });
+      runtimeSvc.finishActiveRun(runId);
     } else {
       void (async () => {
+        let assistantText = "";
         try {
-          const upstream = await fetch(extUrl, {
+          const safeExtUrl = validateExternalAguiUrl(extUrlRaw);
+          const upstream = await fetch(safeExtUrl, {
             method: "POST",
             headers: {
               ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
               "Content-Type": "application/json",
             },
             body: JSON.stringify({ input, sessionId: session.sessionId }),
-            signal: activeRun.controller.signal,
+            redirect: "error",
+            signal: AbortSignal.any([activeRun.controller.signal, AbortSignal.timeout(30_000)]),
           });
           if (!upstream.ok) {
             throw new Error(`External AG-UI returned HTTP ${upstream.status}`);
@@ -128,7 +171,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             payload: { backend, traceId: trace.traceId },
             revision: activeRun.revision,
             traceparent: trace.traceparent,
+            tenantId: principal.tenantId,
+            ownerId: principal.userId,
           });
+          assistantText =
+            typeof data.answer === "string" ? data.answer : JSON.stringify(data, null, 2);
           runtimeSvc.eventLog.append({
             runId,
             sessionId: session.sessionId,
@@ -136,10 +183,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             type: "text_delta",
             payload: {
               partId: `txt_${runId}`,
-              delta: typeof data.answer === "string" ? data.answer : JSON.stringify(data, null, 2),
+              delta: assistantText,
             },
             revision: activeRun.revision,
             traceparent: trace.traceparent,
+            tenantId: principal.tenantId,
+            ownerId: principal.userId,
           });
           runtimeSvc.eventLog.append({
             runId,
@@ -149,7 +198,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             payload: { finishReason: "stop" },
             revision: activeRun.revision,
             traceparent: trace.traceparent,
+            tenantId: principal.tenantId,
+            ownerId: principal.userId,
           });
+          persistAssistantMessage(assistantText);
         } catch (err) {
           if (!activeRun.controller.signal.aborted) {
             runtimeSvc.eventLog.append({
@@ -164,14 +216,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
             });
           }
+        } finally {
+          runtimeSvc.finishActiveRun(runId);
         }
       })();
     }
   } else {
     // Live bridge to sibling backend (:8000 / :8020 / :8010 / :8090 / :8095 / :8030 / :8040)
     void (async () => {
+      let accumulatedText = "";
+      let assistantPersisted = false;
+      let pausedForApproval = false;
       try {
         const startReq = buildNormalizedStartRequest({
           backend,
@@ -183,187 +242,251 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
           "Content-Type": "application/json",
         };
+        const startTimeoutMs = startReq.twoStepStream ? 30_000 : 120_000;
         const upstream = await fetch(startReq.url, {
           method: startReq.method,
           headers,
           body: JSON.stringify(startReq.body),
-          signal: activeRun.controller.signal,
+          redirect: "error",
+          signal: AbortSignal.any([activeRun.controller.signal, AbortSignal.timeout(startTimeoutMs)]),
         });
         if (!upstream.ok) {
           throw new Error(`Upstream ${backend} returned HTTP ${upstream.status}`);
         }
+
         const consumeSseStream = async (body: ReadableStream<Uint8Array>): Promise<void> => {
           const reader = body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
           let curEvent = "message";
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const lines = buf.split("\n");
-            buf = lines.pop() ?? "";
-            for (const ln of lines) {
-              const trimmed = ln.trimEnd();
-              if (trimmed.startsWith("event:")) curEvent = trimmed.slice(6).trim();
-              if (trimmed.startsWith("data:")) {
-                const payloadStr = trimmed.slice(5).trim();
-                if (!payloadStr || payloadStr === "[DONE]") continue;
-                const rawJson = JSON.parse(payloadStr) as Record<string, unknown>;
-                const norm = normalizeBackendSseFrame({ backend, eventName: curEvent, rawData: rawJson });
-                if (norm.type === "approval_required") {
-                  const rawTicketId =
-                    typeof norm.payload.ticket_id === "string"
-                      ? norm.payload.ticket_id
-                      : typeof norm.payload.ticketId === "string"
-                        ? norm.payload.ticketId
-                        : undefined;
-                  if (rawTicketId && !runtimeSvc.approvals.getTicket(rawTicketId, principal.tenantId)) {
-                    const toolName =
-                      typeof norm.payload.tool_name === "string"
-                        ? norm.payload.tool_name
-                        : typeof norm.payload.toolName === "string"
-                          ? norm.payload.toolName
-                          : "high_risk_action";
-                    const rawArgs =
-                      norm.payload.args &&
-                      typeof norm.payload.args === "object" &&
-                      !Array.isArray(norm.payload.args)
-                        ? (norm.payload.args as Record<string, unknown>)
-                        : norm.payload.proposed_args &&
-                            typeof norm.payload.proposed_args === "object" &&
-                            !Array.isArray(norm.payload.proposed_args)
-                          ? (norm.payload.proposed_args as Record<string, unknown>)
-                          : {};
-                    const riskTierRaw =
-                      typeof norm.payload.risk_tier === "string"
-                        ? norm.payload.risk_tier
-                        : typeof norm.payload.riskTier === "string"
-                          ? norm.payload.riskTier
-                          : "";
-                    const riskTier =
-                      riskTierRaw === "L0_READ" ||
-                      riskTierRaw === "L1_REVERSIBLE_WRITE" ||
-                      riskTierRaw === "L2_HIGH_RISK_WRITE" ||
-                      riskTierRaw === "L3_CRITICAL_RESTRICTED"
-                        ? riskTierRaw
-                        : "L2_HIGH_RISK_WRITE";
-                    const readOptionalStr = (
-                      obj: Record<string, unknown>,
-                      ...keys: string[]
-                    ): string | undefined => {
-                      for (const key of keys) {
-                        const val = obj[key];
-                        if (typeof val === "string" && val.trim().length > 0) {
-                          return val.trim();
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split("\n");
+              buf = lines.pop() ?? "";
+              for (const ln of lines) {
+                const trimmed = ln.trimEnd();
+                if (trimmed === "") {
+                  // Reset SSE event name per SSE spec on every blank frame delimiter
+                  curEvent = "message";
+                  continue;
+                }
+                if (trimmed.startsWith("event:")) {
+                  curEvent = trimmed.slice(6).trim() || "message";
+                  continue;
+                }
+                if (trimmed.startsWith("data:")) {
+                  const payloadStr = trimmed.slice(5).trim();
+                  if (!payloadStr || payloadStr === "[DONE]") continue;
+                  let rawJson: Record<string, unknown>;
+                  try {
+                    const parsedJson = JSON.parse(payloadStr) as unknown;
+                    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+                      continue;
+                    }
+                    rawJson = parsedJson as Record<string, unknown>;
+                  } catch {
+                    // Safely ignore malformed SSE JSON frame without crashing stream
+                    continue;
+                  }
+                  const norm = normalizeBackendSseFrame({
+                    backend,
+                    eventName: curEvent,
+                    rawData: rawJson,
+                  });
+
+                  if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
+                    accumulatedText += norm.payload.delta;
+                  }
+
+                  if (norm.type === "approval_required") {
+                    pausedForApproval = true;
+                    const rawTicketId =
+                      typeof norm.payload.ticket_id === "string" && norm.payload.ticket_id.trim()
+                        ? norm.payload.ticket_id.trim()
+                        : typeof norm.payload.ticketId === "string" && norm.payload.ticketId.trim()
+                          ? norm.payload.ticketId.trim()
+                          : `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+                    let ticketView = runtimeSvc.approvals.getTicket(rawTicketId, principal.tenantId);
+                    if (!ticketView) {
+                      const toolName =
+                        typeof norm.payload.tool_name === "string"
+                          ? norm.payload.tool_name
+                          : typeof norm.payload.toolName === "string"
+                            ? norm.payload.toolName
+                            : "high_risk_action";
+                      const rawArgs =
+                        norm.payload.args &&
+                        typeof norm.payload.args === "object" &&
+                        !Array.isArray(norm.payload.args)
+                          ? (norm.payload.args as Record<string, unknown>)
+                          : norm.payload.proposed_args &&
+                              typeof norm.payload.proposed_args === "object" &&
+                              !Array.isArray(norm.payload.proposed_args)
+                            ? (norm.payload.proposed_args as Record<string, unknown>)
+                            : {};
+                      const riskTierRaw =
+                        typeof norm.payload.risk_tier === "string"
+                          ? norm.payload.risk_tier
+                          : typeof norm.payload.riskTier === "string"
+                            ? norm.payload.riskTier
+                            : "";
+                      const riskTier =
+                        riskTierRaw === "L0_READ" ||
+                        riskTierRaw === "L1_REVERSIBLE_WRITE" ||
+                        riskTierRaw === "L2_HIGH_RISK_WRITE" ||
+                        riskTierRaw === "L3_CRITICAL_RESTRICTED"
+                          ? riskTierRaw
+                          : "L2_HIGH_RISK_WRITE";
+                      const readOptionalStr = (
+                        obj: Record<string, unknown>,
+                        ...keys: string[]
+                      ): string | undefined => {
+                        for (const key of keys) {
+                          const val = obj[key];
+                          if (typeof val === "string" && val.trim().length > 0) {
+                            return val.trim();
+                          }
                         }
-                      }
-                      return undefined;
-                    };
-                    const planHash = readOptionalStr(norm.payload, "plan_hash", "planHash");
-                    const remoteHmacChallenge = readOptionalStr(
-                      norm.payload,
-                      "hmac_challenge",
-                      "hmacChallenge",
-                    );
-                    const remoteHmacSignature = readOptionalStr(
-                      norm.payload,
-                      "hmac_signature",
-                      "hmacSignature",
-                    );
-                    const remoteToolCallId = readOptionalStr(
-                      norm.payload,
-                      "tool_call_id",
-                      "toolCallId",
-                    );
-                    const remoteInputDigest = readOptionalStr(
-                      norm.payload,
-                      "input_digest",
-                      "inputDigest",
-                    );
-                    const remoteActionDigest = readOptionalStr(
-                      norm.payload,
-                      "action_digest",
-                      "actionDigest",
-                    );
-                    const remoteTenantId = readOptionalStr(
-                      norm.payload,
-                      "tenant_id",
-                      "tenantId",
-                      "org_id",
-                      "orgId",
-                    );
-                    const remotePolicyVersion = readOptionalStr(
-                      norm.payload,
-                      "policy_version",
-                      "policyVersion",
-                    );
-                    const summary =
-                      typeof norm.payload.summary === "string"
-                        ? norm.payload.summary
-                        : typeof norm.payload.reason === "string"
-                          ? norm.payload.reason
-                          : `Upstream ${backend} requested approval for '${toolName}'`;
-                    const targetResourceId =
-                      typeof norm.payload.target_resource_id === "string"
-                        ? norm.payload.target_resource_id
-                        : typeof norm.payload.targetResourceId === "string"
-                          ? norm.payload.targetResourceId
-                          : `${backend}:${activeRun.remoteRunId ?? runId}`;
-                    runtimeSvc.approvals.createTicket({
-                      ticketId: rawTicketId,
+                        return undefined;
+                      };
+                      const planHash = readOptionalStr(norm.payload, "plan_hash", "planHash");
+                      const remoteHmacChallenge = readOptionalStr(
+                        norm.payload,
+                        "hmac_challenge",
+                        "hmacChallenge",
+                      );
+                      const remoteHmacSignature = readOptionalStr(
+                        norm.payload,
+                        "hmac_signature",
+                        "hmacSignature",
+                      );
+                      const remoteToolCallId = readOptionalStr(
+                        norm.payload,
+                        "tool_call_id",
+                        "toolCallId",
+                      );
+                      const remoteInputDigest = readOptionalStr(
+                        norm.payload,
+                        "input_digest",
+                        "inputDigest",
+                      );
+                      const remoteActionDigest = readOptionalStr(
+                        norm.payload,
+                        "action_digest",
+                        "actionDigest",
+                      );
+                      const remoteTenantId = readOptionalStr(
+                        norm.payload,
+                        "tenant_id",
+                        "tenantId",
+                        "org_id",
+                        "orgId",
+                      );
+                      const remotePolicyVersion = readOptionalStr(
+                        norm.payload,
+                        "policy_version",
+                        "policyVersion",
+                      );
+                      const summary =
+                        typeof norm.payload.summary === "string"
+                          ? norm.payload.summary
+                          : typeof norm.payload.reason === "string"
+                            ? norm.payload.reason
+                            : `Upstream ${backend} requested approval for '${toolName}'`;
+                      const targetResourceId =
+                        typeof norm.payload.target_resource_id === "string"
+                          ? norm.payload.target_resource_id
+                          : typeof norm.payload.targetResourceId === "string"
+                            ? norm.payload.targetResourceId
+                            : `${backend}:${activeRun.remoteRunId ?? runId}`;
+
+                      ticketView = runtimeSvc.approvals.createTicket({
+                        ticketId: rawTicketId,
+                        runId,
+                        sessionId: session.sessionId,
+                        backend,
+                        tenantId: principal.tenantId,
+                        requesterId: principal.userId,
+                        actionType: `${backend}_hitl_approval`,
+                        toolName,
+                        targetResourceId,
+                        riskTier,
+                        rawSummary: summary,
+                        blastRadiusSummary: `${backend} tool execution (${toolName})`,
+                        rawProposedArgs: rawArgs,
+                        expectedVersion:
+                          typeof norm.payload.expected_version === "number" &&
+                          Number.isInteger(norm.payload.expected_version) &&
+                          norm.payload.expected_version >= 0
+                            ? norm.payload.expected_version
+                            : 1,
+                        policyVersion: runtimeSvc.getOpsSnapshot(principal.tenantId).activePolicyVersion,
+                        planHash,
+                        remoteHmacChallenge,
+                        remoteHmacSignature,
+                        remoteToolCallId,
+                        remoteInputDigest,
+                        remoteActionDigest,
+                        remoteTenantId,
+                        remotePolicyVersion,
+                      });
+                    }
+
+                    // Emit ONLY the redacted `ApprovalTicketView` (zero raw upstream HMAC/secrets/PII!)
+                    runtimeSvc.eventLog.append({
                       runId,
                       sessionId: session.sessionId,
                       backend,
+                      type: "approval_required",
+                      payload: { ticket: ticketView },
+                      revision: activeRun.revision,
+                      traceparent: trace.traceparent,
                       tenantId: principal.tenantId,
-                      requesterId: principal.userId,
-                      actionType: `${backend}_hitl_approval`,
-                      toolName,
-                      targetResourceId,
-                      riskTier,
-                      rawSummary: summary,
-                      blastRadiusSummary: `${backend} tool execution (${toolName})`,
-                      rawProposedArgs: rawArgs,
-                      expectedVersion:
-                        typeof norm.payload.expected_version === "number" &&
-                        Number.isInteger(norm.payload.expected_version) &&
-                        norm.payload.expected_version >= 0
-                          ? norm.payload.expected_version
-                          : 1,
-                      policyVersion: runtimeSvc.getOpsSnapshot().activePolicyVersion,
-                      planHash,
-                      remoteHmacChallenge,
-                      remoteHmacSignature,
-                      remoteToolCallId,
-                      remoteInputDigest,
-                      remoteActionDigest,
-                      remoteTenantId,
-                      remotePolicyVersion,
+                      ownerId: principal.userId,
                     });
+                    continue;
+                  }
+
+                  runtimeSvc.eventLog.append({
+                    runId,
+                    sessionId: session.sessionId,
+                    backend,
+                    type: norm.type,
+                    payload: norm.payload,
+                    revision: activeRun.revision,
+                    traceparent: trace.traceparent,
+                    tenantId: principal.tenantId,
+                    ownerId: principal.userId,
+                  });
+
+                  if (norm.type === "run_completed" && !assistantPersisted) {
+                    persistAssistantMessage(accumulatedText);
+                    assistantPersisted = true;
                   }
                 }
-                runtimeSvc.eventLog.append({
-                  runId,
-                  sessionId: session.sessionId,
-                  backend,
-                  type: norm.type,
-                  payload: norm.payload,
-                  revision: activeRun.revision,
-                  traceparent: trace.traceparent,
-                });
               }
             }
+          } finally {
+            reader.releaseLock();
           }
         };
 
         const contentType = upstream.headers.get("content-type") ?? "";
         if (contentType.includes("text/event-stream") && upstream.body) {
           await consumeSseStream(upstream.body);
-          const isPausedApproval = runtimeSvc.eventLog
-            .replayAfter(runId, 0)
-            .some((e) => e.type === "approval_required");
+          const isPausedApproval =
+            pausedForApproval ||
+            runtimeSvc.eventLog.replayAfter(runId, 0).some((e) => e.type === "approval_required");
           // W1-09: NEVER fabricate run_completed if SSE stream ended prematurely without a terminal event!
-          if (!runtimeSvc.eventLog.isTerminal(runId) && !isPausedApproval && !activeRun.controller.signal.aborted) {
+          if (
+            !runtimeSvc.eventLog.isTerminal(runId) &&
+            !isPausedApproval &&
+            !activeRun.controller.signal.aborted
+          ) {
             runtimeSvc.eventLog.append({
               runId,
               sessionId: session.sessionId,
@@ -376,6 +499,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
             });
           }
         } else {
@@ -387,13 +512,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                 ? data.session_id
                 : undefined;
           if (remoteId) {
-            activeRun.remoteRunId = remoteId;
+            runtimeSvc.setActiveRunRemoteId(runId, remoteId);
           }
 
           // W1-09: Execute true Step-2 SSE subscription for twoStepStream backends (MeowFlow/Harness/Voice/Hub)!
           if (startReq.twoStepStream && remoteId) {
             const explicitStream =
               typeof data.stream_url === "string" ? data.stream_url : undefined;
+            // P0-4: Strict same-origin / relative-path SSRF guard on upstream stream_url!
             const streamUrl = buildNormalizedStreamUrl(backend, remoteId, explicitStream);
             const streamRes = await fetch(streamUrl, {
               method: "GET",
@@ -401,7 +527,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                 ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
                 Accept: "text/event-stream",
               },
-              signal: activeRun.controller.signal,
+              redirect: "error",
+              signal: AbortSignal.any([activeRun.controller.signal, AbortSignal.timeout(120_000)]),
             });
             if (!streamRes.ok || !streamRes.body) {
               throw new Error(`Two-step stream ${streamUrl} failed with HTTP ${streamRes.status}`);
@@ -410,12 +537,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             // If backend is paused awaiting HITL approval, do NOT emit premature stream error!
             const replayedEvents = runtimeSvc.eventLog.replayAfter(runId, 0);
             const isPausedApproval =
+              pausedForApproval ||
               data.status === "interrupted" ||
               replayedEvents.some((e) => e.type === "approval_required");
-            if (!runtimeSvc.eventLog.isTerminal(runId) && !isPausedApproval && !activeRun.controller.signal.aborted) {
-              // Session-replay backends (MeowHub history stream & MeowVoice `?once=true`) close cleanly after
-              // replaying initial_turn events without closing the persistent session; settle cleanly only if
-              // content frames arrived, otherwise fail-closed with STREAM_INTERRUPTED_PREMATURELY!
+            pausedForApproval = isPausedApproval;
+            if (
+              !runtimeSvc.eventLog.isTerminal(runId) &&
+              !isPausedApproval &&
+              !activeRun.controller.signal.aborted
+            ) {
               const hasContentFrame = replayedEvents.some(
                 (e) => e.type === "text_delta" || e.type === "state_delta",
               );
@@ -430,7 +560,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                   payload: { finishReason: "stop", reason: "session_turn_replay_complete" },
                   revision: activeRun.revision,
                   traceparent: trace.traceparent,
+                  tenantId: principal.tenantId,
+                  ownerId: principal.userId,
                 });
+                if (!assistantPersisted) {
+                  persistAssistantMessage(accumulatedText);
+                  assistantPersisted = true;
+                }
               } else {
                 runtimeSvc.eventLog.append({
                   runId,
@@ -444,6 +580,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                   },
                   revision: activeRun.revision,
                   traceparent: trace.traceparent,
+                  tenantId: principal.tenantId,
+                  ownerId: principal.userId,
                 });
               }
             }
@@ -456,11 +594,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               payload: { backend, traceId: trace.traceId },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
             });
             const answerText =
               typeof data.answer === "string"
                 ? data.answer
                 : "```json\n" + JSON.stringify(data, null, 2) + "\n```";
+            accumulatedText += answerText;
             runtimeSvc.eventLog.append({
               runId,
               sessionId: session.sessionId,
@@ -469,6 +610,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               payload: { partId: `txt_${runId}`, delta: answerText },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
             });
             runtimeSvc.eventLog.append({
               runId,
@@ -478,11 +621,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               payload: { finishReason: "stop" },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
             });
+            if (!assistantPersisted) {
+              persistAssistantMessage(accumulatedText);
+              assistantPersisted = true;
+            }
           }
         }
       } catch (err) {
         if (!activeRun.controller.signal.aborted) {
+          const errMessage = err instanceof Error ? err.message : "connection refused";
+          const isSsrf = errMessage.startsWith("SSRF_BLOCKED:");
           runtimeSvc.eventLog.append({
             runId,
             sessionId: session.sessionId,
@@ -490,12 +641,28 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             type: "run_error",
             payload: {
               finishReason: "error",
-              errorCode: "UPSTREAM_UNREACHABLE",
-              message: `${backend} 后端暂未启动或不可达（${err instanceof Error ? err.message : "connection refused"}）；请先启动对应后端服务。`,
+              errorCode: isSsrf ? "SSRF_BLOCKED" : "UPSTREAM_UNREACHABLE",
+              message: isSsrf
+                ? `安全拦截：${errMessage}`
+                : `${backend} 后端暂未启动或不可达（${errMessage}）；请先启动对应后端服务。`,
             },
             revision: activeRun.revision,
             traceparent: trace.traceparent,
+            tenantId: principal.tenantId,
+            ownerId: principal.userId,
           });
+        }
+      } finally {
+        // Persist completed assistant text if not yet persisted, and clean up activeRuns on terminal runs!
+        if (!assistantPersisted && runtimeSvc.eventLog.isTerminal(runId) && accumulatedText.trim()) {
+          persistAssistantMessage(accumulatedText);
+        }
+        if (
+          runtimeSvc.eventLog.isTerminal(runId) ||
+          activeRun.controller.signal.aborted ||
+          !pausedForApproval
+        ) {
+          runtimeSvc.finishActiveRun(runId);
         }
       }
     })();
@@ -514,11 +681,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   );
   res.headers.set("traceparent", trace.traceparent);
   if (newlyIssuedCookie) {
-    res.cookies.set(SESSION_COOKIE_NAME, newlyIssuedCookie, {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-    });
+    attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
   }
   return res;
 }

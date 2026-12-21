@@ -126,12 +126,28 @@ export class SkillCatalog {
     }
     const entries = fs
       .readdirSync(this.rootDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const dir of entries) {
+      if (dir.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Symlinked skill directory blocked: '${dir.name}'.`, {
+          ruleId: "SKILL_SYMLINK_DENY",
+        });
+      }
+      if (!dir.isDirectory()) continue;
       const mdPath = path.join(this.rootDir, dir.name, "SKILL.md");
-      if (!fs.existsSync(mdPath)) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(mdPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Symlinked SKILL.md blocked in '${dir.name}'.`, {
+          ruleId: "SKILL_SYMLINK_DENY",
+        });
+      }
+      if (!st.isFile()) continue;
       const [meta, body] = parseSafeFrontmatter(fs.readFileSync(mdPath, "utf8"));
       const name = String(meta["name"] || dir.name);
       const desc = String(meta["description"] || "").trim();
@@ -198,6 +214,13 @@ export class RulesMatcher {
       .sort();
     for (const file of files) {
       const full = path.join(this.rootDir, file);
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Symlinked rule file blocked: '${file}'.`, {
+          ruleId: "RULE_SYMLINK_DENY",
+        });
+      }
+      if (!st.isFile()) continue;
       const [meta, body] = parseSafeFrontmatter(fs.readFileSync(full, "utf8"));
       const rawPaths = Array.isArray(meta["paths"]) ? meta["paths"] : ["*"];
       const globs = rawPaths.map((p) => String(p));
@@ -208,13 +231,15 @@ export class RulesMatcher {
 
   public matchForPath(relPath: string): string[] {
     const matched: string[] = [];
-    const norm = relPath.replace(/\\/g, "/");
+    const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
     const base = path.posix.basename(norm);
     for (const [, globs, body] of this.rules) {
       const ok = globs.some((g) => {
-        const reFull = globToRegExp(g);
-        const reBase = globToRegExp(path.posix.basename(g));
-        return reFull.test(norm) || reBase.test(base);
+        const cleanGlob = g.replace(/\\/g, "/");
+        if (cleanGlob.includes("/")) {
+          return globToRegExp(cleanGlob).test(norm);
+        }
+        return globToRegExp(cleanGlob).test(norm) || globToRegExp(cleanGlob).test(base);
       });
       if (ok) matched.push(body);
     }
@@ -549,6 +574,10 @@ export class DualTimelineMemoryStore {
     if (this.ownsStore) {
       this.store.close();
     }
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   private static fromRow(row: StoredRecordRow): MemoryRecord {

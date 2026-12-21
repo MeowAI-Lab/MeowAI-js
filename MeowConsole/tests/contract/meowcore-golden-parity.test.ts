@@ -28,7 +28,7 @@ interface GoldenContractFile {
   readonly hmac_challenge_vectors: readonly HmacGoldenVector[];
 }
 
-describe("MeowCore <-> MeowConsole Cross-Language JCS & HMAC Golden Parity", () => {
+describe("MeowCore <-> MeowConsole JCS & HMAC Golden Contract Parity", () => {
   const goldenPath = path.resolve(
     process.cwd(),
     "../MeowCore/contracts/jcs_hmac_golden_vectors.json",

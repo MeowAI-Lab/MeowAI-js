@@ -179,7 +179,7 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     expect(stThink.message.reasoningOnlyEmptyAnswer).toBe(true);
   });
 
-  it("normalizes all 5 sibling backend APIs & SSE envelopes cleanly", () => {
+  it("normalizes all 7 sibling backend APIs & SSE envelopes cleanly", () => {
     expect(buildNormalizedStartRequest({ backend: "meowrag", input: "q", sessionId: "s" }).body).toHaveProperty("question", "q");
     expect(buildNormalizedStartRequest({ backend: "meowflow", input: "q", sessionId: "s" }).body).toHaveProperty("query", "q");
     expect(buildNormalizedStartRequest({ backend: "meowharness", input: "q", sessionId: "s", mode: "plan" }).body).toMatchObject({ prompt: "q", mode: "plan" });
@@ -306,9 +306,9 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
 
     // Pure template starts with 0 pre-seeded sessions, approvals, conflicts, or wiki pages
     expect(rt.listSessions(principal)).toHaveLength(0);
-    expect(rt.listConflicts()).toHaveLength(0);
-    expect(rt.listMemories()).toHaveLength(0);
-    expect(rt.getWikiWorkbench().pages).toHaveLength(0);
+    expect(rt.listConflicts(principal.tenantId)).toHaveLength(0);
+    expect(rt.listMemories(principal.tenantId)).toHaveLength(0);
+    expect(rt.getWikiWorkbench(principal.tenantId).pages).toHaveLength(0);
 
     const sess = rt.getOrCreateSession(principal, undefined, "meowflow", "Workflow Session");
     rt.appendSessionMessage(principal, sess.sessionId, {

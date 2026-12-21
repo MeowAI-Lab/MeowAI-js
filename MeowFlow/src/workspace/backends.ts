@@ -58,6 +58,19 @@ export function buildMinimalSandboxEnv(homeDir = "/tmp"): Record<string, string>
   };
 }
 
+const SAFE_SANDBOX_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const DEFAULT_MAX_SUBPROCESS_OUTPUT_BYTES = 2 * 1024 * 1024;
+
+function assertValidSandboxId(sandboxId: string): string {
+  if (!SAFE_SANDBOX_ID_RE.test(sandboxId)) {
+    throw new PolicyDeniedError(
+      `Invalid sandboxId '${sandboxId}': must match /^[A-Za-z0-9_-]{1,128}$/.`,
+      { ruleId: "INVALID_SANDBOX_ID" },
+    );
+  }
+  return sandboxId;
+}
+
 export class PendingStartJournal {
   public readonly journal_dir: string;
   private readonly inMemory = new Map<string, Record<string, unknown>>();
@@ -67,7 +80,8 @@ export class PendingStartJournal {
   }
 
   private entryPath(sandboxId: string): string {
-    return path.join(this.journal_dir, `pending_${sandboxId}.json`);
+    const safeId = assertValidSandboxId(sandboxId);
+    return path.join(this.journal_dir, `pending_${safeId}.json`);
   }
 
   public recordPendingSync(sandboxId: string, metadata: Record<string, unknown>): void {
@@ -115,7 +129,9 @@ function runSubprocessWithTimeout(options: {
   cwd?: string;
   env: Record<string, string>;
   timeoutSeconds: number;
+  maxOutputBytes?: number;
 }): Promise<{ exit_code: number; stdout: string; stderr: string; timed_out: boolean }> {
+  const maxBytes = Math.max(1024, options.maxOutputBytes ?? DEFAULT_MAX_SUBPROCESS_OUTPUT_BYTES);
   return new Promise((resolve, reject) => {
     const child = spawn(options.cmd, [...options.args], {
       cwd: options.cwd,
@@ -125,10 +141,42 @@ function runSubprocessWithTimeout(options: {
     });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
 
-    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdoutBytes >= maxBytes) {
+        stdoutTruncated = true;
+        return;
+      }
+      const remaining = maxBytes - stdoutBytes;
+      if (chunk.length > remaining) {
+        stdoutChunks.push(chunk.subarray(0, remaining));
+        stdoutBytes += remaining;
+        stdoutTruncated = true;
+      } else {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= maxBytes) {
+        stderrTruncated = true;
+        return;
+      }
+      const remaining = maxBytes - stderrBytes;
+      if (chunk.length > remaining) {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes += remaining;
+        stderrTruncated = true;
+      } else {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      }
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -167,10 +215,16 @@ function runSubprocessWithTimeout(options: {
         } else {
           exitCode = 1;
         }
+        const outText =
+          Buffer.concat(stdoutChunks).toString("utf8") +
+          (stdoutTruncated ? "\n[stdout truncated at output cap]" : "");
+        const errText =
+          Buffer.concat(stderrChunks).toString("utf8") +
+          (stderrTruncated ? "\n[stderr truncated at output cap]" : "");
         resolve({
           exit_code: exitCode,
-          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          stdout: outText,
+          stderr: errText,
           timed_out: false,
         });
       }
@@ -204,6 +258,10 @@ export class NoSandboxBackend implements SandboxRuntimeProtocol {
 
   public async close(): Promise<void> {
     this.closed = true;
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -295,7 +353,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       return [...argv];
     }
     throw new PolicyDeniedError(
-      `Unsupported OS '${osName}' for LocalOSSandboxBackend without explicit allow_unsandboxed_dev=True.`,
+      `Unsupported OS '${osName}' for LocalOSSandboxBackend without explicit allowUnsandboxedDev: true.`,
       { ruleId: "SANDBOX_OS_UNSUPPORTED" },
     );
   }
@@ -335,6 +393,10 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
 
   public async close(): Promise<void> {
     this.closed = true;
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(
@@ -473,7 +535,7 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
     runner?: SandboxExecRunner | null;
     useRealDockerCli?: boolean;
   }) {
-    this.sandbox_id = options.sandboxId;
+    this.sandbox_id = assertValidSandboxId(options.sandboxId);
     this.image = options.image ?? "meowflow-sandbox:0.1.0";
     this.cpus = options.cpus ?? "1.0";
     this.memory = options.memory ?? "512m";
@@ -554,6 +616,10 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
     }
   }
 
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   public async execShell(
     argv: readonly string[],
     options: { cwd?: string; timeoutSeconds?: number } = {},
@@ -575,16 +641,22 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
 export class StandbyPrewarmPool {
   public readonly available_ids: string[];
   public readonly leased_ids = new Set<string>();
+  private nextFallbackId = 0;
 
   public constructor(options: { availableIds?: readonly string[] } = {}) {
     this.available_ids = [...(options.availableIds ?? [])];
   }
 
   public acquire(fallbackPrefix = "vm"): string {
-    const vmId =
-      this.available_ids.length > 0
-        ? this.available_ids.shift()!
-        : `${fallbackPrefix}_${this.leased_ids.size + 1}`;
+    let vmId: string;
+    if (this.available_ids.length > 0) {
+      vmId = this.available_ids.shift()!;
+    } else {
+      do {
+        this.nextFallbackId += 1;
+        vmId = `${fallbackPrefix}_${this.nextFallbackId}`;
+      } while (this.leased_ids.has(vmId));
+    }
     this.leased_ids.add(vmId);
     return vmId;
   }
@@ -685,6 +757,10 @@ export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
       }
       this.leased_vm_id = null;
     }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public async execShell(

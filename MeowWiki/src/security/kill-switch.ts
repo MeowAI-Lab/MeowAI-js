@@ -11,6 +11,10 @@ const WIKI_WRITE_TOOLS: ReadonlySet<string> = new Set([
   "wiki_ingest_source",
   "wiki_retract_source",
   "wiki_autofix",
+  "wiki_file_back",
+  "wiki_rollback",
+  "wiki_dream",
+  "wiki_export_vault",
 ]);
 
 export class RuntimeControlPlane {
@@ -75,6 +79,17 @@ export class RuntimeControlPlane {
     this.assertServiceAvailable();
     if (this.shedded_tools.has(toolName)) {
       throw new ToolSheddedError(toolName);
+    }
+  }
+
+  public assertWriteAllowed(action = "wiki_write"): void {
+    this.assertServiceAvailable();
+    if (
+      this.kill_switch_level === StandardKillSwitchLevel.DEGRADED_READ_ONLY ||
+      this.kill_switch_level === StandardKillSwitchLevel.TOOL_SHEDDING ||
+      this.shedded_tools.has(action)
+    ) {
+      throw new ToolSheddedError(action);
     }
   }
 

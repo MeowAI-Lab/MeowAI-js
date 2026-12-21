@@ -23,7 +23,7 @@ help:
 	@echo "  make up-harness       Start Pure Harness Kit (Harness :8090 + Gate :8095 + Wiki :8020 + Console :3000)"
 	@echo "  make up-voice         Start Realtime Voice Kit (Voice :8030 + RAG + Wiki + Flow + Console :3000)"
 	@echo "  make up-hub           Start Multi-Harness Platform Kit (Hub :8040/:8041 + Harness :8090 + Console :3000)"
-	@echo "  make up-all           Start all 7 Node/TS backends + Hub Proxy + MeowConsole (:3000)"
+	@echo "  make up-all           Start all 7 Node/TS backends + Hub Proxy (:8041) + MeowConsole (:3000/:3001)"
 	@echo "  make down             Stop all locally launched MeowAI-js background services"
 	@echo "  make status           Probe /healthz across all canonical MeowAI-js service ports"
 	@echo "  make clean            Remove local .meow-runtime logs/PIDs"
@@ -95,12 +95,12 @@ down:
 	@./scripts/dev_down.sh
 
 status:
-	@for item in "MeowRAG:8000:/healthz" "MeowWiki:8020:/healthz" "MeowFlow:8010:/healthz" "MeowHarness:8090:/healthz" "MeowGate:8095:/healthz" "MeowVoice:8030:/healthz" "MeowHub:8040:/healthz" "MeowHub-Proxy:8041:/healthz" "MeowConsole:3000:/api/ops/health"; do \
+	@for item in "MeowRAG:8000:/healthz" "MeowWiki:8020:/healthz" "MeowFlow:8010:/healthz" "MeowHarness:8090:/healthz" "MeowGate:8095:/healthz" "MeowVoice:8030:/healthz" "MeowHub:8040:/healthz" "MeowHub-Proxy:8041:/healthz" "MeowConsole:3000:/api/ops/health" "MeowConsole-Sandbox:3001:/healthz"; do \
 		IFS=: read -r name port path <<< "$$item"; \
 		if curl -fsS --max-time 1 "http://127.0.0.1:$${port}$${path}" >/dev/null 2>&1; then \
-			printf "  [UP]   %-15s http://127.0.0.1:%s%s\n" "$$name" "$$port" "$$path"; \
+			printf "  [UP]   %-20s http://127.0.0.1:%s%s\n" "$$name" "$$port" "$$path"; \
 		else \
-			printf "  [DOWN] %-15s http://127.0.0.1:%s%s\n" "$$name" "$$port" "$$path"; \
+			printf "  [DOWN] %-20s http://127.0.0.1:%s%s\n" "$$name" "$$port" "$$path"; \
 		fi; \
 	done
 

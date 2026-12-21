@@ -3,12 +3,14 @@
  */
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
 import {
   SandboxSecurityError,
+  fnmatch,
   resolveWithExistingRealpath,
   splitLines,
 } from "@meowai/core";
@@ -19,15 +21,27 @@ import type { WorkspaceFilesystemProtocol } from "../../domain/protocols.js";
 
 const execFileAsync = promisify(execFile);
 
-const PROTECTED_GLOBS: readonly string[] = [
+const PROTECTED_PATTERNS: readonly string[] = [
   ".env",
   ".env.*",
   "*.pem",
   "id_rsa*",
   ".git",
   ".git/*",
-  "**/.git/**",
+  "*/.git",
+  "*/.git/*",
 ];
+
+const SAFE_STORAGE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function assertSafeStorageId(id: string, kind = "id"): string {
+  if (!SAFE_STORAGE_ID_RE.test(id) || id === "." || id === "..") {
+    throw new PolicyDeniedError(`Invalid ${kind} '${id}': path traversal characters forbidden.`, {
+      ruleId: "INVALID_STORAGE_ID",
+    });
+  }
+  return id;
+}
 
 function globToRegExp(glob: string): RegExp {
   let out = "^";
@@ -55,20 +69,19 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(out);
 }
 
-const PROTECTED_REGEXPS: readonly RegExp[] = PROTECTED_GLOBS.map(globToRegExp);
-
 export function isProtectedPath(pathText: string): boolean {
   const normalized = pathText
     .trim()
     .replace(/^["']+|["']+$/g, "")
     .replace(/\\/g, "/");
-  const basename = path.posix.basename(normalized);
-  for (const re of PROTECTED_REGEXPS) {
-    if (re.test(normalized) || re.test(basename)) {
+  const lower = normalized.toLowerCase();
+  const lowerBase = path.posix.basename(lower);
+  for (const pat of PROTECTED_PATTERNS) {
+    if (fnmatch(lower, pat) || fnmatch(lowerBase, pat)) {
       return true;
     }
   }
-  return `/${normalized}/`.includes("/.git/");
+  return `/${lower}/`.includes("/.git/");
 }
 
 function isRelativeContained(rel: string): boolean {
@@ -274,6 +287,12 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     const fd = fs.openSync(target, flags);
     try {
       const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        throw new TerminalBusinessError("Target path is not a regular file", {
+          errorCode: "NOT_A_REGULAR_FILE",
+          hint: "Use ls() for directories or specify a regular workspace file.",
+        });
+      }
       if (st.size > this.maxReadBytes) {
         throw new TerminalBusinessError("File exceeds max_read_bytes", {
           errorCode: "FILE_TOO_LARGE",
@@ -348,10 +367,19 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const tmp = path.join(
       path.dirname(target),
-      `.${path.basename(target)}.tmp.${process.pid}.${Date.now()}`,
+      `.${path.basename(target)}.tmp.${process.pid}.${crypto.randomBytes(8).toString("hex")}`,
     );
-    fs.writeFileSync(tmp, content, "utf8");
-    fs.renameSync(tmp, target);
+    try {
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fs.renameSync(tmp, target);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore temp cleanup failure
+      }
+      throw err;
+    }
     const newMtime = Math.floor(fs.statSync(target).mtimeMs);
     this.read_tracker.markRead(rel, newMtime);
     return { path: rel, sha256: sha256Hex(content), mtime_ms: newMtime };
@@ -461,7 +489,15 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
         ruleId: "REDOS_DENY",
       });
     }
-    const compiled = new RegExp(pattern);
+    let compiled: RegExp;
+    try {
+      compiled = new RegExp(pattern);
+    } catch {
+      throw new TerminalBusinessError(`Invalid regular expression pattern: '${pattern}'`, {
+        errorCode: "INVALID_REGEX",
+        hint: "Provide a syntactically valid ECMAScript regular expression.",
+      });
+    }
     const targetPath = options.path ?? ".";
     const maxHits = options.maxHits ?? 50;
     const base =
@@ -470,14 +506,15 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
       fs.existsSync(base) && fs.statSync(base).isFile() ? [base] : walkFilesSync(base);
     const hits: Array<Record<string, unknown>> = [];
     for (const f of files) {
+      const rel = path.relative(this.rootDir, f).split(path.sep).join("/");
+      if (isProtectedPath(rel)) continue;
+      let raw: Buffer;
       try {
-        if (fs.lstatSync(f).isSymbolicLink() || !fs.statSync(f).isFile()) continue;
+        [raw] = this.readNofollowSync(f);
       } catch {
         continue;
       }
-      const rel = path.relative(this.rootDir, f).split(path.sep).join("/");
-      if (isProtectedPath(rel)) continue;
-      const lines = splitLines(fs.readFileSync(f, "utf8"));
+      const lines = splitLines(raw.toString("utf8"));
       for (let i = 0; i < lines.length; i += 1) {
         const ln = lines[i]!;
         if (compiled.test(ln)) {
@@ -671,9 +708,10 @@ export class WorkspaceCheckpointer {
   }
 
   public async capture(checkpointId: string): Promise<string> {
+    const safeId = assertSafeStorageId(checkpointId, "checkpoint_id");
     const gitDir = path.join(this.rootDir, ".git");
     if (fs.existsSync(gitDir)) {
-      const idxFile = path.join(gitDir, `mh_idx_${checkpointId}`);
+      const idxFile = assertPathContained(gitDir, path.join(gitDir, `mh_idx_${safeId}`));
       const env = { ...process.env, GIT_INDEX_FILE: idxFile };
       try {
         await execFileAsync("git", ["add", "-A"], { cwd: this.rootDir, env });
@@ -683,7 +721,7 @@ export class WorkspaceCheckpointer {
           encoding: "utf8",
         });
         const tree = stdout.trim();
-        this.gitTrees.set(checkpointId, tree);
+        this.gitTrees.set(safeId, tree);
         return tree;
       } finally {
         if (fs.existsSync(idxFile)) {
@@ -701,7 +739,7 @@ export class WorkspaceCheckpointer {
       files.set(rel, content);
       hashes[rel] = sha256Hex(content);
     }
-    this.snapshots.set(checkpointId, files);
+    this.snapshots.set(safeId, files);
     return sha256Hex(hashes);
   }
 

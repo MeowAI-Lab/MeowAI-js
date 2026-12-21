@@ -70,6 +70,9 @@ export class GeminiCliAdapter extends BaseHarnessV1Adapter {
     handle: HarnessSessionHandle,
     _options: { prompt: string },
   ): Promise<HarnessEventFrame[]> {
+    if (!handle.bridge_hello_received) {
+      throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
+    }
     if (!handle.extra_meta["conseca_initialized"]) {
       throw new HarnessCapabilityError("GEMINI_CONSECA_UNINITIALIZED_FAIL_CLOSED");
     }

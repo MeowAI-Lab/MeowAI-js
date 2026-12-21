@@ -75,6 +75,10 @@ export class SidecarExclusiveLock {
       this.release();
     }
   }
+
+  public [Symbol.dispose](): void {
+    this.release();
+  }
 }
 
 class AsyncMutex {

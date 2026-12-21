@@ -12,14 +12,14 @@ COPY MeowVoice/src /workspace/MeowVoice/src
 RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build \
     && cd /workspace/MeowVoice && npm ci --no-audit --no-fund && npm run build \
     && cd /workspace/MeowCore && npm prune --omit=dev \
-    && cd /workspace/MeowVoice && npm prune --omit=dev
+    && cd /workspace/MeowVoice && npm prune --omit=dev \
+    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 
 ENV NODE_ENV=production \
     MEOWVOICE_HOST=0.0.0.0 \
-    MEOWVOICE_PORT=8030 \
-    OPENBLAS_NUM_THREADS=1
+    MEOWVOICE_PORT=8030
 
 RUN groupadd -g 10001 meowvoice \
     && useradd -u 10001 -g 10001 -m meowvoice \

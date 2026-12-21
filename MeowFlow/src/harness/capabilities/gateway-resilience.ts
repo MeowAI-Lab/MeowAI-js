@@ -13,7 +13,9 @@ import {
   type ModelResponse,
   StopReason,
   type ToolResult,
+  UsageMetrics,
   createMessage,
+  createModelResponse,
 } from "../../domain/models.js";
 import {
   type ClockPort,
@@ -491,6 +493,19 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
       metadata: structuredClone(request.metadata),
     });
     let activeReq = request;
+    let accumulatedDiscardedUsage: UsageMetrics | null = null;
+
+    const combineUsage = (prev: UsageMetrics | null, next: UsageMetrics): UsageMetrics => {
+      if (prev === null) return next;
+      return new UsageMetrics({
+        input_tokens: prev.input_tokens + next.input_tokens,
+        output_tokens: prev.output_tokens + next.output_tokens,
+        reasoning_tokens: prev.reasoning_tokens + next.reasoning_tokens,
+        cache_read_tokens: prev.cache_read_tokens + next.cache_read_tokens,
+        cache_write_tokens: prev.cache_write_tokens + next.cache_write_tokens,
+        iterations: prev.iterations + next.iterations,
+      });
+    };
 
     for (;;) {
       const estTokens =
@@ -563,6 +578,12 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
       }
 
       if (response.stop_reason === StopReason.REFUSAL) {
+        if (accumulatedDiscardedUsage !== null) {
+          return createModelResponse({
+            ...response,
+            usage: combineUsage(accumulatedDiscardedUsage, response.usage),
+          });
+        }
         return response;
       }
 
@@ -571,11 +592,23 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
         recovery.max_tokens_escalations < 1
       ) {
         recovery.max_tokens_escalations += 1;
+        // Bill the discarded MAX_TOKENS call by preserving its usage across escalation!
+        accumulatedDiscardedUsage = combineUsage(accumulatedDiscardedUsage, response.usage);
+        ctx.scope.aux_usage.push(response.usage);
         activeReq.max_tokens = Math.min(activeReq.max_tokens * 2, 16_384);
-        ctx.emitEvent("max_tokens_escalated", { new_max_tokens: activeReq.max_tokens });
+        ctx.emitEvent("max_tokens_escalated", {
+          new_max_tokens: activeReq.max_tokens,
+          discarded_tokens: response.usage.total_tokens,
+        });
         continue;
       }
 
+      if (accumulatedDiscardedUsage !== null) {
+        return createModelResponse({
+          ...response,
+          usage: combineUsage(accumulatedDiscardedUsage, response.usage),
+        });
+      }
       return response;
     }
   }

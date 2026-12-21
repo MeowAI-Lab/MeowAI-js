@@ -119,6 +119,10 @@ export class HookEngine {
     }
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   public register(options: {
     hookId: string;
     event: HookEvent;
@@ -208,7 +212,7 @@ export interface ApprovedPlanRecord {
  * 6-mode permission & PlanMode <-> ActMode state machine with physical write removal & plan_hash lock.
  */
 export class PlanModeController {
-  public mode: PermissionMode;
+  private _mode: PermissionMode;
   public readonly plan_model: string;
   public readonly act_model: string;
   public readonly in_isolated_sandbox: boolean;
@@ -228,17 +232,31 @@ export class PlanModeController {
   ) {
     const mode = options.mode ?? PermissionMode.DEFAULT;
     const inIsolatedSandbox = options.inIsolatedSandbox ?? false;
+    this.in_isolated_sandbox = inIsolatedSandbox;
+    this.plan_model = options.planModel ?? "plan-reasoner";
+    this.act_model = options.actModel ?? "act-coder";
     if (mode === PermissionMode.BYPASS_PERMISSIONS && !inIsolatedSandbox) {
       throw new PolicyDeniedError(
         "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
         { ruleId: "BYPASS_OUTSIDE_SANDBOX_DENY" },
       );
     }
-    this.mode = mode;
-    this.plan_model = options.planModel ?? "plan-reasoner";
-    this.act_model = options.actModel ?? "act-coder";
-    this.in_isolated_sandbox = inIsolatedSandbox;
+    this._mode = mode;
     this.history = [mode];
+  }
+
+  public get mode(): PermissionMode {
+    return this._mode;
+  }
+
+  public set mode(next: PermissionMode) {
+    if (next === PermissionMode.BYPASS_PERMISSIONS && !this.in_isolated_sandbox) {
+      throw new PolicyDeniedError(
+        "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
+        { ruleId: "BYPASS_OUTSIDE_SANDBOX_DENY" },
+      );
+    }
+    this._mode = next;
   }
 
   public activeModel(): string {

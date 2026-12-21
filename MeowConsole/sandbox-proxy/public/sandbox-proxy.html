@@ -16,15 +16,15 @@
     /**
      * Outer Sandbox Proxy (SEP-1865 Double-Iframe Architecture):
      * 1. Runs on a DISTINCT ORIGIN (:3001) from Host (:3000) so Host cookies/localStorage/DOM are physically unreachable.
-     * 2. Verifies Host origin on every message from parent.
+     * 2. Verifies Host origin on every message from parent against dynamically injected SANDBOX_ALLOWED_ANCESTORS.
      * 3. Computes Web Crypto SHA-256 of incoming HTML and blocks mounting on fingerprint mismatch (Anti-Rug-Pull!).
-     * 4. Injects strict CSP (default-src 'none'; connect-src 'none') and mounts inner iframe with `sandbox="allow-scripts"` ONLY
-     *    (NO allow-same-origin, NO allow-top-navigation, NO allow-popups!).
+     * 4. Injects strict CSP (default-src 'none'; connect-src 'none') immune to comment-smuggled `<!-- <head> -->`,
+     *    and mounts inner iframe with `sandbox="allow-scripts"` ONLY (NO allow-same-origin, NO allow-top-navigation!).
      */
-    const ALLOWED_HOST_ORIGINS = new Set([
+    const ALLOWED_HOST_ORIGINS = new Set(/*__SANDBOX_ALLOWED_ANCESTORS__*/[
       "http://127.0.0.1:3000",
       "http://localhost:3000",
-    ]);
+    ]/*__END_SANDBOX_ALLOWED_ANCESTORS__*/);
 
     let verifiedHostOrigin = null;
     let innerFrame = null;
@@ -42,16 +42,32 @@
       return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
     }
 
+    /**
+     * Hardened CSP meta injector:
+     * Skips HTML comments (`<!-- ... -->`) so comment-smuggled `<!-- <head> -->` CANNOT trap the CSP meta tag!
+     * Injects after the first real `<head...>` tag (case-insensitive), or prepends at document top (after optional DOCTYPE).
+     */
     function injectInnerCsp(html) {
       const cspMeta = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; connect-src \'none\'; form-action \'none\';" />';
-      if (html.includes("<head>")) {
-        return html.replace("<head>", "<head>" + cspMeta);
+      const tokenRe = /<!--[\s\S]*?(?:-->|$)|<head(?:\s[^>]*)?>/gi;
+      let match;
+      while ((match = tokenRe.exec(html)) !== null) {
+        if (match[0].startsWith("<!--")) {
+          continue;
+        }
+        const insertPos = match.index + match[0].length;
+        return html.slice(0, insertPos) + cspMeta + html.slice(insertPos);
+      }
+      const doctypeMatch = /^\s*<!DOCTYPE[^>]*>/i.exec(html);
+      if (doctypeMatch) {
+        const pos = doctypeMatch[0].length;
+        return html.slice(0, pos) + cspMeta + html.slice(pos);
       }
       return cspMeta + html;
     }
 
     window.addEventListener("message", async (event) => {
-      // Messages FROM Host (:3000)
+      // Messages FROM Host
       if (event.source === window.parent) {
         if (!ALLOWED_HOST_ORIGINS.has(event.origin)) {
           showError("Rejected untrusted host origin: " + event.origin);

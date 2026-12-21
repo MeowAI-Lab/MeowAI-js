@@ -58,7 +58,12 @@ function parsePortValue(raw: string): number {
   return parsed;
 }
 
-export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
+export function parseCliArgs(
+  argv: readonly string[],
+  options: { defaultHost?: string; defaultPort?: number } = {},
+): ParsedCliArgs {
+  const defaultHost = options.defaultHost ?? "127.0.0.1";
+  const defaultPort = options.defaultPort ?? 8000;
   const { values, positionals } = parseArgs({
     args: [...argv],
     strict: true,
@@ -74,12 +79,24 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   });
 
   if (values.help || positionals[0] === "help") {
-    return { command: "help", host: "127.0.0.1", port: 8000, sqlitePath: null, wikiUrl: null };
+    return {
+      command: "help",
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: null,
+      wikiUrl: null,
+    };
   }
 
   const first = positionals[0];
   if (values.version || first === "version" || argv.length === 0) {
-    return { command: "version", host: "127.0.0.1", port: 8000, sqlitePath: null, wikiUrl: null };
+    return {
+      command: "version",
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: null,
+      wikiUrl: null,
+    };
   }
 
   if (first !== "serve" && first !== "mcp-stdio") {
@@ -97,15 +114,15 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     return {
       command,
-      host: "127.0.0.1",
-      port: 8000,
+      host: defaultHost,
+      port: defaultPort,
       sqlitePath: values["sqlite-path"] ?? null,
       wikiUrl: values["wiki-url"] ?? null,
     };
   }
 
-  const resolvedHost = values.host ?? subPositionals[0] ?? "127.0.0.1";
-  let resolvedPort = 8000;
+  const resolvedHost = values.host ?? subPositionals[0] ?? defaultHost;
+  let resolvedPort = defaultPort;
   if (values.port !== undefined) {
     resolvedPort = parsePortValue(values.port);
   } else if (subPositionals[1] !== undefined) {
@@ -121,8 +138,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   };
 }
 
-async function runServe(parsed: ParsedCliArgs): Promise<void> {
-  const cfg = RAGSettings.fromEnv();
+async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> {
   const resolvedWiki = parsed.wikiUrl ?? cfg.meowwiki_url;
   let container: ServiceContainer;
 
@@ -154,53 +170,84 @@ async function runServe(parsed: ParsedCliArgs): Promise<void> {
     port: parsed.port,
   });
 
-  const shutdown = async () => {
-    await app.close();
-    process.exit(0);
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info("MeowRAG received shutdown signal; draining", { signal });
+    try {
+      await app.close();
+    } finally {
+      process.exit(0);
+    }
   };
   process.once("SIGINT", () => {
-    void shutdown();
+    void shutdown("SIGINT");
   });
   process.once("SIGTERM", () => {
-    void shutdown();
+    void shutdown("SIGTERM");
   });
 }
 
 async function runMcpStdio(parsed: ParsedCliArgs): Promise<void> {
   // CRITICAL for MCP Stdio: route ALL structured JSON logs to stderr so stdout carries pure JSON-RPC only!
   const logger = configureRuntimeLogging("MeowRAG", { level: "INFO" });
+  const cfg = RAGSettings.fromEnv();
   const resolvedDb =
     parsed.sqlitePath ||
+    cfg.sqlite_path ||
     (process.env["MEOWRAG_SQLITE_PATH"] ?? "").trim() ||
     ".meowrag_state.db";
+  const resolvedWiki = parsed.wikiUrl ?? cfg.meowwiki_url;
   const container = await ServiceContainer.createLocalOffline({
     storageMode: "sqlite",
     sqlitePath: resolvedDb,
-    auxRetriever: parsed.wikiUrl ? "wiki_hot_brain" : "none",
-    wikiBaseUrl: parsed.wikiUrl,
+    auxRetriever: resolvedWiki ? "wiki_hot_brain" : "none",
+    wikiBaseUrl: resolvedWiki,
   });
   const mcp = buildMcpServer(container);
   const transport = new StdioServerTransport();
   await mcp.connect(transport);
   logger.info("MeowRAG MCP stdio transport connected", { sqlite_path: resolvedDb });
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info("MeowRAG MCP stdio shutting down", { signal });
+    try {
+      await mcp.close();
+      await container.shutdown();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.once("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.once("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
-  const parsed = parseCliArgs(argv);
-  if (parsed.command === "help") {
+  const preview = parseCliArgs(argv);
+  if (preview.command === "help") {
     process.stdout.write(`${CLI_USAGE}\n`);
     return;
   }
-  if (parsed.command === "version") {
+  if (preview.command === "version") {
     process.stdout.write(`meowrag ${MEOWRAG_VERSION}\n`);
     return;
   }
-  if (parsed.command === "serve") {
-    await runServe(parsed);
+  if (preview.command === "serve") {
+    const cfg = RAGSettings.fromEnv();
+    const parsed = parseCliArgs(argv, { defaultHost: cfg.host, defaultPort: cfg.port });
+    await runServe(parsed, cfg);
     return;
   }
-  if (parsed.command === "mcp-stdio") {
-    await runMcpStdio(parsed);
+  if (preview.command === "mcp-stdio") {
+    await runMcpStdio(preview);
   }
 }
 

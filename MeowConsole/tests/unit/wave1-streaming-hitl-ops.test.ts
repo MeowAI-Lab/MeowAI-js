@@ -100,7 +100,12 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
     expect(textEvents).toHaveLength(1);
     expect(textEvents[0]?.payload.delta).toBe("step-2 live chunk");
     expect(events.some((e) => e.type === "run_completed")).toBe(true);
-    expect(getConsoleRuntime().getActiveRun(body.runId, "tenant_default")?.remoteRunId).toBe("flow_remote_77");
+    expect(getConsoleRuntime().getRunMetadata(body.runId, "tenant_default")?.remoteRunId).toBe(
+      "flow_remote_77",
+    );
+    // Allow microtask `finally` cleanup to finish and verify activeRuns has zero leaked entries
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getConsoleRuntime().getActiveRun(body.runId, "tenant_default")).toBeNull();
   });
 
   it("W1-09b: emits run_error(STREAM_INTERRUPTED_PREMATURELY) instead of fake run_completed on truncated SSE", async () => {
@@ -453,7 +458,12 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
     const voiceResumeRes = await resumeApprovalPost(
       makeSignedRequest(
         "http://localhost:3000/api/approvals/tkt_voice_n14/resume",
-        { decision: "approve", hmacChallenge: voiceTicket!.hmacChallenge, reason: "approved" },
+        {
+          decision: "approve",
+          hmacChallenge: voiceTicket!.hmacChallenge,
+          expectedPlanHash: voiceTicket!.planHash,
+          reason: "approved",
+        },
         "approver",
       ),
       { params: Promise.resolve({ ticketId: "tkt_voice_n14" }) },
@@ -479,7 +489,12 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
     const hubResumeRes = await resumeApprovalPost(
       makeSignedRequest(
         "http://localhost:3000/api/approvals/tkt_hub_n14/resume",
-        { decision: "approve", hmacChallenge: hubTicket!.hmacChallenge, reason: "approved" },
+        {
+          decision: "approve",
+          hmacChallenge: hubTicket!.hmacChallenge,
+          expectedPlanHash: hubTicket!.planHash,
+          reason: "approved",
+        },
         "approver",
       ),
       { params: Promise.resolve({ ticketId: "tkt_hub_n14" }) },

@@ -176,6 +176,7 @@ export interface SessionSummary {
   session_id: string;
   harness_kind: HarnessKind;
   sandbox_backend: SandboxBackendKind;
+  requested_sandbox_backend?: SandboxBackendKind;
   sandbox_id: string;
   token_in_sandbox: boolean;
   permission_tier: UnifiedPermissionTier;
@@ -219,7 +220,7 @@ export function createPrincipalRecord(
   };
 }
 
-/** Pydantic AI crash-safe side-effect ledger (`started` -> `unknown_after_crash`). */
+/** Crash-safe side-effect ledger (`started` -> `unknown_after_crash`). */
 export interface ToolEffectRecord {
   tool_call_id: string;
   session_id: string;

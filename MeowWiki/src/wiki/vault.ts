@@ -3,7 +3,7 @@
  */
 
 import crypto from "node:crypto";
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 
 import type { RequestContext } from "../domain/context.js";
@@ -34,44 +34,51 @@ const GENERATED_ROOT_FILES: ReadonlySet<string> = new Set([
   "log.md",
 ]);
 
-function atomicWriteText(targetPath: string, content: string): void {
-  const parent = path.dirname(targetPath);
-  fs.mkdirSync(parent, { recursive: true });
-  const tmpName = path.join(parent, `.tmp_wiki_${crypto.randomBytes(6).toString("hex")}`);
-  let fd: number | null = null;
+async function pathExists(target: string): Promise<boolean> {
   try {
-    fd = fs.openSync(tmpName, "w");
-    fs.writeFileSync(fd, content, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = null;
-    fs.renameSync(tmpName, targetPath);
+    await fsp.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function atomicWriteText(targetPath: string, content: string): Promise<void> {
+  const parent = path.dirname(targetPath);
+  await fsp.mkdir(parent, { recursive: true });
+  const tmpName = path.join(parent, `.tmp_wiki_${crypto.randomBytes(6).toString("hex")}`);
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(tmpName, "w");
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = null;
+    await fsp.rename(tmpName, targetPath);
   } catch (err) {
-    if (fd !== null) {
+    if (fh !== null) {
       try {
-        fs.closeSync(fd);
+        await fh.close();
       } catch {
-        // ignore
+        // ignore close error
       }
     }
-    if (fs.existsSync(tmpName)) {
-      fs.unlinkSync(tmpName);
-    }
+    await fsp.unlink(tmpName).catch(() => undefined);
     throw err;
   }
 }
 
-function walkMarkdownFiles(dir: string): string[] {
+async function walkMarkdownFiles(dir: string): Promise<string[]> {
   const results: string[] = [];
-  if (!fs.existsSync(dir)) {
+  if (!(await pathExists(dir))) {
     return results;
   }
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...walkMarkdownFiles(full));
+      results.push(...(await walkMarkdownFiles(full)));
     } else if (entry.isFile() || entry.isSymbolicLink()) {
       if (entry.name.endsWith(".md")) {
         results.push(full);
@@ -112,22 +119,22 @@ export class ObsidianVaultSync {
     }
 
     const root = path.resolve(vaultDir);
-    fs.mkdirSync(root, { recursive: true });
-    const realRoot = fs.realpathSync(root);
+    await fsp.mkdir(root, { recursive: true });
+    const realRoot = await fsp.realpath(root);
 
-    atomicWriteText(resolveWithinRoot(realRoot, "SCHEMA.md"), schemaMd);
-    atomicWriteText(resolveWithinRoot(realRoot, "wiki/index.md"), indexMd);
-    atomicWriteText(resolveWithinRoot(realRoot, "wiki/log.md"), logMd);
+    await atomicWriteText(resolveWithinRoot(realRoot, "SCHEMA.md"), schemaMd);
+    await atomicWriteText(resolveWithinRoot(realRoot, "wiki/index.md"), indexMd);
+    await atomicWriteText(resolveWithinRoot(realRoot, "wiki/log.md"), logMd);
 
     for (const [dom, content] of subIndexes.entries()) {
-      atomicWriteText(resolveWithinRoot(realRoot, `wiki/sub-index/${dom}.md`), content);
+      await atomicWriteText(resolveWithinRoot(realRoot, `wiki/sub-index/${dom}.md`), content);
     }
 
     let rawWritten = 0;
     for (const src of sources) {
       const fname = safeUtf8Filename(src.source_id, { suffix: ".md" });
       const target = resolveWithinRoot(realRoot, `raw/sources/${fname}`);
-      atomicWriteText(target, src.content);
+      await atomicWriteText(target, src.content);
       rawWritten += 1;
     }
 
@@ -135,7 +142,7 @@ export class ObsidianVaultSync {
     for (const page of pages) {
       const rel = `wiki/${page.frontmatter.slug.replace(/^\/+|\/+$/g, "")}.md`;
       const target = resolveWithinRoot(realRoot, rel);
-      atomicWriteText(target, page.markdown);
+      await atomicWriteText(target, page.markdown);
       pagesWritten += 1;
     }
 
@@ -151,12 +158,14 @@ export class ObsidianVaultSync {
     ctx: RequestContext,
     vaultDir: string,
   ): Promise<{ imported_count: number; imported_slugs: string[]; skipped_unchanged: number }> {
-    const root = fs.existsSync(vaultDir) ? fs.realpathSync(vaultDir) : path.resolve(vaultDir);
+    const root = (await pathExists(vaultDir))
+      ? await fsp.realpath(vaultDir)
+      : path.resolve(vaultDir);
     const wikiRoot = resolveWithinRoot(root, "wiki");
     const scanned: Array<[string, string]> = [];
 
-    if (fs.existsSync(wikiRoot)) {
-      for (const filePath of walkMarkdownFiles(wikiRoot)) {
+    if (await pathExists(wikiRoot)) {
+      for (const filePath of await walkMarkdownFiles(wikiRoot)) {
         const relFromVault = path.relative(root, filePath).split(path.sep).join("/");
         const relFromWiki = path.relative(wikiRoot, filePath).split(path.sep).join("/");
         if (GENERATED_ROOT_FILES.has(relFromWiki) || relFromWiki.startsWith("sub-index/")) {
@@ -166,11 +175,12 @@ export class ObsidianVaultSync {
           continue;
         }
         resolveWithinRoot(root, relFromVault);
-        scanned.push([relFromWiki, fs.readFileSync(filePath, "utf8")]);
+        scanned.push([relFromWiki, await fsp.readFile(filePath, "utf8")]);
       }
     }
 
     const importedSlugs: string[] = [];
+    const importedAclSets: Set<string>[] = [];
     let skippedUnchanged = 0;
 
     for (const [, rawMd] of scanned) {
@@ -197,17 +207,40 @@ export class ObsidianVaultSync {
         reason: "human_obsidian_vault_import",
         authorId: ctx.user_id,
         allowHumanOverride: true,
+        callerCtx: ctx,
       });
       importedSlugs.push(saved.frontmatter.slug);
+      importedAclSets.push(new Set(saved.frontmatter.acl_roles));
     }
 
     if (importedSlugs.length > 0) {
+      let restrictedIntersection: Set<string> | null = null;
+      for (const s of importedAclSets) {
+        if (s.has("public")) continue;
+        if (restrictedIntersection === null) {
+          restrictedIntersection = new Set<string>(s);
+        } else {
+          const next = new Set<string>();
+          for (const r of restrictedIntersection) {
+            if (s.has(r)) next.add(r);
+          }
+          restrictedIntersection = next;
+        }
+      }
+      const logAcl =
+        restrictedIntersection === null
+          ? ["public"]
+          : restrictedIntersection.size > 0
+            ? [...restrictedIntersection].sort()
+            : ["admin"];
+
       await this.store.appendLog(
         createWikiLogEntry({
           tenant_id: ctx.tenant_id,
           operation: "edit",
           summary: `Imported ${importedSlugs.length} human edit(s) from Obsidian vault`,
           affected_slugs: importedSlugs,
+          acl_roles: logAcl,
         }),
       );
     }

@@ -5,11 +5,19 @@
 import type { RunEvent } from "../../domain/models.js";
 import type { EventStore } from "../../domain/protocols.js";
 
+export interface RedisPipelineLike {
+  xadd(key: string, ...args: unknown[]): unknown;
+  expire(key: string, seconds: number): unknown;
+  exec(): Promise<unknown>;
+}
+
 export interface RedisStreamClientLike {
   incr(key: string): Promise<number>;
   xadd(key: string, ...args: unknown[]): Promise<unknown>;
   expire(key: string, seconds: number): Promise<unknown>;
   xrange(key: string, min: string, max: string): Promise<unknown[]>;
+  pipeline?: () => RedisPipelineLike;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   quit?: () => Promise<unknown>;
   disconnect?: () => void;
   close?: () => Promise<unknown> | unknown;
@@ -40,19 +48,22 @@ export class RedisEventStore implements EventStore {
   private readonly redis: RedisStreamClientLike;
   private readonly prefix: string;
   private readonly ttl: number;
+  private readonly maxStreamLength: number;
 
   public constructor(
     redisClient: RedisStreamClientLike,
-    options: { keyPrefix?: string; ttlSeconds?: number } = {},
+    options: { keyPrefix?: string; ttlSeconds?: number; maxStreamLength?: number } = {},
   ) {
     this.redis = redisClient;
+    this.redis.on?.("error", () => undefined);
     this.prefix = options.keyPrefix ?? "meowrag:events:";
     this.ttl = options.ttlSeconds ?? 86400;
+    this.maxStreamLength = Math.max(100, Math.trunc(options.maxStreamLength ?? 10_000));
   }
 
   public static async fromUrl(
     redisUrl: string,
-    options: { keyPrefix?: string; ttlSeconds?: number } = {},
+    options: { keyPrefix?: string; ttlSeconds?: number; maxStreamLength?: number } = {},
   ): Promise<RedisEventStore> {
     let RedisCtor: new (url: string) => RedisStreamClientLike;
     try {
@@ -72,6 +83,8 @@ export class RedisEventStore implements EventStore {
       );
     }
     const client = new RedisCtor(redisUrl);
+    // Prevent transient Redis disconnects from emitting unhandled EventEmitter errors
+    client.on?.("error", () => undefined);
     return new RedisEventStore(client, options);
   }
 
@@ -85,6 +98,14 @@ export class RedisEventStore implements EventStore {
     } else if (typeof this.redis.disconnect === "function") {
       this.redis.disconnect();
     }
+  }
+
+  public async aclose(): Promise<void> {
+    await this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   private streamKey(runId: string): string {
@@ -110,7 +131,11 @@ export class RedisEventStore implements EventStore {
       timestamp: now,
     };
     const sk = this.streamKey(runId);
-    const flatArgs = [
+    const xaddArgs = [
+      "MAXLEN",
+      "~",
+      String(this.maxStreamLength),
+      "*",
       "seq",
       String(seq),
       "event_type",
@@ -120,9 +145,17 @@ export class RedisEventStore implements EventStore {
       "timestamp",
       now.toISOString(),
     ];
-    await this.redis.xadd(sk, "*", ...flatArgs);
-    await this.redis.expire(sk, this.ttl);
-    await this.redis.expire(this.seqKey(runId), this.ttl);
+    if (typeof this.redis.pipeline === "function") {
+      const pipe = this.redis.pipeline();
+      pipe.xadd(sk, ...xaddArgs);
+      pipe.expire(sk, this.ttl);
+      pipe.expire(this.seqKey(runId), this.ttl);
+      await pipe.exec();
+    } else {
+      await this.redis.xadd(sk, ...xaddArgs);
+      await this.redis.expire(sk, this.ttl);
+      await this.redis.expire(this.seqKey(runId), this.ttl);
+    }
     return event;
   }
 

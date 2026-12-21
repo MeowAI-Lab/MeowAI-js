@@ -34,7 +34,11 @@ const ControlActionSchema = z.discriminatedUnion("action", [
 ]);
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
@@ -71,7 +75,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   } else if (cmd.action === "toggle_tool_shedding") {
     runtimeSvc.toggleToolShedding(cmd.toolName, cmd.shed);
   } else if (cmd.action === "set_quota_hard_exceeded") {
-    runtimeSvc.setQuotaHardExceeded(cmd.exceeded);
+    runtimeSvc.setQuotaHardExceeded(cmd.exceeded, principal.tenantId);
   } else if (cmd.action === "update_spend_cap") {
     const res = runtimeSvc.updateSpendCap(principal.tenantId, BigInt(cmd.capMicroUsd));
     if (!res.ok) {
@@ -79,7 +83,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
-  const ops = runtimeSvc.getOpsSnapshot();
+  const ops = runtimeSvc.getOpsSnapshot(principal.tenantId);
   return NextResponse.json({
     ok: true,
     ops: {

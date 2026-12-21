@@ -1,5 +1,5 @@
 /**
- * Composable Capability / Processor Pipeline & ProviderHistoryCompat (Ch 9 / PydanticAI / Mastra).
+ * Composable Request Processor Pipeline & Cross-Provider History Compatibility.
  */
 
 import { TaintLevel, type LLMRequest, type Message } from "../domain/models.js";

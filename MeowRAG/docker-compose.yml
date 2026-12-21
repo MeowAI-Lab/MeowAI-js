@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: meowrag
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowrag_dev_only}
     ports:
-      - "5432:5432"
+      - "${BIND_ADDR:-127.0.0.1}:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./src/storage/postgres/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
@@ -18,9 +18,16 @@ services:
 
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-meowrag_redis_dev_pass}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-meowrag_redis_dev_pass}
     ports:
-      - "6379:6379"
+      - "${BIND_ADDR:-127.0.0.1}:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -36,8 +43,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meowrag}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-meowrag_dev_only}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${BIND_ADDR:-127.0.0.1}:9000:9000"
+      - "${BIND_ADDR:-127.0.0.1}:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:

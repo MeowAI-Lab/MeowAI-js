@@ -239,6 +239,8 @@ export function applyCanonicalStreamEvent(
 
     case "tool_call_start": {
       const toolCallId = String(payload.toolCallId ?? `tc_${ev.seq}`);
+      const initialState: ToolInvocationState =
+        payload.state === "call" ? "call" : "partial-call";
       if (!parts.some((p) => p.type === "tool" && p.tool.toolCallId === toolCallId)) {
         parts.push({
           type: "tool",
@@ -246,7 +248,7 @@ export function applyCanonicalStreamEvent(
             toolCallId,
             toolName: String(payload.toolName ?? "unknown_tool"),
             riskTier: (payload.riskTier as "L0_READ" | "L1_REVERSIBLE_WRITE" | "L2_HIGH_RISK_WRITE" | "L3_CRITICAL_RESTRICTED") ?? "L0_READ",
-            state: "call",
+            state: initialState,
             argsRedacted:
               payload.argsRedacted && typeof payload.argsRedacted === "object"
                 ? (payload.argsRedacted as Record<string, unknown>)
@@ -350,6 +352,89 @@ export function applyCanonicalStreamEvent(
     case "citation_ready": {
       if (Array.isArray(payload.citations)) {
         citations = payload.citations as CitationRecord[];
+      } else {
+        const rawSingle =
+          payload.citation && typeof payload.citation === "object" && !Array.isArray(payload.citation)
+            ? (payload.citation as Record<string, unknown>)
+            : payload;
+        const hasCitationFields =
+          typeof rawSingle.handle === "string" ||
+          typeof rawSingle.docId === "string" ||
+          typeof rawSingle.doc_id === "string" ||
+          typeof rawSingle.title === "string" ||
+          typeof rawSingle.verbatimQuote === "string" ||
+          typeof rawSingle.verbatim_quote === "string" ||
+          typeof rawSingle.quote === "string";
+        if (hasCitationFields) {
+          const handle = String(
+            rawSingle.handle ?? `chunk://${citations.length + 1}`,
+          );
+          const normalized: CitationRecord = {
+            handle,
+            docId: String(rawSingle.docId ?? rawSingle.doc_id ?? "doc_live"),
+            chunkId: String(rawSingle.chunkId ?? rawSingle.chunk_id ?? handle),
+            title: String(rawSingle.title ?? "Grounded Evidence"),
+            sectionPath:
+              typeof rawSingle.sectionPath === "string"
+                ? rawSingle.sectionPath
+                : typeof rawSingle.section_path === "string"
+                  ? rawSingle.section_path
+                  : undefined,
+            verbatimQuote: String(
+              rawSingle.verbatimQuote ?? rawSingle.verbatim_quote ?? rawSingle.quote ?? "",
+            ),
+            sourceContent:
+              typeof rawSingle.sourceContent === "string"
+                ? rawSingle.sourceContent
+                : typeof rawSingle.source_content === "string"
+                  ? rawSingle.source_content
+                  : undefined,
+            sourceUrl:
+              typeof rawSingle.sourceUrl === "string"
+                ? rawSingle.sourceUrl
+                : typeof rawSingle.source_url === "string"
+                  ? rawSingle.source_url
+                  : undefined,
+            pageNo:
+              typeof rawSingle.pageNo === "number"
+                ? rawSingle.pageNo
+                : typeof rawSingle.page_no === "number"
+                  ? rawSingle.page_no
+                  : undefined,
+            bboxVisuallyVerified: Boolean(
+              rawSingle.bboxVisuallyVerified ?? rawSingle.bbox_visually_verified ?? false,
+            ),
+            preBoostScore:
+              typeof rawSingle.preBoostScore === "number"
+                ? rawSingle.preBoostScore
+                : typeof rawSingle.pre_boost_score === "number"
+                  ? rawSingle.pre_boost_score
+                  : undefined,
+            compositeScore:
+              typeof rawSingle.compositeScore === "number"
+                ? rawSingle.compositeScore
+                : typeof rawSingle.composite_score === "number"
+                  ? rawSingle.composite_score
+                  : undefined,
+            verbatimVerified: Boolean(
+              rawSingle.verbatimVerified ?? rawSingle.verbatim_verified ?? true,
+            ),
+            staleWarning: Boolean(rawSingle.staleWarning ?? rawSingle.stale_warning ?? false),
+            sourceType:
+              rawSingle.sourceType === "wiki_page" ||
+              rawSingle.sourceType === "raw_source" ||
+              rawSingle.sourceType === "pdf_page" ||
+              rawSingle.sourceType === "code_line"
+                ? rawSingle.sourceType
+                : "rag_chunk",
+          };
+          const existingIdx = citations.findIndex((c) => c.handle === handle);
+          if (existingIdx !== -1) {
+            citations[existingIdx] = normalized;
+          } else {
+            citations.push(normalized);
+          }
+        }
       }
       break;
     }

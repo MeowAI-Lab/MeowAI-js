@@ -5,12 +5,36 @@
 import type { RequestContext } from "../domain/context.js";
 import { MemoryWriteGate } from "../memory/write-gate.js";
 import {
+  WikiSchemaError,
   createWikiFrontmatter,
   createWikiLogEntry,
   createWikiPageRecord,
   createWikiReviewItem,
 } from "./models.js";
 import type { SQLiteWikiStore } from "./store.js";
+
+export const SAFE_BIZ_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function assertValidBizDate(raw: string): void {
+  if (!SAFE_BIZ_DATE_RE.test(raw)) {
+    throw new WikiSchemaError(
+      `Invalid biz_date ${JSON.stringify(raw)}; expected strict YYYY-MM-DD format.`,
+    );
+  }
+  const [y, m, d] = raw.split("-").map((part) => Number.parseInt(part, 10)) as [
+    number,
+    number,
+    number,
+  ];
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  if (
+    parsed.getUTCFullYear() !== y ||
+    parsed.getUTCMonth() + 1 !== m ||
+    parsed.getUTCDate() !== d
+  ) {
+    throw new WikiSchemaError(`Invalid calendar biz_date: ${JSON.stringify(raw)}.`);
+  }
+}
 
 function utcTodayYmd(): string {
   return new Date().toISOString().slice(0, 10);
@@ -35,6 +59,7 @@ export class WikiDreamingEngine {
     },
   ): Promise<Record<string, unknown>> {
     const window = options.bizDate || utcTodayYmd();
+    assertValidBizDate(window);
     const dryRun = options.dryRun ?? true;
     const lockKey = `${ctx.tenant_id}\0${window}`;
 
@@ -106,6 +131,7 @@ export class WikiDreamingEngine {
     const saved = await this.store.savePage(createWikiPageRecord({ frontmatter: fm, body }), {
       reason: `nightly_dream:${window}`,
       authorId: "wiki_dreaming_agent",
+      callerCtx: ctx,
     });
     const review = await this.store.createReview(
       createWikiReviewItem({
@@ -115,6 +141,7 @@ export class WikiDreamingEngine {
         severity: "MEDIUM",
         summary: `夜间 Dreaming (${window}) 汇总 ${accepted.length} 条经验待人工 Diff 审阅`,
         diff_preview: body.slice(0, 400),
+        acl_roles: fm.acl_roles,
       }),
     );
     await this.store.appendLog(
@@ -123,6 +150,7 @@ export class WikiDreamingEngine {
         operation: "dream",
         summary: `Nightly dreaming (${window}) distilled ${accepted.length} note(s) into draft PR`,
         affected_slugs: [saved.frontmatter.slug],
+        acl_roles: fm.acl_roles,
       }),
     );
     this.completedWindows.add(lockKey);

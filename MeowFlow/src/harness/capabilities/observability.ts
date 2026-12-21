@@ -106,7 +106,7 @@ export function shouldAlertSpan(span: GenAISpan): boolean {
   return span.attributes["gen_ai.response.finish_reason"] === StopReason.MAX_TOKENS;
 }
 
-export function perAnextSpanContext<T>(spanId: string, fn: () => Promise<T> | T): Promise<T> {
+export function withSpanContext<T>(spanId: string, fn: () => Promise<T> | T): Promise<T> {
   return Promise.resolve(CURRENT_SPAN_STORAGE.run(spanId, fn));
 }
 
@@ -178,6 +178,8 @@ export class ObservabilityCapability extends BaseCapability {
   public readonly metric_counters: Record<string, number> = {};
   private readonly seenReplayKeys = new Set<string>();
   private readonly billedSidesSeen = new Set<string>();
+  private readonly maxRetainedSpans: number;
+  private readonly maxReplayKeys: number;
   public total_billed_usd: Rational = Rational.ZERO;
   public completed_tasks = 0;
 
@@ -188,6 +190,8 @@ export class ObservabilityCapability extends BaseCapability {
       billingSide?: "SERVER" | "CLIENT";
       contentMode?: "metadata_only" | "full";
       tailSampler?: TailSampler | null;
+      maxRetainedSpans?: number;
+      maxReplayKeys?: number;
     } = {},
   ) {
     super();
@@ -204,6 +208,8 @@ export class ObservabilityCapability extends BaseCapability {
     this.billing_side = options.billingSide ?? "SERVER";
     this.content_mode = options.contentMode ?? "metadata_only";
     this.tail_sampler = options.tailSampler ?? new TailSampler();
+    this.maxRetainedSpans = Math.max(100, options.maxRetainedSpans ?? 10_000);
+    this.maxReplayKeys = Math.max(100, options.maxReplayKeys ?? 50_000);
   }
 
   private incrementMetric(metricKey: string, amount = 1): void {
@@ -218,6 +224,10 @@ export class ObservabilityCapability extends BaseCapability {
       if (this.seenReplayKeys.has(options.replayKey)) {
         return false;
       }
+      if (this.seenReplayKeys.size >= this.maxReplayKeys) {
+        const oldest = this.seenReplayKeys.values().next().value;
+        if (oldest !== undefined) this.seenReplayKeys.delete(oldest);
+      }
       this.seenReplayKeys.add(options.replayKey);
     }
 
@@ -229,6 +239,9 @@ export class ObservabilityCapability extends BaseCapability {
       this.total_billed_usd = this.total_billed_usd.add(parseCostRational(span.cost_usd));
     }
 
+    if (this.recorded_spans.length >= this.maxRetainedSpans) {
+      this.recorded_spans.shift();
+    }
     this.recorded_spans.push(finalSpan);
     this.incrementMetric(`span.${finalSpan.operation_name}.${finalSpan.status.toLowerCase()}`);
     return true;
@@ -239,7 +252,12 @@ export class ObservabilityCapability extends BaseCapability {
     const kept = this.tail_sampler.shouldKeepTrace(this.recorded_spans)
       ? [...this.recorded_spans]
       : [];
-    this.flushed_spans.push(...kept);
+    for (const s of kept) {
+      if (this.flushed_spans.length >= this.maxRetainedSpans) {
+        this.flushed_spans.shift();
+      }
+      this.flushed_spans.push(s);
+    }
     this.recorded_spans.length = 0;
     return kept;
   }
@@ -269,7 +287,7 @@ export class ObservabilityCapability extends BaseCapability {
 
     let response: ModelResponse;
     try {
-      response = await perAnextSpanContext(spanId, () => callNext(ctx, request));
+      response = await withSpanContext(spanId, () => callNext(ctx, request));
     } catch (err) {
       const durationMs = (ctx.env.clock.monotonicSeconds() - t0) * 1000.0;
       const errName = err instanceof Error ? err.name : "Error";
@@ -346,7 +364,7 @@ export class ObservabilityCapability extends BaseCapability {
     const safeTool = sanitizeMetricLabel(toolReq.call.name, { allowlist: effectiveAllowlist });
     const t0 = ctx.env.clock.monotonicSeconds();
 
-    const result = await perAnextSpanContext(spanId, () => callNext(ctx, toolReq));
+    const result = await withSpanContext(spanId, () => callNext(ctx, toolReq));
 
     const durationMs = (ctx.env.clock.monotonicSeconds() - t0) * 1000.0;
     this.recordSpan(

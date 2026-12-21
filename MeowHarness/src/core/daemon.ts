@@ -1,10 +1,30 @@
 /**
- * Optional Always-On Daemon: Heartbeat, Cron (dry_run=True), Zero-Polling Inbox & ToolOffload.
+ * Optional Always-On Daemon: Heartbeat, Cron (dryRun=true), Zero-Polling Inbox & ToolOffload.
  */
 
 import { PolicyDeniedError } from "../domain/errors.js";
 import { PermissionTier } from "../domain/models.js";
 import { type ClockPort, SystemClock } from "../domain/ports.js";
+
+function safeJsonSerialize(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    return JSON.stringify(value, (_key, val: unknown) => {
+      if (typeof val === "bigint") {
+        return val.toString();
+      }
+      if (val !== null && typeof val === "object") {
+        if (seen.has(val)) {
+          return "[Circular]";
+        }
+        seen.add(val);
+      }
+      return val;
+    });
+  } catch {
+    return JSON.stringify({ unserializable: String(value) });
+  }
+}
 
 /**
  * Zero-polling event-driven inbox (Promise wakeup + inline drain).
@@ -98,31 +118,33 @@ export class ToolOffloadManager {
       return { offloaded: false, result: winner.val };
     }
     this.tasks.set(options.taskId, taskPromise);
-    taskPromise.then(
-      (result) => {
-        this.tasks.delete(options.taskId);
-        const payload = { status: "completed", result };
-        this.inbox.push({
-          type: "task_notification",
-          task_id: options.taskId,
-          tool_name: options.toolName,
-          notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${JSON.stringify(payload)}</task_notification>`,
-        });
-      },
-      (err: unknown) => {
-        this.tasks.delete(options.taskId);
-        const payload = {
-          status: "failed",
-          error: err instanceof Error ? err.message : String(err),
-        };
-        this.inbox.push({
-          type: "task_notification",
-          task_id: options.taskId,
-          tool_name: options.toolName,
-          notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${JSON.stringify(payload)}</task_notification>`,
-        });
-      },
-    );
+    taskPromise
+      .then(
+        (result) => {
+          this.tasks.delete(options.taskId);
+          const payload = { status: "completed", result };
+          this.inbox.push({
+            type: "task_notification",
+            task_id: options.taskId,
+            tool_name: options.toolName,
+            notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${safeJsonSerialize(payload)}</task_notification>`,
+          });
+        },
+        (err: unknown) => {
+          this.tasks.delete(options.taskId);
+          const payload = {
+            status: "failed",
+            error: err instanceof Error ? err.message : String(err),
+          };
+          this.inbox.push({
+            type: "task_notification",
+            task_id: options.taskId,
+            tool_name: options.toolName,
+            notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${safeJsonSerialize(payload)}</task_notification>`,
+          });
+        },
+      )
+      .catch(() => undefined);
 
     return {
       offloaded: true,
@@ -166,7 +188,7 @@ export class AlwaysOnDaemon {
   }
 
   /**
-   * Dual guard: L2 forbidden in unattended cron; real send requires dry_run=False AND server creds.
+   * Dual guard: L2 forbidden in unattended cron; real send requires dryRun=false AND server creds.
    */
   public triggerCronJob(options: {
     jobId: string;
@@ -189,7 +211,7 @@ export class AlwaysOnDaemon {
     }
     if (!this.server_credentials_configured) {
       throw new PolicyDeniedError(
-        `Cron '${options.jobId}' needs server credentials when dry_run=False.`,
+        `Cron '${options.jobId}' needs server credentials when dryRun=false.`,
         { ruleId: "CRON_MISSING_CREDS" },
       );
     }

@@ -7,13 +7,13 @@ set -euo pipefail
 #   ./scripts/dev_up.sh <kit> [--no-console]
 #
 # Kits:
-#   kb       : MeowRAG (:8000) + MeowWiki (:8020) + MeowConsole (:3000)
-#   sop      : MeowGate (:8095) + MeowFlow (:8010) + MeowRAG (:8000) + MeowWiki (:8020) + MeowConsole (:3000)
-#   gate     : MeowGate (:8095) + MeowConsole (:3000)
-#   harness  : MeowHarness (:8090) + MeowGate (:8095) + MeowWiki (:8020) + MeowConsole (:3000)
-#   voice    : MeowVoice (:8030) + MeowRAG (:8000) + MeowWiki (:8020) + MeowFlow (:8010) + MeowConsole (:3000)
-#   hub      : MeowHub (:8040/:8041) + MeowHarness (:8090) + MeowConsole (:3000)
-#   all      : All 7 Node/TS backends + MeowHub Proxy (:8041) + MeowConsole (:3000)
+#   kb       : MeowWiki (:8020) + MeowRAG (:8000) + MeowConsole (:3000/:3001)
+#   sop      : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowConsole (:3000/:3001)
+#   gate     : MeowGate (:8095) + MeowConsole (:3000/:3001)
+#   harness  : MeowWiki (:8020) + MeowGate (:8095) + MeowHarness (:8090) + MeowConsole (:3000/:3001)
+#   voice    : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowVoice (:8030) + MeowConsole (:3000/:3001)
+#   hub      : MeowHarness (:8090) + MeowHub-Proxy (:8041) + MeowHub (:8040) + MeowConsole (:3000/:3001)
+#   all      : All 7 Node/TS backends + MeowHub Proxy (:8041) + MeowConsole (:3000/:3001)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="${ROOT_DIR}/.meow-runtime"
@@ -24,6 +24,29 @@ START_CONSOLE=true
 if [[ "${2:-}" == "--no-console" ]]; then
   START_CONSOLE=false
 fi
+
+is_port_open() {
+  local port="$1"
+  node -e '
+    const net = require("node:net");
+    const s = net.connect({ host: "127.0.0.1", port: Number(process.argv[1]) });
+    const done = (code) => { s.destroy(); process.exit(code); };
+    s.setTimeout(300, () => done(1));
+    s.on("connect", () => done(0));
+    s.on("error", () => done(1));
+  ' "${port}" 2>/dev/null
+}
+
+kill_tree() {
+  local target_pid="$1"
+  local sig="${2:-TERM}"
+  local children
+  children="$(pgrep -P "${target_pid}" 2>/dev/null || true)"
+  for child in ${children}; do
+    kill_tree "${child}" "${sig}"
+  done
+  kill "-${sig}" "${target_pid}" 2>/dev/null || true
+}
 
 start_service() {
   local id="$1"
@@ -45,6 +68,11 @@ start_service() {
     rm -f "${pid_file}"
   fi
 
+  if is_port_open "${port}"; then
+    echo "[FAIL] Port 127.0.0.1:${port} is already in use by another process before starting ${id}. Stop it or run ./scripts/dev_down.sh first." >&2
+    return 1
+  fi
+
   echo "[dev_up] Starting ${id} on 127.0.0.1:${port} ..."
   (
     cd "${ROOT_DIR}/${workdir}"
@@ -52,8 +80,17 @@ start_service() {
     echo $! >"${pid_file}"
   )
 
+  local child_pid
+  child_pid="$(cat "${pid_file}")"
+
   local ok=false
-  for _ in $(seq 1 40); do
+  for _ in $(seq 1 60); do
+    if ! kill -0 "${child_pid}" 2>/dev/null; then
+      echo "[FAIL] ${id} (PID ${child_pid}) exited prematurely before answering ${health_path}; check ${log_file}" >&2
+      tail -n 30 "${log_file}" || true
+      rm -f "${pid_file}"
+      return 1
+    fi
     if curl -fsS --max-time 1 "http://127.0.0.1:${port}${health_path}" >/dev/null 2>&1; then
       ok=true
       break
@@ -62,10 +99,14 @@ start_service() {
   done
 
   if [[ "${ok}" == "true" ]]; then
-    echo "[OK] ${id} healthy at http://127.0.0.1:${port}${health_path} (PID $(cat "${pid_file}"))"
+    echo "[OK] ${id} healthy at http://127.0.0.1:${port}${health_path} (PID ${child_pid})"
   else
-    echo "[WARN] ${id} did not answer ${health_path} within 20s; check ${log_file}"
-    tail -n 20 "${log_file}" || true
+    echo "[FAIL] ${id} did not answer ${health_path} within 30s; terminating PID ${child_pid}. Check ${log_file}" >&2
+    tail -n 30 "${log_file}" || true
+    kill_tree "${child_pid}" TERM
+    sleep 0.5
+    kill_tree "${child_pid}" KILL
+    rm -f "${pid_file}"
     return 1
   fi
 }
@@ -91,11 +132,14 @@ start_by_key() {
       start_service "meowvoice" "MeowVoice" 8030 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8030
       ;;
     meowhub)
-      start_service "meowhub" "MeowHub" 8040 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8040
+      # Dependency order: zero-credential egress proxy (:8041) before control plane (:8040)
       start_service "meowhub-proxy" "MeowHub" 8041 "/healthz" node dist/cli.js serve-proxy --host 127.0.0.1 --port 8041
+      start_service "meowhub" "MeowHub" 8040 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8040
       ;;
     meowconsole)
-      start_service "meowconsole" "MeowConsole" 3000 "/api/ops/health" npm run dev -- -H 127.0.0.1 -p 3000
+      # Dependency order: outer MCP Apps sandbox proxy (:3001) before Next.js control plane (:3000)
+      start_service "meowconsole-sandbox" "MeowConsole" 3001 "/healthz" node sandbox-proxy/server.mjs
+      start_service "meowconsole" "MeowConsole" 3000 "/api/ops/health" npm run dev
       ;;
     *)
       echo "Unknown service key: $1" >&2
@@ -106,25 +150,25 @@ start_by_key() {
 
 case "${KIT}" in
   kb)
-    SERVICES=(meowrag meowwiki)
+    SERVICES=(meowwiki meowrag)
     ;;
   sop)
-    SERVICES=(meowgate meowflow meowrag meowwiki)
+    SERVICES=(meowwiki meowrag meowgate meowflow)
     ;;
   gate)
     SERVICES=(meowgate)
     ;;
   harness)
-    SERVICES=(meowharness meowgate meowwiki)
+    SERVICES=(meowwiki meowgate meowharness)
     ;;
   voice)
-    SERVICES=(meowvoice meowrag meowwiki meowflow)
+    SERVICES=(meowwiki meowrag meowgate meowflow meowvoice)
     ;;
   hub)
-    SERVICES=(meowhub meowharness)
+    SERVICES=(meowharness meowhub)
     ;;
   all)
-    SERVICES=(meowrag meowwiki meowflow meowharness meowgate meowvoice meowhub)
+    SERVICES=(meowwiki meowrag meowgate meowflow meowharness meowvoice meowhub)
     ;;
   *)
     echo "Unknown kit '${KIT}'. Choose from: kb | sop | gate | harness | voice | hub | all" >&2

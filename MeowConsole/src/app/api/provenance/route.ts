@@ -1,25 +1,39 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { resolvePrincipalFromRequest, verifyMutationSecurity } from "@/server/auth/session";
+import {
+  attachSessionCookies,
+  resolvePrincipalFromRequest,
+  verifyMutationSecurity,
+} from "@/server/auth/session";
 import { getConsoleRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal, newlyIssuedCookie } = auth;
   const runtimeSvc = getConsoleRuntime();
   const spillUri = req.nextUrl.searchParams.get("spillUri");
+  let res: NextResponse;
   if (spillUri) {
-    return NextResponse.json({
+    res = NextResponse.json({
       spillUri,
-      content: runtimeSvc.getSpillBlob(spillUri),
+      content: runtimeSvc.getSpillBlob(principal.tenantId, spillUri),
+    });
+  } else {
+    res = NextResponse.json({
+      conflicts: runtimeSvc.listConflicts(principal.tenantId),
+      memories: runtimeSvc.listMemories(principal.tenantId),
     });
   }
-  return NextResponse.json({
-    conflicts: runtimeSvc.listConflicts(),
-    memories: runtimeSvc.listMemories(),
-  });
+  if (newlyIssuedCookie) {
+    attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
+  }
+  return res;
 }
 
 const ActionSchema = z.discriminatedUnion("action", [
@@ -44,7 +58,11 @@ const ActionSchema = z.discriminatedUnion("action", [
 ]);
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
@@ -57,6 +75,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const data = parsed.data;
   if (data.action === "resolve_conflict") {
     const updated = runtimeSvc.resolveConflict(
+      principal.tenantId,
       data.conflictId,
       data.resolution,
       principal.userId,
@@ -66,12 +85,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ conflict: updated });
   }
   if (data.action === "update_memory") {
-    const updated = runtimeSvc.updateMemory(data.memoryId, data.content);
+    const updated = runtimeSvc.updateMemory(principal.tenantId, data.memoryId, data.content);
     if (!updated) return NextResponse.json({ error: "MEMORY_NOT_FOUND" }, { status: 404 });
     return NextResponse.json({ memory: updated });
   }
   if (data.action === "forget_memory") {
-    return NextResponse.json(runtimeSvc.forgetMemory(data.memoryId));
+    return NextResponse.json(runtimeSvc.forgetMemory(principal.tenantId, data.memoryId));
   }
-  return NextResponse.json(runtimeSvc.forgetAllMemories());
+  return NextResponse.json(runtimeSvc.forgetAllMemories(principal.tenantId));
 }

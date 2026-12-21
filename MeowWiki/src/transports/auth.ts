@@ -4,7 +4,11 @@
 
 import crypto from "node:crypto";
 
-import { resolveAllowedHosts } from "@meowai/core";
+import {
+  isDevEnvironment,
+  resolveAllowedHosts,
+  validateProductionSecret,
+} from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { RequestContext } from "../domain/context.js";
@@ -12,6 +16,77 @@ import { AuthContextError } from "../domain/errors.js";
 
 export const DEFAULT_DEV_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowwiki.local/api";
+
+export function resolveRuntimeEnvironment(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit =
+    env["MEOWWIKI_ENVIRONMENT"]?.trim() ||
+    env["MEOWWIKI_ENV"]?.trim() ||
+    env["MEOW_ENVIRONMENT"]?.trim() ||
+    env["MEOW_ENV"]?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const nodeEnv = env["NODE_ENV"]?.trim().toLowerCase();
+  if (
+    nodeEnv === "production" ||
+    nodeEnv === "prod" ||
+    nodeEnv === "staging" ||
+    nodeEnv === "stage"
+  ) {
+    return nodeEnv;
+  }
+  return "dev";
+}
+
+export function resolveJwtSecret(
+  explicitSecret?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const runtimeEnv = resolveRuntimeEnvironment(env);
+  const candidate = explicitSecret?.trim() || env["MEOWWIKI_JWT_SECRET"]?.trim() || "";
+  if (!isDevEnvironment(runtimeEnv)) {
+    if (!candidate || candidate === DEFAULT_DEV_JWT_SECRET) {
+      throw new Error(
+        `MEOWWIKI_JWT_SECRET must be explicitly configured with a strong secret in non-dev environment '${runtimeEnv}' (Fail-Closed).`,
+      );
+    }
+    validateProductionSecret(candidate, {
+      fieldName: "MEOWWIKI_JWT_SECRET",
+      environment: runtimeEnv,
+    });
+    return candidate;
+  }
+  return candidate || DEFAULT_DEV_JWT_SECRET;
+}
+
+export function extractHostnameFromHostHeader(rawHost: string | undefined | null): string | null {
+  if (typeof rawHost !== "string") {
+    return null;
+  }
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/@]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.pathname !== "/" ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return null;
+    }
+    let host = parsed.hostname.toLowerCase();
+    if (host.startsWith("[") && host.endsWith("]")) {
+      host = host.slice(1, -1);
+    }
+    return host || null;
+  } catch {
+    return null;
+  }
+}
 
 function b64urlEncode(buf: Buffer | string): string {
   const b = typeof buf === "string" ? Buffer.from(buf, "utf8") : buf;
@@ -67,8 +142,7 @@ export function issueDevJwt(options: {
   if (options.nbf !== undefined) {
     payload["nbf"] = options.nbf;
   }
-  const envSecret = process.env["MEOWWIKI_JWT_SECRET"]?.trim();
-  const signingSecret = options.secret ?? (envSecret ? envSecret : DEFAULT_DEV_JWT_SECRET);
+  const signingSecret = resolveJwtSecret(options.secret);
   const signingInput = `${b64urlEncode(JSON.stringify(header))}.${b64urlEncode(JSON.stringify(payload))}`;
   const sig = crypto
     .createHmac("sha256", signingSecret)
@@ -89,8 +163,7 @@ export class BearerAuthVerifier {
       algorithms?: readonly string[];
     } = {},
   ) {
-    const envSecret = process.env["MEOWWIKI_JWT_SECRET"]?.trim();
-    this.secret = options.secret ?? (envSecret ? envSecret : DEFAULT_DEV_JWT_SECRET);
+    this.secret = resolveJwtSecret(options.secret);
     this.expectedAudience = options.expectedAudience ?? DEFAULT_RESOURCE_AUD;
     this.algorithms = new Set(options.algorithms ?? ["HS256"]);
   }
@@ -190,6 +263,14 @@ export class BearerAuthVerifier {
   }
 }
 
+function normalizeAllowedHost(host: string): string {
+  const lower = host.trim().toLowerCase();
+  if (lower.startsWith("[") && lower.endsWith("]")) {
+    return lower.slice(1, -1);
+  }
+  return lower;
+}
+
 export function registerDnsRebindingGuard(
   app: FastifyInstance,
   options: {
@@ -199,8 +280,8 @@ export function registerDnsRebindingGuard(
 ): void {
   const allowedHosts = new Set(
     options.allowedHosts
-      ? [...options.allowedHosts].map((h) => h.toLowerCase())
-      : [...resolveAllowedHosts("meowwiki")].map((h) => h.toLowerCase()),
+      ? [...options.allowedHosts].map(normalizeAllowedHost)
+      : [...resolveAllowedHosts("meowwiki")].map(normalizeAllowedHost),
   );
   const allowedOrigins = new Set(
     options.allowedOrigins
@@ -216,9 +297,9 @@ export function registerDnsRebindingGuard(
   );
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost = String(request.headers["host"] ?? "");
-    const hostHeader = (rawHost.split(":")[0] ?? "").trim().toLowerCase();
-    if (hostHeader && !allowedHosts.has(hostHeader)) {
+    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : null;
+    const hostHeader = extractHostnameFromHostHeader(rawHost);
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
       return reply.status(403).send({
         error: "DNS_REBINDING_BLOCKED",
         message: "Disallowed Host header.",

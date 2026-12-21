@@ -2,16 +2,22 @@
  * Shared MeowHarnessService backing CLI, REST+SSE/AG-UI, ACP & MCP Server.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  BearerAuthError,
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
+  isDevEnvironment,
   resolveLlmProviderMode,
+  timingSafeEqualStr,
+  verifySignedBearerToken,
 } from "@meowai/core";
 
+import { HarnessSettings } from "../config.js";
 import { PureHarnessLoop } from "../core/loop.js";
 import {
   PolicyDeniedError,
@@ -64,7 +70,7 @@ export interface SessionView {
   messages: Message[];
 }
 
-export type RunStatus = "running" | "completed" | "aborted";
+export type RunStatus = "running" | "requires_action" | "completed" | "aborted";
 
 export interface RunView {
   readonly run_id: string;
@@ -75,7 +81,19 @@ export interface RunView {
   steers: string[];
   steps_used: number;
   verifier_status: string | null;
+  pending_ticket_id?: string | null;
+  pending_action_digest?: string | null;
 }
+
+interface PendingApprovalTicket {
+  readonly ticket_id: string;
+  readonly run_id: string;
+  readonly tenant_id: string;
+  readonly action_digest: string;
+  resolved: boolean;
+}
+
+const SAFE_TICKET_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function deserializeSessionTaint(raw: unknown): TaintLabels {
   if (!raw || typeof raw !== "object") return new TaintLabels();
@@ -218,6 +236,8 @@ function cloneRun(r: RunView): RunView {
     steers: [...r.steers],
     steps_used: r.steps_used,
     verifier_status: r.verifier_status,
+    pending_ticket_id: r.pending_ticket_id ?? null,
+    pending_action_digest: r.pending_action_digest ?? null,
   };
 }
 
@@ -245,21 +265,41 @@ class WorkspaceProbeTool implements ToolProtocol {
   }
 }
 
+export interface OpenAICompatibleAdapterLike {
+  complete: OpenAICompatibleChatAdapter["complete"];
+  aclose?: () => Promise<void>;
+}
+
 /**
  * Real OpenAI-compatible LLMProviderProtocol adapter backed by @meowai/core.
  */
-class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
+export class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
   public readonly provider_name = "openai";
   private readonly cfg: OpenAICompatibleConfig;
-  private readonly adapter: OpenAICompatibleChatAdapter;
+  private readonly adapter: OpenAICompatibleAdapterLike;
 
-  public constructor(config?: OpenAICompatibleConfig | null) {
-    this.cfg = config ?? OpenAICompatibleConfig.fromEnv();
-    this.adapter = new OpenAICompatibleChatAdapter(this.cfg);
+  public constructor(
+    configOrOptions?:
+      | OpenAICompatibleConfig
+      | {
+          config?: OpenAICompatibleConfig | null;
+          adapter?: OpenAICompatibleAdapterLike | null;
+        }
+      | null,
+  ) {
+    if (configOrOptions instanceof OpenAICompatibleConfig) {
+      this.cfg = configOrOptions;
+      this.adapter = new OpenAICompatibleChatAdapter(this.cfg);
+    } else {
+      this.cfg = configOrOptions?.config ?? OpenAICompatibleConfig.fromEnv();
+      this.adapter = configOrOptions?.adapter ?? new OpenAICompatibleChatAdapter(this.cfg);
+    }
   }
 
   public async aclose(): Promise<void> {
-    await this.adapter.aclose();
+    if (typeof this.adapter.aclose === "function") {
+      await this.adapter.aclose();
+    }
   }
 
   public async countInputTokens(options: {
@@ -276,6 +316,20 @@ class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
     const wireMsgs: Array<Record<string, unknown>> = [];
     for (const m of options.messages) {
       const wm: Record<string, unknown> = { role: m.role, content: m.content };
+      if (m.role === "assistant" && m.tool_calls.length > 0) {
+        wm["tool_calls"] = m.tool_calls.map((tc) => ({
+          id: tc.call_id,
+          type: "function",
+          function: {
+            name: tc.name,
+            arguments: JSON.stringify(tc.arguments),
+          },
+        }));
+      }
+      if (m.role === "tool" && m.tool_result !== null) {
+        wm["tool_call_id"] = m.tool_result.call_id;
+        wm["name"] = m.tool_result.tool_name;
+      }
       const sameBlocks = m.reasoning_blocks.filter(
         (b) => b.provider === "openai" || b.provider === "openai_compat" || b.provider === "generic",
       );
@@ -336,12 +390,14 @@ class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
       mappedStop = StopReason.COMPLETED;
     }
 
+    const uncachedInputTokens = Math.max(0, res.prompt_tokens - res.cached_tokens);
+
     return createModelResponse({
-      response_id: `resp_oai_${res.model}`,
+      response_id: `resp_oai_${crypto.randomUUID()}`,
       provider: "openai",
       model: res.model,
       message: createMessage({
-        message_id: "msg_oai",
+        message_id: `msg_oai_${crypto.randomUUID()}`,
         role: "assistant",
         content: res.content,
         reasoning_blocks: hBlocks,
@@ -349,7 +405,7 @@ class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
       }),
       stop_reason: mappedStop,
       usage: new UsageMetrics({
-        input_tokens: res.prompt_tokens,
+        input_tokens: uncachedInputTokens,
         output_tokens: res.completion_tokens,
         cache_read_tokens: res.cached_tokens,
         reasoning_tokens: res.reasoning_tokens,
@@ -435,6 +491,7 @@ export class OAuthConfig {
   public readonly auth_servers: readonly string[];
   public readonly expected_audience: string;
   public readonly tokens: Record<string, TokenClaims>;
+  private readonly hmacSecret: string | null;
 
   public constructor(
     options: {
@@ -442,12 +499,14 @@ export class OAuthConfig {
       authServers?: readonly string[];
       expectedAudience?: string;
       tokens?: Record<string, TokenClaims>;
+      hmacSecret?: string | null;
     } = {},
   ) {
     this.resource = options.resource ?? "https://meowharness.local/mcp";
     this.auth_servers = [...(options.authServers ?? ["https://auth.meowharness.local"])];
     this.expected_audience = options.expectedAudience ?? "https://meowharness.local/mcp";
     this.tokens = { ...(options.tokens ?? {}) };
+    this.hmacSecret = options.hmacSecret ?? null;
   }
 
   public metadata(): Record<string, unknown> {
@@ -464,81 +523,155 @@ export class OAuthConfig {
       throw new PolicyDeniedError("Missing Bearer token.", { ruleId: "OAUTH_MISSING" });
     }
     const token = header.slice(7).trim();
-    const claims = Object.hasOwn(this.tokens, token) ? this.tokens[token] : undefined;
-    if (!claims) {
+    if (!token) {
+      throw new PolicyDeniedError("Missing Bearer token.", { ruleId: "OAUTH_MISSING" });
+    }
+
+    if (token.startsWith("v1.") && this.hmacSecret) {
+      try {
+        const verified = verifySignedBearerToken(header, {
+          secret: this.hmacSecret,
+          expectedAudience: this.expected_audience,
+        });
+        return new Principal({
+          tenant_id: verified.tenant_id,
+          user_id: verified.user_id,
+          roles: verified.roles,
+          scopes: verified.scopes,
+        });
+      } catch (err) {
+        if (err instanceof BearerAuthError) {
+          throw new PolicyDeniedError(err.message, { ruleId: err.code });
+        }
+        throw new PolicyDeniedError("Invalid Bearer token.", { ruleId: "OAUTH_INVALID" });
+      }
+    }
+
+    let matchedClaims: TokenClaims | undefined;
+    for (const [candidateKey, candidateClaims] of Object.entries(this.tokens)) {
+      if (timingSafeEqualStr(token, candidateKey)) {
+        matchedClaims = candidateClaims;
+      }
+    }
+    if (!matchedClaims) {
       throw new PolicyDeniedError("Invalid Bearer token.", { ruleId: "OAUTH_INVALID" });
     }
-    if (claims.aud !== this.expected_audience) {
+    if (matchedClaims.aud !== this.expected_audience) {
       throw new PolicyDeniedError("RFC 8707 audience mismatch.", {
         ruleId: "OAUTH_AUD_MISMATCH",
       });
     }
     return new Principal({
-      tenant_id: claims.tenant_id,
-      user_id: claims.user_id,
-      roles: claims.roles ?? ["engineer"],
-      scopes: claims.scopes ?? ["read", "write"],
+      tenant_id: matchedClaims.tenant_id,
+      user_id: matchedClaims.user_id,
+      roles: matchedClaims.roles ?? ["engineer"],
+      scopes: matchedClaims.scopes ?? ["read", "write"],
     });
   }
 }
 
 export type ResumeDecision = "approve" | "approved" | "reject" | "rejected" | "respond";
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
 export class MeowHarnessService {
+  public readonly settings: HarnessSettings;
   public readonly env: DeterministicEnv;
   public readonly control_plane: RuntimeControlPlane;
+  public readonly in_isolated_sandbox: boolean;
   private readonly llm: LLMProviderProtocol & { aclose?: () => Promise<void> };
   private readonly tools: readonly ToolProtocol[];
   public readonly oauth: OAuthConfig;
   private readonly sessions = new Map<string, SessionView>();
   private readonly runs = new Map<string, RunView>();
   private readonly events = new Map<string, RunEvent[]>();
+  private readonly pendingTickets = new Map<string, PendingApprovalTicket>();
+  private readonly maxSessions: number;
+  private readonly maxRuns: number;
+  private readonly maxEventsPerRun: number;
   private db: DatabaseSync | null = null;
 
   public constructor(
     options: {
+      settings?: HarnessSettings | null;
+      envVars?: NodeJS.ProcessEnv;
       env?: DeterministicEnv | null;
       controlPlane?: RuntimeControlPlane | null;
       llm?: LLMProviderProtocol | null;
       tools?: readonly ToolProtocol[] | null;
+      oauth?: OAuthConfig | null;
+      inIsolatedSandbox?: boolean;
       sqlitePath?: string | null;
+      maxSessions?: number;
+      maxRuns?: number;
+      maxEventsPerRun?: number;
     } = {},
   ) {
-    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "svc" });
+    const envVars = options.envVars ?? process.env;
+    this.settings = options.settings ?? HarnessSettings.fromEnv(envVars);
+    this.env = options.env ?? new DeterministicEnv();
     this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
+    this.in_isolated_sandbox = options.inIsolatedSandbox ?? false;
+    this.maxSessions = Math.max(16, options.maxSessions ?? 5_000);
+    this.maxRuns = Math.max(16, options.maxRuns ?? 10_000);
+    this.maxEventsPerRun = Math.max(32, options.maxEventsPerRun ?? 2_000);
     this.llm =
       options.llm ??
       (resolveLlmProviderMode() === "openai_compat"
         ? new OpenAICompatibleHarnessLLM()
         : new DeterministicLocalHarnessLLM());
     this.tools = options.tools ? [...options.tools] : [new WorkspaceProbeTool()];
-    this.oauth = new OAuthConfig({
-      tokens: {
-        "dev-eng-token": {
+
+    if (options.oauth) {
+      this.oauth = options.oauth;
+    } else {
+      const staticTokens: Record<string, TokenClaims> = {};
+      if (isDevEnvironment(this.settings.environment)) {
+        staticTokens["dev-eng-token"] = {
           tenant_id: "tenant_default",
           user_id: "eng_alice",
           roles: ["engineer"],
           scopes: ["read", "write"],
           aud: "https://meowharness.local/mcp",
-        },
-        "dev-admin-token": {
+        };
+        staticTokens["dev-admin-token"] = {
           tenant_id: "tenant_default",
           user_id: "admin_bob",
           roles: ["admin"],
           scopes: ["read", "write", "admin"],
           aud: "https://meowharness.local/mcp",
-        },
-        "bad-aud-token": {
+        };
+        staticTokens["bad-aud-token"] = {
           tenant_id: "tenant_default",
           user_id: "mallory",
           roles: ["engineer"],
           scopes: ["read"],
           aud: "https://wrong.example",
-        },
-      },
-    });
+        };
+      }
+      const envAdminTok = (envVars["MEOWHARNESS_ADMIN_BEARER_TOKEN"] ?? "").trim();
+      if (envAdminTok) {
+        staticTokens[envAdminTok] = {
+          tenant_id: "tenant_default",
+          user_id: "admin_env",
+          roles: ["admin"],
+          scopes: ["read", "write", "admin"],
+          aud: "https://meowharness.local/mcp",
+        };
+      }
+      this.oauth = new OAuthConfig({
+        tokens: staticTokens,
+        hmacSecret: this.settings.hmac_secret,
+      });
+    }
 
-    const envDb = (process.env["MEOWHARNESS_SQLITE_PATH"] ?? "").trim();
+    const envDb = (this.settings.sqlite_path ?? "").trim();
     const resolvedDb =
       options.sqlitePath !== undefined ? options.sqlitePath : envDb || null;
     if (resolvedDb !== null) {
@@ -560,11 +693,16 @@ export class MeowHarnessService {
     }
   }
 
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.aclose();
+  }
+
   private initSqlite(dbPath: string): void {
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
     const conn = new DatabaseSync(dbPath);
+    conn.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       conn.exec("PRAGMA journal_mode = WAL;");
     }
@@ -590,13 +728,27 @@ export class MeowHarnessService {
       .prepare("SELECT payload FROM harness_sessions")
       .all() as Array<Record<string, unknown>>) {
       const sess = deserializeSessionView(String(row["payload"]));
-      this.sessions.set(sess.session_id, sess);
+      setBoundedMap(this.sessions, sess.session_id, sess, this.maxSessions);
     }
     for (const row of conn
       .prepare("SELECT payload FROM harness_runs")
       .all() as Array<Record<string, unknown>>) {
       const rv = JSON.parse(String(row["payload"])) as RunView;
-      this.runs.set(rv.run_id, rv);
+      setBoundedMap(this.runs, rv.run_id, rv, this.maxRuns);
+      if (rv.status === "requires_action" && rv.pending_ticket_id) {
+        setBoundedMap(
+          this.pendingTickets,
+          rv.run_id,
+          {
+            ticket_id: rv.pending_ticket_id,
+            run_id: rv.run_id,
+            tenant_id: rv.tenant_id,
+            action_digest: rv.pending_action_digest ?? "",
+            resolved: false,
+          },
+          this.maxRuns,
+        );
+      }
     }
     for (const row of conn
       .prepare("SELECT run_id, payload FROM harness_run_events ORDER BY run_id, seq ASC")
@@ -605,7 +757,10 @@ export class MeowHarnessService {
       const ev = deserializeRunEvent(String(row["payload"]));
       const bucket = this.events.get(rid) ?? [];
       bucket.push(ev);
-      this.events.set(rid, bucket);
+      if (bucket.length > this.maxEventsPerRun) {
+        bucket.splice(0, bucket.length - this.maxEventsPerRun);
+      }
+      setBoundedMap(this.events, rid, bucket, this.maxRuns);
     }
   }
 
@@ -646,15 +801,19 @@ export class MeowHarnessService {
 
   private emit(runId: string, kind: string, payload: Record<string, unknown>): void {
     const bucket = this.events.get(runId) ?? [];
+    const lastSeq = bucket.length > 0 ? bucket[bucket.length - 1]!.seq : 0;
     const ev = createRunEvent({
-      seq: bucket.length + 1,
+      seq: lastSeq + 1,
       run_id: runId,
       event_type: kind,
       timestamp_utc: this.env.clock.nowUtc(),
       payload,
     });
     bucket.push(ev);
-    this.events.set(runId, bucket);
+    if (bucket.length > this.maxEventsPerRun) {
+      bucket.splice(0, bucket.length - this.maxEventsPerRun);
+    }
+    setBoundedMap(this.events, runId, bucket, this.maxRuns);
     this.saveEvent(ev);
   }
 
@@ -666,6 +825,10 @@ export class MeowHarnessService {
   }): Promise<RunView> {
     this.control_plane.assertModelAllowed();
     const mode = options.mode ?? PermissionMode.PLAN;
+    const planCtrl = new PlanModeController({
+      mode,
+      inIsolatedSandbox: this.in_isolated_sandbox,
+    });
     const sid = options.sessionId ?? this.nextUniqueId("sess", this.sessions);
     let sess = this.sessions.get(sid);
     if (!sess) {
@@ -678,15 +841,13 @@ export class MeowHarnessService {
         tags: [],
         messages: [],
       };
-      this.sessions.set(sid, sess);
+      setBoundedMap(this.sessions, sid, sess, this.maxSessions);
     } else if (sess.tenant_id !== options.principal.tenant_id) {
       throw new PolicyDeniedError("Cross-tenant session access denied.", {
         ruleId: "TENANT_DENY",
       });
     }
 
-    const planCtrl = new PlanModeController();
-    planCtrl.mode = mode;
     const loop = new PureHarnessLoop({
       llm: this.llm,
       tools: this.tools,
@@ -720,25 +881,60 @@ export class MeowHarnessService {
     );
     this.saveSession(sess);
 
+    const approvalEvent = loopRes.events.find((e) => e.event_type === "approval_required");
+    const pendingTicketId =
+      loopRes.stop_reason === StopReason.REQUIRES_ACTION && approvalEvent
+        ? String(approvalEvent.payload["ticket_id"] ?? this.env.id_gen.nextId("apv"))
+        : null;
+    const pendingActionDigest =
+      loopRes.stop_reason === StopReason.REQUIRES_ACTION && approvalEvent
+        ? String(approvalEvent.payload["action_digest"] ?? "")
+        : null;
+
+    const status: RunStatus =
+      loopRes.stop_reason === StopReason.ABORTED
+        ? "aborted"
+        : loopRes.stop_reason === StopReason.REQUIRES_ACTION
+          ? "requires_action"
+          : "completed";
+
     const rv: RunView = {
       run_id: rid,
       session_id: sid,
       tenant_id: options.principal.tenant_id,
-      status: loopRes.stop_reason === StopReason.ABORTED ? "aborted" : "completed",
+      status,
       answer: ans,
       steers: [],
       steps_used: loopRes.steps_used,
       verifier_status: loopRes.verifier_status,
+      pending_ticket_id: pendingTicketId,
+      pending_action_digest: pendingActionDigest,
     };
-    this.runs.set(rid, rv);
+    setBoundedMap(this.runs, rid, rv, this.maxRuns);
+    if (pendingTicketId !== null) {
+      setBoundedMap(
+        this.pendingTickets,
+        rid,
+        {
+          ticket_id: pendingTicketId,
+          run_id: rid,
+          tenant_id: options.principal.tenant_id,
+          action_digest: pendingActionDigest ?? "",
+          resolved: false,
+        },
+        this.maxRuns,
+      );
+    }
     this.saveRun(rv);
 
     this.emit(rid, "run_started", { session_id: sid, mode });
     for (const ev of loopRes.events) {
       this.emit(rid, ev.event_type, ev.payload);
     }
-    this.emit(rid, "token_delta", { delta: ans });
-    this.emit(rid, "completed", { answer: ans, steps_used: loopRes.steps_used });
+    if (status === "completed") {
+      this.emit(rid, "token_delta", { delta: ans });
+      this.emit(rid, "completed", { answer: ans, steps_used: loopRes.steps_used });
+    }
     return cloneRun(rv);
   }
 
@@ -778,7 +974,7 @@ export class MeowHarnessService {
         }),
       ),
     };
-    this.sessions.set(nid, forked);
+    setBoundedMap(this.sessions, nid, forked, this.maxSessions);
     this.saveSession(forked);
     return cloneSession(forked);
   }
@@ -828,11 +1024,49 @@ export class MeowHarnessService {
     decision: ResumeDecision;
     reason?: string;
     responseText?: string | null;
+    actionDigest?: string | null;
   }): RunView {
     const rv = this.runs.get(options.runId);
     if (!rv || rv.tenant_id !== options.principal.tenant_id) {
       throw new Error(`Run '${options.runId}' not found`);
     }
+    if (!SAFE_TICKET_ID_RE.test(options.ticketId)) {
+      throw new PolicyDeniedError("Invalid approval ticket_id format.", {
+        ruleId: "INVALID_TICKET_ID",
+      });
+    }
+    const pending = this.pendingTickets.get(options.runId);
+    if (!pending) {
+      throw new PolicyDeniedError("No pending approval ticket exists for this run.", {
+        ruleId: "NO_PENDING_TICKET",
+      });
+    }
+    if (pending.resolved) {
+      throw new PolicyDeniedError("Approval ticket has already been consumed.", {
+        ruleId: "TICKET_ALREADY_CONSUMED",
+      });
+    }
+    if (pending.tenant_id !== options.principal.tenant_id) {
+      throw new PolicyDeniedError("Cross-tenant ticket resolution denied.", {
+        ruleId: "TENANT_DENY",
+      });
+    }
+    if (!timingSafeEqualStr(pending.ticket_id, options.ticketId)) {
+      throw new PolicyDeniedError("Approval ticket_id does not match pending ticket for run.", {
+        ruleId: "TICKET_MISMATCH",
+      });
+    }
+    if (
+      options.actionDigest !== undefined &&
+      options.actionDigest !== null &&
+      pending.action_digest &&
+      !timingSafeEqualStr(pending.action_digest, options.actionDigest)
+    ) {
+      throw new PolicyDeniedError("Approval action_digest mismatch.", {
+        ruleId: "TICKET_DIGEST_MISMATCH",
+      });
+    }
+
     const reason = options.reason ?? "";
     if (options.decision === "respond") {
       const reply = (options.responseText || reason || "").trim();
@@ -841,6 +1075,9 @@ export class MeowHarnessService {
           ruleId: "HUMAN_RESPONSE_REQUIRED",
         });
       }
+      pending.resolved = true;
+      rv.pending_ticket_id = null;
+      rv.pending_action_digest = null;
       rv.status = "completed";
       rv.answer = reply;
       this.saveRun(rv);
@@ -855,6 +1092,9 @@ export class MeowHarnessService {
       return cloneRun(rv);
     }
     if (options.decision === "reject" || options.decision === "rejected") {
+      pending.resolved = true;
+      rv.pending_ticket_id = null;
+      rv.pending_action_digest = null;
       rv.status = "aborted";
       rv.answer = `Tool execution rejected by ${options.principal.user_id}: ${reason || "operator rejected"}`;
       this.saveRun(rv);
@@ -866,6 +1106,19 @@ export class MeowHarnessService {
       });
       return cloneRun(rv);
     }
+    if (
+      !options.principal.roles.includes("admin") &&
+      !options.principal.roles.includes("approver")
+    ) {
+      throw new PolicyDeniedError("Approver or admin role required to approve execution ticket.", {
+        ruleId: "APPROVER_ROLE_REQUIRED",
+      });
+    }
+    pending.resolved = true;
+    rv.pending_ticket_id = null;
+    rv.pending_action_digest = null;
+    rv.status = "completed";
+    this.saveRun(rv);
     this.emit(options.runId, "approval_resolved", {
       ticket_id: options.ticketId,
       decision: "approved",

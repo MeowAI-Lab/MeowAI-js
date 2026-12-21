@@ -79,6 +79,7 @@ export class DualBrainDelegator {
     backendFn: BackendDelegateFn;
     extraContext?: Record<string, unknown> | null;
     requireEchoBrief?: boolean;
+    existingRevision?: number | null;
   }): Promise<DelegationOutcome> {
     const level = this.determineFallbackLevel({
       frontBrainDelegated: options.frontBrainDelegated,
@@ -86,7 +87,8 @@ export class DualBrainDelegator {
       silenceElapsedMs: options.silenceElapsedMs,
     });
     if (level === null) {
-      const curRev = await this.dst_store.currentRevision(options.sessionId);
+      const curRev =
+        options.existingRevision ?? (await this.dst_store.currentRevision(options.sessionId));
       return Object.freeze({
         delegated: false,
         fallback_level: null,
@@ -97,8 +99,11 @@ export class DualBrainDelegator {
       });
     }
 
-    // HARD INVARIANT: persist monotonic revision BEFORE calling slow backend!
-    const persistedRev = await this.dst_store.persistRevisionBump(options.sessionId);
+    // HARD INVARIANT: monotonic revision MUST already be persisted BEFORE calling slow backend!
+    const persistedRev =
+      options.existingRevision != null
+        ? options.existingRevision
+        : await this.dst_store.persistRevisionBump(options.sessionId);
     const echo = options.requireEchoBrief
       ? DualBrainDelegator.buildEchoBrief(options.transcript)
       : null;

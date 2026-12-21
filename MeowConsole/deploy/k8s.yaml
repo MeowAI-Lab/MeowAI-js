@@ -3,7 +3,9 @@ kind: Deployment
 metadata:
   name: meowconsole
 spec:
-  replicas: 2
+  # Single replica by default when backed by local SQLite/in-memory stores.
+  # Increase replicas only after pointing session/event stores to external shared persistence.
+  replicas: 1
   selector:
     matchLabels:
       app: meowconsole
@@ -20,8 +22,17 @@ spec:
           ports:
             - containerPort: 3000
           env:
+            - name: NEXT_PUBLIC_APP_ORIGIN
+              value: "https://console.meowai.local"
             - name: NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN
-              value: "https://sandbox.meowconsole.local"
+              value: "https://sandbox.meowai.local"
+            - name: MEOWCONSOLE_SQLITE_PATH
+              value: /data/meowconsole.db
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /api/ops/health
@@ -34,6 +45,11 @@ spec:
               port: 3000
             initialDelaySeconds: 15
             periodSeconds: 20
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -57,9 +73,22 @@ spec:
           command: ["node", "sandbox-proxy/server.mjs"]
           ports:
             - containerPort: 3001
+          env:
+            - name: SANDBOX_PROXY_HOST
+              value: "0.0.0.0"
+            - name: SANDBOX_PROXY_PORT
+              value: "3001"
+            - name: SANDBOX_ALLOWED_ANCESTORS
+              value: "https://console.meowai.local"
           readinessProbe:
             httpGet:
               path: /healthz
               port: 3001
             initialDelaySeconds: 3
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3001
+            initialDelaySeconds: 10
+            periodSeconds: 20

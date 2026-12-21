@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  type HttpTransportHandler,
+  ModelAdapterError,
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
   Rational,
@@ -13,9 +15,14 @@ import {
   resolveLlmProviderMode,
 } from "@meowai/core";
 
-import { PolicyDeniedError } from "../domain/errors.js";
+import {
+  PolicyDeniedError,
+  TerminalBusinessError,
+  TransientInfraError,
+} from "../domain/errors.js";
 import {
   type BatchItemRequest,
+  type BatchItemResult,
   type BatchJobRecord,
   FailMode,
   type GuardrailVerdict,
@@ -26,6 +33,7 @@ import {
   type RiskTier,
   type RouteDecision,
   RouteTarget,
+  StopReason,
   createNormalizedUsage,
   createRawModelResponse,
 } from "../domain/models.js";
@@ -72,13 +80,24 @@ export class ThreeTierKillSwitch {
   public shed_lanes = new Set<string>();
   public force_human_fallback = false;
 
+  public get level(): string {
+    if (this.global_kill) return "global_kill";
+    if (this.force_human_fallback) return "degraded_read_only";
+    if (this.shed_lanes.size > 0) return "tool_shedding";
+    return "normal";
+  }
+
   public assertAllowed(lane: string): void {
     if (this.global_kill) {
       throw new PolicyDeniedError("Global MeowGate Kill Switch ACTIVE.", {
         ruleId: "KILL_SWITCH_GLOBAL",
       });
     }
-    if (this.shed_lanes.has(lane)) {
+    const isExtractionLane = lane === "extract" || lane === "extraction";
+    const shed = isExtractionLane
+      ? this.shed_lanes.has("extract") || this.shed_lanes.has("extraction")
+      : this.shed_lanes.has(lane);
+    if (shed) {
       throw new PolicyDeniedError(`Lane '${lane}' shed via zero-redeploy Kill Switch.`, {
         ruleId: "KILL_SWITCH_LANE",
       });
@@ -149,7 +168,7 @@ export class MeowGateSidecar {
       env?: DeterministicEnv | null;
     } = {},
   ) {
-    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "gate" });
+    this.env = options.env ?? DeterministicEnv.live();
     this.telemetry = options.telemetry ?? new MeowGateTelemetry({ env: this.env });
     this.kill_switch = options.killSwitch ?? new ThreeTierKillSwitch();
     this.gateway =
@@ -159,13 +178,14 @@ export class MeowGateSidecar {
       this.decision_client = options.router.decision_client;
       this.router = options.router;
     } else {
-      this.decision_client = new System1DecisionClient(this.gateway.transport);
+      // Wire full ResilientSystem1Gateway (L1 cache, 5-window budget, rate limiter, breaker, fallback, timeout)
+      this.decision_client = new System1DecisionClient(this.gateway);
       this.router =
         options.router ?? new SevenStagePreRouter({ decisionClient: this.decision_client });
     }
 
     this.gatekeeper = options.gatekeeper ?? new BlindToolOutputGatekeeper();
-    this.judge = options.judge ?? new CalibratedCheapJudge({ gateway: this.gateway.transport });
+    this.judge = options.judge ?? new CalibratedCheapJudge({ gateway: this.gateway });
     this.invoice_parser = new DeterministicInvoiceTableParser();
     this.compliance_engine = new ZeroLlmComplianceEngine();
     this.default_policy =
@@ -345,6 +365,7 @@ export class MeowGateSidecar {
     principal: Principal;
     riskTier?: RiskTier | null;
     failMode?: FailMode;
+    runId?: string;
     traceparent?: string | null;
   }): Promise<[GuardrailVerdict, string]> {
     this.kill_switch.assertAllowed("guard");
@@ -354,6 +375,8 @@ export class MeowGateSidecar {
       proposedArgs: options.proposedArgs,
       riskTier: options.riskTier ?? null,
       failMode: options.failMode ?? FailMode.CLOSED,
+      tenantId: options.principal.tenant_id,
+      runId: options.runId,
     });
     const [, childTp] = this.telemetry.recordSpan({
       operationName: "meowgate.guard_action_blind",
@@ -375,6 +398,7 @@ export class MeowGateSidecar {
     expectedReference?: string | null;
     trailingCachePrefix?: string | null;
     stopGate?: boolean;
+    runId?: string;
     traceparent?: string | null;
   }): Promise<[JudgeVerdict, string]> {
     this.kill_switch.assertAllowed("judge");
@@ -383,12 +407,15 @@ export class MeowGateSidecar {
           rubric: options.rubric,
           candidateOutput: options.candidateOutput,
           trailingCachePrefix: options.trailingCachePrefix ?? null,
+          tenantId: options.principal.tenant_id,
+          runId: options.runId,
         })
       : await this.judge.judge({
           rubric: options.rubric,
           candidateOutput: options.candidateOutput,
           expectedReference: options.expectedReference ?? null,
           trailingCachePrefix: options.trailingCachePrefix ?? null,
+          tenantId: options.principal.tenant_id,
         });
     const [, childTp] = this.telemetry.recordSpan({
       operationName: "meowgate.cheap_judge",
@@ -423,6 +450,7 @@ export class MeowGateSidecar {
     model: string;
     items: readonly BatchItemRequest[];
     systemPrompt: string;
+    tenantId?: string;
   }): Promise<BatchJobRecord> {
     this.kill_switch.assertAllowed("batch");
     return this.batch_engine.submitOfflineBatch({
@@ -431,14 +459,53 @@ export class MeowGateSidecar {
       model: options.model,
       items: options.items,
       systemPrompt: options.systemPrompt,
+      tenantId: options.tenantId,
     });
   }
 
-  public async aclose(): Promise<void> {
+  public async getOfflineBatchStatus(options: {
+    provider: ProviderName;
+    batchId: string;
+    tenantId?: string;
+  }): Promise<BatchJobRecord> {
+    this.kill_switch.assertAllowed("batch");
+    return this.batch_engine.getOfflineBatchStatus(options);
+  }
+
+  public async getOfflineBatchResults(options: {
+    provider: ProviderName;
+    batchId: string;
+    tenantId?: string;
+  }): Promise<BatchItemResult[]> {
+    this.kill_switch.assertAllowed("batch");
+    return this.batch_engine.getOfflineBatchResults(options);
+  }
+
+  public async cancelOfflineBatch(options: {
+    provider: ProviderName;
+    batchId: string;
+    tenantId?: string;
+  }): Promise<BatchJobRecord> {
+    this.kill_switch.assertAllowed("batch");
+    return this.batch_engine.cancelOfflineBatch(options);
+  }
+
+  public async close(): Promise<void> {
+    await this.judge.flushOnlineSamples();
+    this.telemetry.flush();
+    this.router.close();
     if (typeof this.gateway.transport.aclose === "function") {
       await this.gateway.transport.aclose();
     }
     this.batch_engine.close();
+  }
+
+  public async aclose(): Promise<void> {
+    await this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 
   public static adviseBatchVsCached(options: {
@@ -461,20 +528,85 @@ export class MeowGateSidecar {
   }
 }
 
+function isReasoningModelId(model: string): boolean {
+  const low = model.trim().toLowerCase();
+  return /(?:^|[-/])o[134](?:$|-)/.test(low) || low.includes("gpt-5");
+}
+
+function mapNormalizedStopReason(
+  normStop: string,
+  hasRefusal: boolean,
+): StopReason {
+  if (hasRefusal || normStop === "refusal") return StopReason.REFUSAL;
+  if (normStop === "max_tokens") return StopReason.LENGTH;
+  if (normStop === "content_filter") return StopReason.CONTENT_FILTER;
+  if (normStop === "tool_calls") return StopReason.TOOL_USE;
+  if (normStop === "stop") return StopReason.COMPLETED;
+  return StopReason.ERROR;
+}
+
+function extractFirstTokenLogprobs(rawResponse: Record<string, unknown>): Record<string, number> {
+  const out: Record<string, number> = {};
+  const choices = rawResponse["choices"];
+  if (!Array.isArray(choices) || choices.length === 0) return out;
+  const choice0 = choices[0] as Record<string, unknown> | undefined;
+  const lpObj = choice0?.["logprobs"] as Record<string, unknown> | undefined;
+  const content = Array.isArray(lpObj?.["content"])
+    ? (lpObj["content"] as Array<Record<string, unknown>>)
+    : [];
+  const tok0 = content[0];
+  if (!tok0) return out;
+  const topLps = Array.isArray(tok0["top_logprobs"])
+    ? (tok0["top_logprobs"] as Array<Record<string, unknown>>)
+    : [];
+  for (const item of topLps) {
+    const tok = typeof item["token"] === "string" ? item["token"].trim() : "";
+    const lp = Number(item["logprob"]);
+    if (tok && Number.isFinite(lp) && !(tok in out)) {
+      out[tok] = lp;
+    }
+  }
+  if (
+    Object.keys(out).length === 0 &&
+    typeof tok0["token"] === "string" &&
+    Number.isFinite(Number(tok0["logprob"]))
+  ) {
+    const tok = tok0["token"].trim();
+    if (tok) out[tok] = Number(tok0["logprob"]);
+  }
+  return out;
+}
+
 export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
   private readonly config: OpenAICompatibleConfig;
   private readonly adapter: OpenAICompatibleChatAdapter;
 
-  public constructor(config?: OpenAICompatibleConfig | null) {
+  public constructor(
+    config?: OpenAICompatibleConfig | null,
+    options: { transport?: HttpTransportHandler | null } = {},
+  ) {
     this.config = config ?? OpenAICompatibleConfig.fromEnv();
-    this.adapter = new OpenAICompatibleChatAdapter(this.config);
+    this.adapter = new OpenAICompatibleChatAdapter(this.config, {
+      transport: options.transport ?? null,
+    });
   }
 
   public async aclose(): Promise<void> {
     await this.adapter.aclose();
   }
 
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.aclose();
+  }
+
   public async invoke(params: ModelGatewayInvokeParams): Promise<RawModelResponse> {
+    if (params.signal?.aborted) {
+      throw new TransientInfraError("Request aborted before model invocation.", {
+        statusCode: 408,
+        errorCode: "REQUEST_ABORTED",
+      });
+    }
+    const targetModel = params.model || this.config.model;
     let responseFormat: Record<string, unknown> | null = null;
     if (params.jsonSchema != null) {
       responseFormat = {
@@ -486,30 +618,65 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
         },
       };
     }
-    const res = await this.adapter.complete(
-      [
-        { role: "system", content: params.systemPrompt },
-        { role: "user", content: params.userPrompt },
-      ],
-      {
-        model: params.model || this.config.model,
-        responseFormat,
-        temperature: params.temperature ?? 0.0,
-        maxTokens: params.maxTokens ?? 512,
-      },
-    );
-    return createRawModelResponse({
-      response_id: `openai_${res.model}`,
-      provider: params.provider,
-      model: res.model,
-      text: res.content,
-      usage: createNormalizedUsage({
-        input_uncached_tokens: Math.max(0, res.prompt_tokens - res.cached_tokens),
-        cache_read_tokens: res.cached_tokens,
-        output_tokens: res.completion_tokens,
-        reasoning_tokens: res.reasoning_tokens,
-      }),
-    });
+    const extraBody: Record<string, unknown> = {};
+    const omitTemp = params.temperature === null || isReasoningModelId(targetModel);
+    if (omitTemp) {
+      // Setting temperature to undefined causes JSON.stringify to omit the key for reasoning models
+      extraBody["temperature"] = undefined;
+    }
+    if (params.requestLogprobs) {
+      extraBody["logprobs"] = true;
+      extraBody["top_logprobs"] = 5;
+    }
+
+    try {
+      const res = await this.adapter.complete(
+        [
+          { role: "system", content: params.systemPrompt },
+          { role: "user", content: params.userPrompt },
+        ],
+        {
+          model: targetModel,
+          responseFormat,
+          temperature: omitTemp ? undefined : (params.temperature ?? 0.0),
+          maxTokens: params.maxTokens ?? 512,
+          extraBody: Object.keys(extraBody).length > 0 ? extraBody : null,
+        },
+      );
+      const stopReason = mapNormalizedStopReason(res.stop_reason, res.refusal !== null);
+      const firstTokenLogprobs = params.requestLogprobs
+        ? extractFirstTokenLogprobs(res.raw_response)
+        : {};
+      return createRawModelResponse({
+        response_id: `openai_${res.model}`,
+        provider: params.provider,
+        model: res.model,
+        text: res.refusal ?? res.content,
+        stop_reason: stopReason,
+        first_token_logprobs: firstTokenLogprobs,
+        usage: createNormalizedUsage({
+          input_uncached_tokens: Math.max(0, res.prompt_tokens - res.cached_tokens),
+          cache_read_tokens: res.cached_tokens,
+          output_tokens: res.completion_tokens,
+          reasoning_tokens: res.reasoning_tokens,
+        }),
+      });
+    } catch (err) {
+      if (err instanceof ModelAdapterError) {
+        const sc = err.statusCode;
+        if (sc === 408 || sc === 429 || (sc !== null && sc >= 500)) {
+          throw new TransientInfraError(err.message, {
+            statusCode: sc ?? 503,
+            errorCode: sc ? `OPENAI_HTTP_${sc}` : "OPENAI_TRANSIENT_ERROR",
+          });
+        }
+        throw new TerminalBusinessError(err.message, {
+          statusCode: sc ?? 400,
+          errorCode: sc ? `OPENAI_HTTP_${sc}` : "OPENAI_ADAPTER_ERROR",
+        });
+      }
+      throw err;
+    }
   }
 }
 
@@ -671,7 +838,7 @@ export function buildDefaultSidecar(
     });
   }
 
-  const decClient = new System1DecisionClient(gw.transport);
+  const decClient = new System1DecisionClient(gw);
   const router = new SevenStagePreRouter({
     rules,
     ftsIndex: fts,

@@ -197,7 +197,7 @@ export class HubSettings extends MeowBaseSettings {
     const corsCreds = init.cors_allow_credentials ?? baseEnv.cors_allow_credentials ?? true;
     if (corsCreds && corsOrigins.includes("*")) {
       throw new Error(
-        "SECURITY REDLINE: Wildcard CORS '*' MUST NOT be combined with cors_allow_credentials=True",
+        "SECURITY REDLINE: Wildcard CORS '*' MUST NOT be combined with cors_allow_credentials=true",
       );
     }
 
@@ -208,7 +208,7 @@ export class HubSettings extends MeowBaseSettings {
         : false);
     if (proxyAllowRedirects) {
       throw new Error(
-        "SECURITY REDLINE: Egress proxy auto-redirects must remain False (anti-GHSA-565j)",
+        "SECURITY REDLINE: Egress proxy auto-redirects must remain false (anti-GHSA-565j)",
       );
     }
 

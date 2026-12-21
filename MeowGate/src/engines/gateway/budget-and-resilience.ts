@@ -7,7 +7,6 @@ import { Rational } from "@meowai/core";
 import {
   BudgetExceededError,
   CircuitOpenError,
-  ModelRefusalError,
   PolicyDeniedError,
   TerminalBusinessError,
   TransientInfraError,
@@ -144,12 +143,35 @@ interface Reservation {
   modelId: string;
   tier: ServiceTier;
   amountUsd: Rational;
+  runKey: string;
+  batchKey: string;
+  tenantDayKey: string;
+  tenantMonthKey: string;
+}
+
+const MAX_BUDGET_SCOPES = 10_000;
+
+function addBoundedRational(map: Map<string, Rational>, key: string, delta: Rational): void {
+  const prev = map.get(key) ?? Rational.ZERO;
+  map.delete(key);
+  map.set(key, prev.add(delta));
+  if (map.size > MAX_BUDGET_SCOPES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
 }
 
 export class FiveWindowFractionBudget {
   private readonly prices: Map<string, ModelPriceCard>;
   private readonly caps: Record<string, Rational>;
-  private readonly spent: Record<string, Rational>;
+  private readonly clock: ClockPort;
+  private readonly runSpent = new Map<string, Rational>();
+  private readonly batchSpent = new Map<string, Rational>();
+  private readonly tenantDaySpent = new Map<string, Rational>();
+  private readonly tenantMonthSpent = new Map<string, Rational>();
+  private globalSpent: Rational = Rational.ZERO;
   private readonly pending = new Map<string, Reservation>();
   private seq = 0;
   public blocked = false;
@@ -162,22 +184,17 @@ export class FiveWindowFractionBudget {
       tenantDayCapUsd?: Rational;
       tenantMonthCapUsd?: Rational;
       globalCapUsd?: Rational;
+      clock?: ClockPort | null;
     } = {},
   ) {
     this.prices = new Map(Object.entries(options.priceCards ?? DEFAULT_PRICE_CARDS));
+    this.clock = options.clock ?? new SystemClock();
     this.caps = {
       run: options.runCapUsd ?? Rational.of(1, 1),
       batch: options.batchCapUsd ?? Rational.of(10, 1),
       tenant_day: options.tenantDayCapUsd ?? Rational.of(50, 1),
       tenant_month: options.tenantMonthCapUsd ?? Rational.of(500, 1),
       global: options.globalCapUsd ?? Rational.of(5000, 1),
-    };
-    this.spent = {
-      run: Rational.ZERO,
-      batch: Rational.ZERO,
-      tenant_day: Rational.ZERO,
-      tenant_month: Rational.ZERO,
-      global: Rational.ZERO,
     };
   }
 
@@ -198,7 +215,25 @@ export class FiveWindowFractionBudget {
   }
 
   public get settled_run_usd(): Rational {
-    return this.spent["run"]!;
+    return this.runSpent.get("__default_run__") ?? Rational.ZERO;
+  }
+
+  public settledRunUsdFor(runId = "__default_run__"): Rational {
+    return this.runSpent.get(runId) ?? Rational.ZERO;
+  }
+
+  public settledGlobalUsd(): Rational {
+    return this.globalSpent;
+  }
+
+  private heldForPredicate(pred: (r: Reservation) => boolean): Rational {
+    let acc = Rational.ZERO;
+    for (const r of this.pending.values()) {
+      if (pred(r)) {
+        acc = acc.add(r.amountUsd);
+      }
+    }
+    return acc;
   }
 
   public reserve(options: {
@@ -206,6 +241,9 @@ export class FiveWindowFractionBudget {
     inputTokens: number;
     maxOutputTokens: number;
     tier?: ServiceTier;
+    tenantId?: string;
+    runId?: string;
+    batchId?: string;
   }): string {
     if (this.blocked) {
       throw new BudgetExceededError(
@@ -220,9 +258,49 @@ export class FiveWindowFractionBudget {
       maxOutputTokens: options.maxOutputTokens,
       tier,
     });
-    const held = this.reserved_usd;
-    for (const [win, cap] of Object.entries(this.caps)) {
-      if (this.spent[win]!.add(held).add(worst).gt(cap)) {
+    const tenantId = options.tenantId ?? "default";
+    const runKey = options.runId ?? "__default_run__";
+    const batchKey = options.batchId ?? `${tenantId}:__default_batch__`;
+    const nowIso = this.clock.nowUtc().toISOString();
+    const dayStr = nowIso.slice(0, 10);
+    const monthStr = nowIso.slice(0, 7);
+    const tenantDayKey = `${tenantId}:${dayStr}`;
+    const tenantMonthKey = `${tenantId}:${monthStr}`;
+
+    const checks: ReadonlyArray<readonly [string, Rational, Rational]> = [
+      [
+        "run",
+        (this.runSpent.get(runKey) ?? Rational.ZERO).add(
+          this.heldForPredicate((r) => r.runKey === runKey),
+        ),
+        this.caps["run"]!,
+      ],
+      [
+        "batch",
+        (this.batchSpent.get(batchKey) ?? Rational.ZERO).add(
+          this.heldForPredicate((r) => r.batchKey === batchKey),
+        ),
+        this.caps["batch"]!,
+      ],
+      [
+        "tenant_day",
+        (this.tenantDaySpent.get(tenantDayKey) ?? Rational.ZERO).add(
+          this.heldForPredicate((r) => r.tenantDayKey === tenantDayKey),
+        ),
+        this.caps["tenant_day"]!,
+      ],
+      [
+        "tenant_month",
+        (this.tenantMonthSpent.get(tenantMonthKey) ?? Rational.ZERO).add(
+          this.heldForPredicate((r) => r.tenantMonthKey === tenantMonthKey),
+        ),
+        this.caps["tenant_month"]!,
+      ],
+      ["global", this.globalSpent.add(this.reserved_usd), this.caps["global"]!],
+    ];
+
+    for (const [win, used, cap] of checks) {
+      if (used.add(worst).gt(cap)) {
         throw new BudgetExceededError(
           `Pre-call worst-case reservation (${worst.toString()}) exceeds '${win}' cap (${cap.toString()}).`,
           { window: win },
@@ -236,6 +314,10 @@ export class FiveWindowFractionBudget {
       modelId: options.modelId,
       tier,
       amountUsd: worst,
+      runKey,
+      batchKey,
+      tenantDayKey,
+      tenantMonthKey,
     });
     return rid;
   }
@@ -257,9 +339,11 @@ export class FiveWindowFractionBudget {
     const card = this.priceCard(res.modelId);
     const actual = card.exactUsageUsd(options.usage, { tier: res.tier });
     this.pending.delete(reservationId);
-    for (const win of Object.keys(this.spent)) {
-      this.spent[win] = this.spent[win]!.add(actual);
-    }
+    addBoundedRational(this.runSpent, res.runKey, actual);
+    addBoundedRational(this.batchSpent, res.batchKey, actual);
+    addBoundedRational(this.tenantDaySpent, res.tenantDayKey, actual);
+    addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, actual);
+    this.globalSpent = this.globalSpent.add(actual);
     return actual;
   }
 
@@ -470,19 +554,47 @@ export function cleanOptionsForFallback(
   return cleaned;
 }
 
-async function withTimeout<T>(promise: Promise<T>, seconds: number): Promise<T> {
+async function withTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  seconds: number,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+
+  const onParentAbort = (): void => {
+    controller.abort(parentSignal?.reason);
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
   try {
     return await Promise.race([
-      promise,
+      fn(controller.signal),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error("__GATEWAY_TIMEOUT__"));
           reject(new Error("__GATEWAY_TIMEOUT__"));
         }, Math.max(1, seconds * 1000));
       }),
     ]);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("__GATEWAY_TIMEOUT__");
+    }
+    throw err;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (parentSignal) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
   }
 }
 
@@ -499,6 +611,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
   public readonly base_backoff_seconds: number;
   public readonly timeouts: TimeoutPolicy;
   public readonly rng: RngPort;
+  private runSeq = 0;
 
   public constructor(options: {
     transport: ModelGatewayProtocol;
@@ -544,8 +657,10 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     requestLogprobs?: boolean;
     toolFree?: boolean;
     tenantId?: string;
+    runId?: string;
     promptVersion?: string;
     useL1Cache?: boolean;
+    signal?: AbortSignal;
   }): Promise<RawModelResponse> {
     const temperature = options.temperature !== undefined ? options.temperature : 0.0;
     const maxTokens = options.maxTokens ?? 512;
@@ -554,6 +669,8 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     const requestLogprobs = options.requestLogprobs ?? false;
     const toolFree = options.toolFree ?? true;
     const tenantId = options.tenantId ?? "default";
+    this.runSeq += 1;
+    const runId = options.runId ?? `gw_run_${this.runSeq}`;
     const promptVersion = options.promptVersion ?? "v1";
     const useL1Cache = options.useL1Cache ?? true;
 
@@ -609,40 +726,55 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           1,
           Math.floor((options.systemPrompt.length + options.userPrompt.length) / 3),
         );
-        const resId = this.budget.reserve({
-          modelId: target.model,
-          inputTokens: estIn,
-          maxOutputTokens: maxTokens,
-          tier: serviceTier,
-        });
+        // Acquire rate_limiter BEFORE budget.reserve() so 429s never leak reservations.
         const reservedTok = await this.rate_limiter.acquire({
           estimatedTokens: estIn + maxTokens,
         });
         let actualTok = 0;
+        let resId: string | null = null;
+        let refusalFallbackTarget: FallbackTarget | null = null;
+        let refusalResp: RawModelResponse | null = null;
+        let shouldRetry = false;
+        let retryDelaySeconds = 0.0;
+        let shouldBreakCandidate = false;
 
         try {
+          resId = this.budget.reserve({
+            modelId: target.model,
+            inputTokens: estIn,
+            maxOutputTokens: maxTokens,
+            tier: serviceTier,
+            tenantId,
+            runId,
+          });
           const resp = await withTimeout(
-            this.transport.invoke({
-              provider: target.provider,
-              model: target.model,
-              systemPrompt: options.systemPrompt,
-              userPrompt: options.userPrompt,
-              jsonSchema: options.jsonSchema ? structuredClone(options.jsonSchema) : null,
-              schemaName: options.schemaName ?? null,
-              strictSchema: options.strictSchema ?? true,
-              temperature,
-              maxTokens,
-              reasoningEffort,
-              serviceTier,
-              providerOptions: structuredClone(baseOpts),
-              requestLogprobs,
-              toolFree,
-            }),
+            (signal) =>
+              this.transport.invoke({
+                provider: target.provider,
+                model: target.model,
+                systemPrompt: options.systemPrompt,
+                userPrompt: options.userPrompt,
+                jsonSchema: options.jsonSchema ? structuredClone(options.jsonSchema) : null,
+                schemaName: options.schemaName ?? null,
+                strictSchema: options.strictSchema ?? true,
+                temperature,
+                maxTokens,
+                reasoningEffort,
+                serviceTier,
+                providerOptions: structuredClone(baseOpts),
+                requestLogprobs,
+                toolFree,
+                tenantId,
+                runId,
+                signal,
+              }),
             this.timeouts.total_deadline_seconds,
+            options.signal,
           );
 
           actualTok = resp.usage.full_input_tokens + resp.usage.output_tokens;
           this.budget.settle(resId, { usage: resp.usage, completed: true });
+          resId = null;
           this.breaker.recordSuccess(targetKey);
 
           if (
@@ -652,43 +784,24 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             (target.provider !== this.refusal_fallback.provider ||
               target.model !== this.refusal_fallback.model)
           ) {
-            const fb = this.refusal_fallback;
-            const fbRes = await this.invoke({
-              provider: fb.provider,
-              model: fb.model,
-              systemPrompt: options.systemPrompt,
-              userPrompt: options.userPrompt,
-              jsonSchema: options.jsonSchema ?? null,
-              schemaName: options.schemaName ?? null,
-              strictSchema: options.strictSchema ?? true,
-              temperature,
-              maxTokens,
-              reasoningEffort,
-              serviceTier,
-              providerOptions: cleanOptionsForFallback(options.providerOptions),
-              requestLogprobs,
-              toolFree,
-              tenantId,
-              promptVersion,
-              useL1Cache: false,
+            refusalFallbackTarget = this.refusal_fallback;
+            refusalResp = resp;
+          } else {
+            this.prompt_cache.auditTurn({
+              systemPrefix: options.systemPrompt,
+              usage: resp.usage,
             });
-            return Object.freeze({
-              ...fbRes,
-              iterations: resp.iterations + fbRes.iterations,
-            });
+            if (useL1Cache && resp.stop_reason === StopReason.COMPLETED) {
+              this.l1_cache.set(cacheKey, resp);
+            }
+            return resp;
           }
-
-          this.prompt_cache.auditTurn({
-            systemPrefix: options.systemPrompt,
-            usage: resp.usage,
-          });
-          if (useL1Cache && resp.stop_reason === StopReason.COMPLETED) {
-            this.l1_cache.set(cacheKey, resp);
-          }
-          return resp;
         } catch (err) {
           if (err instanceof Error && err.message === "__GATEWAY_TIMEOUT__") {
-            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: false });
+            if (resId !== null) {
+              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: false });
+              resId = null;
+            }
             this.breaker.recordFailure(targetKey);
             throw new TransientInfraError(
               `Gateway deadline (${this.timeouts.total_deadline_seconds}s) exceeded for ${targetKey}`,
@@ -696,38 +809,76 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             );
           }
           if (err instanceof TransientInfraError) {
-            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+            if (resId !== null) {
+              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              resId = null;
+            }
             this.breaker.recordFailure(targetKey);
             lastErr = err;
             attempts += 1;
             streak529 = err.status_code === 529 ? streak529 + 1 : 0;
             if (streak529 >= 2 || attempts > this.max_retries) {
-              break;
+              shouldBreakCandidate = true;
+            } else {
+              shouldRetry = true;
+              retryDelaySeconds =
+                err.retry_after_seconds !== null
+                  ? Math.min(err.retry_after_seconds, 32.0)
+                  : Math.min(this.base_backoff_seconds * 2 ** (attempts - 1), 32.0) *
+                    this.rng.random();
             }
-            const delay =
-              err.retry_after_seconds !== null
-                ? Math.min(err.retry_after_seconds, 32.0)
-                : Math.min(this.base_backoff_seconds * 2 ** (attempts - 1), 32.0) *
-                  this.rng.random();
-            if (delay > 0) {
-              await new Promise((resolve) => setTimeout(resolve, delay * 1000));
+          } else {
+            // Release budget reservation for ALL non-timeout errors so resId never leaks!
+            if (resId !== null) {
+              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              resId = null;
             }
-            continue;
-          }
-          if (
-            err instanceof TerminalBusinessError ||
-            err instanceof PolicyDeniedError ||
-            err instanceof ModelRefusalError
-          ) {
-            this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
             throw err;
           }
-          throw err;
         } finally {
           this.rate_limiter.releaseAndReconcile({
             reservedTokens: reservedTok,
             actualTokens: actualTok,
           });
+        }
+
+        // Concurrency permit is now released BEFORE recursing on refusal_fallback (prevents deadlock!)
+        if (refusalFallbackTarget !== null && refusalResp !== null) {
+          const fbRes = await this.invoke({
+            provider: refusalFallbackTarget.provider,
+            model: refusalFallbackTarget.model,
+            systemPrompt: options.systemPrompt,
+            userPrompt: options.userPrompt,
+            jsonSchema: options.jsonSchema ?? null,
+            schemaName: options.schemaName ?? null,
+            strictSchema: options.strictSchema ?? true,
+            temperature,
+            maxTokens,
+            reasoningEffort,
+            serviceTier,
+            providerOptions: cleanOptionsForFallback(options.providerOptions),
+            requestLogprobs,
+            toolFree,
+            tenantId,
+            runId,
+            promptVersion,
+            useL1Cache: false,
+            signal: options.signal,
+          });
+          return Object.freeze({
+            ...fbRes,
+            iterations: refusalResp.iterations + fbRes.iterations,
+          });
+        }
+
+        if (shouldBreakCandidate) {
+          break;
+        }
+        if (shouldRetry) {
+          if (retryDelaySeconds > 0) {
+            await new Promise((resolve) => setTimeout(resolve, retryDelaySeconds * 1000));
+          }
+          continue;
         }
       }
     }

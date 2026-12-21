@@ -257,7 +257,7 @@ describe("Wave 1 RAG Fixes & OpenAI-Compatible Providers", () => {
     expect(resp.usage.cache_read_input_tokens).toBe(40);
     expect(resp.usage.output_tokens).toBe(20);
 
-    const emb = new OpenAICompatibleRAGEmbedding(cfg, { transport: handler });
+    const emb = new OpenAICompatibleRAGEmbedding(cfg, { dimension: 4, transport: handler });
     const vecs = await emb.embed(["hello", "world"], { role: "document" });
     expect(vecs).toHaveLength(2);
     expect(emb.dimension).toBe(4);

@@ -61,10 +61,24 @@ function mapStatus(raw: string): BatchJobStatus {
   return BatchJobStatus.QUEUED;
 }
 
+function isReasoningSeriesModel(model: string): boolean {
+  const low = model.trim().toLowerCase();
+  return /(?:^|[-/])o[134](?:$|-)/.test(low) || low.includes("gpt-5");
+}
+
+function encodePathSegments(pathStr: string): string {
+  return pathStr
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 async function raiseForHttpError(provider: string, resp: Response): Promise<void> {
   if (resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel().catch(() => undefined);
     throw new TerminalBusinessError(
-      `${provider} batch redirect HTTP ${resp.status} blocked (follow_redirects=False)`,
+      `${provider} batch redirect HTTP ${resp.status} blocked (redirect="manual")`,
       { errorCode: `${provider.toUpperCase()}_BATCH_REDIRECT_${resp.status}` },
     );
   }
@@ -83,20 +97,67 @@ async function raiseForHttpError(provider: string, resp: Response): Promise<void
   });
 }
 
-async function fetchNoRedirect(
+async function fetchJsonNoRedirect(
   fetchImpl: BatchFetchLike,
+  provider: string,
   url: string,
   init: RequestInit,
   timeoutSeconds: number,
-): Promise<Response> {
+): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
   try {
-    return await fetchImpl(url, {
+    const resp = await fetchImpl(url, {
       ...init,
       redirect: "manual",
       signal: controller.signal,
     });
+    await raiseForHttpError(provider, resp);
+    return (await resp.json()) as Record<string, unknown>;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchTextNoRedirect(
+  fetchImpl: BatchFetchLike,
+  provider: string,
+  url: string,
+  init: RequestInit,
+  timeoutSeconds: number,
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
+  try {
+    const resp = await fetchImpl(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    await raiseForHttpError(provider, resp);
+    return await resp.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchVoidNoRedirect(
+  fetchImpl: BatchFetchLike,
+  provider: string,
+  url: string,
+  init: RequestInit,
+  timeoutSeconds: number,
+): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
+  try {
+    const resp = await fetchImpl(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    await raiseForHttpError(provider, resp);
+    await resp.body?.cancel().catch(() => undefined);
   } finally {
     clearTimeout(timer);
   }
@@ -138,6 +199,7 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     jsonSchema?: Record<string, unknown> | null;
   }): Promise<BatchJobRecord> {
     const lines: string[] = [];
+    const omitTemp = isReasoningSeriesModel(params.model);
     for (const it of params.items) {
       const body: Record<string, unknown> = {
         model: params.model,
@@ -145,8 +207,10 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
           { role: "system", content: params.systemPrompt },
           { role: "user", content: JSON.stringify(it.payload) },
         ],
-        temperature: 0,
       };
+      if (!omitTemp) {
+        body["temperature"] = 0;
+      }
       if (params.jsonSchema != null) {
         body["response_format"] = {
           type: "json_schema",
@@ -171,18 +235,18 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       `${params.batchId}.jsonl`,
     );
 
-    const uploadResp = await fetchNoRedirect(
+    const uploadData = await fetchJsonNoRedirect(
       this.fetchImpl,
+      "openai",
       `${this.baseUrl}/files`,
       { method: "POST", headers: this.authHeaders(), body: form },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("openai", uploadResp);
-    const uploadData = (await uploadResp.json()) as Record<string, unknown>;
     const fileId = String(uploadData["id"] ?? "");
 
-    const batchResp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
+      "openai",
       `${this.baseUrl}/batches`,
       {
         method: "POST",
@@ -196,8 +260,6 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("openai", batchResp);
-    const data = (await batchResp.json()) as Record<string, unknown>;
 
     const remoteId = String(data["id"] ?? params.batchId);
     this.remoteIds.set(params.batchId, remoteId);
@@ -222,14 +284,13 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
     const remoteId = this.remoteIds.get(batchId) ?? batchId;
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/batches/${remoteId}`,
+      "openai",
+      `${this.baseUrl}/batches/${encodeURIComponent(remoteId)}`,
       { method: "GET", headers: this.authHeaders() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("openai", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
       batch_id: batchId,
@@ -255,14 +316,13 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     if (typeof outputFileId !== "string" || !outputFileId) {
       return [];
     }
-    const resp = await fetchNoRedirect(
+    const rawText = await fetchTextNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/files/${outputFileId}/content`,
+      "openai",
+      `${this.baseUrl}/files/${encodeURIComponent(outputFileId)}/content`,
       { method: "GET", headers: this.authHeaders() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("openai", resp);
-    const rawText = await resp.text();
 
     const results: BatchItemResult[] = [];
     for (const line of rawText.split(/\r?\n/)) {
@@ -283,6 +343,23 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
         continue;
       }
       const respObj = (row["response"] as Record<string, unknown> | undefined) ?? {};
+      const itemStatusCode = Number(respObj["status_code"] ?? 200);
+      if (Number.isFinite(itemStatusCode) && itemStatusCode >= 400) {
+        const errBody = (respObj["body"] as Record<string, unknown> | undefined) ?? {};
+        const innerErr = (errBody["error"] as Record<string, unknown> | undefined) ?? {};
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: String(innerErr["code"] ?? `HTTP_${itemStatusCode}`),
+            error_message: String(
+              innerErr["message"] ?? `Batch item failed with HTTP ${itemStatusCode}`,
+            ),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const body = (respObj["body"] as Record<string, unknown> | undefined) ?? {};
       const choices = Array.isArray(body["choices"])
         ? (body["choices"] as Array<Record<string, unknown>>)
@@ -306,14 +383,13 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
     const remoteId = this.remoteIds.get(batchId) ?? batchId;
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/batches/${remoteId}/cancel`,
+      "openai",
+      `${this.baseUrl}/batches/${encodeURIComponent(remoteId)}/cancel`,
       { method: "POST", headers: this.authHeaders() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("openai", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
       batch_id: batchId,
@@ -388,8 +464,9 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
       },
     }));
 
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
+      "anthropic",
       `${this.baseUrl}/messages/batches`,
       {
         method: "POST",
@@ -398,8 +475,6 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
       },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("anthropic", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
 
     const remoteId = String(data["id"] ?? params.batchId);
     this.remoteIds.set(params.batchId, remoteId);
@@ -424,14 +499,13 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
     const remoteId = this.remoteIds.get(batchId) ?? batchId;
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/messages/batches/${remoteId}`,
+      "anthropic",
+      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("anthropic", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     const succeeded = Number(counts["succeeded"] ?? 0);
     const errored = Number(counts["errored"] ?? 0) + Number(counts["expired"] ?? 0);
@@ -453,14 +527,13 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
     const remoteId = this.remoteIds.get(batchId) ?? batchId;
-    const resp = await fetchNoRedirect(
+    const rawText = await fetchTextNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/messages/batches/${remoteId}/results`,
+      "anthropic",
+      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}/results`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("anthropic", resp);
-    const rawText = await resp.text();
 
     const results: BatchItemResult[] = [];
     for (const line of rawText.split(/\r?\n/)) {
@@ -507,14 +580,13 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
     const remoteId = this.remoteIds.get(batchId) ?? batchId;
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/messages/batches/${remoteId}/cancel`,
+      "anthropic",
+      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}/cancel`,
       { method: "POST", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("anthropic", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     const total = Object.values(counts).reduce<number>(
       (acc, v) => (typeof v === "number" ? acc + Math.trunc(v) : acc),
@@ -593,14 +665,13 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
         inputConfig: { requests: { requests: inlinedRequests } },
       },
     };
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/models/${params.model}:batchGenerateContent`,
+      "gemini",
+      `${this.baseUrl}/models/${encodeURIComponent(params.model)}:batchGenerateContent`,
       { method: "POST", headers: this.headers(), body: JSON.stringify(payload) },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("gemini", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
 
     const remoteName = String(data["name"] ?? `batches/${params.batchId}`);
     this.remoteNames.set(params.batchId, remoteName);
@@ -623,14 +694,13 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
     const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/${remoteName}`,
+      "gemini",
+      `${this.baseUrl}/${encodePathSegments(remoteName)}`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("gemini", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
     const meta = (data["metadata"] as Record<string, unknown> | undefined) ?? {};
     const state = String(
       meta["state"] || data["state"] || (data["done"] ? "JOB_STATE_SUCCEEDED" : "JOB_STATE_RUNNING"),
@@ -652,14 +722,13 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
     const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
-    const resp = await fetchNoRedirect(
+    const data = await fetchJsonNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/${remoteName}`,
+      "gemini",
+      `${this.baseUrl}/${encodePathSegments(remoteName)}`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("gemini", resp);
-    const data = (await resp.json()) as Record<string, unknown>;
 
     const responseObj = (data["response"] as Record<string, unknown> | undefined) ?? {};
     const inlinedWrapper =
@@ -713,13 +782,13 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
 
   public async cancelBatch(batchId: string): Promise<BatchJobRecord> {
     const remoteName = (this.remoteNames.get(batchId) ?? `batches/${batchId}`).replace(/^\/+/, "");
-    const resp = await fetchNoRedirect(
+    await fetchVoidNoRedirect(
       this.fetchImpl,
-      `${this.baseUrl}/${remoteName}:cancel`,
+      "gemini",
+      `${this.baseUrl}/${encodePathSegments(remoteName)}:cancel`,
       { method: "POST", headers: this.headers() },
       this.timeoutSeconds,
     );
-    await raiseForHttpError("gemini", resp);
     return Object.freeze({
       batch_id: batchId,
       provider: ProviderName.GEMINI,

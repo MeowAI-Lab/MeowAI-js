@@ -88,12 +88,21 @@ export class ExactContentHashCache {
 
 export class PromptCachePolicyManager {
   public readonly cliff_drop_threshold: number;
+  private readonly maxAlerts: number;
   public last_prefix_hash: string | null = null;
   public last_hit_ratio: number | null = null;
   public readonly alerts: Array<Record<string, unknown>> = [];
 
-  public constructor(options: { cliffDropThreshold?: number } = {}) {
+  public constructor(options: { cliffDropThreshold?: number; maxAlerts?: number } = {}) {
     this.cliff_drop_threshold = options.cliffDropThreshold ?? 0.15;
+    this.maxAlerts = Math.max(10, options.maxAlerts ?? 1000);
+  }
+
+  private pushAlert(alert: Record<string, unknown>): void {
+    this.alerts.push(alert);
+    if (this.alerts.length > this.maxAlerts) {
+      this.alerts.splice(0, this.alerts.length - this.maxAlerts);
+    }
   }
 
   public static shouldEnableExplicitCacheWrite(options: {
@@ -174,7 +183,7 @@ export class PromptCachePolicyManager {
     const prev = this.last_prefix_hash;
     if (prev !== null && fp !== prev) {
       const alert = { kind: "prefix_mutation", previous: prev.slice(0, 12), current: fp.slice(0, 12) };
-      this.alerts.push(alert);
+      this.pushAlert(alert);
       this.last_prefix_hash = fp;
       return alert;
     }
@@ -189,7 +198,7 @@ export class PromptCachePolicyManager {
         previous_ratio: Number(this.last_hit_ratio.toFixed(4)),
         current_ratio: Number(ratio.toFixed(4)),
       };
-      this.alerts.push(cliffAlert);
+      this.pushAlert(cliffAlert);
       this.last_hit_ratio = ratio;
       return cliffAlert;
     }
@@ -357,7 +366,7 @@ export class RestrictedSemanticCache {
     for (const ent of this.entries) {
       if (now > ent.expiresMono) continue;
       if (ent.tenantId !== options.tenantId || ent.dataVersion !== options.dataVersion) continue;
-      if (ent.aclRoles.size > 0 && ![...ent.aclRoles].some((r) => callerRoles.has(r))) continue;
+      if (ent.aclRoles.size > 0 && ![...ent.aclRoles].every((r) => callerRoles.has(r))) continue;
       if (!setsEqual(ent.entities, qEntities)) continue;
 
       let inter = 0;

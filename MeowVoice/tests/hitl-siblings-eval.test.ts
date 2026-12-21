@@ -66,7 +66,7 @@ describe("HITL, Tool Slots, Compliance, OTel, Rational Budget & Crawl-Walk-Run E
       tool_call_id: "t3",
       tool_name: "rag",
       priority: ToolPriority.NORMAL,
-      coro_fn: async () => {
+      taskFn: async () => {
         await new Promise((r) => setTimeout(r, 50));
         return { summary: "核对完成" };
       },

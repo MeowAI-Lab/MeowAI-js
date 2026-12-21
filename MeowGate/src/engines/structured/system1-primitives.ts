@@ -195,6 +195,7 @@ export class System1DecisionClient {
     abstainLabel?: string;
     minConfidence?: number;
     minMargin?: number;
+    tenantId?: string;
   }): Promise<DecisionVerdict> {
     const systemRubric = options.systemRubric ?? "Classify strictly into one option letter.";
     const abstainLabel = options.abstainLabel ?? "insufficient_evidence";
@@ -225,6 +226,7 @@ export class System1DecisionClient {
       providerOptions: toolFreeSettings(),
       requestLogprobs: true,
       toolFree: true,
+      tenantId: options.tenantId,
     });
 
     if (
@@ -282,6 +284,7 @@ export class System1DecisionClient {
       contract: STRUCTURED_CHOICE_CONTRACT,
       enforceEvidenceFirst: true,
       maxTokens: 128,
+      tenantId: options.tenantId,
     });
     const parsed = res.parsed;
     const chosen =
@@ -294,7 +297,8 @@ export class System1DecisionClient {
       __other__: Math.max(1e-6, 1.0 - rawP),
     });
     const calP = calProbs[chosen] ?? rawP;
-    const abstained = chosen === abstainLabel || calP < minConfidence;
+    const marginTop2 = Number(Math.abs(2.0 * calP - 1.0).toFixed(6));
+    const abstained = chosen === abstainLabel || calP < minConfidence || marginTop2 < minMargin;
 
     return Object.freeze({
       evidence: parsed.evidence,
@@ -303,7 +307,7 @@ export class System1DecisionClient {
       label: abstained ? abstainLabel : chosen,
       raw_probability: Number(rawP.toFixed(6)),
       calibrated_probability: Number(calP.toFixed(6)),
-      margin_top2: Number(Math.abs(2.0 * calP - 1.0).toFixed(6)),
+      margin_top2: marginTop2,
       probabilities: { [chosen]: Number(calP.toFixed(6)) },
       abstained,
       model_used: res.raw_response.model,
@@ -314,6 +318,7 @@ export class System1DecisionClient {
     stateText: string;
     predicate: string;
     threshold?: number;
+    tenantId?: string;
   }): Promise<DecisionVerdict> {
     const verdict = await this.decideChoiceViaLogprobs({
       stateText: `Predicate: ${options.predicate}\n\nState:\n${options.stateText}`,
@@ -322,6 +327,7 @@ export class System1DecisionClient {
       abstainLabel: "uncertain",
       minConfidence: options.threshold ?? 0.7,
       minMargin: 0.1,
+      tenantId: options.tenantId,
     });
     return Object.freeze({ ...verdict, question_type: DecisionQuestionType.NOUL });
   }

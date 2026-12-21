@@ -69,6 +69,7 @@ export class RemoteRagFallbackClient {
       const resp = await this.fetchImpl(`${this.rag_base_url.replace(/\/+$/, "")}/v1/query`, {
         method: "POST",
         headers,
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({ question: options.query, top_k: topK }),
       });

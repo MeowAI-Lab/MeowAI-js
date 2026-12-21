@@ -27,9 +27,22 @@ export interface BackendEndpointConfig {
   readonly supportsStreaming: boolean;
   readonly supportsSteer: boolean;
   readonly supportsKillSwitch: boolean;
+  readonly supportsEditAndApprove: boolean;
 }
 
-export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external">, BackendEndpointConfig> {
+function getConfiguredEditApproveBackends(): ReadonlySet<string> {
+  const raw = (process.env.MEOWCONSOLE_EDIT_APPROVE_BACKENDS ?? "").trim();
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+export function getBackendRegistry(): Record<RealBackendKind, BackendEndpointConfig> {
+  const editEnabled = getConfiguredEditApproveBackends();
   return {
     meowrag: {
       kind: "meowrag",
@@ -40,6 +53,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowrag"),
     },
     meowwiki: {
       kind: "meowwiki",
@@ -50,6 +64,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: false,
       supportsSteer: false,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowwiki"),
     },
     meowflow: {
       kind: "meowflow",
@@ -60,6 +75,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowflow"),
     },
     meowharness: {
       kind: "meowharness",
@@ -70,6 +86,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowharness"),
     },
     meowgate: {
       kind: "meowgate",
@@ -80,6 +97,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: false,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowgate"),
     },
     meowvoice: {
       kind: "meowvoice",
@@ -90,6 +108,7 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowvoice"),
     },
     meowhub: {
       kind: "meowhub",
@@ -100,13 +119,51 @@ export function getBackendRegistry(): Record<Exclude<BackendKind, "agui_external
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
+      supportsEditAndApprove: editEnabled.has("meowhub"),
     },
   };
 }
 
-/** Build exact normalized run-creation HTTP request for any of the 5 sibling backends. */
+export function doesBackendSupportEditAndApprove(backend: string): boolean {
+  const reg = getBackendRegistry();
+  if (Object.prototype.hasOwnProperty.call(reg, backend)) {
+    return reg[backend as RealBackendKind].supportsEditAndApprove;
+  }
+  return false;
+}
+
+function hasUnsafePathSegments(rawPath: string): boolean {
+  const pathOnly = rawPath.split(/[?#]/, 1)[0] ?? "";
+  for (const segment of pathOnly.split("/")) {
+    if (segment === "." || segment === "..") return true;
+    try {
+      const decoded = decodeURIComponent(segment);
+      if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertSafeRemoteRunId(remoteRunId: string): string {
+  const trimmed = remoteRunId.trim();
+  if (
+    !trimmed ||
+    /[\u0000-\u001F\u007F/\\?#]/.test(trimmed) ||
+    trimmed === "." ||
+    trimmed === ".."
+  ) {
+    throw new Error(`SSRF_BLOCKED: Invalid remoteRunId '${remoteRunId}'.`);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+/** Build exact normalized run-creation HTTP request for any of the 7 sibling backends. */
 export function buildNormalizedStartRequest(params: {
-  readonly backend: Exclude<BackendKind, "agui_external">;
+  readonly backend: RealBackendKind;
   readonly input: string;
   readonly sessionId: string;
   readonly mode?: HarnessMode;
@@ -165,35 +222,86 @@ export function buildNormalizedStartRequest(params: {
   }
 }
 
-/** Build exact Step-2 SSE stream URL for two-step backends (`twoStepStream: true`). */
+/**
+ * Build exact Step-2 SSE stream URL for two-step backends (`twoStepStream: true`).
+ * Enforces strict SSRF & credential exfiltration protection on upstream-supplied `stream_url`:
+ * allows ONLY relative paths starting with `/` (not `//`) OR exact same-origin URLs matching `reg.baseUrl`,
+ * with zero userinfo, zero backslashes, and zero dot-segments.
+ */
 export function buildNormalizedStreamUrl(
-  backend: Exclude<BackendKind, "agui_external">,
+  backend: RealBackendKind,
   remoteRunId: string,
   explicitStreamPath?: string,
 ): string {
   const reg = getBackendRegistry()[backend];
-  let url: string;
-  if (explicitStreamPath) {
-    if (explicitStreamPath.startsWith("http://") || explicitStreamPath.startsWith("https://")) {
-      url = explicitStreamPath;
-    } else {
-      url = `${reg.baseUrl}${explicitStreamPath.startsWith("/") ? "" : "/"}${explicitStreamPath}`;
+  const baseOriginUrl = new URL(reg.baseUrl);
+  let resolvedUrl: URL;
+
+  if (explicitStreamPath !== undefined) {
+    const raw = explicitStreamPath.trim();
+    if (!raw || /[\u0000-\u001F\u007F\\]/.test(raw)) {
+      throw new Error(`SSRF_BLOCKED: Upstream stream_url contains forbidden characters.`);
     }
-  } else if (backend === "meowrag") {
-    url = `${reg.baseUrl}/v1/runs/${remoteRunId}/events`;
-  } else if (backend === "meowflow" || backend === "meowharness") {
-    url = `${reg.baseUrl}/v1/runs/${remoteRunId}/stream`;
-  } else if (backend === "meowvoice" || backend === "meowhub") {
-    url = `${reg.baseUrl}/v1/sessions/${remoteRunId}/stream`;
+    if (raw.startsWith("//")) {
+      throw new Error(`SSRF_BLOCKED: Protocol-relative upstream stream_url is forbidden.`);
+    }
+    if (raw.startsWith("/")) {
+      if (hasUnsafePathSegments(raw)) {
+        throw new Error(`SSRF_BLOCKED: Upstream stream_url contains dot-segments or path traversal.`);
+      }
+      resolvedUrl = new URL(raw, baseOriginUrl);
+    } else if (/^https?:\/\//i.test(raw)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        throw new Error(`SSRF_BLOCKED: Malformed absolute upstream stream_url.`);
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error(`SSRF_BLOCKED: Upstream stream_url must not contain userinfo credentials.`);
+      }
+      const afterOrigin = raw.slice(parsed.origin.length);
+      if (hasUnsafePathSegments(afterOrigin)) {
+        throw new Error(`SSRF_BLOCKED: Upstream stream_url contains dot-segments or path traversal.`);
+      }
+      resolvedUrl = parsed;
+    } else {
+      throw new Error(
+        `SSRF_BLOCKED: Upstream stream_url must be a leading-'/' relative path or same-origin HTTP(S) URL.`,
+      );
+    }
+
+    if (resolvedUrl.origin !== baseOriginUrl.origin) {
+      throw new Error(
+        `SSRF_BLOCKED: Cross-origin upstream stream_url '${resolvedUrl.origin}' does not match '${baseOriginUrl.origin}'.`,
+      );
+    }
+    if (resolvedUrl.username || resolvedUrl.password) {
+      throw new Error(`SSRF_BLOCKED: Upstream stream_url must not contain userinfo credentials.`);
+    }
+    if (hasUnsafePathSegments(resolvedUrl.pathname)) {
+      throw new Error(`SSRF_BLOCKED: Normalized upstream stream_url contains unsafe path segments.`);
+    }
   } else {
-    url = `${reg.baseUrl}/v1/runs/${remoteRunId}/stream`;
+    const safeRunId = assertSafeRemoteRunId(remoteRunId);
+    let pathStr: string;
+    if (backend === "meowrag") {
+      pathStr = `/v1/runs/${safeRunId}/events`;
+    } else if (backend === "meowflow" || backend === "meowharness") {
+      pathStr = `/v1/runs/${safeRunId}/stream`;
+    } else if (backend === "meowvoice" || backend === "meowhub") {
+      pathStr = `/v1/sessions/${safeRunId}/stream`;
+    } else {
+      pathStr = `/v1/runs/${safeRunId}/stream`;
+    }
+    resolvedUrl = new URL(pathStr, baseOriginUrl);
   }
 
   // Single-turn MeowVoice stream must request `?once=true` so it finishes cleanly instead of hanging on keep-alive.
-  if (backend === "meowvoice" && !url.includes("?")) {
-    return `${url}?once=true`;
+  if (backend === "meowvoice" && !resolvedUrl.search) {
+    resolvedUrl.search = "?once=true";
   }
-  return url;
+  return resolvedUrl.toString();
 }
 
 /** Build exact HITL approval resume/approve request for the originating sibling backend. */
@@ -201,10 +309,12 @@ export function buildNormalizedApprovalResumeRequest(params: {
   readonly backend: string;
   readonly remoteRunId: string;
   readonly ticketId: string;
-  readonly decision: "approved" | "rejected" | "respond";
+  readonly decision: "approved" | "edit_and_approve" | "rejected" | "respond";
   readonly hmacChallenge: string;
   readonly reason: string;
   readonly responseText?: string;
+  readonly editedArgs?: Record<string, unknown>;
+  readonly updatedActionDigest?: string;
   readonly expectedPlanHash?: string;
   readonly remoteHmacChallenge?: string;
   readonly remoteHmacSignature?: string;
@@ -220,16 +330,36 @@ export function buildNormalizedApprovalResumeRequest(params: {
   readonly expiresAt?: string;
 }): { readonly backend: RealBackendKind; readonly url: string; readonly body: Record<string, unknown> } | null {
   const reg = getBackendRegistry();
+
+  if (params.decision === "edit_and_approve") {
+    if (!doesBackendSupportEditAndApprove(params.backend)) {
+      throw new Error(
+        `EDIT_AND_APPROVE_UNSUPPORTED: Backend '${params.backend}' does not support argument mutation on approval resume.`,
+      );
+    }
+    if (!params.editedArgs || Object.keys(params.editedArgs).length === 0) {
+      throw new Error("EDITED_ARGS_VALIDATION_FAILED: edit_and_approve requires editedArgs.");
+    }
+  }
+
+  const safeRunId = assertSafeRemoteRunId(params.remoteRunId);
+
   if (params.backend === "meowflow") {
     return {
       backend: "meowflow",
-      url: `${reg.meowflow.baseUrl}/v1/runs/${params.remoteRunId}/resume`,
+      url: `${reg.meowflow.baseUrl}/v1/runs/${safeRunId}/resume`,
       body: {
         ticket_id: params.ticketId,
         decision: params.decision,
         reason: params.reason,
         ...(params.decision === "respond"
           ? { response_text: (params.responseText ?? params.reason).trim() }
+          : {}),
+        ...(params.decision === "edit_and_approve"
+          ? {
+              edited_args: params.editedArgs,
+              action_digest: params.updatedActionDigest ?? params.actionDigest,
+            }
           : {}),
       },
     };
@@ -237,7 +367,7 @@ export function buildNormalizedApprovalResumeRequest(params: {
   if (params.backend === "meowharness") {
     return {
       backend: "meowharness",
-      url: `${reg.meowharness.baseUrl}/v1/runs/${params.remoteRunId}/resume`,
+      url: `${reg.meowharness.baseUrl}/v1/runs/${safeRunId}/resume`,
       body: {
         ticket_id: params.ticketId,
         decision: params.decision,
@@ -245,28 +375,43 @@ export function buildNormalizedApprovalResumeRequest(params: {
         ...(params.decision === "respond"
           ? { response_text: (params.responseText ?? params.reason).trim() }
           : {}),
+        ...(params.decision === "edit_and_approve"
+          ? {
+              edited_args: params.editedArgs,
+              action_digest: params.updatedActionDigest ?? params.actionDigest,
+            }
+          : {}),
       },
     };
   }
+
   // Fail-closed for backends without native `respond`: NEVER coerce `respond` into `approved`!
   const safeBinaryDecision: "approved" | "rejected" =
-    params.decision === "approved" ? "approved" : "rejected";
+    params.decision === "approved" || params.decision === "edit_and_approve"
+      ? "approved"
+      : "rejected";
+
   if (params.backend === "meowvoice") {
+    const isEdited = params.decision === "edit_and_approve";
+    const effectiveArgs = isEdited ? params.editedArgs : params.args;
+    const effectiveDigest = isEdited
+      ? params.updatedActionDigest ?? params.actionDigest
+      : params.actionDigest;
     const voiceHmacChallenge =
-      params.remoteHmacChallenge ??
+      (!isEdited ? params.remoteHmacChallenge : undefined) ??
       mintMeowVoiceApprovalChallenge({
         ticketId: params.ticketId,
         tenantId: params.tenantId ?? "org-default",
         toolName: params.toolName ?? "high_risk_action",
-        args: params.args,
-        actionDigest: params.actionDigest,
+        args: effectiveArgs,
+        actionDigest: effectiveDigest,
         expectedVersion: params.expectedVersion ?? 1,
         policyVersion: params.policyVersion ?? "v1",
         expiresAt: params.expiresAt,
       });
     return {
       backend: "meowvoice",
-      url: `${reg.meowvoice.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
+      url: `${reg.meowvoice.baseUrl}/v1/sessions/${safeRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
         decision: safeBinaryDecision,
@@ -274,30 +419,48 @@ export function buildNormalizedApprovalResumeRequest(params: {
         ...(params.expectedPlanHash !== undefined
           ? { expected_plan_hash: params.expectedPlanHash }
           : {}),
+        ...(isEdited
+          ? {
+              edited_args: params.editedArgs,
+              action_digest: effectiveDigest,
+            }
+          : {}),
       },
     };
   }
   if (params.backend === "meowhub") {
+    const isEdited = params.decision === "edit_and_approve";
+    const effectiveArgs = isEdited ? params.editedArgs : params.args;
+    const effectiveDigest = isEdited
+      ? params.updatedActionDigest ?? params.actionDigest
+      : params.actionDigest;
     const hubHmacSignature =
-      params.remoteHmacSignature ??
+      (!isEdited ? params.remoteHmacSignature : undefined) ??
       mintMeowHubApprovalSignature({
         ticketId: params.ticketId,
         sessionId: params.remoteRunId,
         toolCallId: params.toolCallId,
         toolName: params.toolName ?? "high_risk_action",
-        args: params.args,
-        inputDigest: params.inputDigest,
-        actionDigest: params.actionDigest,
+        args: effectiveArgs,
+        inputDigest: isEdited ? undefined : params.inputDigest,
+        actionDigest: effectiveDigest,
         planHash: params.expectedPlanHash,
         assignmentVersion: params.assignmentVersion ?? 1,
       });
     return {
       backend: "meowhub",
-      url: `${reg.meowhub.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
+      url: `${reg.meowhub.baseUrl}/v1/sessions/${safeRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
         decision: safeBinaryDecision,
         hmac_signature: hubHmacSignature,
+        ...(isEdited
+          ? {
+              edited_args: params.editedArgs,
+              presented_args: params.editedArgs,
+              action_digest: effectiveDigest,
+            }
+          : {}),
       },
     };
   }
@@ -306,42 +469,44 @@ export function buildNormalizedApprovalResumeRequest(params: {
 
 /** Build exact Abort URL (normalizes MeowRAG `/cancel` vs MeowFlow/MeowHarness `/abort`). */
 export function buildNormalizedAbortUrl(
-  backend: Exclude<BackendKind, "agui_external">,
+  backend: RealBackendKind,
   remoteRunId: string,
 ): string | null {
   const reg = getBackendRegistry()[backend];
-  if (backend === "meowrag") return `${reg.baseUrl}/v1/runs/${remoteRunId}/cancel`;
+  const safeRunId = assertSafeRemoteRunId(remoteRunId);
+  if (backend === "meowrag") return `${reg.baseUrl}/v1/runs/${safeRunId}/cancel`;
   if (backend === "meowflow" || backend === "meowharness") {
-    return `${reg.baseUrl}/v1/runs/${remoteRunId}/abort`;
+    return `${reg.baseUrl}/v1/runs/${safeRunId}/abort`;
   }
   if (backend === "meowvoice" || backend === "meowhub") {
-    return `${reg.baseUrl}/v1/sessions/${remoteRunId}/abort`;
+    return `${reg.baseUrl}/v1/sessions/${safeRunId}/abort`;
   }
   return null;
 }
 
 /** Build exact mid-flight Steer request for sibling backends that support steering. */
 export function buildNormalizedSteerRequest(
-  backend: Exclude<BackendKind, "agui_external">,
+  backend: RealBackendKind,
   remoteRunId: string,
   instruction: string,
 ): { readonly url: string; readonly body: Record<string, unknown> } | null {
   const reg = getBackendRegistry()[backend];
+  const safeRunId = assertSafeRemoteRunId(remoteRunId);
   if (backend === "meowrag" || backend === "meowflow" || backend === "meowharness") {
     return {
-      url: `${reg.baseUrl}/v1/runs/${remoteRunId}/steer`,
+      url: `${reg.baseUrl}/v1/runs/${safeRunId}/steer`,
       body: { instruction },
     };
   }
   if (backend === "meowvoice") {
     return {
-      url: `${reg.baseUrl}/v1/sessions/${remoteRunId}/steer`,
+      url: `${reg.baseUrl}/v1/sessions/${safeRunId}/steer`,
       body: { action: "text", text: instruction },
     };
   }
   if (backend === "meowhub") {
     return {
-      url: `${reg.baseUrl}/v1/sessions/${remoteRunId}/prompt`,
+      url: `${reg.baseUrl}/v1/sessions/${safeRunId}/prompt`,
       body: { prompt: instruction },
     };
   }
@@ -350,7 +515,7 @@ export function buildNormalizedSteerRequest(
 
 /** Build unified MeowCore Kill Switch request supported across all 7 sibling backends. */
 export function buildNormalizedKillSwitchRequest(
-  backend: Exclude<BackendKind, "agui_external">,
+  backend: RealBackendKind,
   level: KillSwitchLevel,
   reason: string,
 ): { readonly url: string; readonly body: Record<string, unknown> } | null {
@@ -367,7 +532,7 @@ export function normalizeBackendSseFrame(params: {
   readonly eventName: string;
   readonly rawData: Record<string, unknown>;
 }): { readonly type: Parameters<DurableEventLog["append"]>[0]["type"]; readonly payload: Record<string, unknown> } {
-  // MeowFlow & MeowHarness wrap payload inside `{seq, run_id, event_type, payload}`
+  // MeowFlow, MeowHarness, MeowVoice & MeowHub wrap payload inside `{seq, run_id, event_type, payload}`
   const isWrapped =
     (params.backend === "meowflow" ||
       params.backend === "meowharness" ||
@@ -424,7 +589,7 @@ export function normalizeBackendSseFrame(params: {
 }
 
 export interface BackendHealthStatus {
-  readonly kind: Exclude<BackendKind, "agui_external">;
+  readonly kind: RealBackendKind;
   readonly label: string;
   readonly baseUrl: string;
   readonly online: boolean;
@@ -454,8 +619,6 @@ export async function broadcastKillSwitchToBackends(
       if (!req) {
         return { kind: cfg.kind, url: "", ok: false, status: 0, error: "NOT_SUPPORTED" };
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1500);
       try {
         const res = await fetch(req.url, {
           method: "POST",
@@ -464,9 +627,9 @@ export async function broadcastKillSwitchToBackends(
             "Content-Type": "application/json",
           },
           body: JSON.stringify(req.body),
-          signal: controller.signal,
+          redirect: "error",
+          signal: AbortSignal.timeout(1500),
         });
-        clearTimeout(timer);
         if (!res.ok) {
           return {
             kind: cfg.kind,
@@ -478,7 +641,6 @@ export async function broadcastKillSwitchToBackends(
         }
         return { kind: cfg.kind, url: req.url, ok: true, status: res.status };
       } catch (err) {
-        clearTimeout(timer);
         return {
           kind: cfg.kind,
           url: req.url,
@@ -491,7 +653,7 @@ export async function broadcastKillSwitchToBackends(
   );
 }
 
-/** Probe all 7 real backends cleanly with bounded 1.2s timeout (never hangs Ops UI). */
+/** Probe all 7 real backends cleanly with bounded 1.2s timeout and `redirect: "error"` (never hangs Ops UI). */
 export async function probeAllBackendsHealth(
   principal: SessionPrincipal,
   traceparent: string,
@@ -501,14 +663,12 @@ export async function probeAllBackendsHealth(
     registry.map(async (cfg): Promise<BackendHealthStatus> => {
       const start = Date.now();
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1200);
         const res = await fetch(`${cfg.baseUrl}${cfg.healthPath}`, {
           method: "GET",
           headers: buildBackendAuthHeaders(cfg.kind, principal, traceparent),
-          signal: controller.signal,
+          redirect: "error",
+          signal: AbortSignal.timeout(1200),
         });
-        clearTimeout(timer);
         const details = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         return {
           kind: cfg.kind,

@@ -14,24 +14,46 @@ spec:
       labels:
         app: meowflow
     spec:
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: meowflow
-          image: meowflow:0.1.0
+          image: meowai/meowflow:0.1.0
           ports:
             - containerPort: 8010
+          env:
+            - name: MEOWFLOW_SQLITE_PATH
+              value: /data/meowflow.db
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: 8010
+            initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8010
+            initialDelaySeconds: 10
+            periodSeconds: 20
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 # Scale strictly on in-flight concurrency / queue depth — NEVER on CPU utilization!
 apiVersion: autoscaling/v2
@@ -63,6 +85,16 @@ spec:
     matchLabels:
       app: meowflow
   policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["meowconsole", "meowvoice", "meowhub", "ingress-gateway"]
+      ports:
+        - protocol: TCP
+          port: 8010
   egress:
     - to:
         - ipBlock:

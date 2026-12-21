@@ -228,6 +228,24 @@ export interface DialogStateTracker {
   updated_at: string;
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function safeCopySlots(source?: Record<string, unknown>): Record<string, unknown> {
+  const target = Object.create(null) as Record<string, unknown>;
+  if (source) {
+    for (const [k, v] of Object.entries(source)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      Object.defineProperty(target, k, {
+        value: v,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return target;
+}
+
 export function createDialogStateTracker(input: {
   session_id: string;
   tenant_id?: string;
@@ -243,10 +261,10 @@ export function createDialogStateTracker(input: {
 }): DialogStateTracker {
   return {
     session_id: input.session_id,
-    tenant_id: input.tenant_id ?? "org-default",
+    tenant_id: input.tenant_id ?? "tenant_default",
     current_intent: input.current_intent ?? "general_support",
     entity_id: input.entity_id ?? null,
-    verified_slots: { ...(input.verified_slots ?? {}) },
+    verified_slots: safeCopySlots(input.verified_slots),
     consent_records: [...(input.consent_records ?? [])],
     recording_consented: input.recording_consented ?? false,
     pci_recording_paused: input.pci_recording_paused ?? false,

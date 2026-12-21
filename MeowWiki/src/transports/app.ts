@@ -6,8 +6,10 @@ import {
   KillSwitchPayloadSchema,
   StandardKillSwitchLevel,
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
   normalizeKillSwitchLevel,
+  registerMcpBearerAuthHook,
   writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -38,7 +40,19 @@ import {
 import { buildStandaloneWikiMcpServer } from "./mcp/wiki-server.js";
 import { registerWikiRestRoutes } from "./rest/wiki-router.js";
 
-const MCP_VERIFIED_CONTEXTS = new WeakMap<FastifyRequest, RequestContext>();
+const GLOBAL_KILL_EXEMPT_PREFIXES: readonly string[] = [
+  "/healthz",
+  "/readyz",
+  "/metrics",
+  "/.well-known/",
+  "/v1/admin/kill-switch",
+];
+
+function isGlobalKillExempt(urlPath: string): boolean {
+  return GLOBAL_KILL_EXEMPT_PREFIXES.some(
+    (prefix) => urlPath === prefix || urlPath.startsWith(prefix),
+  );
+}
 
 function statusCodeForError(exc: MeowWikiError): number {
   if (exc instanceof AuthContextError) {
@@ -87,7 +101,7 @@ async function handleStatelessWikiMcp(
     allowWikiWrite: boolean;
   },
 ): Promise<unknown> {
-  const verifiedCtx = MCP_VERIFIED_CONTEXTS.get(request) ?? null;
+  const verifiedCtx = getMcpAuthPrincipal<RequestContext>(request) ?? null;
 
   const execMcp = async (): Promise<Response> => {
     const perReqServer = buildStandaloneWikiMcpServer(options.wikiService, {
@@ -131,8 +145,8 @@ export function createWikiOnlyApp(
     bodyLimit: maxBodyBytes,
   }) as unknown as MeowWikiApp;
 
-  app.wikiService = wikiService;
-  app.mcpServer = mcpServer;
+  app.decorate("wikiService", wikiService);
+  app.decorate("mcpServer", mcpServer);
 
   // Pre-body Content-Length OOM DoS guard (before body parsing)
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
@@ -161,48 +175,17 @@ export function createWikiOnlyApp(
 
   // Pre-body `/mcp` Bearer authentication hook (runs AFTER rate limiting so floods hit 429,
   // and BEFORE JSON body parsing so unauthenticated malformed JSON returns 401 + WWW-Authenticate).
-  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+  registerMcpBearerAuthHook(app, {
+    verifier: (authHeader) => verifier.verifyAuthorizationHeader(authHeader),
+    requireAuth: requireMcpAuth,
+  });
+
+  // Global kill switch enforcement on all non-ops routes (REST + MCP)
+  app.addHook("preHandler", async (request: FastifyRequest) => {
     const reqPath = request.url.split("?")[0] ?? "";
-    if (reqPath !== "/mcp" && !reqPath.startsWith("/mcp/")) {
-      return undefined;
+    if (!isGlobalKillExempt(reqPath)) {
+      wikiService.control_plane.assertServiceAvailable();
     }
-    const rawAuth = request.headers["authorization"];
-    const authHeader = typeof rawAuth === "string" ? rawAuth : null;
-    if (!authHeader) {
-      if (requireMcpAuth) {
-        return reply
-          .code(401)
-          .header(
-            "WWW-Authenticate",
-            'Bearer resource_metadata="/.well-known/oauth-protected-resource"',
-          )
-          .header("Cache-Control", "private, no-store")
-          .send({
-            error: "AUTH_CONTEXT_MISSING",
-            message: "Bearer token required for /mcp.",
-          });
-      }
-      return undefined;
-    }
-    try {
-      const verifiedCtx = verifier.verifyAuthorizationHeader(authHeader);
-      MCP_VERIFIED_CONTEXTS.set(request, verifiedCtx);
-    } catch (err) {
-      const code = err instanceof MeowWikiError ? err.code : "AUTH_CONTEXT_MISSING";
-      const msg =
-        err instanceof MeowWikiError
-          ? err.safePublicMessage
-          : "Authentication context is missing or invalid.";
-      return reply
-        .code(401)
-        .header(
-          "WWW-Authenticate",
-          'Bearer resource_metadata="/.well-known/oauth-protected-resource"',
-        )
-        .header("Cache-Control", "private, no-store")
-        .send({ error: code, message: msg });
-    }
-    return undefined;
   });
 
   // Unified error handler
@@ -250,13 +233,16 @@ export function createWikiOnlyApp(
     kill_switch_active: wikiService.control_plane.kill_switch_active,
   }));
 
-  app.get("/readyz", async () => ({
-    status: wikiService.ready ? "ready" : "draining",
-    ready: wikiService.ready,
-    service: "MeowWiki",
-    version: MEOWWIKI_VERSION,
-    kill_switch: wikiService.control_plane.kill_switch_level,
-  }));
+  app.get("/readyz", async (_request: FastifyRequest, reply: FastifyReply) => {
+    const ready = wikiService.ready;
+    return reply.code(ready ? 200 : 503).send({
+      status: ready ? "ready" : "draining",
+      ready,
+      service: "MeowWiki",
+      version: MEOWWIKI_VERSION,
+      kill_switch: wikiService.control_plane.kill_switch_level,
+    });
+  });
 
   app.post("/v1/admin/kill-switch", async (request: FastifyRequest, reply: FastifyReply) => {
     const authHeader =

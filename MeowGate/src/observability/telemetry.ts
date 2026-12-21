@@ -86,6 +86,8 @@ export class MeowGateTelemetry {
   public readonly allowed_models: ReadonlySet<string>;
   private readonly buffer: GenAISpanRecord[] = [];
   public readonly exported_spans: GenAISpanRecord[] = [];
+  private readonly maxBufferSize: number;
+  private readonly maxExportedSpans: number;
   public total_requests = 0;
   public zero_llm_requests = 0;
   public completed_items = 0;
@@ -99,11 +101,15 @@ export class MeowGateTelemetry {
       sampler?: TailBasedSampler;
       contentMode?: "metadata_only" | "scrubbed";
       allowedModels?: ReadonlySet<string>;
+      maxBufferSize?: number;
+      maxExportedSpans?: number;
     } = {},
   ) {
-    this.env = options.env ?? DeterministicEnv.deterministic();
+    this.env = options.env ?? DeterministicEnv.live();
     this.sampler = options.sampler ?? new TailBasedSampler();
     this.content_mode = options.contentMode ?? "metadata_only";
+    this.maxBufferSize = Math.max(100, options.maxBufferSize ?? 10_000);
+    this.maxExportedSpans = Math.max(100, options.maxExportedSpans ?? 10_000);
     this.allowed_models =
       options.allowedModels ??
       new Set([
@@ -195,6 +201,9 @@ export class MeowGateTelemetry {
 
     if (this.sampler.shouldKeep(rec, { rngUnit: this.env.rng.random() })) {
       this.buffer.push(rec);
+      if (this.buffer.length > this.maxBufferSize) {
+        this.buffer.splice(0, this.buffer.length - this.maxBufferSize);
+      }
     }
     return [rec, formatW3cTraceparent(traceId, spanId)];
   }
@@ -203,6 +212,9 @@ export class MeowGateTelemetry {
     const count = this.buffer.length;
     if (count > 0) {
       this.exported_spans.push(...this.buffer);
+      if (this.exported_spans.length > this.maxExportedSpans) {
+        this.exported_spans.splice(0, this.exported_spans.length - this.maxExportedSpans);
+      }
       this.buffer.length = 0;
       this.flushed_batches += 1;
     }

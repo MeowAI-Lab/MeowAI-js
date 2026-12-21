@@ -164,6 +164,17 @@ export class AudioStrippedControlBus {
     }
   }
 
+  public deleteSession(sessionId: string): void {
+    this.closeSessionStreams(sessionId);
+    this._subscribers.delete(sessionId);
+    this._logs.delete(sessionId);
+    this._seqs.delete(sessionId);
+  }
+
+  public get tracked_session_count(): number {
+    return this._logs.size;
+  }
+
   public listEvents(sessionId: string, afterSeq = 0): VoiceControlEvent[] {
     const log = this._logs.get(sessionId) ?? [];
     return log.filter((ev) => ev.seq > afterSeq);

@@ -2,11 +2,12 @@
  * Zero-Docker SQLite WAL Checkpointer + Cross-Process SHA-256 WorkflowJournal (native `node:sqlite`).
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { WorkflowBlockedError } from "../../domain/errors.js";
+import { PolicyDeniedError, WorkflowBlockedError } from "../../domain/errors.js";
 import {
   type ClockPort,
   SystemClock,
@@ -84,6 +85,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
     if (this.dbPath !== ":memory:") {
       this.conn.exec("PRAGMA journal_mode=WAL;");
     }
+    this.conn.exec("PRAGMA busy_timeout = 5000;");
     this.conn.exec("PRAGMA synchronous=NORMAL;");
     this.conn.exec(SQLITE_SCHEMA);
   }
@@ -93,6 +95,10 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
       this.closed = true;
       this.conn.close();
     }
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   private rowToRecord(row: Record<string, unknown>): CheckpointRecord {
@@ -408,6 +414,7 @@ export function journalEntryKey(options: {
 }
 
 const ACTIVE_FLOW_JOURNAL_LOCKS = new Set<string>();
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class WorkflowJournal {
   private readonly dir: string;
@@ -418,12 +425,22 @@ export class WorkflowJournal {
   private lockDb: DatabaseSync | null = null;
 
   public constructor(journalDir: string, runId: string) {
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      throw new PolicyDeniedError(
+        `Invalid WorkflowJournal runId '${runId}': must match /^[A-Za-z0-9_-]{1,128}$/.`,
+        { ruleId: "INVALID_RUN_ID" },
+      );
+    }
     this.dir = path.resolve(journalDir);
     this.runId = runId;
     fs.mkdirSync(this.dir, { recursive: true });
     this.lockPath = path.join(this.dir, `${runId}.lock`);
     this.journalPath = path.join(this.dir, `${runId}.journal.jsonl`);
     this.snapshotPath = path.join(this.dir, `${runId}.snapshot.json`);
+  }
+
+  public [Symbol.dispose](): void {
+    this.releaseExclusiveLock();
   }
 
   public acquireExclusiveLock(): void {
@@ -502,9 +519,15 @@ export class WorkflowJournal {
   }
 
   public writeAtomicSnapshot(state: Record<string, unknown>): void {
-    const tmpPath = path.join(this.dir, `${this.runId}.snapshot.tmp.${process.pid}`);
+    const suffix = crypto.randomBytes(8).toString("hex");
+    const tmpPath = path.join(this.dir, `${this.runId}.snapshot.tmp.${process.pid}.${suffix}`);
     const payload = canonicalJsonBytes(state).toString("utf8");
-    const fd = fs.openSync(tmpPath, "w", 0o600);
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(tmpPath, flags, 0o600);
     try {
       fs.writeSync(fd, payload, undefined, "utf8");
       fs.fsyncSync(fd);

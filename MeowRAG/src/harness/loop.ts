@@ -250,6 +250,7 @@ export class AgenticRAGHarness {
       budget?: RunBudgetController | null;
       emitCompleted?: boolean;
       signal?: AbortSignal | null;
+      disallowedTools?: ReadonlySet<string> | Iterable<string> | null;
     } = {},
   ): Promise<QueryResponse> {
     const ctx = requireRequestContext();
@@ -258,6 +259,7 @@ export class AgenticRAGHarness {
     }
 
     const emitCompleted = options.emitCompleted ?? true;
+    const runDisallowedTools = new Set<string>(options.disallowedTools ?? []);
     const runBudget = options.budget ?? new RunBudgetController();
     const evidencePool = new Map<string, RetrievedEvidence>();
     const seenCalls = new Set<string>();
@@ -313,6 +315,7 @@ export class AgenticRAGHarness {
       const activeAllowed = STATIC_KB_TOOLS.filter(
         (t) =>
           !this.sheddedTools.has(t.name) &&
+          !runDisallowedTools.has(t.name) &&
           (toolStrikes.get(t.name) ?? 0) < this.toolStrikeLimit,
       ).map((t) => t.name);
 
@@ -361,6 +364,7 @@ export class AgenticRAGHarness {
           defaultTopK: request.top_k,
           chunkHandles,
           ledger,
+          disallowedTools: runDisallowedTools,
         });
         for (const res of results) {
           for (const ev of res.evidence_items) {
@@ -379,7 +383,9 @@ export class AgenticRAGHarness {
         continue;
       }
 
-      // No more tool calls: verify citations & egress safety before releasing answer
+      // No more tool calls: ALWAYS run anti-exfiltration gate even on zero-evidence answers!
+      this.citationGate.assertSafeOutput(response.content);
+
       if (evidencePool.size === 0 && response.citations.length === 0) {
         refused = true;
         refusalReason = "INSUFFICIENT_EVIDENCE";
@@ -461,6 +467,7 @@ export class AgenticRAGHarness {
     defaultTopK: number;
     chunkHandles: ChunkHandleRegistry;
     ledger: RetrievalLedger;
+    disallowedTools?: ReadonlySet<string>;
   }): Promise<ToolResult[]> {
     return Promise.all(
       params.calls.map((call) =>
@@ -473,6 +480,7 @@ export class AgenticRAGHarness {
           defaultTopK: params.defaultTopK,
           chunkHandles: params.chunkHandles,
           ledger: params.ledger,
+          disallowedTools: params.disallowedTools,
         }),
       ),
     );
@@ -487,6 +495,7 @@ export class AgenticRAGHarness {
     defaultTopK?: number;
     chunkHandles?: ChunkHandleRegistry;
     ledger?: RetrievalLedger | null;
+    disallowedTools?: ReadonlySet<string> | null;
   }): Promise<ToolResult> {
     const {
       call,
@@ -497,6 +506,7 @@ export class AgenticRAGHarness {
       defaultTopK = 6,
       chunkHandles = new ChunkHandleRegistry({ previewChars: this.chunkPreviewChars }),
       ledger = null,
+      disallowedTools = null,
     } = params;
     const ctx = requireRequestContext();
     await this.eventStore.append(ctx.run_id, "tool_call", {
@@ -504,8 +514,8 @@ export class AgenticRAGHarness {
       call_id: call.call_id,
     });
 
-    // Capability shedding guard
-    if (this.sheddedTools.has(call.name)) {
+    // Capability shedding & per-run disallowedTools guard
+    if (this.sheddedTools.has(call.name) || disallowedTools?.has(call.name)) {
       const shedErr = new ToolSheddedError(call.name);
       return createToolResult({
         call_id: call.call_id,
@@ -544,6 +554,43 @@ export class AgenticRAGHarness {
       let evidenceItems: RetrievedEvidence[] = [];
       let nextCursor: string | null = null;
       let rawPayload = "";
+      let explicitTaint: TaintLevel = TaintLevel.TRUSTED;
+
+      const docMatchesFilters = (doc: {
+        doc_id: string;
+        tenant_id: string;
+        title: string;
+        category: string;
+        acl_roles: ReadonlySet<string>;
+        updated_at: Date;
+        taint_level: TaintLevel;
+        metadata: Record<string, unknown>;
+      }): boolean => {
+        if (enforcedCategory !== null && doc.category !== enforcedCategory) {
+          return false;
+        }
+        if (metadataFilter !== null) {
+          const probe = createRetrievedEvidence({
+            chunk: createChunk({
+              chunk_id: `${doc.doc_id}::meta_probe`,
+              doc_id: doc.doc_id,
+              tenant_id: doc.tenant_id,
+              title: doc.title,
+              content: " ",
+              acl_roles: doc.acl_roles,
+              updated_at: doc.updated_at,
+              taint_level: doc.taint_level,
+              metadata: { ...doc.metadata, category: doc.category },
+            }),
+            score: 1.0,
+            source_engine: "meta_probe",
+          });
+          if (!evaluateFilterAst(probe, metadataFilter)) {
+            return false;
+          }
+        }
+        return true;
+      };
 
       if (call.name === "kb_search") {
         const query = String(call.arguments["query"] ?? "").trim();
@@ -578,6 +625,9 @@ export class AgenticRAGHarness {
         }
         if (this.plugins.graph_or_tree_retriever !== null) {
           let aux = await this.plugins.graph_or_tree_retriever.retrieve(ctx, query, { topK });
+          if (enforcedCategory !== null) {
+            aux = aux.filter((e) => String(e.chunk.metadata["category"] ?? "") === enforcedCategory);
+          }
           if (metadataFilter !== null) {
             aux = aux.filter((e) => evaluateFilterAst(e, metadataFilter));
           }
@@ -586,7 +636,8 @@ export class AgenticRAGHarness {
             channels.push([0.7, aux]);
           }
         }
-        evidenceItems = await this.rerankPipeline.execute(query, channels, { topK });
+        const rerankRes = await this.rerankPipeline.executeWithMeta(query, channels, { topK });
+        evidenceItems = rerankRes.items;
         if (ledger) ledger.recordReranked(evidenceItems, { registry: chunkHandles });
         rawPayload = JSON.stringify({
           query_intent: plan.intent,
@@ -595,8 +646,16 @@ export class AgenticRAGHarness {
         });
       } else if (call.name === "kb_outline") {
         const docId = String(call.arguments["doc_id"] ?? "");
-        const outline = await this.explorer.getOutline(ctx, docId);
-        rawPayload = JSON.stringify({ doc_id: docId, outline });
+        const doc = await this.docStore.getDocument(ctx, docId);
+        if (!doc || !docMatchesFilters(doc)) {
+          rawPayload = JSON.stringify({ doc_id: docId, outline: [] });
+        } else {
+          if (doc.taint_level === TaintLevel.UNTRUSTED) {
+            explicitTaint = TaintLevel.UNTRUSTED;
+          }
+          const outline = await this.explorer.getOutline(ctx, docId);
+          rawPayload = JSON.stringify({ doc_id: docId, outline });
+        }
       } else if (call.name === "kb_fetch") {
         const docId = String(call.arguments["doc_id"] ?? "");
         if (docId.startsWith("chunk://")) {
@@ -604,15 +663,29 @@ export class AgenticRAGHarness {
           if (!resolvedEv) {
             throw new Error(`Unknown chunk handle: ${docId}`);
           }
-          evidenceItems = [resolvedEv];
-          rawPayload = JSON.stringify({
-            handle: docId,
-            doc_id: resolvedEv.chunk.doc_id,
-            chunk_id: resolvedEv.chunk.chunk_id,
-            line_range: `${resolvedEv.chunk.start_line}-${resolvedEv.chunk.end_line}`,
-            content: resolvedEv.chunk.content,
-            next_cursor: null,
-          });
+          if (
+            (enforcedCategory !== null &&
+              String(resolvedEv.chunk.metadata["category"] ?? "") !== enforcedCategory) ||
+            (metadataFilter !== null && !evaluateFilterAst(resolvedEv, metadataFilter))
+          ) {
+            rawPayload = JSON.stringify({
+              handle: docId,
+              doc_id: resolvedEv.chunk.doc_id,
+              chunk_id: null,
+              content: "",
+              next_cursor: null,
+            });
+          } else {
+            evidenceItems = [resolvedEv];
+            rawPayload = JSON.stringify({
+              handle: docId,
+              doc_id: resolvedEv.chunk.doc_id,
+              chunk_id: resolvedEv.chunk.chunk_id,
+              line_range: `${resolvedEv.chunk.start_line}-${resolvedEv.chunk.end_line}`,
+              content: resolvedEv.chunk.content,
+              next_cursor: null,
+            });
+          }
         } else {
           const startLine = Math.max(
             1,
@@ -621,38 +694,53 @@ export class AgenticRAGHarness {
           const endLineRaw = call.arguments["end_line"];
           const endLine =
             endLineRaw != null ? requireFiniteIntArg(endLineRaw, 1, "end_line") : null;
-          const [text, cursor] = await this.explorer.readSection(ctx, docId, {
-            startLine,
-            endLine,
-            maxBytes: this.spillThresholdBytes,
-          });
-          nextCursor = cursor;
           const doc = await this.docStore.getDocument(ctx, docId);
-          if (doc && text) {
-            const synthetic = createChunk({
-              chunk_id: `${docId}::lines_${startLine}_${endLine ?? "eof"}`,
+          if (!doc || !docMatchesFilters(doc)) {
+            rawPayload = JSON.stringify({
               doc_id: docId,
-              tenant_id: doc.tenant_id,
-              title: doc.title,
-              content: text,
-              start_line: startLine,
-              end_line: endLine ?? startLine,
-              acl_roles: doc.acl_roles,
+              chunk_id: null,
+              content: "",
+              next_cursor: null,
             });
-            evidenceItems = [
-              createRetrievedEvidence({
-                chunk: synthetic,
-                score: 1.0,
-                source_engine: "explorer_fetch",
-              }),
-            ];
+          } else {
+            const [text, cursor] = await this.explorer.readSection(ctx, docId, {
+              startLine,
+              endLine,
+              maxBytes: this.spillThresholdBytes,
+            });
+            nextCursor = cursor;
+            if (doc.taint_level === TaintLevel.UNTRUSTED) {
+              explicitTaint = TaintLevel.UNTRUSTED;
+            }
+            if (text) {
+              const synthetic = createChunk({
+                chunk_id: `${docId}::lines_${startLine}_${endLine ?? "eof"}`,
+                doc_id: docId,
+                tenant_id: doc.tenant_id,
+                title: doc.title,
+                content: text,
+                start_line: startLine,
+                end_line: endLine ?? startLine,
+                acl_roles: doc.acl_roles,
+                updated_at: doc.updated_at,
+                taint_level: doc.taint_level,
+                metadata: { ...doc.metadata, category: doc.category },
+              });
+              evidenceItems = [
+                createRetrievedEvidence({
+                  chunk: synthetic,
+                  score: 1.0,
+                  source_engine: "explorer_fetch",
+                }),
+              ];
+            }
+            rawPayload = JSON.stringify({
+              doc_id: docId,
+              chunk_id: evidenceItems[0]?.chunk.chunk_id ?? null,
+              content: text,
+              next_cursor: nextCursor,
+            });
           }
-          rawPayload = JSON.stringify({
-            doc_id: docId,
-            chunk_id: evidenceItems[0]?.chunk.chunk_id ?? null,
-            content: text,
-            next_cursor: nextCursor,
-          });
         }
       } else if (call.name === "kb_grep") {
         const pattern = String(call.arguments["pattern"] ?? "");
@@ -662,7 +750,7 @@ export class AgenticRAGHarness {
         const matches = await this.explorer.grepDocs(ctx, pattern, { docIds, limit });
         for (const m of matches) {
           const doc = await this.docStore.getDocument(ctx, m.doc_id);
-          if (!doc) continue;
+          if (!doc || !docMatchesFilters(doc)) continue;
           const ch = createChunk({
             chunk_id: `${m.doc_id}::L${m.line_no}`,
             doc_id: m.doc_id,
@@ -672,10 +760,15 @@ export class AgenticRAGHarness {
             start_line: m.line_no,
             end_line: m.line_no,
             acl_roles: doc.acl_roles,
+            updated_at: doc.updated_at,
+            taint_level: doc.taint_level,
+            metadata: { ...doc.metadata, category: doc.category },
           });
-          evidenceItems.push(
-            createRetrievedEvidence({ chunk: ch, score: 1.0, source_engine: "explorer_grep" }),
-          );
+          const ev = createRetrievedEvidence({ chunk: ch, score: 1.0, source_engine: "explorer_grep" });
+          if (metadataFilter !== null && !evaluateFilterAst(ev, metadataFilter)) {
+            continue;
+          }
+          evidenceItems.push(ev);
         }
         rawPayload = JSON.stringify({
           matches: evidenceItems.map((e) => ({
@@ -700,9 +793,11 @@ export class AgenticRAGHarness {
         spillStore: this.spillStore,
         thresholdBytes: this.spillThresholdBytes,
       });
-      const taint = evidenceItems.some((e) => e.chunk.taint_level === TaintLevel.UNTRUSTED)
-        ? TaintLevel.UNTRUSTED
-        : TaintLevel.TRUSTED;
+      const taint =
+        explicitTaint === TaintLevel.UNTRUSTED ||
+        evidenceItems.some((e) => e.chunk.taint_level === TaintLevel.UNTRUSTED)
+          ? TaintLevel.UNTRUSTED
+          : TaintLevel.TRUSTED;
 
       return createToolResult({
         call_id: call.call_id,

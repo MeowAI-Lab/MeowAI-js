@@ -4,22 +4,22 @@
 
 import {
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
   resolveAllowedHosts,
   writeWebResponseToFastify,
 } from "@meowai/core";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 
+import type { Principal } from "../domain/models.js";
 import { buildMcpServer } from "./mcp-server.js";
 import { registerHarnessRestRoutes } from "./rest-sse.js";
 import { MeowHarnessService } from "./service.js";
 
 export interface MeowHarnessApp extends FastifyInstance {
   service: MeowHarnessService;
-  mcpServer: McpServer;
 }
 
 export interface CreateAppOptions {
@@ -32,7 +32,14 @@ async function handleStatelessHarnessMcp(
   reply: FastifyReply,
   service: MeowHarnessService,
 ): Promise<unknown> {
-  const perReqServer = buildMcpServer(service);
+  const principal = getMcpAuthPrincipal<Principal>(request);
+  if (!principal) {
+    return reply.code(401).send({
+      error: "AUTH_CONTEXT_MISSING",
+      message: "Verified Bearer principal required for /mcp.",
+    });
+  }
+  const perReqServer = buildMcpServer(service, { defaultPrincipal: principal });
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
   });
@@ -56,11 +63,9 @@ export function createApp(
     options.allowedHosts !== undefined && options.allowedHosts !== null
       ? options.allowedHosts
       : resolveAllowedHosts("meowharness");
-  const mcpServer = buildMcpServer(svc);
 
   const app = Fastify({ logger: false }) as unknown as MeowHarnessApp;
-  app.service = svc;
-  app.mcpServer = mcpServer;
+  app.decorate("service", svc);
 
   // Register standard HTTP governance FIRST so unauthenticated /mcp floods hit 429 rate-limiting.
   installStandardHttpGovernance(app, {
@@ -69,14 +74,14 @@ export function createApp(
     killSwitchProvider: () => svc.control_plane.level,
   });
 
-  // DNS Rebinding Guard: reject untrusted Host headers on all REST & MCP endpoints (fail-closed on empty allowlist).
+  // DNS Rebinding Guard: reject missing/empty or untrusted Host headers on all REST & MCP endpoints (fail-closed).
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
     const hostName = rawHost.startsWith("[")
       ? (rawHost.slice(1).split("]")[0]?.trim().toLowerCase() ?? "")
       : (rawHost.split(":")[0]?.trim().toLowerCase() ?? "");
-    if (hostName && !effectiveHosts.has(hostName)) {
-      return reply.code(403).send(`Forbidden Host '${hostName}'`);
+    if (!hostName || !effectiveHosts.has(hostName)) {
+      return reply.code(403).send(`Forbidden Host '${hostName || "<missing>"}'`);
     }
     return undefined;
   });

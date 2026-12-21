@@ -6,9 +6,11 @@ import {
   BearerAuthError,
   KillSwitchPayloadSchema,
   StandardKillSwitchLevel,
+  isDevEnvironment,
   issueSignedBearerToken,
   makeBearerAdminPreHandler,
   normalizeKillSwitchLevel,
+  timingSafeEqualStr,
   validateProductionSecret,
   verifySignedBearerToken,
 } from "@meowai/core";
@@ -181,6 +183,27 @@ function headerStr(
   return null;
 }
 
+export function resolveGateEnvironment(
+  explicitEnv?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (explicitEnv !== undefined && explicitEnv !== null && explicitEnv.trim()) {
+    return explicitEnv.trim();
+  }
+  const fromPrefixed =
+    env["MEOWGATE_ENVIRONMENT"] ??
+    env["MEOWGATE_ENV"] ??
+    env["MEOW_ENVIRONMENT"] ??
+    env["MEOW_ENV"];
+  if (fromPrefixed !== undefined && fromPrefixed.trim()) {
+    return fromPrefixed.trim();
+  }
+  if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
+    return "production";
+  }
+  return "dev";
+}
+
 export function registerGateRestRoutes(
   app: FastifyInstance,
   sidecar: MeowGateSidecar,
@@ -188,23 +211,22 @@ export function registerGateRestRoutes(
     maxBodyBytes?: number;
     authHmacSecret?: string | null;
     adminBearerToken?: string | null;
+    metricsBearerToken?: string | null;
     environment?: string | null;
   } = {},
 ): void {
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
-  const resolvedEnv =
-    options.environment ??
-    process.env["MEOWGATE_ENVIRONMENT"] ??
-    process.env["MEOWGATE_ENV"] ??
-    process.env["MEOW_ENVIRONMENT"] ??
-    process.env["MEOW_ENV"] ??
-    "dev";
+  const resolvedEnv = resolveGateEnvironment(options.environment);
   const resolvedSecret =
     options.authHmacSecret ?? process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
   const resolvedAdminToken =
     options.adminBearerToken ??
     process.env["MEOWGATE_ADMIN_TOKEN"] ??
     DEFAULT_DEV_GATE_ADMIN_TOKEN;
+  const resolvedMetricsToken =
+    options.metricsBearerToken !== undefined && options.metricsBearerToken !== null
+      ? options.metricsBearerToken.trim()
+      : (process.env["MEOW_METRICS_BEARER_TOKEN"] ?? "").trim();
 
   validateProductionSecret(resolvedSecret, {
     fieldName: "MEOWGATE_HMAC_SECRET",
@@ -241,11 +263,7 @@ export function registerGateRestRoutes(
   };
 
   const healthHandler = async (): Promise<Record<string, unknown>> => {
-    const ksLevel = sidecar.kill_switch.global_kill
-      ? "global_kill"
-      : sidecar.kill_switch.shed_lanes.size > 0
-        ? "tool_shedding"
-        : "normal";
+    const ksLevel = sidecar.kill_switch.level;
     return {
       status: "ok",
       service: "MeowGate",
@@ -263,18 +281,19 @@ export function registerGateRestRoutes(
   app.get("/healthz", healthHandler);
   app.get("/v1/health", healthHandler);
 
-  app.get("/readyz", async () => {
-    const ksLevel = sidecar.kill_switch.global_kill
-      ? "global_kill"
-      : sidecar.kill_switch.shed_lanes.size > 0
-        ? "tool_shedding"
-        : "normal";
-    return {
-      status: "ready",
-      ready: true,
+  app.get("/readyz", async (_request: FastifyRequest, reply: FastifyReply) => {
+    const ksLevel = sidecar.kill_switch.level;
+    const ready = !sidecar.kill_switch.global_kill;
+    const payload = {
+      status: ready ? "ready" : "draining",
+      ready,
       service: "MeowGate",
       kill_switch: ksLevel,
     };
+    if (!ready) {
+      return reply.code(503).send(payload);
+    }
+    return payload;
   });
 
   app.post(
@@ -300,11 +319,13 @@ export function registerGateRestRoutes(
         sidecar.kill_switch.global_kill = true;
       } else if (resolved === StandardKillSwitchLevel.TOOL_SHEDDING) {
         sidecar.kill_switch.global_kill = false;
+        sidecar.kill_switch.force_human_fallback = false;
         sidecar.kill_switch.shed_lanes = new Set(
           body.shed_lanes && body.shed_lanes.length > 0 ? body.shed_lanes : ["batch", "extraction"],
         );
       } else if (resolved === StandardKillSwitchLevel.DEGRADED_READ_ONLY) {
         sidecar.kill_switch.global_kill = false;
+        sidecar.kill_switch.shed_lanes.clear();
         sidecar.kill_switch.force_human_fallback = true;
       }
       return {
@@ -434,7 +455,7 @@ export function registerGateRestRoutes(
 
   app.post("/v1/batches", async (request: FastifyRequest, reply: FastifyReply) => {
     if (!checkBodyLimit(request, reply)) return reply;
-    authenticate(request);
+    const principal = authenticate(request);
     const body = SubmitBatchApiRequestSchema.parse(request.body);
     const items = body.items.map((it) => createBatchItemRequest(it));
     const rec = await sidecar.submitOfflineBatch({
@@ -443,6 +464,7 @@ export function registerGateRestRoutes(
       model: body.model,
       items,
       systemPrompt: body.system_prompt,
+      tenantId: principal.tenant_id,
     });
     return reply.code(202).send(rec);
   });
@@ -450,7 +472,7 @@ export function registerGateRestRoutes(
   app.get<{ Params: { provider: string; batch_id: string } }>(
     "/v1/batches/:provider/:batch_id/stream",
     async (request, reply) => {
-      authenticate(request);
+      const principal = authenticate(request);
       const parsedProv = z.enum(ProviderName).safeParse(request.params.provider);
       if (!parsedProv.success) {
         return reply.code(422).send({ detail: `Invalid provider '${request.params.provider}'.` });
@@ -458,9 +480,10 @@ export function registerGateRestRoutes(
       const batchId = request.params.batch_id;
       let results;
       try {
-        results = await sidecar.batch_engine.getOfflineBatchResults({
+        results = await sidecar.getOfflineBatchResults({
           provider: parsedProv.data,
           batchId,
+          tenantId: principal.tenant_id,
         });
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Unknown batch_id")) {
@@ -477,13 +500,42 @@ export function registerGateRestRoutes(
     },
   );
 
-  app.get("/v1/metrics", async () => ({
-    unit_economics: sidecar.telemetry.unitEconomicsSnapshot(),
-    l1_cache: {
-      hits: sidecar.gateway.l1_cache.hits,
-      misses: sidecar.gateway.l1_cache.misses,
-    },
-  }));
+  const requireMetricsAuth = !isDevEnvironment(resolvedEnv) || Boolean(resolvedMetricsToken);
+  app.get("/v1/metrics", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (requireMetricsAuth) {
+      const auth = headerStr(request.headers, "authorization") ?? "";
+      if (!auth.startsWith("Bearer ")) {
+        return reply.code(401).send({ detail: "METRICS_BEARER_TOKEN_REQUIRED" });
+      }
+      const provided = auth.slice(7).trim();
+      const matchesMetrics = Boolean(
+        resolvedMetricsToken && timingSafeEqualStr(provided, resolvedMetricsToken),
+      );
+      const matchesAdmin = Boolean(
+        resolvedAdminToken && timingSafeEqualStr(provided, resolvedAdminToken),
+      );
+      if (!matchesMetrics && !matchesAdmin) {
+        try {
+          const claims = verifySignedBearerToken(auth, {
+            secret: resolvedSecret,
+            expectedAudience: "meowgate",
+          });
+          if (!claims.roles.includes("admin")) {
+            return reply.code(403).send({ detail: "ADMIN_OR_METRICS_TOKEN_REQUIRED" });
+          }
+        } catch {
+          return reply.code(403).send({ detail: "INVALID_METRICS_BEARER_TOKEN" });
+        }
+      }
+    }
+    return {
+      unit_economics: sidecar.telemetry.unitEconomicsSnapshot(),
+      l1_cache: {
+        hits: sidecar.gateway.l1_cache.hits,
+        misses: sidecar.gateway.l1_cache.misses,
+      },
+    };
+  });
 
   app.setErrorHandler((err: unknown, _request: FastifyRequest, reply: FastifyReply) => {
     if (err instanceof HttpAuthRejection) {

@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 
 import { RequestContext } from "../domain/context.js";
-import { EmbeddingDimensionMismatchError } from "../domain/errors.js";
+import { EmbeddingDimensionMismatchError, TenantAccessDeniedError } from "../domain/errors.js";
 import {
   ContentStatus,
   TaintLevel,
@@ -31,6 +31,7 @@ export interface IngestionJob {
   category: string;
   acl_roles: ReadonlySet<string>;
   taint_level: TaintLevel;
+  caller_ctx: RequestContext | null;
   job_id: string;
   attempts: number;
   max_attempts: number;
@@ -47,6 +48,7 @@ export function createIngestionJob(input: {
   category?: string;
   acl_roles?: Iterable<string>;
   taint_level?: TaintLevel;
+  caller_ctx?: RequestContext | null;
   job_id?: string;
   max_attempts?: number;
 }): IngestionJob {
@@ -59,6 +61,7 @@ export function createIngestionJob(input: {
     category: input.category ?? "general",
     acl_roles: new Set(input.acl_roles ?? ["public"]),
     taint_level: input.taint_level ?? TaintLevel.TRUSTED,
+    caller_ctx: input.caller_ctx ?? null,
     job_id: input.job_id ?? `job_${crypto.randomBytes(5).toString("hex")}`,
     attempts: 0,
     max_attempts: input.max_attempts ?? 3,
@@ -237,13 +240,15 @@ export class IngestionWorker {
       }
 
       const contentHash = computeSha256(text);
-      const ctx = new RequestContext({
-        tenant_id: job.tenant_id,
-        user_id: "system_ingestion_worker",
-        acl_roles: new Set([...job.acl_roles, "public"]),
-      });
+      const inspectCtx =
+        job.caller_ctx ??
+        new RequestContext({
+          tenant_id: job.tenant_id,
+          user_id: "system_ingestion_worker",
+          acl_roles: new Set([...job.acl_roles, "public"]),
+        });
 
-      const existing = await this.docStore.getDocument(ctx, job.doc_id);
+      const existing = await this.docStore.getDocument(inspectCtx, job.doc_id);
       if (
         existing &&
         existing.content_hash === contentHash &&
@@ -340,8 +345,10 @@ export class IngestionWorker {
         embedding: vectorsByIdx[idx] ?? null,
       }));
 
-      await this.docStore.upsertDocument(doc, embeddedChunks);
-      await this.vectorIndex.upsertChunks(embeddedChunks);
+      await this.docStore.upsertDocument(doc, embeddedChunks, { callerCtx: job.caller_ctx });
+      if ((this.vectorIndex as unknown) !== (this.docStore as unknown)) {
+        await this.vectorIndex.upsertChunks(embeddedChunks);
+      }
       this.appliedFencing.set(docKey, job.fencing_token);
       this.queue.ack(job.job_id);
 
@@ -356,6 +363,10 @@ export class IngestionWorker {
         embedded_chunks: newlyEmbeddedCount,
       };
     } catch (err) {
+      if (err instanceof TenantAccessDeniedError) {
+        this.queue.ack(job.job_id);
+        throw err;
+      }
       const name = err instanceof Error ? err.constructor.name : typeof err;
       const msg = err instanceof Error ? err.message : String(err);
       const outcome = this.queue.nack(job.job_id, `${name}: ${msg}`);

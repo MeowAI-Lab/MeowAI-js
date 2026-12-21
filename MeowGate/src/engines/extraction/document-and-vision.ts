@@ -266,10 +266,17 @@ export function stripJpegExifAndComments(raw: Buffer): [Buffer, number] {
       chunks.push(raw.subarray(idx));
       break;
     }
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      chunks.push(Buffer.from([0xff, marker]));
+      continue;
+    }
     if (idx + 2 > n) {
       break;
     }
     const segLen = raw.readUInt16BE(idx);
+    if (segLen < 2 || idx + segLen > n) {
+      break;
+    }
     const segEnd = idx + segLen;
     if (marker === 0xe1 || marker === 0xed || marker === 0xfe) {
       stripped += 1;
@@ -391,7 +398,7 @@ function absRational(r: Rational): Rational {
 }
 
 export function quantizeTwoDecimals(r: Rational): Rational {
-  // Exact banker's rounding (round-half-to-even) to cents, matching Python Decimal.quantize(0.01)
+  // Exact banker's rounding (round-half-to-even) to two decimal places (cents)
   const scaled = r.mul(Rational.of(100));
   const num = scaled.numerator;
   const den = scaled.denominator;

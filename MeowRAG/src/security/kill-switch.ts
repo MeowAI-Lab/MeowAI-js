@@ -2,23 +2,49 @@
  * 3-Tier Zero-Deploy Dynamic Stop-Loss Control Plane (Ch 20 Runbook).
  */
 
+import { StandardKillSwitchLevel } from "@meowai/core";
+
 import { KillSwitchActiveError, ToolSheddedError } from "../domain/errors.js";
 
 export class RuntimeControlPlane {
-  public kill_switch_active = false;
+  public kill_switch_level: StandardKillSwitchLevel = StandardKillSwitchLevel.NORMAL;
   public kill_switch_reason = "";
   public readonly shedded_tools = new Set<string>();
   public forced_fallback_model: string | null = null;
   public force_human_escalation = false;
 
+  public get kill_switch_active(): boolean {
+    return this.kill_switch_level === StandardKillSwitchLevel.GLOBAL_KILL;
+  }
+
+  public set kill_switch_active(active: boolean) {
+    if (active) {
+      this.kill_switch_level = StandardKillSwitchLevel.GLOBAL_KILL;
+    } else if (this.kill_switch_level === StandardKillSwitchLevel.GLOBAL_KILL) {
+      this.kill_switch_level = StandardKillSwitchLevel.NORMAL;
+      this.kill_switch_reason = "";
+    }
+  }
+
+  public get is_read_only(): boolean {
+    return (
+      this.kill_switch_level === StandardKillSwitchLevel.DEGRADED_READ_ONLY ||
+      this.kill_switch_level === StandardKillSwitchLevel.TOOL_SHEDDING
+    );
+  }
+
+  public setKillSwitchLevel(level: StandardKillSwitchLevel, reason = ""): void {
+    this.kill_switch_level = level;
+    this.kill_switch_reason =
+      level === StandardKillSwitchLevel.NORMAL ? "" : reason || level;
+  }
+
   public activateKillSwitch(reason: string): void {
-    this.kill_switch_active = true;
-    this.kill_switch_reason = reason;
+    this.setKillSwitchLevel(StandardKillSwitchLevel.GLOBAL_KILL, reason);
   }
 
   public deactivateKillSwitch(): void {
-    this.kill_switch_active = false;
-    this.kill_switch_reason = "";
+    this.setKillSwitchLevel(StandardKillSwitchLevel.NORMAL, "");
   }
 
   public shedTool(toolName: string): void {
@@ -30,9 +56,18 @@ export class RuntimeControlPlane {
   }
 
   public assertServiceAvailable(): void {
-    if (this.kill_switch_active) {
+    if (this.kill_switch_level === StandardKillSwitchLevel.GLOBAL_KILL) {
       throw new KillSwitchActiveError(
         `Global kill switch active: ${this.kill_switch_reason || "maintenance"}`,
+      );
+    }
+  }
+
+  public assertWriteAllowed(): void {
+    this.assertServiceAvailable();
+    if (this.kill_switch_level !== StandardKillSwitchLevel.NORMAL) {
+      throw new KillSwitchActiveError(
+        `Write operations blocked (${this.kill_switch_level}): ${this.kill_switch_reason || "read_only_mode"}`,
       );
     }
   }

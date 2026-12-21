@@ -1,5 +1,5 @@
 /**
- * 3-Level Ops Kill Switch & Pydantic AI Crash-Safe Side-Effect Ledger (`ToolEffectRecord`).
+ * 3-Level Ops Kill Switch & Crash-Safe Side-Effect Ledger (`ToolEffectRecord`).
  */
 
 import { KillSwitchLevel, type ToolEffectRecord, utcNowIso } from "../models.js";

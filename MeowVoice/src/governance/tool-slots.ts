@@ -28,6 +28,14 @@ export class DeliveryFloor {
   private _foreground_busy = false;
   private readonly _pending_normal: ToolDeliveryItem[] = [];
   private readonly _delivered: ToolDeliveryItem[] = [];
+  private readonly _max_delivered = 2_000;
+
+  private pushDelivered(item: ToolDeliveryItem): void {
+    this._delivered.push(item);
+    if (this._delivered.length > this._max_delivered) {
+      this._delivered.splice(0, this._delivered.length - this._max_delivered);
+    }
+  }
 
   /** Update foreground busy state; when transitioning to idle, flush queued NORMAL items. */
   public setForegroundBusy(busy: boolean): ToolDeliveryItem[] {
@@ -36,7 +44,7 @@ export class DeliveryFloor {
       const flushed: ToolDeliveryItem[] = [];
       while (this._pending_normal.length > 0) {
         const item = this._pending_normal.shift()!;
-        this._delivered.push(item);
+        this.pushDelivered(item);
         flushed.push(item);
       }
       return flushed;
@@ -67,7 +75,7 @@ export class DeliveryFloor {
         interrupted_foreground:
           input.priority === ToolPriority.URGENT && this._foreground_busy,
       });
-      this._delivered.push(item);
+      this.pushDelivered(item);
       return [true, item];
     }
 
@@ -131,6 +139,7 @@ export class ConcurrentToolSlotPool {
   private readonly _suspended_for_approval = new Set<string>();
   public readonly floor = new DeliveryFloor();
   public readonly emitted_fillers: string[] = [];
+  private readonly _max_emitted_fillers = 2_000;
 
   public constructor(options: { max_concurrency?: number; filler_delay_ms?: number } = {}) {
     this.max_concurrency = Math.max(1, options.max_concurrency ?? 4);
@@ -139,7 +148,14 @@ export class ConcurrentToolSlotPool {
   }
 
   public async acquire(toolCallId: string): Promise<void> {
+    if (this._active_slots.has(toolCallId)) {
+      return;
+    }
     await this._semaphore.acquire();
+    if (this._active_slots.has(toolCallId)) {
+      this._semaphore.release();
+      return;
+    }
     this._active_slots.add(toolCallId);
   }
 
@@ -176,14 +192,16 @@ export class ConcurrentToolSlotPool {
     tool_call_id: string;
     tool_name: string;
     priority: ToolPriority;
-    coro_fn: () => Promise<Record<string, unknown>>;
+    taskFn: () => Promise<Record<string, unknown>>;
     filler_text?: string;
     on_filler?: ((text: string) => Promise<void>) | null;
   }): Promise<[boolean, ToolDeliveryItem]> {
     const fillerText = input.filler_text ?? "正在为您后台核对系统数据，请稍候两秒。";
     await this.acquire(input.tool_call_id);
 
-    const taskPromise = input.coro_fn();
+    const taskPromise = Promise.resolve().then(() => input.taskFn());
+    // Attach no-op catch handler so a rejection while `on_filler` awaits never triggers UnhandledPromiseRejection
+    void taskPromise.catch(() => undefined);
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
 
@@ -203,6 +221,9 @@ export class ConcurrentToolSlotPool {
       let result: Record<string, unknown>;
       if (first.kind === "timeout") {
         this.emitted_fillers.push(fillerText);
+        if (this.emitted_fillers.length > this._max_emitted_fillers) {
+          this.emitted_fillers.splice(0, this.emitted_fillers.length - this._max_emitted_fillers);
+        }
         if (input.on_filler) {
           await input.on_filler(fillerText);
         }

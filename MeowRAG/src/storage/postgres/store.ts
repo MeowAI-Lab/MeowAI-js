@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -18,7 +19,8 @@ import {
   ensurePostgresSchemaVersion,
 } from "@meowai/core";
 
-import type { RequestContext } from "../../domain/context.js";
+import { RequestContext } from "../../domain/context.js";
+import { TenantAccessDeniedError } from "../../domain/errors.js";
 import {
   ContentStatus,
   TaintLevel,
@@ -32,6 +34,8 @@ import {
   type RetrievedEvidence,
 } from "../../domain/models.js";
 import type { DocumentStore, VectorIndex } from "../../domain/protocols.js";
+import { validateSafeRegex } from "../../retrieval/explorer.js";
+import { escapeSqlLikeWildcards } from "../../retrieval/query-intelligence.js";
 import { splitLines, utf8TruncateLines } from "../memory-store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -102,16 +106,27 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   private readonly rrfK: number;
   private readonly poolMinSize: number;
   private readonly poolMaxSize: number;
+  private readonly embeddingDimension: number | null;
   private pool: PgPoolLike | null = null;
 
   public constructor(
     dsn: string,
-    options: { rrfK?: number; poolMinSize?: number; poolMaxSize?: number; pool?: PgPoolLike } = {},
+    options: {
+      rrfK?: number;
+      poolMinSize?: number;
+      poolMaxSize?: number;
+      embeddingDimension?: number | null;
+      pool?: PgPoolLike;
+    } = {},
   ) {
     this.dsn = dsn;
     this.rrfK = options.rrfK ?? 60;
     this.poolMinSize = options.poolMinSize ?? 2;
     this.poolMaxSize = options.poolMaxSize ?? 10;
+    this.embeddingDimension =
+      options.embeddingDimension != null && Number.isSafeInteger(options.embeddingDimension) && options.embeddingDimension > 0
+        ? options.embeddingDimension
+        : null;
     if (options.pool) {
       this.pool = options.pool;
     }
@@ -152,6 +167,14 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     }
   }
 
+  public async aclose(): Promise<void> {
+    await this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   private requirePool(): PgPoolLike {
     if (!this.pool) {
       throw new Error("PostgresKnowledgeStore is not opened. Call `await store.open()` first.");
@@ -184,7 +207,9 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     await client.query("SELECT set_config('app.acl_roles', $1, true)", [rolesCsv]);
   }
 
-  public async ensureSchema(): Promise<void> {
+  public async ensureSchema(
+    options: { embeddingDimension?: number | null } = {},
+  ): Promise<void> {
     let ddl: string;
     try {
       ddl = await fsp.readFile(SCHEMA_PATH, "utf8");
@@ -193,17 +218,39 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       const fallbackPath = path.resolve(__dirname, "../../../src/storage/postgres/schema.sql");
       ddl = await fsp.readFile(fallbackPath, "utf8");
     }
+    const dim = options.embeddingDimension ?? this.embeddingDimension;
+    if (dim != null) {
+      if (!Number.isSafeInteger(dim) || dim <= 0 || dim > 16000) {
+        throw new Error(`Invalid PG embedding dimension: ${String(dim)}`);
+      }
+      ddl = ddl.replace(/\bembedding\s+vector\b/g, `embedding vector(${dim})`);
+      if (dim <= 2000) {
+        ddl +=
+          "\nCREATE INDEX IF NOT EXISTS idx_chunks_embed_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);\n";
+      } else {
+        ddl +=
+          `\nCREATE INDEX IF NOT EXISTS idx_chunks_embed_hnsw ON chunks USING hnsw ((embedding::halfvec(${dim})) halfvec_cosine_ops);\n`;
+      }
+    }
     await this.withTransaction(async (client) => {
       await client.query(ddl);
       await ensurePostgresSchemaVersion(client, {
         component: "meowrag_postgres",
-        expectedVersion: 2,
-        description: "PG16 pgvector + CJK search_tokens FTS + RLS schema",
+        expectedVersion: 3,
+        description: "PG16 pgvector (configurable dim) + CJK search_tokens FTS + FORCE RLS",
       });
     });
   }
 
-  public async upsertDocument(doc: Document, chunks: readonly Chunk[]): Promise<void> {
+  public async upsertDocument(
+    doc: Document,
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
+    const callerCtx = options.callerCtx ?? null;
+    if (callerCtx && callerCtx.tenant_id !== doc.tenant_id) {
+      throw new TenantAccessDeniedError("Cannot write document across tenant boundary.");
+    }
     for (const ch of chunks) {
       if (ch.tenant_id !== doc.tenant_id || ch.doc_id !== doc.doc_id) {
         throw new Error("Chunk tenant_id/doc_id must match parent Document.");
@@ -216,6 +263,32 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     const lockId = advisoryLockKey(doc.tenant_id, doc.doc_id).toString();
     await this.withTransaction(async (client) => {
       await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockId]);
+      // Bind tenant-scoped admin RLS first to inspect existing row ACLs atomically under FORCE RLS
+      const adminInspectCtx = new RequestContext({
+        tenant_id: doc.tenant_id,
+        user_id: callerCtx?.user_id ?? "system_writer",
+        acl_roles: ["admin", "public", ...doc.acl_roles],
+      });
+      await PostgresKnowledgeStore.bindRls(client, adminInspectCtx);
+
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+        const existingRes = await client.query(
+          "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2",
+          [doc.tenant_id, doc.doc_id],
+        );
+        const existingRow = existingRes.rows[0];
+        if (existingRow) {
+          const existingRoles = toStringArray(existingRow["acl_roles"]);
+          if (!callerCtx.canAccessRoles(existingRoles)) {
+            throw new TenantAccessDeniedError(
+              `Caller lacks ACL permission to overwrite existing document '${doc.doc_id}'.`,
+            );
+          }
+        }
+        // Re-bind RLS to the caller's exact roles before executing the write
+        await PostgresKnowledgeStore.bindRls(client, callerCtx);
+      }
+
       await client.query(
         `
         INSERT INTO documents (
@@ -294,14 +367,35 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     });
   }
 
-  public async upsertChunks(chunks: readonly Chunk[]): Promise<void> {
+  public async upsertChunks(
+    chunks: readonly Chunk[],
+    options: { callerCtx?: RequestContext | null } = {},
+  ): Promise<void> {
     if (chunks.length === 0) {
       return;
     }
+    const callerCtx = options.callerCtx ?? null;
+    for (const ch of chunks) {
+      if (callerCtx && callerCtx.tenant_id !== ch.tenant_id) {
+        throw new TenantAccessDeniedError("Cannot write chunks across tenant boundary.");
+      }
+      if (ch.embedding && !ch.embedding.every((v) => Number.isFinite(v))) {
+        throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
+      }
+    }
     await this.withTransaction(async (client) => {
+      let boundTenant: string | null = null;
       for (const ch of chunks) {
-        if (ch.embedding && !ch.embedding.every((v) => Number.isFinite(v))) {
-          throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
+        if (boundTenant !== ch.tenant_id) {
+          const rlsCtx =
+            callerCtx ??
+            new RequestContext({
+              tenant_id: ch.tenant_id,
+              user_id: "system_writer",
+              acl_roles: ["admin", "public", ...ch.acl_roles],
+            });
+          await PostgresKnowledgeStore.bindRls(client, rlsCtx);
+          boundTenant = ch.tenant_id;
         }
         const vecLit = parseVectorLiteral(ch.embedding);
         const searchToks = buildCjkSearchTokens(
@@ -319,11 +413,16 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
               $14, $15::vector, $16, $17::jsonb
           )
           ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
+              title = EXCLUDED.title,
+              section_path = EXCLUDED.section_path,
               content = EXCLUDED.content,
               index_text = EXCLUDED.index_text,
               search_tokens = EXCLUDED.search_tokens,
+              acl_roles = EXCLUDED.acl_roles,
               content_hash = EXCLUDED.content_hash,
               embedding = EXCLUDED.embedding,
+              taint_level = EXCLUDED.taint_level,
+              metadata = EXCLUDED.metadata,
               updated_at = EXCLUDED.updated_at
           `,
           [
@@ -414,12 +513,12 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
         clauses.push(`category = $${params.length}`);
       }
       if (options.prefix != null) {
-        const like = `${options.prefix}%`;
+        const like = `${escapeSqlLikeWildcards(options.prefix)}%`;
         params.push(like);
         const p1 = params.length;
         params.push(like);
         const p2 = params.length;
-        clauses.push(`(doc_id LIKE $${p1} OR title LIKE $${p2})`);
+        clauses.push(`(doc_id LIKE $${p1} ESCAPE '\\' OR title LIKE $${p2} ESCAPE '\\')`);
       }
       const sql =
         "SELECT tenant_id, doc_id, title, category, content, acl_roles, version, " +
@@ -492,18 +591,30 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     pattern: string,
     options: { docIds?: readonly string[] | null; limit?: number } = {},
   ): Promise<GrepMatch[]> {
+    validateSafeRegex(pattern);
     const docs = await this.listDocuments(ctx);
     const docFilter = options.docIds ? new Set(options.docIds) : null;
-    const limit = options.limit ?? 20;
+    const limit = Math.max(1, options.limit ?? 20);
     const compiled = new RegExp(pattern, "i");
     const matches: GrepMatch[] = [];
+    const maxScanBytes = 1_048_576;
+    const deadline = performance.now() + 2000;
+    let scannedBytes = 0;
+
     for (const doc of docs) {
       if (docFilter && !docFilter.has(doc.doc_id)) {
         continue;
       }
       const lines = splitLines(doc.content);
       for (let i = 0; i < lines.length; i += 1) {
+        if (performance.now() > deadline) {
+          return matches;
+        }
         const line = lines[i]!;
+        scannedBytes += Buffer.byteLength(line, "utf8");
+        if (scannedBytes > maxScanBytes) {
+          return matches;
+        }
         if (compiled.test(line)) {
           matches.push({
             doc_id: doc.doc_id,
@@ -537,7 +648,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       const res = await client.query(
         `
         WITH authorized AS (
-            SELECT c.*
+            SELECT c.*, d.category AS doc_category
             FROM chunks c
             JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
             WHERE c.tenant_id = $1
@@ -567,7 +678,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
         )
         SELECT a.tenant_id, a.chunk_id, a.doc_id, a.title, a.section_path, a.content,
                a.start_line, a.end_line, a.page_no, a.acl_roles, a.updated_at,
-               a.content_hash, a.taint_level, a.metadata, r.score
+               a.content_hash, a.taint_level, a.metadata, a.doc_category, r.score
         FROM rrf r
         JOIN authorized a ON a.chunk_id = r.chunk_id
         ORDER BY r.score DESC
@@ -594,8 +705,12 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       const rawMax =
         rows.length > 0 ? Math.max(...rows.map((r) => Number(r["score"] ?? 0))) : 1.0;
       const maxScore = rawMax > 0 ? rawMax : 1.0;
-      return rows.map((r) =>
-        createRetrievedEvidence({
+      return rows.map((r) => {
+        const meta = toRecord(r["metadata"]);
+        if (meta["category"] === undefined && r["doc_category"] != null) {
+          meta["category"] = String(r["doc_category"]);
+        }
+        return createRetrievedEvidence({
           chunk: createChunk({
             tenant_id: String(r["tenant_id"]),
             chunk_id: String(r["chunk_id"]),
@@ -610,12 +725,12 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
             updated_at: toDate(r["updated_at"]),
             content_hash: String(r["content_hash"]),
             taint_level: (String(r["taint_level"]) as TaintLevel) || TaintLevel.TRUSTED,
-            metadata: toRecord(r["metadata"]),
+            metadata: meta,
           }),
           score: Number((Number(r["score"] ?? 0) / maxScore).toFixed(6)),
           source_engine: "pg_hybrid_rrf",
-        }),
-      );
+        });
+      });
     });
   }
 

@@ -127,7 +127,7 @@ export function safeExtractZipBytes(
     throw new IngestionSecurityError(`ZIP exceeds maximum file count (${maxFiles}).`);
   }
 
-  const extracted: Record<string, Buffer> = {};
+  const extracted = Object.create(null) as Record<string, Buffer>;
   let totalBytes = 0;
   let cursor = buf.readUInt32LE(eocdOffset + 16);
 
@@ -208,10 +208,20 @@ export function safeExtractZipBytes(
       data = Buffer.from(rawSlice);
     } else if (method === 8) {
       try {
-        data = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(0, allowedForEntry) });
+        data = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, allowedForEntry) });
       } catch {
         throw new IngestionSecurityError(
           `Zip-Bomb detected: actual stream exceeds limit for '${filename}'.`,
+        );
+      }
+      if (data.length > allowedForEntry) {
+        throw new IngestionSecurityError(
+          `Zip-Bomb detected: actual stream exceeds limit for '${filename}'.`,
+        );
+      }
+      if (compSize > 0 && data.length / compSize > maxRatio) {
+        throw new IngestionSecurityError(
+          `Zip-Bomb detected: actual post-inflate compression ratio exceeds ${maxRatio}x on '${filename}'.`,
         );
       }
     } else {

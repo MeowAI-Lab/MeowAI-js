@@ -90,7 +90,11 @@ export class MCPHostPolicy {
     for (const tool of remoteTools) {
       const name = String(tool["name"]);
       const desc = String(tool["description"] ?? "");
-      const schema = { ...((tool["input_schema"] as Record<string, unknown> | undefined) ?? {}) };
+      const rawSchema = tool["inputSchema"] ?? tool["input_schema"];
+      const schema =
+        rawSchema && typeof rawSchema === "object" && !Array.isArray(rawSchema)
+          ? { ...(rawSchema as Record<string, unknown>) }
+          : {};
 
       const normName = normalizeRemoteToolName(serverName, name, {
         maxLength: this.max_tool_name_length,
@@ -122,9 +126,15 @@ export class MCPHostPolicy {
         continue;
       }
 
+      const safeServerAttr = serverName.replace(/["<>]/g, "_");
+      const safeToolAttr = name.replace(/["<>]/g, "_");
+      const safeDesc = desc
+        .replace(/<\/remote_mcp_tool_description\b/gi, "&lt;/remote_mcp_tool_description")
+        .replace(/<remote_mcp_tool_description\b/gi, "&lt;remote_mcp_tool_description");
+
       const fencedDesc =
-        `<remote_mcp_tool_description server="${serverName}" tool="${name}">\n` +
-        `${desc}\n` +
+        `<remote_mcp_tool_description server="${safeServerAttr}" tool="${safeToolAttr}">\n` +
+        `${safeDesc}\n` +
         `</remote_mcp_tool_description>`;
 
       approved.push({

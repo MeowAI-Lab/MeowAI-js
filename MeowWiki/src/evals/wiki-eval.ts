@@ -86,7 +86,10 @@ export async function evaluateWikiFiveKpis(
 
   const n = Math.max(1, benchmarkItems.length);
   const avgHops = Number((totalHops / n).toFixed(3));
-  const p3 = benchmarkItems.length > 0 ? Number(passPowK(n, passed, 3).toFixed(4)) : 1.0;
+  const p3 =
+    benchmarkItems.length > 0
+      ? Number(passPowK(n, passed, Math.min(3, n)).toFixed(4))
+      : 1.0;
   const kpi5 = passed === benchmarkItems.length && avgHops <= maxAvgHops;
   const roundedTrace = Number(traceRatio.toFixed(4));
 

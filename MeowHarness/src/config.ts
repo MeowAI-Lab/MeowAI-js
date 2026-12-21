@@ -68,4 +68,8 @@ export class HarnessSettings extends MeowBaseSettings {
         ? init.workspace_root
         : (env["MEOWHARNESS_WORKSPACE_ROOT"] ?? null);
   }
+
+  public static override fromEnv(env: NodeJS.ProcessEnv = process.env): HarnessSettings {
+    return new HarnessSettings({}, env);
+  }
 }

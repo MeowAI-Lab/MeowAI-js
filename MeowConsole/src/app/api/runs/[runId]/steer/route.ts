@@ -18,7 +18,11 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ runId: string }> },
 ): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
@@ -43,8 +47,6 @@ export async function POST(
     );
     if (steerReq) {
       const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1500);
       try {
         const res = await fetch(steerReq.url, {
           method: "POST",
@@ -53,13 +55,12 @@ export async function POST(
             "Content-Type": "application/json",
           },
           body: JSON.stringify(steerReq.body),
-          signal: controller.signal,
+          redirect: "error",
+          signal: AbortSignal.timeout(1500),
         });
         remoteForwarded = res.ok;
       } catch {
         // Best-effort remote steer: never fail local steer if remote is offline
-      } finally {
-        clearTimeout(timer);
       }
     }
   }

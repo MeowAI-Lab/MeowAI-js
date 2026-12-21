@@ -15,7 +15,7 @@
 
 ## 核心能力
 
-- **无状态零信任 BFF 与 5 后端归一**：`HttpOnly` 会话 Cookie + CSRF + Origin 防护、零前端密钥、零 Token Passthrough（按目标后端独立签发 RFC 8707 `aud` 短时凭证）、Pre-Stream 401/403/429/503 真实状态码门禁。
+- **无状态零信任 BFF 与 7 后端归一**：`HttpOnly` 会话 Cookie + 强制 CSRF (`timingSafeEqual`) + 严格 Origin 白名单防护、零前端密钥、零 Token Passthrough（按目标后端独立签发 RFC 8707 `aud` 短时凭证）、Pre-Stream 401/403/429/503 真实状态码门禁。
 - **无丢帧流式与双向控制**：Node 原生 SQLite WAL / Redis 持久化事件日志、`Last-Event-ID` 补发（Subscribe→Replay→Dedup）、首帧 `: ping` + 15s 保活、`X-Accel-Buffering: no`、3D `(ts/seq/epoch)` 收敛 Reducer、单调 `revision` Barge-In、工具单调秩、WebSocket 降级、Hard Abort / Mid-Flight Steer / Lossless `fork_session`。
 - **零 `dangerouslySetInnerHTML` 安全渲染**：残缺 AST 流式 Markdown、URL 协议白名单、`ALLOWED_IMG_HOSTS` 外链图片防数据外泄拦截器、OpenDeepWiki Mermaid 语法自动修复 + Cline 线性 SVG `click` 拦截、跨分片 `<think>` 缓冲防断裂、终端 ANSI/OSC 52 清洗、A2UI 校验器（环路/白名单/降级）。
 - **密码学 HITL 审批控制面**：HMAC-SHA256 无状态 UI 挑战 + JCS (RFC 8785) + Ed25519 (RFC 8032) 双权威 `PinnedKeyRegistry` + 7 项 `resume_approval` 原子重验（Kill Switch / Capability Shedding / SoD 禁自批 / TTL Fail-Closed / 乐观锁 / `plan_hash` / 单次幂等与 EMILIA 不确定态对账）+ 审批端 Fail-Closed PII 脱敏 + **Diff Trojan Source `U+202E` BiDi 高亮告警**。

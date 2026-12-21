@@ -188,7 +188,7 @@ describe("Phase 0 domain & scripted doubles", () => {
       () =>
         new ToolSpec({
           name: "bad_additional_props",
-          description: "Missing additionalProperties=False",
+          description: "Missing additionalProperties: false",
           input_schema: {
             type: "object",
             properties: { sku: { type: "string" } },

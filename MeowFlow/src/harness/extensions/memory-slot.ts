@@ -82,6 +82,10 @@ export class DualTimelineMemoryStore {
     }
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   private static fromRow(row: StoredRecordRow): MemoryRecord {
     const kind: MemoryKind =
       row.kind === "semantic" || row.kind === "episodic" || row.kind === "procedural"
@@ -111,6 +115,7 @@ export class DualTimelineMemoryStore {
     validAtUtc?: Date | null;
     humanLocked?: boolean;
     byHuman?: boolean;
+    epochId?: number;
   }): MemoryRecord | null {
     const byHuman = options.byHuman ?? false;
     if (containsPlaintextCredential(options.content)) {
@@ -186,7 +191,7 @@ export class DualTimelineMemoryStore {
       observed_at_utc: now,
       human_locked: (options.humanLocked ?? false) || (existing ? existing.human_locked : false),
       confidence: 0.9,
-      epoch_id: this.active_epoch,
+      epoch_id: options.epochId ?? this.active_epoch,
     };
     this.store.putRecord({
       record_id: rec.memory_id,
@@ -255,9 +260,9 @@ export class DualTimelineMemoryStore {
           principal: options.principal,
           memoryId: memId,
           content: text,
+          epochId: nextEpoch,
         });
         if (saved !== null) {
-          saved.epoch_id = nextEpoch;
           committed += 1;
         }
       } catch (err) {

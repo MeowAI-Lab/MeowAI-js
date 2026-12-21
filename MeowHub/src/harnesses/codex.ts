@@ -78,11 +78,11 @@ export class CodexAdapter extends BaseHarnessV1Adapter {
       handle.emit("tool_call", {
         tool_name: "shell",
         common_name: CommonToolName.BASH,
-        args: { command: "pytest -q" },
+        args: { command: "npm test" },
       }),
       handle.emit("file_change", {
         action: "modify",
-        path: "src/service_guard.py",
+        path: "src/service-guard.ts",
         opaque_apply_patch: true,
       }),
       handle.emit("delta", {

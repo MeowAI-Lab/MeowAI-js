@@ -15,7 +15,7 @@ import {
 } from "./base.js";
 
 export const DBOS_PG16_SCHEMA_SQL = `
--- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with RLS + Advisory Locks)
+-- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with full tenant RLS + Advisory Locks)
 CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
     tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
     thread_id TEXT NOT NULL,
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
     generation BIGINT NOT NULL DEFAULT 1,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     seq BIGSERIAL PRIMARY KEY,
-    UNIQUE(thread_id, checkpoint_id)
+    UNIQUE(tenant_id, thread_id, checkpoint_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
     node_name TEXT NOT NULL,
     writes_json JSONB NOT NULL,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY(thread_id, checkpoint_id, task_id)
+    PRIMARY KEY(tenant_id, thread_id, checkpoint_id, task_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
@@ -51,31 +51,74 @@ CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
     delta_json JSONB NOT NULL,
     seq BIGSERIAL PRIMARY KEY
 );
+CREATE INDEX IF NOT EXISTS idx_meowflow_delta_logs_tenant_thread
+    ON meowflow_delta_logs (tenant_id, thread_id, channel_name, step);
 
 CREATE TABLE IF NOT EXISTS meowflow_outbox_idempotency (
     tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
-    idempotency_key TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
     action_digest TEXT NOT NULL,
     result_json JSONB NOT NULL,
-    committed_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    committed_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY(tenant_id, idempotency_key)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_thread_blocks (
-    thread_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    thread_id TEXT NOT NULL,
     reason TEXT NOT NULL,
-    blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY(tenant_id, thread_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_patched_markers (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
     thread_id TEXT NOT NULL,
     change_id TEXT NOT NULL,
-    PRIMARY KEY(thread_id, change_id)
+    PRIMARY KEY(tenant_id, thread_id, change_id)
 );
 
 ALTER TABLE meowflow_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_checkpoints FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints;
 CREATE POLICY meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints
-    USING (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+
+ALTER TABLE meowflow_checkpoint_writes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_checkpoint_writes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes;
+CREATE POLICY meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+
+ALTER TABLE meowflow_delta_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_delta_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs;
+CREATE POLICY meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+
+ALTER TABLE meowflow_outbox_idempotency ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_outbox_idempotency FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency;
+CREATE POLICY meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+
+ALTER TABLE meowflow_thread_blocks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_thread_blocks FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks;
+CREATE POLICY meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+
+ALTER TABLE meowflow_patched_markers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_patched_markers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers;
+CREATE POLICY meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers
+    USING (tenant_id = current_setting('app.current_tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
 `;
 
 export function pgAdvisoryLockKey(threadId: string): bigint {
@@ -368,6 +411,10 @@ export class PostgresDbosStore {
     }
   }
 
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   private requirePool(): PgPoolLike {
     if (this.pool === null) {
       throw new Error("PostgresDbosStore is not opened. Call `await store.open()` first.");
@@ -416,7 +463,7 @@ export class PostgresDbosStore {
           step, state_json, next_nodes_json, topology_hash,
           pending_interrupt_json, generation, created_at_utc
         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9::jsonb, $10, $11)
-        ON CONFLICT (thread_id, checkpoint_id) DO UPDATE SET
+        ON CONFLICT (tenant_id, thread_id, checkpoint_id) DO UPDATE SET
           state_json = EXCLUDED.state_json,
           next_nodes_json = EXCLUDED.next_nodes_json,
           pending_interrupt_json = EXCLUDED.pending_interrupt_json,
@@ -509,13 +556,28 @@ export class PostgresDbosStore {
         INSERT INTO meowflow_outbox_idempotency (
           tenant_id, idempotency_key, action_digest, result_json
         ) VALUES ($1, $2, $3, $4::jsonb)
-        ON CONFLICT (idempotency_key) DO NOTHING
+        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
         `,
         [tid, options.idempotencyKey, options.actionDigest, JSON.stringify(options.result)],
       );
-      return Boolean(res.rowCount && res.rowCount > 0);
+      if (res.rowCount && res.rowCount > 0) {
+        return true;
+      }
+      const existing = await client.query(
+        `
+        SELECT action_digest FROM meowflow_outbox_idempotency
+        WHERE tenant_id = $1 AND idempotency_key = $2
+        LIMIT 1
+        `,
+        [tid, options.idempotencyKey],
+      );
+      const existingDigest = existing.rows[0]?.["action_digest"];
+      if (typeof existingDigest === "string" && existingDigest !== options.actionDigest) {
+        throw new WorkflowBlockedError(
+          `Outbox idempotency key '${options.idempotencyKey}' conflict: action_digest mismatch (${existingDigest} != ${options.actionDigest}).`,
+        );
+      }
+      return false;
     });
   }
 }
-
-export const PsycopgDbosStore = PostgresDbosStore;

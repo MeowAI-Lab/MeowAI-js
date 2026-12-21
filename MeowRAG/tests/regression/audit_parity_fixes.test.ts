@@ -1,5 +1,5 @@
 /**
- * Audited Parity, Security & Cross-Repo Contract Regression Tests for MeowRAG.
+ * Audited Security, Transport & Cross-Repo Contract Regression Tests for MeowRAG.
  */
 
 import crypto from "node:crypto";
@@ -121,7 +121,7 @@ function buildMinimalZipWithFlags(options: {
   return Buffer.concat([local, nameBuf, options.data, centralBuf, eocd]);
 }
 
-describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () => {
+describe("Audited Security, Transport & Cross-Repo Contract Regression Suite", () => {
   it("streams full SSE frames (plan_updated -> token_delta -> completed) over real HTTP listen + fetch and validates /v1/sessions", async () => {
     const container = await ServiceContainer.createLocalOffline({
       initialDocuments: buildMinimalSampleDocuments(),
@@ -573,7 +573,7 @@ describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () =
     expect(partialMeta["status"]).toBe(ContentStatus.PARTIAL);
     expect(partialMeta["failed_pages"]).toEqual([2]);
 
-    // RedisEventStore always calls variadic xadd(key, "*", ...flatArgs)
+    // RedisEventStore passes MAXLEN ~ <cap> "*" ...flatArgs
     const xaddCalls: unknown[][] = [];
     let seqCounter = 0;
     const fakeRedis: RedisStreamClientLike = {
@@ -595,10 +595,10 @@ describe("Audited Parity, Security & Cross-Repo Contract Regression Suite", () =
     const redisStore = new RedisEventStore(fakeRedis);
     await redisStore.append("run_1", "plan_updated", { ok: true });
     expect(xaddCalls).toHaveLength(1);
-    expect(xaddCalls[0]![1]).toBe("*");
+    expect(xaddCalls[0]!.slice(1, 5)).toEqual(["MAXLEN", "~", "10000", "*"]);
     expect(xaddCalls[0]).toContain("event_type");
 
-    // splitLines matches Python str.splitlines()
+    // splitLines handles LF and CRLF without phantom trailing empty lines
     expect(splitLines("")).toEqual([]);
     expect(splitLines("a\nb\n")).toEqual(["a", "b"]);
     expect(splitLines("a\r\nb\r\n")).toEqual(["a", "b"]);

@@ -3,6 +3,7 @@
  */
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -18,6 +19,60 @@ import {
 } from "../harness/capabilities/policy-and-authz.js";
 
 const execFileAsync = promisify(execFile);
+const SAFE_CHECKPOINT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function writeAtomicNoFollow(target: string, content: Buffer | string): void {
+  const parentDir = path.dirname(target);
+  fs.mkdirSync(parentDir, { recursive: true });
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) {
+      throw new PolicyDeniedError(`Refusing to overwrite symlink target '${target}'.`, {
+        ruleId: "WORKSPACE_SYMLINK_DENY",
+      });
+    }
+  } catch (err) {
+    if (err instanceof PolicyDeniedError) throw err;
+    // Target does not exist yet
+  }
+  const suffix = crypto.randomBytes(8).toString("hex");
+  const tmp = path.join(parentDir, `.${path.basename(target)}.tmp.${process.pid}.${suffix}`);
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(tmp, flags, 0o600);
+  try {
+    if (typeof content === "string") {
+      fs.writeSync(fd, content, undefined, "utf8");
+    } else {
+      fs.writeSync(fd, content);
+    }
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
 
 function compareCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -192,34 +247,47 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
       });
     }
     let candidate: string;
+    let segmentsToWalk: string[];
     if (path.isAbsolute(relPath)) {
-      candidate = relPath;
+      candidate = path.resolve(relPath);
+      const relFromRoot = path.relative(this._root, candidate);
+      if (
+        relFromRoot === ".." ||
+        relFromRoot.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relFromRoot)
+      ) {
+        // Also check through assertPathContained so error ruleId/message matches contract
+        assertPathContained(this._root, relPath);
+      }
+      segmentsToWalk = relFromRoot ? relFromRoot.split(/[\\/]+/) : [];
     } else {
       candidate = path.join(this._root, relPath);
-      let walk = this._root;
-      const parts = relPath.split(/[\\/]+/);
-      for (const part of parts) {
-        if (part === "" || part === ".") continue;
-        if (part === "..") {
+      segmentsToWalk = relPath.split(/[\\/]+/);
+    }
+
+    let walk = this._root;
+    for (const part of segmentsToWalk) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        throw new PolicyDeniedError(
+          `Parent traversal '..' forbidden in workspace path '${relPath}'.`,
+          { ruleId: "WORKSPACE_TRAVERSAL_DENY" },
+        );
+      }
+      walk = path.join(walk, part);
+      try {
+        if (fs.lstatSync(walk).isSymbolicLink()) {
           throw new PolicyDeniedError(
-            `Parent traversal '..' forbidden in workspace path '${relPath}'.`,
-            { ruleId: "WORKSPACE_TRAVERSAL_DENY" },
+            `Symlink component blocked in workspace path '${relPath}'.`,
+            { ruleId: "WORKSPACE_SYMLINK_DENY" },
           );
         }
-        walk = path.join(walk, part);
-        try {
-          if (fs.lstatSync(walk).isSymbolicLink()) {
-            throw new PolicyDeniedError(
-              `Symlink component blocked in workspace path '${relPath}'.`,
-              { ruleId: "WORKSPACE_SYMLINK_DENY" },
-            );
-          }
-        } catch (err) {
-          if (err instanceof PolicyDeniedError) throw err;
-          // Non-existent intermediate path is fine for write creation.
-        }
+      } catch (err) {
+        if (err instanceof PolicyDeniedError) throw err;
+        // Non-existent intermediate path is fine for write creation.
       }
     }
+
     const resolved = assertPathContained(this._root, candidate);
     const canonicalRel = toPosixRelative(this._root, resolved);
     if (isProtectedPath(canonicalRel)) {
@@ -304,17 +372,20 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
   ): Record<string, unknown> {
     const [target, rel] = this.safeResolveSync(relPath);
     if (fs.existsSync(target)) {
-      const currentMtime = statMtimeMs(fs.statSync(target, { bigint: true }));
+      const st = fs.lstatSync(target, { bigint: true });
+      if (st.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Symlink component blocked in workspace path '${relPath}'.`, {
+          ruleId: "WORKSPACE_SYMLINK_DENY",
+        });
+      }
+      const currentMtime = statMtimeMs(st);
       this.read_tracker.assertReadAndFresh(rel, {
         currentMtimeMs: currentMtime,
         expectedMtimeMs,
       });
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const tmp = path.join(path.dirname(target), `.${path.basename(target)}.tmp.${process.pid}`);
-    fs.writeFileSync(tmp, content, "utf8");
-    fs.renameSync(tmp, target);
-    const newMtime = statMtimeMs(fs.statSync(target, { bigint: true }));
+    writeAtomicNoFollow(target, content);
+    const newMtime = statMtimeMs(fs.lstatSync(target, { bigint: true }));
     this.read_tracker.markRead(rel, newMtime);
     return {
       path: rel,
@@ -470,7 +541,8 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     for (const f of files) {
       const rel = toPosixRelative(this._root, f);
       if (isProtectedPath(rel)) continue;
-      const text = fs.readFileSync(f, "utf8");
+      const [raw] = this.readBytesNofollowSync(f);
+      const text = raw.toString("utf8");
       const lines = splitLines(text);
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i]!;
@@ -614,17 +686,48 @@ export class WorkspaceCheckpointer {
     return fs.existsSync(path.join(this.root, ".git"));
   }
 
+  private static assertValidCheckpointId(checkpointId: string): void {
+    if (!SAFE_CHECKPOINT_ID_RE.test(checkpointId)) {
+      throw new PolicyDeniedError(
+        `Invalid checkpointId '${checkpointId}': must match /^[A-Za-z0-9_-]{1,64}$/.`,
+        { ruleId: "INVALID_CHECKPOINT_ID" },
+      );
+    }
+  }
+
+  private hardenedGitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      ...extra,
+    };
+  }
+
+  private static hardenedGitArgs(args: readonly string[]): string[] {
+    return ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
+  }
+
   public async capture(checkpointId: string): Promise<string> {
+    WorkspaceCheckpointer.assertValidCheckpointId(checkpointId);
     if (this.isGitRepo()) {
       const indexFile = path.join(this.root, ".git", `meowflow_idx_${checkpointId}`);
-      const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+      const env = this.hardenedGitEnv({ GIT_INDEX_FILE: indexFile });
       try {
-        await execFileAsync("git", ["add", "-A"], { cwd: this.root, env });
-        const { stdout } = await execFileAsync("git", ["write-tree"], {
+        await execFileAsync("git", WorkspaceCheckpointer.hardenedGitArgs(["add", "-A"]), {
           cwd: this.root,
           env,
-          encoding: "utf8",
         });
+        const { stdout } = await execFileAsync(
+          "git",
+          WorkspaceCheckpointer.hardenedGitArgs(["write-tree"]),
+          {
+            cwd: this.root,
+            env,
+            encoding: "utf8",
+          },
+        );
         const tree = stdout.trim();
         this.gitRefs.set(checkpointId, tree);
         return tree;
@@ -640,7 +743,14 @@ export class WorkspaceCheckpointer {
     for (const p of walkFilesRecursive(this.root)) {
       const rel = toPosixRelative(this.root, p);
       if (isProtectedPath(rel)) continue;
-      const bytes = fs.readFileSync(p);
+      const nofollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+      const fd = fs.openSync(p, fs.constants.O_RDONLY | nofollowFlag);
+      let bytes: Buffer;
+      try {
+        bytes = fs.readFileSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       files.set(rel, bytes);
       hashes[rel] = sha256Hex(bytes);
     }
@@ -649,11 +759,17 @@ export class WorkspaceCheckpointer {
   }
 
   public async restore(checkpointId: string): Promise<void> {
+    WorkspaceCheckpointer.assertValidCheckpointId(checkpointId);
     const gitTree = this.gitRefs.get(checkpointId);
     if (gitTree && this.isGitRepo()) {
-      await execFileAsync("git", ["read-tree", "--reset", "-u", gitTree], {
-        cwd: this.root,
-      });
+      await execFileAsync(
+        "git",
+        WorkspaceCheckpointer.hardenedGitArgs(["read-tree", "--reset", "-u", gitTree]),
+        {
+          cwd: this.root,
+          env: this.hardenedGitEnv(),
+        },
+      );
       return;
     }
     const snapshot = this.snapshots.get(checkpointId);
@@ -668,9 +784,23 @@ export class WorkspaceCheckpointer {
       }
     }
     for (const [rel, content] of snapshot.entries()) {
-      const dest = path.join(this.root, rel);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, content);
+      const dest = assertPathContained(this.root, path.join(this.root, rel));
+      let walk = this.root;
+      for (const part of rel.split("/")) {
+        if (!part || part === ".") continue;
+        walk = path.join(walk, part);
+        try {
+          if (fs.lstatSync(walk).isSymbolicLink()) {
+            throw new PolicyDeniedError(
+              `Symlink component blocked during checkpoint restore: '${rel}'.`,
+              { ruleId: "WORKSPACE_SYMLINK_DENY" },
+            );
+          }
+        } catch (err) {
+          if (err instanceof PolicyDeniedError) throw err;
+        }
+      }
+      writeAtomicNoFollow(dest, content);
     }
   }
 }

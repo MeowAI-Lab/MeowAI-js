@@ -11,7 +11,7 @@
 
 import crypto from "node:crypto";
 
-import { resolveAllowedHosts } from "@meowai/core";
+import { isDevEnvironment, resolveAllowedHosts, validateProductionSecret } from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { RequestContext } from "../domain/context.js";
@@ -19,6 +19,91 @@ import { AuthContextError } from "../domain/errors.js";
 
 export const DEFAULT_DEV_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowrag.local/api";
+
+export function resolveRuntimeEnvironment(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit =
+    env["MEOWRAG_ENVIRONMENT"] ??
+    env["MEOWRAG_ENV"] ??
+    env["MEOW_ENVIRONMENT"] ??
+    env["MEOW_ENV"];
+  if (explicit !== undefined && explicit.trim() !== "") {
+    return explicit.trim();
+  }
+  if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
+    return "production";
+  }
+  return "dev";
+}
+
+export function resolveJwtSecret(options: {
+  secret?: string | null;
+  envVarName?: string;
+  devFallback?: string;
+  environment?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string {
+  const env = options.env ?? process.env;
+  const envVarName = options.envVarName ?? "MEOWRAG_JWT_SECRET";
+  const devFallback = options.devFallback ?? DEFAULT_DEV_JWT_SECRET;
+  const runtimeEnv = options.environment ?? resolveRuntimeEnvironment(env);
+
+  let candidate: string | undefined;
+  if (options.secret !== undefined && options.secret !== null) {
+    candidate = options.secret;
+  } else {
+    const fromEnv = env[envVarName];
+    if (fromEnv !== undefined && fromEnv.trim() !== "") {
+      candidate = fromEnv;
+    } else if (isDevEnvironment(runtimeEnv)) {
+      candidate = devFallback;
+    }
+  }
+
+  if (!isDevEnvironment(runtimeEnv)) {
+    if (!candidate || !candidate.trim()) {
+      throw new Error(
+        `FAIL_CLOSED_SECRET_VIOLATION: ${envVarName} must be explicitly configured in '${runtimeEnv}'.`,
+      );
+    }
+    if (candidate.trim() === devFallback) {
+      throw new Error(
+        `FAIL_CLOSED_SECRET_VIOLATION: dev fallback ${envVarName} is forbidden in '${runtimeEnv}'.`,
+      );
+    }
+    validateProductionSecret(candidate, {
+      fieldName: envVarName,
+      environment: runtimeEnv,
+      minLength: 32,
+    });
+  }
+
+  return candidate ?? devFallback;
+}
+
+export function extractHostnameFromHostHeader(rawHost: string | undefined): string | null {
+  const trimmed = (rawHost ?? "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@") ||
+    /\s/.test(trimmed)
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    return hostname || null;
+  } catch {
+    return null;
+  }
+}
 
 const HMAC_ALG_MAP: Readonly<Record<string, string>> = {
   HS256: "sha256",
@@ -103,11 +188,17 @@ export class BearerAuthVerifier {
       secret?: string;
       expectedAudience?: string;
       algorithms?: readonly string[];
+      environment?: string;
+      env?: NodeJS.ProcessEnv;
     } = {},
   ) {
-    this.secret =
-      options.secret ??
-      (process.env["MEOWRAG_JWT_SECRET"] || DEFAULT_DEV_JWT_SECRET);
+    this.secret = resolveJwtSecret({
+      secret: options.secret,
+      envVarName: "MEOWRAG_JWT_SECRET",
+      devFallback: DEFAULT_DEV_JWT_SECRET,
+      environment: options.environment,
+      env: options.env,
+    });
     this.expectedAudience = options.expectedAudience ?? DEFAULT_RESOURCE_AUD;
     this.algorithms = new Set(options.algorithms ?? ["HS256"]);
   }
@@ -221,9 +312,10 @@ export function registerDnsRebindingGuard(
   } = {},
 ): void {
   const allowedHosts = new Set(
-    options.allowedHosts
-      ? [...options.allowedHosts].map((h) => h.toLowerCase())
-      : [...resolveAllowedHosts("meowrag")].map((h) => h.toLowerCase()),
+    (options.allowedHosts
+      ? [...options.allowedHosts]
+      : [...resolveAllowedHosts("meowrag")]
+    ).map((h) => h.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "")),
   );
   const allowedOrigins = new Set(
     options.allowedOrigins
@@ -239,12 +331,13 @@ export function registerDnsRebindingGuard(
   );
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost = String(request.headers["host"] ?? "");
-    const hostHeader = (rawHost.split(":")[0] ?? "").trim().toLowerCase();
-    if (hostHeader && !allowedHosts.has(hostHeader)) {
+    const rawHost =
+      typeof request.headers["host"] === "string" ? request.headers["host"] : undefined;
+    const hostHeader = extractHostnameFromHostHeader(rawHost);
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
       return reply.status(403).send({
         error: "DNS_REBINDING_BLOCKED",
-        message: "Disallowed Host header.",
+        message: "Missing or disallowed Host header.",
       });
     }
 

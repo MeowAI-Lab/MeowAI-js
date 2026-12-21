@@ -68,11 +68,15 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
     });
     const asyncSpy = vi.spyOn(guard, "validateAndPinAsync");
     const syncSpy = vi.spyOn(guard, "validateAndPin");
-    const app = createEgressProxyApp({ dns_guard: guard });
+    const app = createEgressProxyApp({
+      dns_guard: guard,
+      control_token: "meowhub-dev-admin-token",
+    });
     try {
       const resp = await app.inject({
         method: "POST",
         url: "/proxy/forward",
+        headers: { authorization: "Bearer meowhub-dev-admin-token" },
         payload: {
           method: "GET",
           url: "https://api.openai.com/v1/models",
@@ -86,7 +90,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
     }
   });
 
-  it("2. loadTrustedRulesFromBaseRef blocks symlink pointing outside repo fail-closed", () => {
+  it("2. loadTrustedRulesFromBaseRef blocks symlink pointing outside repo fail-closed", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mh-symlink-rules-"));
     try {
       const repoDir = path.join(tmpDir, "repo");
@@ -95,7 +99,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       fs.writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_REPO", "utf8");
       fs.symlinkSync(outsideSecret, path.join(repoDir, "AGENTS.md"));
 
-      const blocked = loadTrustedRulesFromBaseRef(repoDir, {
+      const blocked = await loadTrustedRulesFromBaseRef(repoDir, {
         rules_path: "AGENTS.md",
         is_untrusted_pr: false,
       });
@@ -103,7 +107,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
 
       // Legitimate in-repo file still loads normally
       fs.writeFileSync(path.join(repoDir, "CLAUDE.md"), "SAFE_IN_REPO_RULES", "utf8");
-      const allowed = loadTrustedRulesFromBaseRef(repoDir, {
+      const allowed = await loadTrustedRulesFromBaseRef(repoDir, {
         rules_path: "CLAUDE.md",
         is_untrusted_pr: false,
       });
@@ -144,9 +148,11 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       expect(rateLimited.statusCode).toBe(429);
 
       // POST /v1/sessions uses req.prompt || req.query || null
+      const adminHdr = { authorization: `Bearer ${app.runtime.settings.admin_bearer_token}` };
       const created = await app.inject({
         method: "POST",
         url: "/v1/sessions",
+        headers: adminHdr,
         payload: { prompt: "", query: "hello-from-query" },
       });
       expect(created.statusCode).toBe(200);
@@ -158,6 +164,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       const badSince = await app.inject({
         method: "GET",
         url: `/v1/sessions/${sid}/history?since_seq=abc`,
+        headers: adminHdr,
       });
       expect(badSince.statusCode).toBe(422);
     } finally {
@@ -189,6 +196,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
   it("3b. POST /v1/sessions/:id/prompt maps UnpricedModelError -> 404, BudgetExceededError -> 429 & unexpected -> 500", async () => {
     const rt = new MeowHubRuntime(new HubSettings());
     const app = createControlApp(rt);
+    const adminHdr = { authorization: `Bearer ${rt.settings.admin_bearer_token}` };
     try {
       // Unpriced model session -> 404
       const unpricedRec = await rt.createHostedSession({
@@ -198,6 +206,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       const rUnpriced = await app.inject({
         method: "POST",
         url: `/v1/sessions/${unpricedRec.session_id}/prompt`,
+        headers: adminHdr,
         payload: { prompt: "hi" },
       });
       expect(rUnpriced.statusCode).toBe(404);
@@ -217,6 +226,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       const rBudget = await app.inject({
         method: "POST",
         url: `/v1/sessions/${tightRec.session_id}/prompt`,
+        headers: adminHdr,
         payload: { prompt: "exceed tiny budget" },
       });
       expect(rBudget.statusCode).toBe(429);
@@ -226,6 +236,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       const rUnexpected = await app.inject({
         method: "POST",
         url: `/v1/sessions/${tightRec.session_id}/prompt`,
+        headers: adminHdr,
         payload: { prompt: "boom" },
       });
       expect(rUnexpected.statusCode).toBe(500);

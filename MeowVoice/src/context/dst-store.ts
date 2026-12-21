@@ -34,6 +34,23 @@ class AsyncMutex {
   }
 }
 
+const FORBIDDEN_SLOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function mergeSafeSlots(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+): void {
+  for (const [k, v] of Object.entries(source)) {
+    if (FORBIDDEN_SLOT_KEYS.has(k)) continue;
+    Object.defineProperty(target, k, {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+}
+
 export class ExternalDstStore {
   public readonly rotation_seconds: number;
   private readonly states = new Map<string, DialogStateTracker>();
@@ -53,7 +70,7 @@ export class ExternalDstStore {
       if (!existing) {
         existing = createDialogStateTracker({
           session_id: sessionId,
-          tenant_id: options.tenantId ?? "org-default",
+          tenant_id: options.tenantId ?? "tenant_default",
         });
         this.states.set(sessionId, existing);
         this.sessionStartedAt.set(sessionId, performance.now() / 1000);
@@ -105,7 +122,12 @@ export class ExternalDstStore {
         state.entity_id = options.entityId;
       }
       if (options.slots) {
-        Object.assign(state.verified_slots, options.slots);
+        if (Object.getPrototypeOf(state.verified_slots) !== null) {
+          const safe = Object.create(null) as Record<string, unknown>;
+          mergeSafeSlots(safe, state.verified_slots);
+          state.verified_slots = safe;
+        }
+        mergeSafeSlots(state.verified_slots, options.slots);
       }
       if (options.consentRecord !== undefined && options.consentRecord !== null) {
         state.consent_records.push(options.consentRecord);
@@ -160,5 +182,17 @@ export class ExternalDstStore {
         carryover_system_prompt: carryover,
       });
     });
+  }
+
+  public async deleteSession(sessionId: string): Promise<boolean> {
+    return await this.mutex.runExclusive(() => {
+      const existed = this.states.delete(sessionId);
+      this.sessionStartedAt.delete(sessionId);
+      return existed;
+    });
+  }
+
+  public get session_count(): number {
+    return this.states.size;
   }
 }

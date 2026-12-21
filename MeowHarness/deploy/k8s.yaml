@@ -12,19 +12,46 @@ spec:
       labels:
         app: meowharness
     spec:
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: meowharness
-          image: meowharness-js:0.1.0
+          image: meowai/meowharness-js:0.1.0
           ports:
             - containerPort: 8090
+          env:
+            - name: MEOWHARNESS_SQLITE_PATH
+              value: /data/meowharness.db
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 10
+            periodSeconds: 20
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -55,6 +82,16 @@ spec:
     matchLabels:
       app: meowharness
   policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["meowconsole", "meowhub", "ingress-gateway"]
+      ports:
+        - protocol: TCP
+          port: 8090
   egress:
     - to:
         - ipBlock:

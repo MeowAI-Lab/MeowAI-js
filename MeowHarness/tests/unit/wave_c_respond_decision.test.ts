@@ -6,13 +6,19 @@ import { describe, expect, it } from "vitest";
 
 import {
   DeterministicLocalHarnessLLM,
+  MeowHarnessService,
+  PermissionMode,
   PermissionTier,
   Principal,
   PureHarnessLoop,
+  ScriptedLLM,
+  StopReason,
   type ToolProtocol,
   ToolResultEnvelope,
   ToolSpec,
   createApp,
+  createMessage,
+  createModelResponse,
   createToolCall,
 } from "../../src/index.js";
 
@@ -65,33 +71,75 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
     expect(String(data["response_text"])).toContain("skip tool");
   });
 
-  it("POST /v1/runs/{run_id}/resume accepts respond, rejects empty text, and updates run answer", async () => {
-    const app = createApp();
+  it("POST /v1/runs/{run_id}/resume verifies pending ticket, rejects empty text/mismatches/replays, and updates run answer", async () => {
+    const riskyTool = new CountingRiskyTool();
+    const makeApprovalResponse = () =>
+      createModelResponse({
+        response_id: "r_apv",
+        model: "act-coder",
+        provider: "scripted",
+        message: createMessage({
+          message_id: "m_apv",
+          role: "assistant",
+          tool_calls: [
+            createToolCall({
+              call_id: "tc_rel",
+              name: "deploy_release",
+              arguments: { release_id: "rel_1" },
+            }),
+          ],
+        }),
+        stop_reason: StopReason.TOOL_USE,
+      });
+    const svc = new MeowHarnessService({
+      llm: new ScriptedLLM([makeApprovalResponse(), makeApprovalResponse()]),
+      tools: [riskyTool],
+    });
+    const app = createApp(svc);
     const auth = { authorization: "Bearer dev-eng-token" };
     try {
-      const start = await app.inject({
+      const start1 = await app.inject({
         method: "POST",
         url: "/v1/runs",
-        payload: { prompt: "Inspect workspace" },
+        payload: { prompt: "Deploy release 1", mode: PermissionMode.DEFAULT },
         headers: auth,
       });
-      expect(start.statusCode).toBe(200);
-      const runId = String(start.json()["run_id"]);
+      expect(start1.statusCode).toBe(200);
+      const body1 = start1.json() as Record<string, unknown>;
+      expect(body1["status"]).toBe("requires_action");
+      const runId1 = String(body1["run_id"]);
+      const ticketId1 = String(body1["pending_ticket_id"]);
+      expect(ticketId1).toBe("apv_deploy_release");
+      expect(riskyTool.side_effect_calls).toBe(0);
 
+      // Wrong ticket_id MUST be rejected fail-closed (403)
+      const wrongTicket = await app.inject({
+        method: "POST",
+        url: `/v1/runs/${runId1}/resume`,
+        payload: {
+          ticket_id: "forged_ticket",
+          decision: "respond",
+          response_text: "Forged reply",
+        },
+        headers: auth,
+      });
+      expect(wrongTicket.statusCode).toBe(403);
+
+      // Empty response_text + empty reason MUST be rejected (403)
       const bad = await app.inject({
         method: "POST",
-        url: `/v1/runs/${runId}/resume`,
-        payload: { ticket_id: "tkt_1", decision: "respond", response_text: "" },
+        url: `/v1/runs/${runId1}/resume`,
+        payload: { ticket_id: ticketId1, decision: "respond", response_text: "" },
         headers: auth,
       });
       expect(bad.statusCode).toBe(403);
 
-      // Empty response_text="" MUST fall back to non-empty reason
+      // Empty response_text="" MUST fall back to non-empty reason and consume ticket
       const fallbackReason = await app.inject({
         method: "POST",
-        url: `/v1/runs/${runId}/resume`,
+        url: `/v1/runs/${runId1}/resume`,
         payload: {
-          ticket_id: "tkt_fallback",
+          ticket_id: ticketId1,
           decision: "respond",
           response_text: "",
           reason: "Operator answered directly via reason fallback.",
@@ -103,11 +151,36 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
         "Operator answered directly via reason fallback.",
       );
 
+      // Replaying the already-consumed ticket MUST be rejected (403)
+      const replay = await app.inject({
+        method: "POST",
+        url: `/v1/runs/${runId1}/resume`,
+        payload: {
+          ticket_id: ticketId1,
+          decision: "respond",
+          response_text: "Second replay attempt",
+        },
+        headers: auth,
+      });
+      expect(replay.statusCode).toBe(403);
+
+      // Second paused run resolved directly with response_text
+      const start2 = await app.inject({
+        method: "POST",
+        url: "/v1/runs",
+        payload: { prompt: "Deploy release 2", mode: PermissionMode.DEFAULT },
+        headers: auth,
+      });
+      expect(start2.statusCode).toBe(200);
+      const body2 = start2.json() as Record<string, unknown>;
+      const runId2 = String(body2["run_id"]);
+      const ticketId2 = String(body2["pending_ticket_id"]);
+
       const ok = await app.inject({
         method: "POST",
-        url: `/v1/runs/${runId}/resume`,
+        url: `/v1/runs/${runId2}/resume`,
         payload: {
-          ticket_id: "tkt_1",
+          ticket_id: ticketId2,
           decision: "respond",
           response_text: "Direct human response bypassing high-risk tool.",
         },
@@ -115,6 +188,7 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
       });
       expect(ok.statusCode).toBe(200);
       expect(ok.json()["answer"]).toBe("Direct human response bypassing high-risk tool.");
+      expect(riskyTool.side_effect_calls).toBe(0);
     } finally {
       await app.close();
     }

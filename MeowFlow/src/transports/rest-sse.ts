@@ -89,12 +89,22 @@ export function registerFlowRestRoutes(
   app.get("/healthz", healthHandler);
   app.get("/health", healthHandler);
 
-  app.get("/readyz", async () => ({
-    status: "ready",
-    ready: true,
-    service: "MeowFlow",
-    kill_switch: service.control_plane.level,
-  }));
+  app.get("/readyz", async (_request, reply) => {
+    if (service.control_plane.level === KillSwitchLevel.GLOBAL_KILL) {
+      return reply.code(503).send({
+        status: "not_ready",
+        ready: false,
+        service: "MeowFlow",
+        kill_switch: service.control_plane.level,
+      });
+    }
+    return {
+      status: "ready",
+      ready: true,
+      service: "MeowFlow",
+      kill_switch: service.control_plane.level,
+    };
+  });
 
   app.get("/.well-known/oauth-protected-resource", async () =>
     service.oauth_config.metadataDocument(),

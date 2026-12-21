@@ -21,6 +21,7 @@ import {
   createToolResult,
 } from "../domain/models.js";
 import { DeterministicEnv, canonicalJsonBytes } from "../domain/ports.js";
+import { assertPathContained, assertSafeStorageId } from "../vehicles/workspace/fs-and-repomap.js";
 
 export type TranscriptEntryKind = "message" | "progress" | "compact_boundary" | "rewind_marker";
 
@@ -152,9 +153,10 @@ export class EventSourcedTranscriptStore {
   public constructor(storeDir: string, options: { env?: DeterministicEnv | null } = {}) {
     this.dir = path.resolve(storeDir);
     fs.mkdirSync(this.dir, { recursive: true });
-    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "tr" });
+    this.env = options.env ?? new DeterministicEnv();
     this.db = new DatabaseSync(path.join(this.dir, "sessions_fts.sqlite3"));
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode=WAL;
       CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
         tenant_id UNINDEXED,
@@ -175,8 +177,13 @@ export class EventSourcedTranscriptStore {
     this.db.close();
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
   private jsonlPath(sessionId: string): string {
-    return path.join(this.dir, `${sessionId}.v1.jsonl`);
+    const safeId = assertSafeStorageId(sessionId, "session_id");
+    return assertPathContained(this.dir, path.join(this.dir, `${safeId}.v1.jsonl`));
   }
 
   public append(options: {

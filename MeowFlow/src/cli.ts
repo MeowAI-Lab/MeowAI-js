@@ -12,10 +12,24 @@ import {
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
+import { FlowSettings } from "./config.js";
 import { createApp } from "./transports/app.js";
 import { buildMcpServer } from "./transports/mcp-server.js";
 import { MeowFlowService } from "./transports/service.js";
 import { MEOWFLOW_VERSION } from "./version.js";
+
+function installShutdownSignals(cleanup: () => Promise<void>): void {
+  let shuttingDown = false;
+  const handler = (sig: NodeJS.Signals): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void cleanup().finally(() => {
+      process.exit(sig === "SIGINT" ? 130 : 0);
+    });
+  };
+  process.once("SIGINT", handler);
+  process.once("SIGTERM", handler);
+}
 
 function parsePortStrict(raw: string): number {
   const trimmed = raw.trim();
@@ -113,16 +127,26 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   if (cmd === "serve") {
     const logger = configureRuntimeLogging("MeowFlow", { level: "INFO" });
     const parsed = parseServeArgs(argv.slice(1));
-    assertSingleWorkerForSqlite({
-      databaseUrl: process.env["DATABASE_URL"] ?? null,
-      sqlitePath: parsed.sqlitePath,
-    });
-    const service = new MeowFlowService({ sqlitePath: parsed.sqlitePath });
-    const app = createApp(service);
-    await app.listen({ host: parsed.host, port: parsed.port });
-    logger.info("MeowFlow HTTP+MCP server listening", {
+    const settings = new FlowSettings({
       host: parsed.host,
       port: parsed.port,
+      sqlite_path: parsed.sqlitePath,
+    });
+    assertSingleWorkerForSqlite({
+      databaseUrl: settings.database_url ?? process.env["DATABASE_URL"] ?? null,
+      sqlitePath: parsed.sqlitePath,
+    });
+    const service = new MeowFlowService({ settings, sqlitePath: parsed.sqlitePath });
+    const app = createApp(service);
+    installShutdownSignals(async () => {
+      logger.info("MeowFlow shutting down gracefully");
+      await app.close();
+    });
+    await app.listen({ host: settings.host, port: settings.port });
+    logger.info("MeowFlow HTTP+MCP server listening", {
+      host: settings.host,
+      port: settings.port,
+      environment: settings.environment,
       sqlite_path: parsed.sqlitePath,
     });
     return 0;
@@ -131,8 +155,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   if (cmd === "mcp-stdio") {
     configureRuntimeLogging("MeowFlow", { level: "INFO" });
     const parsed = parseServeArgs(argv.slice(1));
-    const service = new MeowFlowService({ sqlitePath: parsed.sqlitePath });
+    const settings = new FlowSettings({ sqlite_path: parsed.sqlitePath });
+    const service = new MeowFlowService({ settings, sqlitePath: parsed.sqlitePath });
     const mcp = buildMcpServer(service);
+    installShutdownSignals(async () => {
+      await mcp.close();
+      await service.aclose();
+    });
     const transport = new StdioServerTransport();
     await mcp.connect(transport);
     return 0;

@@ -100,6 +100,8 @@ export class NodeContext {
   public readonly effect_ledger: EffectLedger;
   public resume_command: ResumeCommand | null;
   public readonly send_payload: Record<string, unknown> | null;
+  public readonly signal: AbortSignal | null;
+  private readonly steerQueue: string[];
   private readonly events: RunEvent[];
   private sideEffectsInNode = 0;
 
@@ -115,6 +117,8 @@ export class NodeContext {
     effectLedger: EffectLedger;
     resumeCommand?: ResumeCommand | null;
     sendPayload?: Record<string, unknown> | null;
+    signal?: AbortSignal | null;
+    steerQueue?: string[];
     events: RunEvent[];
   }) {
     this.thread_id = options.threadId;
@@ -128,7 +132,13 @@ export class NodeContext {
     this.effect_ledger = options.effectLedger;
     this.resume_command = options.resumeCommand ?? null;
     this.send_payload = options.sendPayload ?? null;
+    this.signal = options.signal ?? null;
+    this.steerQueue = options.steerQueue ?? [];
     this.events = options.events;
+  }
+
+  public drainSteers(): string[] {
+    return this.steerQueue.splice(0, this.steerQueue.length);
   }
 
   public emitEvent(eventType: string, payload?: Record<string, unknown> | null): RunEvent {
@@ -499,6 +509,30 @@ export class CompiledGraph {
     return out;
   }
 
+  private extractBaseSnapshots(checkpoint: CheckpointRecord): Map<string, [number, unknown[]]> {
+    const snapshots = new Map<string, [number, unknown[]]>();
+    for (const [chName, ch] of Object.entries(this.schema.channels)) {
+      if (!(ch instanceof DeltaChannel)) continue;
+      const rawVal = checkpoint.state[chName];
+      if (
+        rawVal &&
+        typeof rawVal === "object" &&
+        !Array.isArray(rawVal) &&
+        (rawVal as Record<string, unknown>)["__delta_ref__"] === true
+      ) {
+        const refObj = rawVal as Record<string, unknown>;
+        const baseStep = Number(refObj["base_step"]);
+        const baseItems = Array.isArray(refObj["base_snapshot"])
+          ? structuredClone(refObj["base_snapshot"] as unknown[])
+          : [];
+        snapshots.set(chName, [baseStep, baseItems]);
+      } else if (Array.isArray(rawVal)) {
+        snapshots.set(chName, [checkpoint.step, structuredClone(rawVal)]);
+      }
+    }
+    return snapshots;
+  }
+
   private async reconstructState(options: {
     threadId: string;
     checkpoint: CheckpointRecord;
@@ -666,6 +700,8 @@ export class CompiledGraph {
       ownerId?: string;
       recursionLimit?: number;
       doubleTexting?: DoubleTextingStrategy;
+      signal?: AbortSignal | null;
+      steerQueue?: string[];
     },
   ): Promise<GraphRunResult> {
     const ownerId = options.ownerId ?? "worker_1";
@@ -674,6 +710,7 @@ export class CompiledGraph {
 
     // FLOW-05: Atomic Double-Texting admission check + reservation under per-thread admission lock!
     let rollbackTarget: string | null = null;
+    let rollbackToFresh = false;
     let activeRef: ActiveThreadRun | null = null;
 
     for (;;) {
@@ -682,6 +719,7 @@ export class CompiledGraph {
           reserved: ActiveThreadRun | null;
           waitTarget: ActiveThreadRun | null;
           nextRollback: string | null;
+          nextRollbackFresh: boolean;
         }> => {
           const existing = this.activeRuns.get(options.threadId);
           if (existing !== undefined && !existing.done_event.isSet()) {
@@ -692,7 +730,12 @@ export class CompiledGraph {
             }
             if (doubleTexting === DoubleTextingStrategy.INTERRUPT) {
               existing.cancel_event.set();
-              return { reserved: null, waitTarget: existing, nextRollback: rollbackTarget };
+              return {
+                reserved: null,
+                waitTarget: existing,
+                nextRollback: rollbackTarget,
+                nextRollbackFresh: rollbackToFresh,
+              };
             }
             if (doubleTexting === DoubleTextingStrategy.ROLLBACK) {
               existing.cancel_event.set();
@@ -700,9 +743,15 @@ export class CompiledGraph {
                 reserved: null,
                 waitTarget: existing,
                 nextRollback: existing.rollback_checkpoint_id,
+                nextRollbackFresh: existing.rollback_checkpoint_id === null,
               };
             }
-            return { reserved: null, waitTarget: existing, nextRollback: rollbackTarget };
+            return {
+              reserved: null,
+              waitTarget: existing,
+              nextRollback: rollbackTarget,
+              nextRollbackFresh: rollbackToFresh,
+            };
           }
           const created: ActiveThreadRun = {
             run_id: this.env.id_gen.nextId("run"),
@@ -711,10 +760,16 @@ export class CompiledGraph {
             rollback_checkpoint_id: rollbackTarget,
           };
           this.activeRuns.set(options.threadId, created);
-          return { reserved: created, waitTarget: null, nextRollback: rollbackTarget };
+          return {
+            reserved: created,
+            waitTarget: null,
+            nextRollback: rollbackTarget,
+            nextRollbackFresh: rollbackToFresh,
+          };
         },
       );
       rollbackTarget = outcome.nextRollback;
+      rollbackToFresh = outcome.nextRollbackFresh;
       if (outcome.reserved !== null) {
         activeRef = outcome.reserved;
         break;
@@ -737,14 +792,22 @@ export class CompiledGraph {
         }
         this.effect_ledger.assertSafeToAdvance(options.threadId);
 
-        const latest = rollbackTarget
-          ? await this.runtime.loadCheckpointRecord({
-              threadId: options.threadId,
-              checkpointId: rollbackTarget,
-            })
-          : await this.runtime.loadLatestRecord({ threadId: options.threadId });
+        const latest = rollbackToFresh
+          ? null
+          : rollbackTarget
+            ? await this.runtime.loadCheckpointRecord({
+                threadId: options.threadId,
+                checkpointId: rollbackTarget,
+              })
+            : await this.runtime.loadLatestRecord({ threadId: options.threadId });
 
-        if (latest !== null && latest.next_nodes.length > 0 && latest.pending_interrupt === null) {
+        if (
+          !rollbackToFresh &&
+          rollbackTarget === null &&
+          latest !== null &&
+          latest.next_nodes.length > 0 &&
+          latest.pending_interrupt === null
+        ) {
           let state = await this.reconstructState({
             threadId: options.threadId,
             checkpoint: latest,
@@ -766,6 +829,9 @@ export class CompiledGraph {
             resumeCommand: null,
             recoverCheckpointId: latest.checkpoint_id,
             preReservedActive: activeRef,
+            initialBaseSnapshots: this.extractBaseSnapshots(latest),
+            signal: options.signal ?? null,
+            steerQueue: options.steerQueue,
           });
         }
 
@@ -797,6 +863,9 @@ export class CompiledGraph {
           resumeCommand: null,
           recoverCheckpointId: null,
           preReservedActive: activeRef,
+          initialBaseSnapshots: latest ? this.extractBaseSnapshots(latest) : undefined,
+          signal: options.signal ?? null,
+          steerQueue: options.steerQueue,
         });
       });
     } catch (err) {
@@ -810,7 +879,13 @@ export class CompiledGraph {
 
   public async aresume(
     resumeCommand: ResumeCommand,
-    options: { threadId: string; ownerId?: string; recursionLimit?: number },
+    options: {
+      threadId: string;
+      ownerId?: string;
+      recursionLimit?: number;
+      signal?: AbortSignal | null;
+      steerQueue?: string[];
+    },
   ): Promise<GraphRunResult> {
     const ownerId = options.ownerId ?? "worker_1";
     const recursionLimit = options.recursionLimit ?? 25;
@@ -829,7 +904,17 @@ export class CompiledGraph {
           `Thread '${options.threadId}' has no pending interrupt to resume`,
         );
       }
-      if (latest.pending_interrupt["ticket_id"] !== resumeCommand.ticket_id) {
+
+      const rawParallel = latest.pending_interrupt["parallel_interrupts"];
+      const parallelList = Array.isArray(rawParallel)
+        ? (rawParallel as Array<Record<string, unknown>>)
+        : [];
+      const matchedEntry =
+        parallelList.find((item) => item["ticket_id"] === resumeCommand.ticket_id) ??
+        (latest.pending_interrupt["ticket_id"] === resumeCommand.ticket_id
+          ? latest.pending_interrupt
+          : null);
+      if (matchedEntry === null) {
         throw new WorkflowBlockedError(
           `Resume ticket mismatch: expected ${String(latest.pending_interrupt["ticket_id"])}, ` +
             `got ${resumeCommand.ticket_id}`,
@@ -840,10 +925,18 @@ export class CompiledGraph {
         threadId: options.threadId,
         checkpoint: latest,
       });
-      const gateNode = String(latest.pending_interrupt["node_name"]);
-      const startTasks: ScheduledTask[] = [
-        { task_id: `step${latest.step}:${gateNode}`, node_name: gateNode, send_payload: null },
-      ];
+      const gateNode = String(matchedEntry["node_name"]);
+      const matchedTaskId =
+        typeof matchedEntry["task_id"] === "string"
+          ? matchedEntry["task_id"]
+          : `step${latest.step}:${gateNode}`;
+
+      const scheduledFromCp = CompiledGraph.deserializeTasks(latest);
+      const startTasks: ScheduledTask[] =
+        scheduledFromCp.length > 0
+          ? scheduledFromCp
+          : [{ task_id: matchedTaskId, node_name: gateNode, send_payload: null }];
+
       const rawSiblings = latest.pending_interrupt["sibling_completed_nodes"];
       const siblingCompleted = Array.isArray(rawSiblings) ? rawSiblings.map(String) : [];
       const siblingGotos = CompiledGraph.deserializeGotos(
@@ -859,9 +952,13 @@ export class CompiledGraph {
         parentCheckpointId: latest.checkpoint_id,
         recursionLimit,
         resumeCommand,
+        resumeTargetTaskId: matchedTaskId,
         recoverCheckpointId: null,
         carriedCompletedNodes: siblingCompleted,
         carriedGotos: siblingGotos,
+        initialBaseSnapshots: this.extractBaseSnapshots(latest),
+        signal: options.signal ?? null,
+        steerQueue: options.steerQueue,
       });
     });
   }
@@ -922,6 +1019,7 @@ export class CompiledGraph {
         recursionLimit,
         resumeCommand: null,
         recoverCheckpointId: null,
+        initialBaseSnapshots: this.extractBaseSnapshots(record),
       });
     });
   }
@@ -948,10 +1046,14 @@ export class CompiledGraph {
     parentCheckpointId: string | null;
     recursionLimit: number;
     resumeCommand: ResumeCommand | null;
+    resumeTargetTaskId?: string | null;
     recoverCheckpointId: string | null;
     preReservedActive?: ActiveThreadRun | null;
     carriedCompletedNodes?: readonly string[] | null;
     carriedGotos?: readonly (string | Send)[] | null;
+    initialBaseSnapshots?: Map<string, [number, unknown[]]>;
+    signal?: AbortSignal | null;
+    steerQueue?: string[];
   }): Promise<GraphRunResult> {
     let active: ActiveThreadRun;
     if (options.preReservedActive) {
@@ -973,12 +1075,15 @@ export class CompiledGraph {
     });
 
     const events: RunEvent[] = [];
-    const baseSnapshots = new Map<string, [number, unknown[]]>();
+    const baseSnapshots = new Map<string, [number, unknown[]]>(
+      options.initialBaseSnapshots ?? [],
+    );
     let currentCpId = options.parentCheckpointId ?? this.env.id_gen.nextId("cp");
     let state = options.state;
     let tasks = options.tasks;
     let step = options.startStep;
     let pendingResume = options.resumeCommand;
+    let pendingResumeTaskId = options.resumeTargetTaskId ?? null;
     let recoverCpId = options.recoverCheckpointId;
     let pendingCarriedNodes = [...(options.carriedCompletedNodes ?? [])];
     let pendingCarriedGotos = [...(options.carriedGotos ?? [])];
@@ -1002,7 +1107,7 @@ export class CompiledGraph {
       }
 
       while (tasks.length > 0) {
-        if (active.cancel_event.isSet()) {
+        if (active.cancel_event.isSet() || options.signal?.aborted) {
           return {
             thread_id: options.threadId,
             run_id: runId,
@@ -1024,7 +1129,8 @@ export class CompiledGraph {
           );
         }
 
-        this.generationFence.assertValid({
+        // Renew generation lease across long-running supersteps (also asserts lease validity)
+        this.generationFence.renew({
           threadId: options.threadId,
           ownerId: options.ownerId,
           generation,
@@ -1045,8 +1151,10 @@ export class CompiledGraph {
 
         const stepNum = step;
         const resCmd = pendingResume;
+        const resTargetTask = pendingResumeTaskId;
         const stepState = state;
         pendingResume = null;
+        pendingResumeTaskId = null;
 
         const runSingle = async (
           task: ScheduledTask,
@@ -1060,6 +1168,10 @@ export class CompiledGraph {
           }
 
           const nodeFn = this.nodes.get(task.node_name)!;
+          const taskResumeCmd =
+            resCmd !== null && (resTargetTask === null || resTargetTask === task.task_id)
+              ? resCmd
+              : null;
           const ctx = new NodeContext({
             threadId: options.threadId,
             runId,
@@ -1070,8 +1182,10 @@ export class CompiledGraph {
             env: this.env,
             runtime: this.runtime,
             effectLedger: this.effect_ledger,
-            resumeCommand: resCmd,
+            resumeCommand: taskResumeCmd,
             sendPayload: task.send_payload,
+            signal: options.signal ?? null,
+            steerQueue: options.steerQueue,
             events,
           });
           ctx.emitEvent("node_started", { step: stepNum });
@@ -1110,7 +1224,7 @@ export class CompiledGraph {
 
         const settled = await Promise.allSettled(tasks.map((t) => runSingle(t)));
 
-        let interruptHit: [ScheduledTask, InterruptSignal] | null = null;
+        const interruptHits: Array<[ScheduledTask, InterruptSignal]> = [];
         let firstError: unknown = null;
         const writesByChannel: Record<string, unknown[]> = {};
         const deltaWrites: Record<string, unknown[]> = {};
@@ -1122,7 +1236,7 @@ export class CompiledGraph {
           const outcome = settled[i]!;
           if (outcome.status === "rejected") {
             if (outcome.reason instanceof InterruptSignal) {
-              interruptHit = [taskObj, outcome.reason];
+              interruptHits.push([taskObj, outcome.reason]);
             } else if (firstError === null) {
               firstError = outcome.reason;
             }
@@ -1148,34 +1262,46 @@ export class CompiledGraph {
           throw firstError;
         }
 
-        if (interruptHit !== null) {
-          // FLOW-01: Preserve completed sibling branch writes & transitions before interrupting!
-          const [intTask, sig] = interruptHit;
+        if (interruptHits.length > 0) {
+          // FLOW-01 + P1: Preserve completed sibling writes AND all parallel interrupts!
+          const [primaryTask, primarySig] = interruptHits[0]!;
           const interruptedState =
             Object.keys(writesByChannel).length > 0
               ? this.schema.applyWrites(state, writesByChannel)
               : state;
           const interruptCp = this.env.id_gen.nextId("cp");
-          const pendingInt: Record<string, unknown> = {
+          const mergedSiblings = [...pendingCarriedNodes, ...completedNodes];
+          const mergedSiblingGotos = [...pendingCarriedGotos, ...explicitGotos];
+          const parallelEntries = interruptHits.map(([task, sig]) => ({
             ticket_id: sig.ticket_id,
             action_digest: sig.action_digest,
-            node_name: intTask.node_name,
+            node_name: task.node_name,
+            task_id: task.task_id,
             payload: sig.payload,
-            sibling_completed_nodes: [...completedNodes],
-            sibling_gotos: CompiledGraph.serializeGotos(explicitGotos),
+          }));
+          const pendingInt: Record<string, unknown> = {
+            ticket_id: primarySig.ticket_id,
+            action_digest: primarySig.action_digest,
+            node_name: primaryTask.node_name,
+            task_id: primaryTask.task_id,
+            payload: primarySig.payload,
+            parallel_interrupts: parallelEntries,
+            sibling_completed_nodes: mergedSiblings,
+            sibling_gotos: CompiledGraph.serializeGotos(mergedSiblingGotos),
           };
+          const remainingTasks = interruptHits.map(([task]) => task);
           await this.persistCheckpoint({
             threadId: options.threadId,
             checkpointId: interruptCp,
             parentCheckpointId: currentCpId,
             step,
             state: interruptedState,
-            nextNodes: [intTask.node_name],
+            nextNodes: remainingTasks.map((t) => t.node_name),
             pendingInterrupt: pendingInt,
             generation,
             deltaWrites,
             baseSnapshots,
-            scheduledTasks: [intTask],
+            scheduledTasks: remainingTasks,
           });
           return {
             thread_id: options.threadId,
@@ -1188,6 +1314,12 @@ export class CompiledGraph {
             events,
           };
         }
+
+        this.generationFence.renew({
+          threadId: options.threadId,
+          ownerId: options.ownerId,
+          generation,
+        });
 
         state = this.schema.applyWrites(state, writesByChannel);
         let mergedCompleted = completedNodes;

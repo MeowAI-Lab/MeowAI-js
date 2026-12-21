@@ -9,6 +9,7 @@ import {
   type Message,
   type ModelResponse,
   type RunEvent,
+  StopReason,
   TaintLabels,
   type ToolResult,
   createMessage,
@@ -169,6 +170,44 @@ export class FailClosedPiiGateway {
 /**
  * Information-Flow Taint tracker breaking the Lethal Trifecta + blocked_output rewriting.
  */
+function scrubUntrustedValue(
+  value: unknown,
+  scrubber: SecretScrubber,
+  activeStack: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (typeof value === "string") {
+    return scrubber.scrub(sanitizeUntrustedText(value));
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (activeStack.has(value)) {
+    return "[Circular]";
+  }
+  activeStack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => scrubUntrustedValue(item, scrubber, activeStack));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const cleanKey = scrubber.scrub(sanitizeUntrustedText(k));
+      out[cleanKey] = scrubUntrustedValue(v, scrubber, activeStack);
+    }
+    return out;
+  } finally {
+    activeStack.delete(value);
+  }
+}
+
+function safeJsonInspect(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
 export class FidesGuard {
   public readonly pii: FailClosedPiiGateway;
   public readonly scrubber: SecretScrubber;
@@ -238,11 +277,17 @@ export class FidesGuard {
 
   public sanitizeToolResult(result: ToolResult): ToolResult {
     this.current_taint = this.current_taint.join(result.taint);
-    const raw = JSON.stringify(result.envelope.data);
-    const clean = this.scrubber.scrub(sanitizeUntrustedText(raw));
-    if (INJECTION_RES.some((p) => p.test(clean))) {
+    const cleanData = scrubUntrustedValue(result.envelope.data, this.scrubber);
+    const cleanHint =
+      typeof result.envelope.hint === "string"
+        ? this.scrubber.scrub(sanitizeUntrustedText(result.envelope.hint))
+        : result.envelope.hint;
+    const serializedData = safeJsonInspect(cleanData);
+    const inspectionText = cleanHint ? `${serializedData}\n${cleanHint}` : serializedData;
+
+    if (INJECTION_RES.some((p) => p.test(inspectionText))) {
       const handle = `$fides_var:${Object.keys(this.var_store).length + 1}`;
-      this.var_store[handle] = clean;
+      this.var_store[handle] = serializedData;
       return createToolResult({
         call_id: result.call_id,
         tool_name: result.tool_name,
@@ -254,19 +299,56 @@ export class FidesGuard {
         taint: result.taint,
       });
     }
-    return result;
+
+    const sanitizedEnvelope = new ToolResultEnvelope({
+      status: result.envelope.status,
+      ok: result.envelope.ok,
+      data: cleanData,
+      error_code: result.envelope.error_code,
+      hint: cleanHint,
+      truncated: result.envelope.truncated,
+      has_more: result.envelope.has_more,
+      next_cursor: result.envelope.next_cursor,
+      idempotency_key: result.envelope.idempotency_key,
+    });
+    return createToolResult({
+      call_id: result.call_id,
+      tool_name: result.tool_name,
+      envelope: sanitizedEnvelope,
+      is_error: result.is_error,
+      taint: result.taint,
+    });
+  }
+
+  private detectUnsafeText(text: string): string | null {
+    if (!text) return null;
+    if (this.canary && text.includes(this.canary)) {
+      return "SYSTEM_PROMPT_LEAK";
+    }
+    if (this.scrubber.scrub(text) !== text) {
+      return "SECRET_EXFIL";
+    }
+    if (MD_IMG_RE.test(text) && this.current_taint.integrity === IntegrityLabel.UNTRUSTED) {
+      return "MARKDOWN_IMAGE_EXFIL";
+    }
+    return null;
   }
 
   public guardModelOutput(response: ModelResponse): ModelResponse {
-    const text = response.message.content;
-    let reason: string | null = null;
-    if (this.canary && text.includes(this.canary)) {
-      reason = "SYSTEM_PROMPT_LEAK";
-    } else if (this.scrubber.scrub(text) !== text) {
-      reason = "SECRET_EXFIL";
-    } else if (MD_IMG_RE.test(text) && this.current_taint.integrity === IntegrityLabel.UNTRUSTED) {
-      reason = "MARKDOWN_IMAGE_EXFIL";
+    const channels: string[] = [response.message.content];
+    for (const tc of response.message.tool_calls) {
+      channels.push(tc.name, safeJsonInspect(tc.arguments));
     }
+    for (const rb of response.message.reasoning_blocks) {
+      if (rb.text) channels.push(rb.text);
+    }
+
+    let reason: string | null = null;
+    for (const candidate of channels) {
+      reason = this.detectUnsafeText(candidate);
+      if (reason !== null) break;
+    }
+
     if (reason === null) {
       return response;
     }
@@ -278,13 +360,14 @@ export class FidesGuard {
         message_id: response.message.message_id,
         role: response.message.role,
         content: `[BLOCKED_OUTPUT:${reason}] Redacted unsafe output.`,
-        reasoning_blocks: response.message.reasoning_blocks,
-        tool_calls: response.message.tool_calls,
+        reasoning_blocks: [],
+        tool_calls: [],
         tool_result: response.message.tool_result,
         taint: response.message.taint,
         pinned: response.message.pinned,
       }),
-      stop_reason: response.stop_reason,
+      stop_reason:
+        response.stop_reason === StopReason.TOOL_USE ? StopReason.REFUSAL : response.stop_reason,
       usage: response.usage,
     });
   }

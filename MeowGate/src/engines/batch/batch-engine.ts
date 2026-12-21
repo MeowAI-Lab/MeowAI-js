@@ -18,6 +18,7 @@ import {
   type BatchItemRequest,
   type BatchItemResult,
   type BatchJobRecord,
+  BatchJobStatus,
   type ProviderName,
   createBatchItemResult,
 } from "../../domain/models.js";
@@ -25,6 +26,7 @@ import { sha256Hex } from "../../domain/ports.js";
 import type { ProviderBatchProtocol } from "../../domain/protocols.js";
 
 const ACTIVE_JOURNAL_LOCKS = new Set<string>();
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 class AsyncSemaphore {
   private permits: number;
@@ -114,6 +116,12 @@ export class WorkflowJournal {
   private lockDb: DatabaseSync | null = null;
 
   public constructor(journalDir: string, runId: string) {
+    if (!SAFE_RUN_ID_RE.test(runId)) {
+      throw new TerminalBusinessError(
+        `Invalid run_id '${runId}': must match ${SAFE_RUN_ID_RE.source}`,
+        { errorCode: "INVALID_RUN_ID" },
+      );
+    }
     this.journal_dir = path.resolve(journalDir);
     fs.mkdirSync(this.journal_dir, { recursive: true });
     this.run_id = runId;
@@ -350,6 +358,7 @@ export class DualTrackBatchEngine {
   private readonly offline: Map<ProviderName, ProviderBatchProtocol>;
   public readonly max_concurrency: number;
   private db: DatabaseSync | null = null;
+  private readonly offlineOwners = new Map<string, Set<string>>();
 
   public constructor(options: {
     journalRoot: string;
@@ -379,18 +388,40 @@ export class DualTrackBatchEngine {
         fs.mkdirSync(path.dirname(path.resolve(pathStr)), { recursive: true });
       }
       const conn = new DatabaseSync(pathStr);
+      conn.exec("PRAGMA busy_timeout = 5000;");
       if (pathStr !== ":memory:") {
         conn.exec("PRAGMA journal_mode = WAL;");
       }
       conn.exec(`
         CREATE TABLE IF NOT EXISTS offline_batch_jobs (
+          tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
           provider TEXT NOT NULL,
           batch_id TEXT NOT NULL,
           record_json TEXT NOT NULL,
           results_json TEXT NOT NULL,
-          PRIMARY KEY (provider, batch_id)
+          PRIMARY KEY (tenant_id, provider, batch_id)
         );
       `);
+      // Migrate legacy schema without tenant_id column if present
+      const cols = conn.prepare("PRAGMA table_info(offline_batch_jobs)").all() as Array<
+        Record<string, unknown>
+      >;
+      if (!cols.some((c) => c["name"] === "tenant_id")) {
+        conn.exec(`
+          CREATE TABLE offline_batch_jobs_v2 (
+            tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
+            provider TEXT NOT NULL,
+            batch_id TEXT NOT NULL,
+            record_json TEXT NOT NULL,
+            results_json TEXT NOT NULL,
+            PRIMARY KEY (tenant_id, provider, batch_id)
+          );
+          INSERT INTO offline_batch_jobs_v2(tenant_id, provider, batch_id, record_json, results_json)
+          SELECT 'tenant_default', provider, batch_id, record_json, results_json FROM offline_batch_jobs;
+          DROP TABLE offline_batch_jobs;
+          ALTER TABLE offline_batch_jobs_v2 RENAME TO offline_batch_jobs;
+        `);
+      }
       this.db = conn;
     }
   }
@@ -402,7 +433,42 @@ export class DualTrackBatchEngine {
     }
   }
 
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
+  private scopedAdapterBatchId(tenantId: string, batchId: string): string {
+    return tenantId === "tenant_default" ? batchId : `${tenantId}__${batchId}`;
+  }
+
+  private assertTenantBatchAccess(
+    tenantId: string,
+    provider: ProviderName,
+    batchId: string,
+  ): void {
+    const owners = this.offlineOwners.get(`${provider}\0${batchId}`);
+    if (owners && owners.size > 0 && !owners.has(tenantId)) {
+      throw new Error(`Unknown batch_id '${batchId}'`);
+    }
+    if (this.db !== null) {
+      const ownRow = this.db
+        .prepare(
+          "SELECT 1 FROM offline_batch_jobs WHERE tenant_id = ? AND provider = ? AND batch_id = ?",
+        )
+        .get(tenantId, provider, batchId);
+      if (ownRow === undefined) {
+        const otherRow = this.db
+          .prepare("SELECT 1 FROM offline_batch_jobs WHERE provider = ? AND batch_id = ? LIMIT 1")
+          .get(provider, batchId);
+        if (otherRow !== undefined) {
+          throw new Error(`Unknown batch_id '${batchId}'`);
+        }
+      }
+    }
+  }
+
   private saveOfflineBatch(
+    tenantId: string,
     provider: ProviderName,
     record: BatchJobRecord,
     results: readonly BatchItemResult[],
@@ -413,18 +479,19 @@ export class DualTrackBatchEngine {
     this.db
       .prepare(
         `
-        INSERT INTO offline_batch_jobs(provider, batch_id, record_json, results_json)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(provider, batch_id) DO UPDATE SET
+        INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, record_json, results_json)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(tenant_id, provider, batch_id) DO UPDATE SET
           record_json = excluded.record_json,
           results_json = excluded.results_json
         `,
       )
-      .run(provider, record.batch_id, JSON.stringify(record), JSON.stringify(results));
+      .run(tenantId, provider, record.batch_id, JSON.stringify(record), JSON.stringify(results));
   }
 
   private loadOfflineBatchRow(
     column: "record_json" | "results_json",
+    tenantId: string,
     provider: ProviderName,
     batchId: string,
   ): string | null {
@@ -432,8 +499,10 @@ export class DualTrackBatchEngine {
       return null;
     }
     const row = this.db
-      .prepare(`SELECT ${column} FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?`)
-      .get(provider, batchId) as Record<string, unknown> | undefined;
+      .prepare(
+        `SELECT ${column} FROM offline_batch_jobs WHERE tenant_id = ? AND provider = ? AND batch_id = ?`,
+      )
+      .get(tenantId, provider, batchId) as Record<string, unknown> | undefined;
     return row ? String(row[column]) : null;
   }
 
@@ -652,6 +721,7 @@ export class DualTrackBatchEngine {
     items: readonly BatchItemRequest[];
     systemPrompt: string;
     jsonSchema?: Record<string, unknown> | null;
+    tenantId?: string;
   }): Promise<BatchJobRecord> {
     const adapter = this.offline.get(options.provider);
     if (!adapter) {
@@ -660,23 +730,47 @@ export class DualTrackBatchEngine {
         { errorCode: "UNREGISTERED_BATCH_PROVIDER" },
       );
     }
-    const rec = await adapter.startBatch({
-      batchId: options.batchId,
+    const tenantId = options.tenantId ?? "tenant_default";
+    const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
+    const rawRec = await adapter.startBatch({
+      batchId: adapterBatchId,
       model: options.model,
       items: options.items,
       systemPrompt: options.systemPrompt,
       jsonSchema: options.jsonSchema ?? null,
     });
+    const rec: BatchJobRecord = Object.freeze({
+      ...rawRec,
+      batch_id: options.batchId,
+      metadata: {
+        ...rawRec.metadata,
+        tenant_id: tenantId,
+      },
+    });
+    const ownerKey = `${options.provider}\0${options.batchId}`;
+    let owners = this.offlineOwners.get(ownerKey);
+    if (!owners) {
+      owners = new Set();
+      this.offlineOwners.set(ownerKey, owners);
+    }
+    owners.add(tenantId);
+
     if (this.db !== null) {
       let resItems: BatchItemResult[] = [];
-      try {
-        resItems = await adapter.getBatchResults(options.batchId);
-      } catch (err) {
-        if (!isBatchNotFoundError(err)) {
-          throw err;
+      // Only fetch results immediately when the batch is already completed; never throw on in_progress jobs!
+      if (
+        rec.status === BatchJobStatus.COMPLETED ||
+        rec.status === BatchJobStatus.PARTIAL_FAILURE
+      ) {
+        try {
+          resItems = await adapter.getBatchResults(adapterBatchId);
+        } catch (err) {
+          if (!isBatchNotFoundError(err)) {
+            throw err;
+          }
         }
       }
-      this.saveOfflineBatch(options.provider, rec, resItems);
+      this.saveOfflineBatch(tenantId, options.provider, rec, resItems);
     }
     return rec;
   }
@@ -684,6 +778,7 @@ export class DualTrackBatchEngine {
   public async getOfflineBatchStatus(options: {
     provider: ProviderName;
     batchId: string;
+    tenantId?: string;
   }): Promise<BatchJobRecord> {
     const adapter = this.offline.get(options.provider);
     if (!adapter) {
@@ -692,11 +787,23 @@ export class DualTrackBatchEngine {
         { errorCode: "UNREGISTERED_BATCH_PROVIDER" },
       );
     }
+    const tenantId = options.tenantId ?? "tenant_default";
+    this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
     try {
-      return await adapter.getBatchStatus(options.batchId);
+      const rec = await adapter.getBatchStatus(adapterBatchId);
+      return Object.freeze({
+        ...rec,
+        batch_id: options.batchId,
+      });
     } catch (err) {
       if (isBatchNotFoundError(err) && this.db !== null) {
-        const rawRec = this.loadOfflineBatchRow("record_json", options.provider, options.batchId);
+        const rawRec = this.loadOfflineBatchRow(
+          "record_json",
+          tenantId,
+          options.provider,
+          options.batchId,
+        );
         if (rawRec !== null) {
           return JSON.parse(rawRec) as BatchJobRecord;
         }
@@ -708,6 +815,7 @@ export class DualTrackBatchEngine {
   public async getOfflineBatchResults(options: {
     provider: ProviderName;
     batchId: string;
+    tenantId?: string;
   }): Promise<BatchItemResult[]> {
     const adapter = this.offline.get(options.provider);
     if (!adapter) {
@@ -716,11 +824,19 @@ export class DualTrackBatchEngine {
         { errorCode: "UNREGISTERED_BATCH_PROVIDER" },
       );
     }
+    const tenantId = options.tenantId ?? "tenant_default";
+    this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
     try {
-      return await adapter.getBatchResults(options.batchId);
+      return await adapter.getBatchResults(adapterBatchId);
     } catch (err) {
       if (isBatchNotFoundError(err) && this.db !== null) {
-        const rawRes = this.loadOfflineBatchRow("results_json", options.provider, options.batchId);
+        const rawRes = this.loadOfflineBatchRow(
+          "results_json",
+          tenantId,
+          options.provider,
+          options.batchId,
+        );
         if (rawRes !== null) {
           const parsed = JSON.parse(rawRes) as BatchItemResult[];
           return parsed.map((item) => createBatchItemResult(item));
@@ -733,6 +849,7 @@ export class DualTrackBatchEngine {
   public async cancelOfflineBatch(options: {
     provider: ProviderName;
     batchId: string;
+    tenantId?: string;
   }): Promise<BatchJobRecord> {
     const adapter = this.offline.get(options.provider);
     if (!adapter) {
@@ -741,9 +858,20 @@ export class DualTrackBatchEngine {
         { errorCode: "UNREGISTERED_BATCH_PROVIDER" },
       );
     }
-    const rec = await adapter.cancelBatch(options.batchId);
+    const tenantId = options.tenantId ?? "tenant_default";
+    this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
+    const rawRec = await adapter.cancelBatch(adapterBatchId);
+    const rec: BatchJobRecord = Object.freeze({
+      ...rawRec,
+      batch_id: options.batchId,
+      metadata: {
+        ...rawRec.metadata,
+        tenant_id: tenantId,
+      },
+    });
     if (this.db !== null) {
-      this.saveOfflineBatch(options.provider, rec, []);
+      this.saveOfflineBatch(tenantId, options.provider, rec, []);
     }
     return rec;
   }

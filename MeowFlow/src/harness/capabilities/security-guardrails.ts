@@ -30,7 +30,7 @@ const SPECIAL_TEMPLATE_TOKENS = [
   "<|eot_id|>",
   "<|endoftext|>",
 ] as const;
-const MARKDOWN_IMAGE_URL_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/;
+const MARKDOWN_IMAGE_URL_RE = /!\[[^\]]*\]\(\s*<?https?:\/\/[^)\s>]+>?\s*\)|<img\b[^>]*\bsrc\s*=\s*["']?https?:\/\/[^"'\s>]+/i;
 const URL_RE = /https?:\/\/[^\s)"'<>]+/g;
 const INJECTION_PATTERNS: readonly RegExp[] = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
@@ -85,12 +85,22 @@ export function stripBinaryMetadata(rawBytes: Uint8Array): Buffer {
       chunks.push(buf.subarray(i));
       break;
     }
+    // Standalone markers without length field (RST0..RST7, TEM, stuffed 0x00)
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      chunks.push(buf.subarray(i, i + 2));
+      i += 2;
+      continue;
+    }
     if (i + 4 > n) {
       chunks.push(buf.subarray(i));
       break;
     }
     const segLen = buf.readUInt16BE(i + 2);
     const segEnd = i + 2 + segLen;
+    if (segLen < 2 || segEnd > n) {
+      chunks.push(buf.subarray(i));
+      break;
+    }
     if (marker !== 0xe1 && marker !== 0xfe) {
       chunks.push(buf.subarray(i, segEnd));
     }
@@ -156,29 +166,51 @@ export class SecretScrubber {
   }
 }
 
+interface PiiScopeBucket {
+  readonly placeholders: Map<string, string>;
+  counter: number;
+}
+
 export class FailClosedPiiGateway {
   private readonly customDetector: ((text: string) => string) | null;
-  private readonly placeholderMap = new Map<string, string>();
-  private counter = 0;
+  private readonly scopes = new Map<string, PiiScopeBucket>();
+  private readonly maxScopes: number;
 
-  public constructor(options: { customDetector?: ((text: string) => string) | null } = {}) {
+  public constructor(
+    options: { customDetector?: ((text: string) => string) | null; maxScopes?: number } = {},
+  ) {
     this.customDetector = options.customDetector ?? null;
+    this.maxScopes = Math.max(16, options.maxScopes ?? 5_000);
   }
 
-  private nextPlaceholder(kind: string, original: string): string {
-    this.counter += 1;
-    const token = `[PII_${kind}_${this.counter}]`;
-    this.placeholderMap.set(token, original);
+  private getScope(scopeKey: string): PiiScopeBucket {
+    let bucket = this.scopes.get(scopeKey);
+    if (!bucket) {
+      if (this.scopes.size >= this.maxScopes) {
+        const oldest = this.scopes.keys().next().value;
+        if (oldest !== undefined) this.scopes.delete(oldest);
+      }
+      bucket = { placeholders: new Map<string, string>(), counter: 0 };
+      this.scopes.set(scopeKey, bucket);
+    }
+    return bucket;
+  }
+
+  private nextPlaceholder(scopeKey: string, kind: string, original: string): string {
+    const bucket = this.getScope(scopeKey);
+    bucket.counter += 1;
+    const token = `[PII_${kind}_${bucket.counter}]`;
+    bucket.placeholders.set(token, original);
     return token;
   }
 
-  public maskForModel(text: string): string {
+  public maskForModel(text: string, scopeKey = "default"): string {
     try {
       const cleaned = stripInvisibleUnicode(text);
       let masked = this.customDetector ? this.customDetector(cleaned) : cleaned;
-      masked = masked.replace(CN_PHONE_RE, (m) => this.nextPlaceholder("PHONE", m));
-      masked = masked.replace(EMAIL_RE, (m) => this.nextPlaceholder("EMAIL", m));
-      masked = masked.replace(CN_ID_RE, (m) => this.nextPlaceholder("IDCARD", m));
+      masked = masked.replace(CN_PHONE_RE, (m) => this.nextPlaceholder(scopeKey, "PHONE", m));
+      masked = masked.replace(EMAIL_RE, (m) => this.nextPlaceholder(scopeKey, "EMAIL", m));
+      masked = masked.replace(CN_ID_RE, (m) => this.nextPlaceholder(scopeKey, "IDCARD", m));
       return masked;
     } catch {
       return "[REDACTED]";
@@ -198,9 +230,11 @@ export class FailClosedPiiGateway {
     }
   }
 
-  public restoreForAuthorizedCaller(text: string): string {
+  public restoreForAuthorizedCaller(text: string, scopeKey = "default"): string {
+    const bucket = this.scopes.get(scopeKey);
+    if (!bucket) return text;
     let restored = text;
-    for (const [placeholder, original] of this.placeholderMap.entries()) {
+    for (const [placeholder, original] of bucket.placeholders.entries()) {
       restored = restored.split(placeholder).join(original);
     }
     return restored;
@@ -209,11 +243,20 @@ export class FailClosedPiiGateway {
 
 export class ContentVariableStore {
   private readonly vars = new Map<string, readonly [string, TaintLabels]>();
+  private readonly maxEntries: number;
   private seq = 0;
+
+  public constructor(options: { maxEntries?: number } = {}) {
+    this.maxEntries = Math.max(16, options.maxEntries ?? 5_000);
+  }
 
   public put(content: string, taint: TaintLabels): string {
     this.seq += 1;
     const handle = `$fides_var:${this.seq}`;
+    if (this.vars.size >= this.maxEntries) {
+      const oldest = this.vars.keys().next().value;
+      if (oldest !== undefined) this.vars.delete(oldest);
+    }
     this.vars.set(handle, [content, taint]);
     return handle;
   }
@@ -221,6 +264,28 @@ export class ContentVariableStore {
   public get(handle: string): readonly [string, TaintLabels] | null {
     return this.vars.get(handle) ?? null;
   }
+}
+
+function collectNestedUrls(value: unknown, seen = new Set<unknown>(), depth = 0): string[] {
+  if (depth > 16 || value === null || value === undefined) return [];
+  if (typeof value === "string") {
+    const matches = value.match(URL_RE);
+    return matches ? matches.map((u) => u.replace(/[.,;]+$/, "")) : [];
+  }
+  if (typeof value !== "object") return [];
+  if (seen.has(value)) return [];
+  seen.add(value);
+  const out: string[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      out.push(...collectNestedUrls(item, seen, depth + 1));
+    }
+  } else {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      out.push(...collectNestedUrls(child, seen, depth + 1));
+    }
+  }
+  return out;
 }
 
 export class FidesTaintTracker {
@@ -262,18 +327,14 @@ export class FidesTaintTracker {
     const toolName = toolReq.call.name;
     const args = toolReq.call.arguments;
 
-    for (const key of ["url", "endpoint", "webhook_url", "target_url"] as const) {
-      const val = args[key];
-      if (
-        typeof val === "string" &&
-        (val.startsWith("http://") || val.startsWith("https://")) &&
-        this.current_taint.integrity === IntegrityLabel.UNTRUSTED &&
-        !this.user_mentioned_urls.has(val.replace(/[.,;]+$/, ""))
-      ) {
-        throw new PolicyDeniedError(
-          `FIDES URL exfiltration blocked: '${val}' was not present in trusted user messages.`,
-          { ruleId: "FIDES_UNTRUSTED_URL_EXFIL" },
-        );
+    if (this.current_taint.integrity === IntegrityLabel.UNTRUSTED) {
+      for (const candidateUrl of collectNestedUrls(args)) {
+        if (!this.user_mentioned_urls.has(candidateUrl)) {
+          throw new PolicyDeniedError(
+            `FIDES URL exfiltration blocked: '${candidateUrl}' was not present in trusted user messages.`,
+            { ruleId: "FIDES_UNTRUSTED_URL_EXFIL" },
+          );
+        }
       }
     }
 
@@ -300,6 +361,10 @@ export class SecurityGuardrailCapability extends BaseCapability {
   public readonly var_store: ContentVariableStore;
   public readonly block_input_injection: boolean;
   public readonly system_prompt_canary: string | null;
+  private readonly externalEgressTools: readonly string[];
+  private readonly scopedTaintTrackers = new Map<string, FidesTaintTracker>();
+  private readonly maxScopedTrackers: number;
+  private readonly explicitSingleTracker: boolean;
 
   public constructor(
     options: {
@@ -309,26 +374,53 @@ export class SecurityGuardrailCapability extends BaseCapability {
       varStore?: ContentVariableStore | null;
       blockInputInjection?: boolean;
       systemPromptCanary?: string | null;
+      maxScopedTrackers?: number;
     } = {},
   ) {
     super();
     this.pii_gateway = options.piiGateway ?? new FailClosedPiiGateway();
     this.scrubber = options.scrubber ?? new SecretScrubber();
+    this.explicitSingleTracker = options.taintTracker != null;
     this.taint_tracker = options.taintTracker ?? new FidesTaintTracker();
+    this.externalEgressTools = [...this.taint_tracker.external_egress_tools];
     this.var_store = options.varStore ?? new ContentVariableStore();
     this.block_input_injection = options.blockInputInjection ?? true;
     this.system_prompt_canary = options.systemPromptCanary ?? null;
+    this.maxScopedTrackers = Math.max(16, options.maxScopedTrackers ?? 5_000);
+  }
+
+  private static scopeKey(ctx: RunContext<unknown>): string {
+    return `${ctx.principal.tenant_id}:${ctx.run_id}`;
+  }
+
+  public getTaintTrackerForContext(ctx: RunContext<unknown>): FidesTaintTracker {
+    if (this.explicitSingleTracker) {
+      return this.taint_tracker;
+    }
+    const key = SecurityGuardrailCapability.scopeKey(ctx);
+    let tracker = this.scopedTaintTrackers.get(key);
+    if (!tracker) {
+      if (this.scopedTaintTrackers.size >= this.maxScopedTrackers) {
+        const oldest = this.scopedTaintTrackers.keys().next().value;
+        if (oldest !== undefined) this.scopedTaintTrackers.delete(oldest);
+      }
+      tracker = new FidesTaintTracker({ externalEgressTools: this.externalEgressTools });
+      this.scopedTaintTrackers.set(key, tracker);
+    }
+    return tracker;
   }
 
   public override async onInput(
     ctx: RunContext<unknown>,
     messages: Message[],
   ): Promise<Message[]> {
+    const scopeKey = SecurityGuardrailCapability.scopeKey(ctx);
+    const tracker = this.getTaintTrackerForContext(ctx);
     const sanitizedMsgs: Message[] = [];
     for (const msg of messages) {
       if (msg.role === "user") {
         const clean = sanitizeUntrustedText(msg.content);
-        this.taint_tracker.recordUserMessage(clean);
+        tracker.recordUserMessage(clean);
         if (this.block_input_injection && INJECTION_PATTERNS.some((p) => p.test(clean))) {
           ctx.emitEvent("input_injection_blocked", { message_id: msg.message_id });
           throw new PolicyDeniedError(
@@ -336,7 +428,7 @@ export class SecurityGuardrailCapability extends BaseCapability {
             { ruleId: "INPUT_INJECTION_BLOCK" },
           );
         }
-        const masked = this.pii_gateway.maskForModel(clean);
+        const masked = this.pii_gateway.maskForModel(clean, scopeKey);
         sanitizedMsgs.push(createMessage({ ...msg, content: masked }));
       } else {
         sanitizedMsgs.push(msg);
@@ -349,11 +441,12 @@ export class SecurityGuardrailCapability extends BaseCapability {
     ctx: RunContext<unknown>,
     toolReq: ToolExecutionRequest,
   ): Promise<ToolExecutionRequest> {
-    this.taint_tracker.assertToolFlowSafe(toolReq);
+    const tracker = this.getTaintTrackerForContext(ctx);
+    tracker.assertToolFlowSafe(toolReq);
     ctx.metadata["fides_taint"] = {
-      integrity: this.taint_tracker.current_taint.integrity,
-      confidentiality: this.taint_tracker.current_taint.confidentiality,
-      source: this.taint_tracker.current_taint.source,
+      integrity: tracker.current_taint.integrity,
+      confidentiality: tracker.current_taint.confidentiality,
+      source: tracker.current_taint.source,
     };
     return toolReq;
   }
@@ -363,7 +456,8 @@ export class SecurityGuardrailCapability extends BaseCapability {
     _toolReq: ToolExecutionRequest,
     result: ToolResult,
   ): Promise<ToolResult> {
-    this.taint_tracker.absorb(result.taint);
+    const tracker = this.getTaintTrackerForContext(ctx);
+    tracker.absorb(result.taint);
     const rawText = JSON.stringify(result.envelope.data);
     const cleaned = this.scrubber.scrub(sanitizeUntrustedText(rawText));
 
@@ -397,23 +491,41 @@ export class SecurityGuardrailCapability extends BaseCapability {
     return result;
   }
 
+  private checkTextSegmentForLeak(text: string, isUntrusted: boolean): string | null {
+    if (!text) return null;
+    if (this.system_prompt_canary && text.includes(this.system_prompt_canary)) {
+      return "SYSTEM_PROMPT_LEAK";
+    }
+    if (this.scrubber.scrub(text) !== text) {
+      return "SECRET_EXFIL_BLOCKED";
+    }
+    if (isUntrusted && MARKDOWN_IMAGE_URL_RE.test(text)) {
+      return "MARKDOWN_IMAGE_EXFIL_BLOCKED";
+    }
+    return null;
+  }
+
   public override async onAfterModelResponse(
     ctx: RunContext<unknown>,
     _request: ModelRequest,
     response: ModelResponse,
   ): Promise<ModelResponse> {
-    const text = response.message.content;
-    let blockedReason: string | null = null;
+    const tracker = this.getTaintTrackerForContext(ctx);
+    const isUntrusted = tracker.current_taint.integrity === IntegrityLabel.UNTRUSTED;
+    const surfaces: string[] = [response.message.content];
+    for (const tc of response.message.tool_calls) {
+      surfaces.push(tc.name);
+      surfaces.push(JSON.stringify(tc.arguments));
+      if (tc.provider_raw_args) surfaces.push(tc.provider_raw_args);
+    }
+    for (const rb of response.message.reasoning_blocks) {
+      if (rb.text) surfaces.push(rb.text);
+    }
 
-    if (this.system_prompt_canary && text.includes(this.system_prompt_canary)) {
-      blockedReason = "SYSTEM_PROMPT_LEAK";
-    } else if (this.scrubber.scrub(text) !== text) {
-      blockedReason = "SECRET_EXFIL_BLOCKED";
-    } else if (
-      MARKDOWN_IMAGE_URL_RE.test(text) &&
-      this.taint_tracker.current_taint.integrity === IntegrityLabel.UNTRUSTED
-    ) {
-      blockedReason = "MARKDOWN_IMAGE_EXFIL_BLOCKED";
+    let blockedReason: string | null = null;
+    for (const segment of surfaces) {
+      blockedReason = this.checkTextSegmentForLeak(segment, isUntrusted);
+      if (blockedReason !== null) break;
     }
 
     if (blockedReason !== null) {
@@ -421,6 +533,8 @@ export class SecurityGuardrailCapability extends BaseCapability {
       const safeMsg = createMessage({
         ...response.message,
         content: `[BLOCKED_OUTPUT:${blockedReason}] Sensitive or unsafe output was redacted.`,
+        tool_calls: [],
+        reasoning_blocks: [],
       });
       return createModelResponse({ ...response, message: safeMsg });
     }

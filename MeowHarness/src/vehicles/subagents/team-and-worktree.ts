@@ -9,6 +9,14 @@ import { PolicyDeniedError } from "../../domain/errors.js";
 import { type Message, type Principal, createMessage } from "../../domain/models.js";
 import { type ClockPort, SystemClock } from "../../domain/ports.js";
 import type { ToolSpec } from "../../domain/protocols.js";
+import { assertPathContained, assertSafeStorageId } from "../workspace/fs-and-repomap.js";
+
+export function escapeSubagentBrief(rawText: string): string {
+  return rawText
+    .replace(/&/g, "&amp;")
+    .replace(/<subagent_brief>/gi, "&lt;subagent_brief&gt;")
+    .replace(/<\/subagent_brief>/gi, "&lt;/subagent_brief&gt;");
+}
 
 export interface SubagentLaunchContext {
   readonly mode: "isolated" | "fork";
@@ -61,10 +69,13 @@ export class SubagentIsolator {
     parentMessages: readonly Message[];
     parentTools: readonly ToolSpec[];
     brief: string;
+    disallowedTools?: ReadonlySet<string>;
     allowedScopes?: readonly string[] | null;
     maxDepth?: number;
   }): SubagentLaunchContext {
     const maxDepth = options.maxDepth ?? 2;
+    const disallowed =
+      options.disallowedTools ?? new Set(["spawn_subagent", "remove_worktree"]);
     if (options.parentPrincipal.delegation_depth >= maxDepth) {
       throw new PolicyDeniedError(`Fork depth limit ${maxDepth} reached.`, {
         ruleId: "SUBAGENT_DEPTH_CAP",
@@ -86,6 +97,7 @@ export class SubagentIsolator {
         pinned: m.pinned,
       }),
     );
+    const filteredTools = options.parentTools.filter((t) => !disallowed.has(t.name));
     return Object.freeze({
       mode: "fork",
       child_principal: child,
@@ -94,10 +106,10 @@ export class SubagentIsolator {
         createMessage({
           message_id: "fork_brief",
           role: "user",
-          content: `<subagent_brief>${options.brief}</subagent_brief>`,
+          content: `<subagent_brief>${escapeSubagentBrief(options.brief)}</subagent_brief>`,
         }),
       ]),
-      tools: Object.freeze([...options.parentTools]),
+      tools: Object.freeze(filteredTools),
       recursion_locked: true,
     });
   }
@@ -203,15 +215,17 @@ export class WorktreeManager {
   }
 
   public createBinding(options: { threadId: string; branch: string }): WorktreeBinding {
-    const wtPath = path.join(this.baseDir, `wt_${options.threadId}`);
+    const safeId = assertSafeStorageId(options.threadId, "thread_id");
+    fs.mkdirSync(this.baseDir, { recursive: true });
+    const wtPath = assertPathContained(this.baseDir, path.join(this.baseDir, `wt_${safeId}`));
     fs.mkdirSync(wtPath, { recursive: true });
     const binding: WorktreeBinding = {
-      thread_id: options.threadId,
+      thread_id: safeId,
       branch: options.branch,
       path: wtPath,
       active: true,
     };
-    this.bindings.set(options.threadId, binding);
+    this.bindings.set(safeId, binding);
     return binding;
   }
 
@@ -236,6 +250,8 @@ export class WorktreeManager {
     if (!binding) return false;
     this.bindings.delete(options.threadId);
     binding.active = false;
+    const contained = assertPathContained(this.baseDir, binding.path);
+    fs.rmSync(contained, { recursive: true, force: true });
     return true;
   }
 }

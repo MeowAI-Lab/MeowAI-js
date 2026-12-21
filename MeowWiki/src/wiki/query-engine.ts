@@ -12,6 +12,7 @@ import {
 import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
 import { assertNoDirectInjection } from "../security/injection.js";
 import { DualEndPIIGateway } from "../security/pii.js";
+import { slugifySegment } from "./ingest.js";
 import {
   type WikiPageRecord,
   createWikiFrontmatter,
@@ -192,12 +193,17 @@ export class WikiQueryEngine {
     });
 
     const safeAnswer = (await this.pii.redactForHumanUi(answer)).redacted_text;
+    const safeCitations: Citation[] = [];
+    for (const cit of verifiedCitations) {
+      const safeQuote = (await this.pii.redactForHumanUi(cit.verbatim_quote)).redacted_text;
+      safeCitations.push({ ...cit, verbatim_quote: safeQuote });
+    }
 
     return {
       run_id: ctx.run_id,
       question: redactedQ,
       answer: safeAnswer,
-      citations: verifiedCitations,
+      citations: safeCitations,
       consulted_slugs: consultedPages.map((p) => p.frontmatter.slug),
       raw_sources_checked: rawSourcesChecked,
       hop_count: hops,
@@ -248,11 +254,7 @@ export class WikiQueryEngine {
   ): Promise<Record<string, unknown>> {
     const autoPublish = options.autoPublish ?? false;
     const safeAnswer = (await this.pii.redactForLlm(options.answer)).redacted_text;
-    const slugTail =
-      options.title
-        .toLowerCase()
-        .replace(/[^a-zA-Z0-9_-]+/g, "-")
-        .replace(/^-+|-+$/g, "") || `syn-${ctx.run_id.slice(-6)}`;
+    const slugTail = slugifySegment(options.title);
     const slug = `syntheses/${slugTail.slice(0, 80)}`;
 
     const collectedSources = new Set<string>();
@@ -289,6 +291,7 @@ export class WikiQueryEngine {
     const saved = await this.store.savePage(createWikiPageRecord({ frontmatter: fm, body }), {
       reason: "file_back_synthesis",
       authorId: ctx.user_id,
+      callerCtx: ctx,
     });
 
     let reviewId: string | null = null;
@@ -301,6 +304,7 @@ export class WikiQueryEngine {
           severity: "LOW",
           summary: `问答沉淀待审发布：${options.title}`,
           diff_preview: safeAnswer.slice(0, 300),
+          acl_roles: fm.acl_roles,
         }),
       );
       reviewId = rev.review_id;
@@ -312,6 +316,7 @@ export class WikiQueryEngine {
         operation: "file_back",
         summary: `Filed synthesis '${options.title}' (status=${saved.frontmatter.status})`,
         affected_slugs: [saved.frontmatter.slug],
+        acl_roles: fm.acl_roles,
       }),
     );
 

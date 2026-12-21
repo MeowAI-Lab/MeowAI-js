@@ -55,7 +55,10 @@ describe("Default Boot Smoke & Docker Env Alignment", () => {
       const sess = await app.inject({
         method: "POST",
         url: "/v1/sessions",
-        headers: { host: "meowvoice:8030" },
+        headers: {
+          host: "meowvoice:8030",
+          authorization: `Bearer ${settings.auth_bearer_token}`,
+        },
         payload: { direction: "webrtc", tenant_id: "org-smoke", prompt: "hello" },
       });
       expect(sess.statusCode).toBe(200);

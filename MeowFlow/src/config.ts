@@ -32,7 +32,11 @@ export class FlowSettings extends MeowBaseSettings {
       ...envBase,
       service_name: init.service_name ?? envBase.service_name ?? "meowflow",
     };
-    if (init.environment !== undefined) baseInput.environment = init.environment;
+    const resolvedEnv =
+      init.environment ??
+      envBase.environment ??
+      (process.env["NODE_ENV"]?.trim().toLowerCase() === "production" ? "production" : undefined);
+    if (resolvedEnv !== undefined) baseInput.environment = resolvedEnv;
     if (init.telemetry_privacy_mode !== undefined) {
       baseInput.telemetry_privacy_mode = init.telemetry_privacy_mode;
     }

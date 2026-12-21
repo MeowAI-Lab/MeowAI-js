@@ -11,6 +11,7 @@ import { createApp } from "./api/app.js";
 import { buildMcpServer } from "./api/mcp-server.js";
 import { VoiceSettings } from "./config.js";
 import { VoiceEvalHarness } from "./evaluation/runner.js";
+import { MeowVoiceRuntime } from "./runtime.js";
 import { VERSION } from "./version.js";
 
 export function parseFlagValue(args: readonly string[], flag: string): string | null {
@@ -101,7 +102,25 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const portRaw = typeof values.port === "string" ? values.port : null;
     const parsedPort = portRaw ? Number.parseInt(portRaw, 10) : Number.NaN;
     const port = Number.isFinite(parsedPort) ? parsedPort : settings.port;
-    const app = createApp();
+    const runtime = new MeowVoiceRuntime(settings);
+    const app = createApp(runtime);
+    let shuttingDown = false;
+    const handleSignal = (signal: NodeJS.Signals): void => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`Received ${signal}; shutting down MeowVoice gracefully`);
+      void (async () => {
+        try {
+          await app.close();
+        } finally {
+          runtime.shutdown();
+          await runtime.close();
+          process.exitCode = 0;
+        }
+      })();
+    };
+    process.once("SIGINT", handleSignal);
+    process.once("SIGTERM", handleSignal);
     await app.listen({ host, port });
     logger.info(`MeowVoice gateway listening on http://${host}:${port}`);
     return 0;
@@ -109,7 +128,19 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   if (command === "mcp") {
     configureRuntimeLogging("MeowVoice");
-    const server = buildMcpServer();
+    const runtime = new MeowVoiceRuntime(settings);
+    const server = buildMcpServer(runtime, {
+      principal: "stdio_local_admin",
+      roles: ["admin"],
+      is_admin: true,
+    });
+    const handleSignal = (): void => {
+      void server.close().catch(() => undefined);
+      runtime.shutdown();
+      void runtime.close().catch(() => undefined);
+    };
+    process.once("SIGINT", handleSignal);
+    process.once("SIGTERM", handleSignal);
     const transport = new StdioServerTransport();
     await server.connect(transport);
     return 0;

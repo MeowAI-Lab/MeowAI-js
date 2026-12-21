@@ -7,10 +7,17 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  BearerAuthError,
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
+  isDevEnvironment,
   resolveLlmProviderMode,
+  timingSafeEqualStr,
+  validateProductionSecret,
+  verifySignedBearerToken,
 } from "@meowai/core";
+
+import type { FlowSettings } from "../config.js";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../domain/errors.js";
 import {
@@ -80,11 +87,30 @@ export interface A2ATaskRecord {
   artifacts: Array<Record<string, unknown>>;
 }
 
+export function resolveFlowEnvironment(explicitEnv?: string | null): string {
+  const candidates = [
+    explicitEnv,
+    process.env["MEOWFLOW_ENVIRONMENT"],
+    process.env["MEOWFLOW_ENV"],
+    process.env["MEOW_ENVIRONMENT"],
+    process.env["MEOW_ENV"],
+    process.env["NODE_ENV"],
+  ];
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) {
+      return val.trim().toLowerCase();
+    }
+  }
+  return "dev";
+}
+
 export class OAuthResourceConfig {
   public readonly resource_id: string;
   public readonly authorization_servers: readonly string[];
   public readonly expected_audience: string;
   public readonly valid_tokens: Record<string, Record<string, unknown>>;
+  public readonly environment: string;
+  private readonly hmacSecret: string | null;
 
   public constructor(
     options: {
@@ -92,6 +118,8 @@ export class OAuthResourceConfig {
       authorizationServers?: readonly string[];
       expectedAudience?: string;
       validTokens?: Record<string, Record<string, unknown>>;
+      hmacSecret?: string | null;
+      environment?: string | null;
     } = {},
   ) {
     this.resource_id = options.resourceId ?? "https://meowflow.local/mcp";
@@ -99,6 +127,15 @@ export class OAuthResourceConfig {
       ...(options.authorizationServers ?? ["https://auth.meowflow.local"]),
     ]);
     this.expected_audience = options.expectedAudience ?? "https://meowflow.local/mcp";
+    this.environment = resolveFlowEnvironment(options.environment);
+    this.hmacSecret =
+      options.hmacSecret !== undefined
+        ? (options.hmacSecret?.trim() || null)
+        : (
+            process.env["MEOWFLOW_HMAC_SECRET"] ??
+            process.env["MEOW_HMAC_SECRET"] ??
+            ""
+          ).trim() || null;
     this.valid_tokens = { ...(options.validTokens ?? {}) };
   }
 
@@ -116,32 +153,69 @@ export class OAuthResourceConfig {
       throw new PolicyDeniedError("Missing Bearer token.", { ruleId: "OAUTH_MISSING_TOKEN" });
     }
     const token = authHeader.slice(7).trim();
-    if (!token || !Object.hasOwn(this.valid_tokens, token)) {
+    if (!token) {
       throw new PolicyDeniedError("Invalid or expired Bearer token.", {
         ruleId: "OAUTH_INVALID_TOKEN",
       });
     }
-    const claims = this.valid_tokens[token];
-    if (!claims || typeof claims !== "object") {
+
+    // 1. Cryptographically signed HMAC-SHA256 Bearer tokens (`v1.<payload>.<sig>`)
+    if (token.startsWith("v1.")) {
+      if (!this.hmacSecret) {
+        throw new PolicyDeniedError("Signed Bearer token verification secret not configured.", {
+          ruleId: "OAUTH_INVALID_TOKEN",
+        });
+      }
+      try {
+        const claims = verifySignedBearerToken(authHeader, {
+          secret: this.hmacSecret,
+          expectedAudience: this.expected_audience,
+        });
+        return new Principal({
+          tenant_id: claims.tenant_id,
+          user_id: claims.user_id,
+          roles: claims.roles,
+          scopes: claims.scopes,
+        });
+      } catch (err) {
+        if (err instanceof BearerAuthError) {
+          const ruleId =
+            err.code === "OAUTH_AUD_MISMATCH" ? "OAUTH_AUD_MISMATCH" : "OAUTH_INVALID_TOKEN";
+          throw new PolicyDeniedError(err.message, { ruleId });
+        }
+        throw new PolicyDeniedError("Invalid or expired Bearer token.", {
+          ruleId: "OAUTH_INVALID_TOKEN",
+        });
+      }
+    }
+
+    // 2. Constant-time lookup against configured static tokens (disabled in non-dev by default)
+    let matchedClaims: Record<string, unknown> | null = null;
+    for (const [candidateToken, claimsObj] of Object.entries(this.valid_tokens)) {
+      if (timingSafeEqualStr(token, candidateToken)) {
+        matchedClaims = claimsObj;
+      }
+    }
+    if (!matchedClaims || typeof matchedClaims !== "object") {
       throw new PolicyDeniedError("Invalid or expired Bearer token.", {
         ruleId: "OAUTH_INVALID_TOKEN",
       });
     }
-    if (claims["aud"] !== this.expected_audience) {
+    if (matchedClaims["aud"] !== this.expected_audience) {
       throw new PolicyDeniedError(
         `RFC 8707 audience mismatch: expected '${this.expected_audience}'.`,
         { ruleId: "OAUTH_AUD_MISMATCH" },
       );
     }
-    const roles = Array.isArray(claims["roles"])
-      ? claims["roles"].map(String)
+    const roles = Array.isArray(matchedClaims["roles"])
+      ? matchedClaims["roles"].map(String)
       : ["viewer"];
-    const scopes = Array.isArray(claims["scopes"])
-      ? claims["scopes"].map(String)
+    const scopes = Array.isArray(matchedClaims["scopes"])
+      ? matchedClaims["scopes"].map(String)
       : ["read"];
     return new Principal({
-      tenant_id: String(claims["tenant_id"]),
-      user_id: String(claims["user_id"]),
+      tenant_id: String(matchedClaims["tenant_id"]),
+      user_id: String(matchedClaims["user_id"]),
       roles,
       scopes,
     });
@@ -241,8 +315,15 @@ function cloneRun(rec: RunStateRecord): RunStateRecord {
   };
 }
 
+interface ActiveRunController {
+  readonly abortController: AbortController;
+  readonly steerQueue: string[];
+  aborted: boolean;
+}
+
 export class MeowFlowService {
   public readonly env: DeterministicEnv;
+  public readonly environment: string;
   public readonly control_plane: RuntimeControlPlane;
   public readonly oauth_config: OAuthResourceConfig;
   private readonly sqlitePath: string | null;
@@ -252,6 +333,7 @@ export class MeowFlowService {
   private readonly runs = new Map<string, RunStateRecord>();
   private readonly runEvents = new Map<string, RunEvent[]>();
   private readonly a2aTasks = new Map<string, A2ATaskRecord>();
+  private readonly activeRunControllers = new Map<string, ActiveRunController>();
   private chatAdapter: OpenAICompatibleChatAdapter | null = null;
   private readonly workflowGraph: CompiledGraph;
 
@@ -262,13 +344,32 @@ export class MeowFlowService {
       oauthConfig?: OAuthResourceConfig | null;
       workflowGraph?: CompiledGraph | null;
       sqlitePath?: string | null;
+      settings?: FlowSettings | null;
+      environment?: string | null;
+      hmacSecret?: string | null;
     } = {},
   ) {
-    this.env = options.env ?? DeterministicEnv.deterministic({ namespace: "svc" });
+    // Default to live system clock/UUID; keep DeterministicEnv.deterministic() opt-in for tests.
+    this.env = options.env ?? new DeterministicEnv();
+    this.environment =
+      options.settings?.environment ?? resolveFlowEnvironment(options.environment);
+    const resolvedHmacSecret =
+      options.hmacSecret ??
+      options.settings?.hmac_secret ??
+      ((
+        process.env["MEOWFLOW_HMAC_SECRET"] ??
+        process.env["MEOW_HMAC_SECRET"] ??
+        ""
+      ).trim() ||
+        null);
     this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
-    this.oauth_config =
-      options.oauthConfig ??
-      new OAuthResourceConfig({
+
+    if (options.oauthConfig) {
+      this.oauth_config = options.oauthConfig;
+    } else if (isDevEnvironment(this.environment)) {
+      this.oauth_config = new OAuthResourceConfig({
+        environment: this.environment,
+        hmacSecret: resolvedHmacSecret,
         validTokens: {
           "dev-sales-token": {
             tenant_id: "tenant_default",
@@ -293,8 +394,22 @@ export class MeowFlowService {
           },
         },
       });
+    } else {
+      // Production/non-dev: fail closed if HMAC secret is missing or weak; zero static dev tokens!
+      validateProductionSecret(resolvedHmacSecret ?? "", {
+        fieldName: "MEOWFLOW_HMAC_SECRET",
+        environment: this.environment,
+        minLength: 24,
+      });
+      this.oauth_config = new OAuthResourceConfig({
+        environment: this.environment,
+        hmacSecret: resolvedHmacSecret,
+        validTokens: {},
+      });
+    }
+
     const envDb = (process.env["MEOWFLOW_SQLITE_PATH"] ?? "").trim();
-    const resolvedDb = options.sqlitePath ?? (envDb || null);
+    const resolvedDb = options.sqlitePath ?? options.settings?.sqlite_path ?? (envDb || null);
     this.sqlitePath = resolvedDb;
     if (this.sqlitePath !== null) {
       this.initSqlite(this.sqlitePath);
@@ -307,6 +422,15 @@ export class MeowFlowService {
       await this.chatAdapter.aclose();
       this.chatAdapter = null;
     }
+    this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.aclose();
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
   }
 
   private initSqlite(dbPath: string): void {
@@ -317,6 +441,7 @@ export class MeowFlowService {
     if (dbPath !== ":memory:") {
       conn.exec("PRAGMA journal_mode = WAL;");
     }
+    conn.exec("PRAGMA busy_timeout = 5000;");
     conn.exec(`
       CREATE TABLE IF NOT EXISTS svc_sessions (
           session_id TEXT PRIMARY KEY,
@@ -691,12 +816,48 @@ export class MeowFlowService {
     });
     sess.messages.push(userMsg);
     this.saveSession(sess);
+
+    const runningRec: RunStateRecord = {
+      run_id: runId,
+      session_id: sid,
+      tenant_id: options.principal.tenant_id,
+      status: "running",
+      answer: "",
+      steers: [],
+      checkpoint_id: null,
+      pending_interrupt: null,
+      executed_nodes: [],
+    };
+    this.runs.set(runId, runningRec);
+    this.saveRun(runningRec);
     this.appendEvent(runId, "run_started", { session_id: sid, query: options.query });
 
-    const graphRes = await this.workflowGraph.ainvoke(
-      { query: options.query, tenant_id: options.principal.tenant_id },
-      { threadId: runId, ownerId: options.principal.user_id },
-    );
+    const controller: ActiveRunController = {
+      abortController: new AbortController(),
+      steerQueue: [],
+      aborted: false,
+    };
+    this.activeRunControllers.set(runId, controller);
+
+    let graphRes;
+    try {
+      graphRes = await this.workflowGraph.ainvoke(
+        { query: options.query, tenant_id: options.principal.tenant_id },
+        {
+          threadId: runId,
+          ownerId: options.principal.user_id,
+          signal: controller.abortController.signal,
+          steerQueue: controller.steerQueue,
+        },
+      );
+    } catch (err) {
+      runningRec.status = controller.aborted ? "aborted" : "failed";
+      this.saveRun(runningRec);
+      throw err;
+    } finally {
+      this.activeRunControllers.delete(runId);
+    }
+
     for (const ev of graphRes.events) {
       this.appendEvent(runId, ev.event_type, ev.payload);
     }
@@ -704,22 +865,23 @@ export class MeowFlowService {
     const rawTrace = graphRes.state["trace"];
     const executedNodes = Array.isArray(rawTrace) ? rawTrace.map(String) : [];
 
+    if (graphRes.status === "aborted" || controller.aborted) {
+      runningRec.status = "aborted";
+      runningRec.checkpoint_id = graphRes.checkpoint_id;
+      runningRec.executed_nodes = executedNodes;
+      this.saveRun(runningRec);
+      return cloneRun(runningRec);
+    }
+
     if (graphRes.status === "interrupted" && graphRes.pending_interrupt !== null) {
-      const rec: RunStateRecord = {
-        run_id: runId,
-        session_id: sid,
-        tenant_id: options.principal.tenant_id,
-        status: "interrupted",
-        answer: "",
-        steers: [],
-        checkpoint_id: graphRes.checkpoint_id,
-        pending_interrupt: { ...graphRes.pending_interrupt },
-        executed_nodes: executedNodes,
-      };
-      this.runs.set(runId, rec);
-      this.saveRun(rec);
+      runningRec.status = "interrupted";
+      runningRec.answer = "";
+      runningRec.checkpoint_id = graphRes.checkpoint_id;
+      runningRec.pending_interrupt = { ...graphRes.pending_interrupt };
+      runningRec.executed_nodes = executedNodes;
+      this.saveRun(runningRec);
       this.appendEvent(runId, "interrupt_required", { ...graphRes.pending_interrupt });
-      return cloneRun(rec);
+      return cloneRun(runningRec);
     }
 
     const answerText = String(graphRes.state["answer"] ?? "");
@@ -731,25 +893,18 @@ export class MeowFlowService {
     sess.messages.push(asstMsg);
     this.saveSession(sess);
 
-    const rec: RunStateRecord = {
-      run_id: runId,
-      session_id: sid,
-      tenant_id: options.principal.tenant_id,
-      status: "completed",
-      answer: answerText,
-      steers: [],
-      checkpoint_id: graphRes.checkpoint_id,
-      pending_interrupt: null,
-      executed_nodes: executedNodes,
-    };
-    this.runs.set(runId, rec);
-    this.saveRun(rec);
+    runningRec.status = "completed";
+    runningRec.answer = answerText;
+    runningRec.checkpoint_id = graphRes.checkpoint_id;
+    runningRec.pending_interrupt = null;
+    runningRec.executed_nodes = executedNodes;
+    this.saveRun(runningRec);
     this.appendEvent(runId, "token_delta", { delta: answerText });
     this.appendEvent(runId, "completed", {
       answer: answerText,
       checkpoint_id: graphRes.checkpoint_id,
     });
-    return cloneRun(rec);
+    return cloneRun(runningRec);
   }
 
   public async aresumeRun(options: {
@@ -787,27 +942,61 @@ export class MeowFlowService {
       normDecision = ApprovalDecisionType.REJECT;
     }
 
-    const resumed = await this.workflowGraph.aresume(
-      createResumeCommand({
-        ticket_id: options.ticketId,
-        decision: normDecision,
-        approver_id: options.principal.user_id,
-        response_text: effectiveResponse,
-        reason: options.reason ?? "",
-      }),
-      { threadId: options.runId, ownerId: options.principal.user_id },
-    );
+    const controller: ActiveRunController = {
+      abortController: new AbortController(),
+      steerQueue: [...rec.steers],
+      aborted: false,
+    };
+    this.activeRunControllers.set(options.runId, controller);
+
+    let resumed;
+    try {
+      resumed = await this.workflowGraph.aresume(
+        createResumeCommand({
+          ticket_id: options.ticketId,
+          decision: normDecision,
+          approver_id: options.principal.user_id,
+          response_text: effectiveResponse,
+          reason: options.reason ?? "",
+        }),
+        {
+          threadId: options.runId,
+          ownerId: options.principal.user_id,
+          signal: controller.abortController.signal,
+          steerQueue: controller.steerQueue,
+        },
+      );
+    } finally {
+      this.activeRunControllers.delete(options.runId);
+    }
+
     for (const ev of resumed.events) {
       this.appendEvent(options.runId, ev.event_type, ev.payload);
     }
 
-    const answerText = String(resumed.state["answer"] ?? "");
     const rawTrace = resumed.state["trace"];
+    rec.checkpoint_id = resumed.checkpoint_id;
+    rec.executed_nodes = Array.isArray(rawTrace) ? rawTrace.map(String) : [];
+
+    if (resumed.status === "aborted" || controller.aborted) {
+      rec.status = "aborted";
+      rec.pending_interrupt = null;
+      this.saveRun(rec);
+      return cloneRun(rec);
+    }
+
+    if (resumed.status === "interrupted" && resumed.pending_interrupt !== null) {
+      rec.status = "interrupted";
+      rec.pending_interrupt = { ...resumed.pending_interrupt };
+      this.saveRun(rec);
+      this.appendEvent(options.runId, "interrupt_required", { ...resumed.pending_interrupt });
+      return cloneRun(rec);
+    }
+
+    const answerText = String(resumed.state["answer"] ?? "");
     rec.status = "completed";
     rec.answer = answerText;
-    rec.checkpoint_id = resumed.checkpoint_id;
     rec.pending_interrupt = null;
-    rec.executed_nodes = Array.isArray(rawTrace) ? rawTrace.map(String) : [];
 
     const sess = this.sessions.get(rec.session_id);
     if (sess) {
@@ -854,6 +1043,11 @@ export class MeowFlowService {
     if (!rec || rec.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Run '${options.runId}' not found`);
     }
+    const controller = this.activeRunControllers.get(options.runId);
+    if (controller) {
+      controller.aborted = true;
+      controller.abortController.abort(new Error(`Run aborted by '${options.principal.user_id}'`));
+    }
     rec.status = "aborted";
     this.saveRun(rec);
     this.appendEvent(options.runId, "aborted", { by: options.principal.user_id });
@@ -870,6 +1064,10 @@ export class MeowFlowService {
       throw new NotFoundError(`Run '${options.runId}' not found`);
     }
     rec.steers.push(options.instruction);
+    const controller = this.activeRunControllers.get(options.runId);
+    if (controller) {
+      controller.steerQueue.push(options.instruction);
+    }
     this.saveRun(rec);
     this.appendEvent(options.runId, "steer_accepted", {
       instruction: options.instruction,

@@ -29,12 +29,21 @@ import { WikiSearchEngine } from "./search.js";
 import { SQLiteWikiStore } from "./store.js";
 import { ObsidianVaultSync } from "./vault.js";
 
+export interface WikiContinuationEntry {
+  readonly tenantId: string;
+  readonly userId: string;
+  readonly task: Promise<WikiQueryResponse>;
+  readonly createdAt: number;
+}
+
 export interface WikiServiceOptions {
   store: SQLiteWikiStore;
   controlPlane?: RuntimeControlPlane | null;
   approvalManager?: ApprovalManager | null;
   defaultMcpCtx?: RequestContext | null;
   mcpChunkTimeoutSeconds?: number;
+  continuationTtlMs?: number;
+  maxContinuationTasks?: number;
 }
 
 export class WikiService {
@@ -50,7 +59,9 @@ export class WikiService {
   public readonly default_mcp_ctx: RequestContext;
   public mcp_chunk_timeout_seconds: number;
   public ready = true;
-  private readonly continuationTasks = new Map<string, Promise<WikiQueryResponse>>();
+  private readonly continuationTasks = new Map<string, WikiContinuationEntry>();
+  private readonly continuationTtlMs: number;
+  private readonly maxContinuationTasks: number;
 
   public constructor(options: WikiServiceOptions) {
     this.store = options.store;
@@ -78,6 +89,8 @@ export class WikiService {
         acl_roles: ["public", "engineer", "support"],
       });
     this.mcp_chunk_timeout_seconds = options.mcpChunkTimeoutSeconds ?? 50.0;
+    this.continuationTtlMs = Math.max(1000, options.continuationTtlMs ?? 10 * 60 * 1000);
+    this.maxContinuationTasks = Math.max(16, options.maxContinuationTasks ?? 512);
   }
 
   public static async createStandalone(
@@ -177,6 +190,7 @@ export class WikiService {
         severity: "MEDIUM",
         summary: `L2 Wiki 编辑提案 (${ticket.ticket_id}): ${options.reason.slice(0, 120)}`,
         diff_preview: diffText,
+        acl_roles: page.frontmatter.acl_roles,
       }),
     );
 
@@ -228,6 +242,7 @@ export class WikiService {
       expectedVersion: ticket.expected_version,
       reason: `l2_approved:${ticket.ticket_id}:${reason}`,
       authorId: ctx.user_id,
+      callerCtx: ctx,
     });
     return {
       applied: true,
@@ -236,24 +251,74 @@ export class WikiService {
     };
   }
 
-  public registerQueryTask(token: string, task: Promise<WikiQueryResponse>): void {
-    this.continuationTasks.set(token, task);
-  }
-
-  public getQueryTask(token: string): Promise<WikiQueryResponse> | undefined {
-    return this.continuationTasks.get(token);
-  }
-
-  public popQueryTask(token: string): Promise<WikiQueryResponse> | undefined {
-    const task = this.continuationTasks.get(token);
-    if (task !== undefined) {
-      this.continuationTasks.delete(token);
+  private evictExpiredContinuationTasks(nowMs = Date.now()): void {
+    for (const [token, entry] of this.continuationTasks.entries()) {
+      if (nowMs - entry.createdAt >= this.continuationTtlMs) {
+        this.continuationTasks.delete(token);
+      }
     }
-    return task;
+  }
+
+  public registerQueryTask(
+    token: string,
+    task: Promise<WikiQueryResponse>,
+    ctx: RequestContext = this.default_mcp_ctx,
+  ): void {
+    const nowMs = Date.now();
+    this.evictExpiredContinuationTasks(nowMs);
+    while (this.continuationTasks.size >= this.maxContinuationTasks) {
+      const oldestKey = this.continuationTasks.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.continuationTasks.delete(oldestKey);
+    }
+    // Attach silent handler so background query rejections never trigger unhandledRejection in Node 24+
+    void task.catch(() => undefined);
+    this.continuationTasks.set(token, {
+      tenantId: ctx.tenant_id,
+      userId: ctx.user_id,
+      task,
+      createdAt: nowMs,
+    });
+  }
+
+  public getQueryTask(
+    token: string,
+    ctx: RequestContext = this.default_mcp_ctx,
+  ): Promise<WikiQueryResponse> | undefined {
+    this.evictExpiredContinuationTasks();
+    const entry = this.continuationTasks.get(token);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.tenantId !== ctx.tenant_id || entry.userId !== ctx.user_id) {
+      return undefined;
+    }
+    return entry.task;
+  }
+
+  public popQueryTask(
+    token: string,
+    ctx?: RequestContext,
+  ): Promise<WikiQueryResponse> | undefined {
+    this.evictExpiredContinuationTasks();
+    const entry = this.continuationTasks.get(token);
+    if (!entry) {
+      return undefined;
+    }
+    if (ctx && (entry.tenantId !== ctx.tenant_id || entry.userId !== ctx.user_id)) {
+      return undefined;
+    }
+    this.continuationTasks.delete(token);
+    return entry.task;
   }
 
   public async shutdown(): Promise<void> {
     this.ready = false;
+    this.continuationTasks.clear();
     this.store.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.shutdown();
   }
 }

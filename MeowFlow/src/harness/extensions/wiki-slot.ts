@@ -102,6 +102,35 @@ export class MeowWikiConnector {
     return out;
   }
 
+  private async postJsonNoRedirect(
+    url: string,
+    body: unknown,
+    options: { traceparent?: string | null; idempotencyKey?: string | null; label: string },
+  ): Promise<Record<string, unknown>> {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: this.headers({
+        traceparent: options.traceparent,
+        idempotencyKey: options.idempotencyKey,
+      }),
+      body: JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel();
+      throw new PolicyDeniedError(
+        `MeowWiki ${options.label} rejected unexpected HTTP ${resp.status} redirect.`,
+        { ruleId: "WIKI_REDIRECT_DENY" },
+      );
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel();
+      throw new Error(`MeowWiki ${options.label} failed with HTTP ${resp.status}`);
+    }
+    return (await resp.json()) as Record<string, unknown>;
+  }
+
   public async searchEvidence(options: {
     query: string;
     principal: Principal;
@@ -114,16 +143,11 @@ export class MeowWikiConnector {
     if (this.searchFn) {
       rawItems = await this.searchFn(options.query, options.principal, topK);
     } else if (this.baseUrl) {
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/search`, {
-        method: "POST",
-        headers: this.headers({ traceparent: options.traceparent }),
-        body: JSON.stringify({ query: options.query, top_k: topK }),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
-      });
-      if (!resp.ok) {
-        throw new Error(`MeowWiki search failed with HTTP ${resp.status}`);
-      }
-      const json = (await resp.json()) as { hits?: unknown[] };
+      const json = (await this.postJsonNoRedirect(
+        `${this.baseUrl}/v1/wiki/search`,
+        { query: options.query, top_k: topK },
+        { traceparent: options.traceparent, label: "search" },
+      )) as { hits?: unknown[] };
       const hits = Array.isArray(json.hits) ? json.hits : [];
       const roles = options.principal.roles.length > 0 ? options.principal.roles : ["public"];
       for (const h of hits) {
@@ -171,19 +195,11 @@ export class MeowWikiConnector {
         reason: String(payload["reason"] ?? payload["summary"] ?? "proposed edit"),
         idempotency_key: String(payload["idempotency_key"] ?? ""),
       };
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/propose-edit`, {
-        method: "POST",
-        headers: this.headers({
-          traceparent: options.traceparent,
-          idempotencyKey: String(bodyPayload["idempotency_key"]),
-        }),
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
+      return this.postJsonNoRedirect(`${this.baseUrl}/v1/wiki/propose-edit`, bodyPayload, {
+        traceparent: options.traceparent,
+        idempotencyKey: String(bodyPayload["idempotency_key"]),
+        label: "propose",
       });
-      if (!resp.ok) {
-        throw new Error(`MeowWiki propose failed with HTTP ${resp.status}`);
-      }
-      return (await resp.json()) as Record<string, unknown>;
     }
     throw new PolicyDeniedError("MeowWiki write backend is not configured.", {
       ruleId: "WIKI_WRITE_UNCONFIGURED",
@@ -209,19 +225,15 @@ export class MeowWikiConnector {
               agent_receipt: payload["agent_receipt"],
             }
           : payload;
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/approvals/${ticketId}/resume`, {
-        method: "POST",
-        headers: this.headers({
+      return this.postJsonNoRedirect(
+        `${this.baseUrl}/v1/wiki/approvals/${ticketId}/resume`,
+        bodyPayload,
+        {
           traceparent: options.traceparent,
           idempotencyKey: String(payload["idempotency_key"] ?? ""),
-        }),
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
-      });
-      if (!resp.ok) {
-        throw new Error(`MeowWiki commit failed with HTTP ${resp.status}`);
-      }
-      return (await resp.json()) as Record<string, unknown>;
+          label: "commit",
+        },
+      );
     }
     throw new PolicyDeniedError("MeowWiki commit backend is not configured.", {
       ruleId: "WIKI_COMMIT_UNCONFIGURED",
@@ -238,16 +250,11 @@ export class MeowWikiConnector {
       return this.rollbackFn(principal, slug, targetVersion);
     }
     if (this.baseUrl) {
-      const resp = await fetch(`${this.baseUrl}/v1/wiki/revisions/${targetVersion}/rollback`, {
-        method: "POST",
-        headers: this.headers({ traceparent: options.traceparent }),
-        body: JSON.stringify({ slug }),
-        signal: AbortSignal.timeout(Math.round(this.timeoutSeconds * 1000)),
-      });
-      if (!resp.ok) {
-        throw new Error(`MeowWiki rollback failed with HTTP ${resp.status}`);
-      }
-      return (await resp.json()) as Record<string, unknown>;
+      return this.postJsonNoRedirect(
+        `${this.baseUrl}/v1/wiki/revisions/${targetVersion}/rollback`,
+        { slug },
+        { traceparent: options.traceparent, label: "rollback" },
+      );
     }
     throw new PolicyDeniedError("MeowWiki rollback backend is not configured.", {
       ruleId: "WIKI_ROLLBACK_UNCONFIGURED",

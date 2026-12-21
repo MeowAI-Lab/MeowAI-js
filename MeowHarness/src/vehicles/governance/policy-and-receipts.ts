@@ -137,9 +137,56 @@ const READONLY_VERBS = new Set([
   "echo",
   "rg",
   "grep",
-  "pytest",
-  "vitest",
 ]);
+const DANGEROUS_ENV_EXACT = new Set(["NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH"]);
+
+function isDangerousEnvName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return upper.startsWith("LD_") || upper.startsWith("DYLD_") || DANGEROUS_ENV_EXACT.has(upper);
+}
+
+function hasUnquotedRedirect(cmd: string): boolean {
+  let inS = false;
+  let inD = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (inS) {
+      if (ch === "'") inS = false;
+      continue;
+    }
+    if (inD) {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inD = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inS = true;
+    } else if (ch === '"') {
+      inD = true;
+    } else if (ch === ">" || ch === "<") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSedInplaceFlag(arg: string): boolean {
+  if (arg === "--in-place" || arg.startsWith("--in-place=")) return true;
+  if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+    const flags = arg.slice(1);
+    if (flags.startsWith("i")) return true;
+    if (/^[A-Za-z]+$/.test(flags) && flags.includes("i")) return true;
+    if (/^[nErsuzl]+i/.test(flags)) return true;
+  }
+  return false;
+}
 
 function shlexSplit(segment: string): string[] {
   const tokens: string[] = [];
@@ -226,15 +273,31 @@ export class ShellAstGuard {
     let i = 0;
     while (i < cmd.length) {
       const ch = cmd[i]!;
-      if (ch === "'" && !inD) {
-        inS = !inS;
+      if (inS) {
+        if (ch === "'") inS = false;
         buf += ch;
         i += 1;
-      } else if (ch === '"' && !inS) {
-        inD = !inD;
+      } else if (inD) {
+        if (ch === "\\" && i + 1 < cmd.length) {
+          buf += ch + cmd[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (ch === '"') inD = false;
         buf += ch;
         i += 1;
-      } else if (!inS && !inD) {
+      } else if (ch === "\\" && i + 1 < cmd.length) {
+        buf += ch + cmd[i + 1]!;
+        i += 2;
+      } else if (ch === "'") {
+        inS = true;
+        buf += ch;
+        i += 1;
+      } else if (ch === '"') {
+        inD = true;
+        buf += ch;
+        i += 1;
+      } else {
         const two = cmd.slice(i, i + 2);
         if (two === "&&" || two === "||") {
           if (buf.trim()) segs.push(buf.trim());
@@ -242,15 +305,12 @@ export class ShellAstGuard {
           i += 2;
           continue;
         }
-        if (ch === ";" || ch === "|" || ch === "\n") {
+        if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
           if (buf.trim()) segs.push(buf.trim());
           buf = "";
           i += 1;
           continue;
         }
-        buf += ch;
-        i += 1;
-      } else {
         buf += ch;
         i += 1;
       }
@@ -260,15 +320,20 @@ export class ShellAstGuard {
   }
 
   public inspectCommand(command: string): PolicyDecision {
-    if (command.includes("$(") || command.includes("`")) {
+    if (
+      command.includes("$(") ||
+      command.includes("`") ||
+      command.includes("<(") ||
+      command.includes(">(")
+    ) {
       return createPolicyDecision({
         action: PolicyAction.DENY,
         rule_id: "SHELL_SUBSHELL_DENY",
-        reason: "Subshell forbidden.",
+        reason: "Subshell or process substitution forbidden.",
         bypass_immune: true,
       });
     }
-    if (/(?:^|\s)[12]?>>?\s*[^\s]+/.test(command)) {
+    if (hasUnquotedRedirect(command)) {
       return createPolicyDecision({
         action: PolicyAction.DENY,
         rule_id: "SHELL_REDIRECT_DENY",
@@ -301,18 +366,46 @@ export class ShellAstGuard {
       }
       let idx = 0;
       while (idx < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(toks[idx]!)) {
+        const assignTok = toks[idx]!;
+        const envName = assignTok.slice(0, assignTok.indexOf("="));
+        if (isDangerousEnvName(envName)) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "SHELL_DANGEROUS_ENV",
+            reason: `Dangerous environment prefix '${envName}' denied.`,
+            bypass_immune: true,
+          });
+        }
         idx += 1;
       }
       if (idx >= toks.length) continue;
 
-      const verb = path.posix.basename(toks[idx]!).toLowerCase();
+      const verbRaw = toks[idx]!;
+      const verb = path.posix.basename(verbRaw).toLowerCase();
       const args = toks.slice(idx + 1);
-      for (const arg of args) {
-        if (isProtectedPath(arg)) {
+
+      if (verb === "env") {
+        for (const a of args) {
+          if (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(a)) {
+            const envName = a.slice(0, a.indexOf("="));
+            if (isDangerousEnvName(envName)) {
+              return createPolicyDecision({
+                action: PolicyAction.DENY,
+                rule_id: "SHELL_DANGEROUS_ENV",
+                reason: `Dangerous environment prefix '${envName}' denied.`,
+                bypass_immune: true,
+              });
+            }
+          }
+        }
+      }
+
+      for (const tok of toks.slice(idx)) {
+        if (isProtectedPath(tok)) {
           return createPolicyDecision({
             action: PolicyAction.DENY,
             rule_id: "SHELL_PROTECTED_PATH",
-            reason: `Protected path '${arg}' in shell command.`,
+            reason: `Protected path '${tok}' in shell command.`,
             bypass_immune: true,
           });
         }
@@ -325,13 +418,18 @@ export class ShellAstGuard {
           bypass_immune: true,
         });
       }
-      if (verb === "sed" && args.some((a) => a.startsWith("-i"))) {
-        return createPolicyDecision({
-          action: PolicyAction.DENY,
-          rule_id: "SED_INPLACE_DENY",
-          reason: "sed -i denied.",
-          bypass_immune: true,
-        });
+      if (verb === "sed") {
+        for (const a of args) {
+          if (a === "--") break;
+          if (isSedInplaceFlag(a)) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "SED_INPLACE_DENY",
+              reason: "sed in-place modification denied.",
+              bypass_immune: true,
+            });
+          }
+        }
       }
       const prefixAllowed = this.allowed_prefixes.some((p) => seg === p || seg.startsWith(`${p} `));
       if (READONLY_VERBS.has(verb) || prefixAllowed) {
@@ -371,30 +469,111 @@ export type OpaEvaluatorFn = (input: Record<string, unknown>) => Promise<PolicyD
 
 export class OpaPolicyAdapter {
   public readonly mode: "shadow" | "enforce";
-  public readonly opa_url: string;
+  public readonly opa_url: string | null;
+  public readonly timeout_ms: number;
   private readonly evaluator: OpaEvaluatorFn | null;
   public readonly shadow_diffs: Array<Record<string, string>> = [];
 
   public constructor(
     options: {
       mode?: "shadow" | "enforce";
-      opaUrl?: string;
+      opaUrl?: string | null;
+      timeoutMs?: number;
       evaluator?: OpaEvaluatorFn | null;
     } = {},
   ) {
     this.mode = options.mode ?? "shadow";
-    this.opa_url = options.opaUrl ?? "http://127.0.0.1:8181/v1/data/meowharness/authz";
+    this.opa_url = options.opaUrl ?? null;
+    this.timeout_ms = Math.max(100, options.timeoutMs ?? 3000);
     this.evaluator = options.evaluator ?? null;
+  }
+
+  private async evaluateHttp(opaInput: Record<string, unknown>): Promise<PolicyDecision> {
+    if (!this.opa_url) {
+      throw new Error("OPA_URL_NOT_CONFIGURED");
+    }
+    const resp = await fetch(this.opa_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ input: opaInput }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(this.timeout_ms),
+    });
+    if (!resp.ok) {
+      throw new Error(`OPA HTTP ${resp.status}`);
+    }
+    const body = (await resp.json()) as { result?: unknown };
+    const result = body?.result;
+    if (typeof result === "boolean") {
+      return createPolicyDecision({
+        action: result ? PolicyAction.ALLOW : PolicyAction.DENY,
+        rule_id: result ? "OPA_ALLOW" : "OPA_DENY",
+        reason: result ? "OPA allowed" : "OPA denied",
+      });
+    }
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      const obj = result as Record<string, unknown>;
+      const rawAction = typeof obj["action"] === "string" ? obj["action"].toLowerCase() : null;
+      let action: PolicyAction;
+      if (rawAction === PolicyAction.ALLOW) {
+        action = PolicyAction.ALLOW;
+      } else if (rawAction === PolicyAction.ASK) {
+        action = PolicyAction.ASK;
+      } else if (rawAction === PolicyAction.DENY) {
+        action = PolicyAction.DENY;
+      } else if (typeof obj["allow"] === "boolean") {
+        action = obj["allow"] ? PolicyAction.ALLOW : PolicyAction.DENY;
+      } else {
+        action = PolicyAction.DENY;
+      }
+      return createPolicyDecision({
+        action,
+        rule_id: typeof obj["rule_id"] === "string" ? obj["rule_id"] : `OPA_${action.toUpperCase()}`,
+        reason: typeof obj["reason"] === "string" ? obj["reason"] : `OPA decision: ${action}`,
+        bypass_immune: Boolean(obj["bypass_immune"]),
+      });
+    }
+    return createPolicyDecision({
+      action: PolicyAction.DENY,
+      rule_id: "OPA_EMPTY_RESULT_DENY",
+      reason: "OPA returned empty or invalid decision payload (fail-closed).",
+      bypass_immune: true,
+    });
   }
 
   public async evaluateWithLocal(options: {
     localDecision: PolicyDecision;
     opaInput: Record<string, unknown>;
   }): Promise<PolicyDecision> {
-    if (this.evaluator === null) {
+    if (this.evaluator === null && this.opa_url === null) {
       return options.localDecision;
     }
-    const opaDec = await this.evaluator(options.opaInput);
+    let opaDec: PolicyDecision;
+    try {
+      opaDec =
+        this.evaluator !== null
+          ? await this.evaluator(options.opaInput)
+          : await this.evaluateHttp(options.opaInput);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.mode === "shadow") {
+        this.shadow_diffs.push({
+          tool: String(options.opaInput["tool_name"] ?? ""),
+          local: options.localDecision.action,
+          opa: `error:${errMsg}`,
+        });
+        return options.localDecision;
+      }
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: "OPA_UNAVAILABLE_DENY",
+        reason: `OPA policy endpoint failed closed: ${errMsg}`,
+        bypass_immune: true,
+      });
+    }
     if (this.mode === "shadow") {
       if (opaDec.action !== options.localDecision.action) {
         this.shadow_diffs.push({
@@ -427,14 +606,6 @@ export interface SignedReceiptInput {
   previous_receipt_hash?: string;
   signature_b64: string;
   inline_public_key_b64?: string | null;
-}
-
-function formatReceiptUtcIso(dt: Date): string {
-  const iso = dt.toISOString();
-  if (iso.endsWith(".000Z")) {
-    return `${iso.slice(0, -5)}+00:00`;
-  }
-  return `${iso.slice(0, -1)}000+00:00`;
 }
 
 export class SignedReceipt {
@@ -478,8 +649,8 @@ export class SignedReceipt {
       policy_version: this.policy_version,
       action_digest: this.action_digest,
       idempotency_key: this.idempotency_key,
-      issued_at_utc: formatReceiptUtcIso(this.issued_at_utc),
-      expires_at_utc: formatReceiptUtcIso(this.expires_at_utc),
+      issued_at_utc: this.issued_at_utc.toISOString(),
+      expires_at_utc: this.expires_at_utc.toISOString(),
       parent_approval_ref: this.parent_approval_ref,
       previous_receipt_hash: this.previous_receipt_hash,
     });

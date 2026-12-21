@@ -8,6 +8,104 @@
 import crypto from "node:crypto";
 import { b64urlEncode } from "../crypto/jcs-receipts.js";
 
+const DEFAULT_MAX_AUDIT_DECISIONS = 10_000;
+const DEFAULT_MAX_EXCHANGED_TOKENS = 10_000;
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
+
+function rfc3986Encode(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function safeDecodeQueryComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, "%20"));
+  } catch {
+    return raw;
+  }
+}
+
+function buildCanonicalQueryString(rawQuery: string): string {
+  const trimmed = rawQuery.startsWith("?") ? rawQuery.slice(1) : rawQuery;
+  if (!trimmed) return "";
+  const pairs: Array<[string, string]> = [];
+  for (const part of trimmed.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+    const rawVal = eqIdx === -1 ? "" : part.slice(eqIdx + 1);
+    pairs.push([
+      rfc3986Encode(safeDecodeQueryComponent(rawKey)),
+      rfc3986Encode(safeDecodeQueryComponent(rawVal)),
+    ]);
+  }
+  pairs.sort((a, b) => (a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return pairs.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
+function canonicalizeSigv4Path(pathOnly: string): string {
+  if (!pathOnly || pathOnly === "/") return "/";
+  const segments = pathOnly.split("/").map((seg) => {
+    try {
+      return rfc3986Encode(decodeURIComponent(seg));
+    } catch {
+      return rfc3986Encode(seg);
+    }
+  });
+  return segments.join("/") || "/";
+}
+
+function splitPathAndQuery(rawPath: string, explicitQuery?: string): [string, string] {
+  const qIdx = rawPath.indexOf("?");
+  if (qIdx === -1) {
+    return [rawPath || "/", explicitQuery ?? ""];
+  }
+  const pathOnly = rawPath.slice(0, qIdx) || "/";
+  const queryFromPath = rawPath.slice(qIdx + 1);
+  return [pathOnly, explicitQuery !== undefined && explicitQuery !== "" ? explicitQuery : queryFromPath];
+}
+
+function validateAndMatchPathPrefix(
+  pathOnly: string,
+  allowedPrefix: string,
+  bindingId: string,
+): void {
+  if (
+    ENCODED_TRAVERSAL_RE.test(pathOnly) ||
+    pathOnly.includes("\\") ||
+    pathOnly.includes("\0")
+  ) {
+    throw new CredentialBrokerError(
+      `PLACEHOLDER_PATH_TRAVERSAL_DENIED:binding=${bindingId}:path=${pathOnly}`,
+    );
+  }
+  const segments = pathOnly.split("/");
+  if (segments.some((seg) => seg === ".." || seg === ".")) {
+    throw new CredentialBrokerError(
+      `PLACEHOLDER_PATH_TRAVERSAL_DENIED:binding=${bindingId}:path=${pathOnly}`,
+    );
+  }
+  const normPrefix = allowedPrefix.startsWith("/") ? allowedPrefix : `/${allowedPrefix}`;
+  if (normPrefix === "/") {
+    if (!pathOnly.startsWith("/")) {
+      throw new CredentialBrokerError(
+        `PLACEHOLDER_PATH_SCOPE_DENIED:binding=${bindingId}:path=${pathOnly}`,
+      );
+    }
+    return;
+  }
+  const matched = normPrefix.endsWith("/")
+    ? pathOnly.startsWith(normPrefix)
+    : pathOnly === normPrefix || pathOnly.startsWith(`${normPrefix}/`);
+  if (!matched) {
+    throw new CredentialBrokerError(
+      `PLACEHOLDER_PATH_SCOPE_DENIED:binding=${bindingId}:path=${pathOnly}`,
+    );
+  }
+}
+
 export class CredentialBrokerError extends Error {
   public constructor(message: string) {
     super(message);
@@ -83,13 +181,48 @@ function replaceBufferAll(source: Buffer, needle: Buffer, replacement: Buffer): 
 export class ZeroCredentialBroker {
   public readonly max_body_bytes: number;
   public readonly max_bindings: number;
+  public readonly max_audit_decisions: number;
+  public readonly max_exchanged_tokens: number;
   private readonly _bindings = new Map<string, ScopedCredentialBinding>();
   private readonly _exchanged_tokens = new Map<string, ScopedExchangeToken>();
   private readonly _audit_decisions: Array<Record<string, unknown>> = [];
 
-  public constructor(options: { max_body_bytes?: number; max_bindings?: number } = {}) {
+  public constructor(options: {
+    max_body_bytes?: number;
+    max_bindings?: number;
+    max_audit_decisions?: number;
+    max_exchanged_tokens?: number;
+  } = {}) {
     this.max_body_bytes = options.max_body_bytes ?? 16 * 1024 * 1024;
     this.max_bindings = options.max_bindings ?? 32;
+    this.max_audit_decisions = Math.max(100, options.max_audit_decisions ?? DEFAULT_MAX_AUDIT_DECISIONS);
+    this.max_exchanged_tokens = Math.max(
+      100,
+      options.max_exchanged_tokens ?? DEFAULT_MAX_EXCHANGED_TOKENS,
+    );
+  }
+
+  private pushAuditDecision(decision: Record<string, unknown>): void {
+    this._audit_decisions.push(decision);
+    if (this._audit_decisions.length > this.max_audit_decisions) {
+      this._audit_decisions.splice(0, this._audit_decisions.length - this.max_audit_decisions);
+    }
+  }
+
+  private purgeRevokedBindings(): void {
+    for (const [id, binding] of this._bindings.entries()) {
+      if (binding.revoked || !binding.real_secret) {
+        this._bindings.delete(id);
+      }
+    }
+  }
+
+  public get active_binding_count(): number {
+    let count = 0;
+    for (const b of this._bindings.values()) {
+      if (!b.revoked && b.real_secret) count += 1;
+    }
+    return count;
   }
 
   public registerBinding(input: {
@@ -103,6 +236,9 @@ export class ZeroCredentialBroker {
     aws_service?: string | null;
     aws_access_key_id?: string | null;
   }): ScopedCredentialBinding {
+    if (this._bindings.size >= this.max_bindings && !this._bindings.has(input.binding_id)) {
+      this.purgeRevokedBindings();
+    }
     if (this._bindings.size >= this.max_bindings && !this._bindings.has(input.binding_id)) {
       throw new CredentialBrokerError(`MAX_CREDENTIAL_BINDINGS_EXCEEDED:${this.max_bindings}`);
     }
@@ -135,7 +271,7 @@ export class ZeroCredentialBroker {
     return binding;
   }
 
-  /** Dify `destination_fields` defense: mutating target host IMMEDIATELY clears/revokes secret! */
+  /** Destination mutation defense: mutating target host IMMEDIATELY clears/revokes secret! */
   public updateBindingDestination(bindingId: string, newAllowedHost: string): void {
     const existing = this._bindings.get(bindingId);
     if (!existing) return;
@@ -144,7 +280,8 @@ export class ZeroCredentialBroker {
       existing.real_secret = "";
       existing.revoked = true;
       existing.allowed_host = normNew;
-      this._audit_decisions.push({
+      this._bindings.delete(bindingId);
+      this.pushAuditDecision({
         event: "destination_changed_credential_wiped",
         binding_id: bindingId,
         new_host: existing.allowed_host,
@@ -157,6 +294,7 @@ export class ZeroCredentialBroker {
     if (b) {
       b.real_secret = "";
       b.revoked = true;
+      this._bindings.delete(bindingId);
     }
   }
 
@@ -168,21 +306,24 @@ export class ZeroCredentialBroker {
     port: number;
     headers: Record<string, string>;
     body?: Uint8Array | Buffer;
+    query?: string;
   }): BrokeredRequestOutput {
     const normMethod = input.method.toUpperCase();
     const normHost = input.host.toLowerCase().replace(/\.+$/, "");
-    const normPath = normMethod === "OPTIONS" && input.path === "*" ? "/" : input.path || "/";
+    const rawPathInput = normMethod === "OPTIONS" && input.path === "*" ? "/" : input.path || "/";
+    const [normPath, rawQuery] = splitPathAndQuery(rawPathInput, input.query);
 
-    const outHeaders: Record<string, string> = { ...input.headers };
+    // Normalize all headers case-insensitively to prevent duplicate-case header leaks (e.g., authorization vs Authorization)
+    const normalizedHeaders = new Map<string, { name: string; value: string }>();
+    for (const [k, v] of Object.entries(input.headers)) {
+      normalizedHeaders.set(k.toLowerCase(), { name: k, value: v });
+    }
+
     let outBody: Buffer = input.body ? Buffer.from(input.body) : Buffer.alloc(0);
     const injectedIds: string[] = [];
     let sigv4Resigned = false;
 
-    const lowerHdrMap = new Map<string, string>();
-    for (const [k, v] of Object.entries(outHeaders)) {
-      lowerHdrMap.set(k.toLowerCase(), v);
-    }
-    const contentEncoding = (lowerHdrMap.get("content-encoding") ?? "identity")
+    const contentEncoding = (normalizedHeaders.get("content-encoding")?.value ?? "identity")
       .trim()
       .toLowerCase();
 
@@ -190,7 +331,9 @@ export class ZeroCredentialBroker {
       if (binding.revoked || !binding.real_secret) continue;
       const ph = binding.placeholder;
       const phBytes = Buffer.from(ph, "utf8");
-      const inHeaders = Object.values(outHeaders).some((v) => v.includes(ph));
+      const inHeaders = Array.from(normalizedHeaders.values()).some((entry) =>
+        entry.value.includes(ph),
+      );
       const inBody = outBody.indexOf(phBytes) !== -1;
 
       if (!inHeaders && !inBody) continue;
@@ -205,25 +348,16 @@ export class ZeroCredentialBroker {
           `PLACEHOLDER_EXFIL_BLOCKED:binding=${binding.binding_id}:host=${normHost}`,
         );
       }
-      if (!normPath.startsWith(binding.allowed_path_prefix)) {
-        throw new CredentialBrokerError(
-          `PLACEHOLDER_PATH_SCOPE_DENIED:binding=${binding.binding_id}:path=${normPath}`,
-        );
-      }
+      validateAndMatchPathPrefix(normPath, binding.allowed_path_prefix, binding.binding_id);
       if (!binding.allowed_methods.has(normMethod)) {
         throw new CredentialBrokerError(
           `PLACEHOLDER_METHOD_DENIED:binding=${binding.binding_id}:method=${normMethod}`,
         );
       }
 
-      if (inHeaders) {
-        for (const [hk, hv] of Object.entries(outHeaders)) {
-          if (hv.includes(ph)) {
-            outHeaders[hk] = hv.replaceAll(ph, () => binding.real_secret);
-          }
-        }
-        injectedIds.push(binding.binding_id);
-      }
+      const isSigv4Binding = Boolean(
+        binding.aws_region && binding.aws_service && binding.aws_access_key_id,
+      );
 
       if (inBody) {
         if (!binding.allow_body_substitution) {
@@ -237,7 +371,7 @@ export class ZeroCredentialBroker {
         if (contentEncoding !== "" && contentEncoding !== "identity") {
           throw new CredentialBrokerError(`BODY_SUB_REJECTED_COMPRESSED:${contentEncoding}`);
         }
-        for (const hname of lowerHdrMap.keys()) {
+        for (const hname of normalizedHeaders.keys()) {
           if (FORBIDDEN_BODY_SUB_HEADERS.has(hname) || hname.startsWith("x-amz-checksum-")) {
             throw new CredentialBrokerError(`BODY_SUB_REJECTED_SIGNED_DIGEST:${hname}`);
           }
@@ -248,9 +382,9 @@ export class ZeroCredentialBroker {
         }
       }
 
-      if (binding.aws_region && binding.aws_service && binding.aws_access_key_id) {
+      if (isSigv4Binding) {
         if (
-          (lowerHdrMap.get("x-amz-content-sha256") ?? "").includes(
+          (normalizedHeaders.get("x-amz-content-sha256")?.value ?? "").includes(
             "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
           )
         ) {
@@ -258,24 +392,56 @@ export class ZeroCredentialBroker {
             "AWS_SIGV4_STREAMING_PAYLOAD_UNSUPPORTED_FAIL_CLOSED",
           );
         }
-        Object.assign(
-          outHeaders,
-          ZeroCredentialBroker.computeAwsSigv4Headers({
-            method: normMethod,
-            host: normHost,
-            path: normPath,
-            body: outBody,
-            access_key: binding.aws_access_key_id,
-            secret_key: binding.real_secret,
-            region: binding.aws_region,
-            service: binding.aws_service,
-          }),
-        );
+        // Delete placeholder-bearing headers and stale auth/amz headers case-insensitively
+        // BEFORE injecting SigV4 headers so the raw AWS secret key NEVER leaks in any header.
+        for (const [lk, entry] of Array.from(normalizedHeaders.entries())) {
+          if (entry.value.includes(ph)) {
+            normalizedHeaders.delete(lk);
+          }
+        }
+        normalizedHeaders.delete("authorization");
+        normalizedHeaders.delete("x-amz-date");
+        normalizedHeaders.delete("x-amz-content-sha256");
+
+        const sigv4Headers = ZeroCredentialBroker.computeAwsSigv4Headers({
+          method: normMethod,
+          host: normHost,
+          path: normPath,
+          query: rawQuery,
+          body: outBody,
+          access_key: binding.aws_access_key_id!,
+          secret_key: binding.real_secret,
+          region: binding.aws_region!,
+          service: binding.aws_service!,
+        });
+        for (const [hk, hv] of Object.entries(sigv4Headers)) {
+          normalizedHeaders.set(hk.toLowerCase(), { name: hk, value: hv });
+        }
+        if (!injectedIds.includes(binding.binding_id)) {
+          injectedIds.push(binding.binding_id);
+        }
         sigv4Resigned = true;
+      } else if (inHeaders) {
+        for (const [lk, entry] of normalizedHeaders.entries()) {
+          if (entry.value.includes(ph)) {
+            normalizedHeaders.set(lk, {
+              name: entry.name,
+              value: entry.value.replaceAll(ph, () => binding.real_secret),
+            });
+          }
+        }
+        if (!injectedIds.includes(binding.binding_id)) {
+          injectedIds.push(binding.binding_id);
+        }
       }
     }
 
-    this._audit_decisions.push({
+    const outHeaders: Record<string, string> = {};
+    for (const entry of normalizedHeaders.values()) {
+      outHeaders[entry.name] = entry.value;
+    }
+
+    this.pushAuditDecision({
       event: "egress_transformed",
       host: normHost,
       path: normPath,
@@ -317,6 +483,18 @@ export class ZeroCredentialBroker {
       throw new CredentialBrokerError("RFC8693_EMPTY_INTERSECTION_SCOPE_DENIED");
     }
     const now = Date.now() / 1000;
+    if (this._exchanged_tokens.size >= this.max_exchanged_tokens) {
+      for (const [k, existing] of this._exchanged_tokens.entries()) {
+        if (now > existing.expires_at) {
+          this._exchanged_tokens.delete(k);
+        }
+      }
+      while (this._exchanged_tokens.size >= this.max_exchanged_tokens) {
+        const oldest = this._exchanged_tokens.keys().next().value;
+        if (oldest === undefined) break;
+        this._exchanged_tokens.delete(oldest);
+      }
+    }
     const tok: ScopedExchangeToken = {
       jti: `jti_${crypto.randomBytes(12).toString("hex")}`,
       subject: input.subject,
@@ -354,12 +532,16 @@ export class ZeroCredentialBroker {
     method: string;
     host: string;
     path: string;
+    query?: string;
     body: Buffer;
     access_key: string;
     secret_key: string;
     region: string;
     service: string;
   }): Record<string, string> {
+    const [pathOnly, rawQuery] = splitPathAndQuery(input.path, input.query);
+    const canonicalPath = canonicalizeSigv4Path(pathOnly);
+    const canonicalQuery = buildCanonicalQueryString(rawQuery);
     const now = new Date();
     const iso = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
     const amzDate = iso;
@@ -367,7 +549,7 @@ export class ZeroCredentialBroker {
     const payloadHash = crypto.createHash("sha256").update(input.body).digest("hex");
     const canonicalHeaders = `host:${input.host}\nx-amz-date:${amzDate}\n`;
     const signedHeaders = "host;x-amz-date";
-    const canonicalRequest = `${input.method}\n${input.path}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+    const canonicalRequest = `${input.method}\n${canonicalPath}\n${canonicalQuery}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
     const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
     const stringToSign =
       `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n` +

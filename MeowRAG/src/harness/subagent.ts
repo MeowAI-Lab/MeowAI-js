@@ -58,31 +58,20 @@ export class ReadOnlySubagentRunner {
       throw new SubagentDepthExceededError(currentDepth + 1, this.maxDepth);
     }
 
-    const addedShed: string[] = [];
-    for (const tool of this.disallowedTools) {
-      if (!this.harness.sheddedTools.has(tool)) {
-        this.harness.sheddedTools.add(tool);
-        addedShed.push(tool);
-      }
-    }
-
-    try {
-      const resp = await this.harness.run(
-        QueryRequestSchema.parse({ question: options.question, mode: "deep" }),
-        { budget: options.budget ?? null },
-      );
-      return {
-        topic: options.topic,
-        summary: resp.answer,
-        citations: resp.citations,
-        refused: resp.refused,
-        turns_used: resp.turns_used,
-        cost_usd_exact: resp.cost_usd_exact,
-      };
-    } finally {
-      for (const tool of addedShed) {
-        this.harness.sheddedTools.delete(tool);
-      }
-    }
+    const resp = await this.harness.run(
+      QueryRequestSchema.parse({ question: options.question, mode: "deep" }),
+      {
+        budget: options.budget ?? null,
+        disallowedTools: this.disallowedTools,
+      },
+    );
+    return {
+      topic: options.topic,
+      summary: resp.answer,
+      citations: resp.citations,
+      refused: resp.refused,
+      turns_used: resp.turns_used,
+      cost_usd_exact: resp.cost_usd_exact,
+    };
   }
 }

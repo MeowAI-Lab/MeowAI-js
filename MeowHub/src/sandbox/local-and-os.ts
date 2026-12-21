@@ -76,6 +76,7 @@ export function createLocalIsolatedSandbox(input: {
   placeholders: Record<string, string>;
   base_dir?: string | null;
 }): [NetworkSandboxSession, Record<string, string>] {
+  const ownsTempRoot = !input.base_dir;
   const root = input.base_dir
     ? path.resolve(input.base_dir)
     : fs.mkdtempSync(path.join(os.tmpdir(), `meowhub-${input.session_id}-`));
@@ -95,11 +96,19 @@ export function createLocalIsolatedSandbox(input: {
     backend_kind: SandboxBackendKind.LOCAL_ISOLATED,
     workspace_dir: ws,
     isolated_home_dir: home,
+    owned_root_dir: ownsTempRoot ? root : null,
     token_in_sandbox: false,
     owned_by_gateway: true,
     injected_placeholders: { ...input.placeholders },
   });
   return [sbx, env];
+}
+
+function escapeSeatbeltString(value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error("INVALID_SEATBELT_PATH: control characters forbidden in Seatbelt profile path");
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
 /** Generate hardened Linux Bubblewrap + Fail-Closed Landlock + PR_SET_DUMPABLE=0 / macOS Seatbelt spec. */
@@ -108,6 +117,7 @@ export function buildOsNativeSandboxSpec(input: {
   isolated_home: string;
   ro_credential_token_file?: string | null;
 }): Record<string, unknown> {
+  const escapedWorkspace = escapeSeatbeltString(input.workspace_dir);
   const bwrapArgs = [
     "bwrap",
     "--unshare-all",
@@ -136,7 +146,7 @@ export function buildOsNativeSandboxSpec(input: {
     pr_set_dumpable: 0,
     macos_seatbelt_profile:
       "(version 1)\n(deny default)\n" +
-      `(allow file-read* file-write* (subpath "${input.workspace_dir}"))\n` +
+      `(allow file-read* file-write* (subpath "${escapedWorkspace}"))\n` +
       "(deny network*)\n",
     token_in_sandbox: false,
   };

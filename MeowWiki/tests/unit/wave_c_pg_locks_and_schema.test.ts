@@ -21,7 +21,7 @@ function makeFakePool(selectRows: Array<Record<string, unknown>>) {
     async query(sql: string, params?: readonly unknown[]) {
       executed.push([sql.trim(), params]);
       if (
-        sql.includes("SELECT version FROM wiki_pages") ||
+        sql.includes("FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE") ||
         sql.includes("SELECT version, description, applied_at FROM meow_schema_versions")
       ) {
         const next = queue.shift();
@@ -70,9 +70,11 @@ describe("Wave C Postgres advisory lock, optimistic lock & schema version", () =
     const sqls = okHarness.executed
       .map(([sql]) => sql)
       .filter((s) => s !== "BEGIN" && s !== "COMMIT");
-    expect(sqls[0]).toContain("pg_advisory_xact_lock");
-    expect(sqls[1]).toContain("FOR UPDATE");
-    expect(sqls[2]).toContain("INSERT INTO wiki_pages");
+    expect(sqls[0]).toContain("set_config('app.tenant_id'");
+    expect(sqls[1]).toContain("set_config('app.acl_roles'");
+    expect(sqls[2]).toContain("pg_advisory_xact_lock");
+    expect(sqls[3]).toContain("FOR UPDATE");
+    expect(sqls[4]).toContain("INSERT INTO wiki_pages");
 
     const conflictHarness = makeFakePool([{ version: 3 }]);
     const storeConflict = new PostgresWikiStore("postgresql://fake", {
@@ -85,7 +87,8 @@ describe("Wave C Postgres advisory lock, optimistic lock & schema version", () =
     const conflictSqls = conflictHarness.executed
       .map(([sql]) => sql)
       .filter((s) => s !== "BEGIN" && s !== "ROLLBACK");
-    expect(conflictSqls[0]).toContain("pg_advisory_xact_lock");
+    expect(conflictSqls[0]).toContain("set_config('app.tenant_id'");
+    expect(conflictSqls[2]).toContain("pg_advisory_xact_lock");
     expect(conflictSqls.some((s) => s.includes("INSERT INTO wiki_pages"))).toBe(false);
   });
 

@@ -38,7 +38,6 @@ export type WikiLogOperation =
 const WIKILINK_RE = /\[\[([^[\]|]+)(?:\|[^[\]]+)?\]\]/g;
 const HUMAN_LOCKED_RE =
   /<!--\s*human-locked:\s*start\s*-->([\s\S]*?)<!--\s*human-locked:\s*end\s*-->/gi;
-const YAML_ANCHOR_OR_ALIAS_RE = /(?:^|[\s:[,])([&*][A-Za-z0-9_-]+)/;
 const FORBIDDEN_YAML_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
@@ -135,18 +134,65 @@ export function safeLoadFrontmatterYaml(
   if (Buffer.byteLength(rawYaml, "utf8") > maxBytes) {
     throw new WikiSchemaError(`YAML frontmatter exceeds ${maxBytes} byte limit.`);
   }
-  if (YAML_ANCHOR_OR_ALIAS_RE.test(rawYaml)) {
+
+  const doc = YAML.parseDocument(rawYaml);
+  if (doc.errors.length > 0) {
+    const firstMsg = doc.errors[0]?.message ?? "Unknown YAML syntax error";
+    if (/alias|anchor/i.test(firstMsg)) {
+      throw new WikiSchemaError(
+        "YAML anchors/aliases are forbidden in Wiki frontmatter (anti-Alias-Bomb).",
+      );
+    }
+    throw new WikiSchemaError(`Malformed YAML frontmatter: ${firstMsg}`);
+  }
+
+  let foundAnchorOrAlias = false;
+  let forbiddenKeyFound: string | null = null;
+
+  YAML.visit(doc, {
+    Alias() {
+      foundAnchorOrAlias = true;
+      return YAML.visit.BREAK;
+    },
+    Pair(_key, pair) {
+      const kNode = pair.key;
+      if (YAML.isScalar(kNode) && typeof kNode.value === "string" && FORBIDDEN_YAML_KEYS.has(kNode.value)) {
+        forbiddenKeyFound = kNode.value;
+        return YAML.visit.BREAK;
+      }
+      return undefined;
+    },
+    Node(_key, node) {
+      if (node && typeof node === "object" && "anchor" in node && node.anchor) {
+        foundAnchorOrAlias = true;
+        return YAML.visit.BREAK;
+      }
+      return undefined;
+    },
+  });
+
+  if (foundAnchorOrAlias) {
     throw new WikiSchemaError(
       "YAML anchors/aliases are forbidden in Wiki frontmatter (anti-Alias-Bomb).",
+    );
+  }
+  if (forbiddenKeyFound !== null) {
+    throw new WikiSchemaError(
+      `Forbidden prototype-pollution frontmatter key detected: ${JSON.stringify(forbiddenKeyFound)}`,
     );
   }
 
   let parsed: unknown;
   try {
-    // Parse with maxAliasCount=0 as defense-in-depth alongside regex block
-    parsed = YAML.parse(rawYaml, { maxAliasCount: 0 });
+    parsed = doc.toJS({ maxAliasCount: 0 });
   } catch (err) {
-    throw new WikiSchemaError(`Malformed YAML frontmatter: ${String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/alias|anchor/i.test(msg)) {
+      throw new WikiSchemaError(
+        "YAML anchors/aliases are forbidden in Wiki frontmatter (anti-Alias-Bomb).",
+      );
+    }
+    throw new WikiSchemaError(`Malformed YAML frontmatter: ${msg}`);
   }
 
   if (parsed === null || parsed === undefined) {
@@ -165,10 +211,6 @@ export function safeLoadFrontmatterYaml(
       throw new WikiSchemaError(`Forbidden or non-string frontmatter key: ${JSON.stringify(k)}`);
     }
     clean[k] = v;
-  }
-  // Check raw keys explicitly in case __proto__ was swallowed during object creation
-  if (/^\s*(?:__proto__|constructor|prototype)\s*:/m.test(rawYaml)) {
-    throw new WikiSchemaError("Forbidden prototype-pollution frontmatter key detected.");
   }
   return { ...clean };
 }
@@ -414,6 +456,7 @@ export interface WikiReviewItem {
   summary: string;
   diff_preview: string;
   status: WikiReviewStatus;
+  acl_roles: string[];
   created_at: Date;
   resolved_at: Date | null;
 }
@@ -427,9 +470,11 @@ export function createWikiReviewItem(input: {
   summary: string;
   diff_preview?: string;
   status?: WikiReviewStatus;
+  acl_roles?: Iterable<string>;
   created_at?: Date;
   resolved_at?: Date | null;
 }): WikiReviewItem {
+  const roles = [...new Set(input.acl_roles ?? ["public"])].sort();
   return {
     review_id: input.review_id ?? `revq_${crypto.randomBytes(6).toString("hex")}`,
     tenant_id: input.tenant_id,
@@ -439,6 +484,7 @@ export function createWikiReviewItem(input: {
     summary: input.summary,
     diff_preview: input.diff_preview ?? "",
     status: input.status ?? "open",
+    acl_roles: roles.length > 0 ? roles : ["public"],
     created_at: input.created_at ?? new Date(),
     resolved_at: input.resolved_at ?? null,
   };
@@ -450,6 +496,7 @@ export interface WikiLogEntry {
   readonly operation: WikiLogOperation;
   readonly summary: string;
   readonly affected_slugs: string[];
+  readonly acl_roles: string[];
   readonly created_at: Date;
 }
 
@@ -459,14 +506,17 @@ export function createWikiLogEntry(input: {
   operation: WikiLogOperation;
   summary: string;
   affected_slugs?: string[];
+  acl_roles?: Iterable<string>;
   created_at?: Date;
 }): WikiLogEntry {
+  const roles = [...new Set(input.acl_roles ?? ["public"])].sort();
   return Object.freeze({
     entry_id: input.entry_id ?? `log_${crypto.randomBytes(6).toString("hex")}`,
     tenant_id: input.tenant_id,
     operation: input.operation,
     summary: input.summary,
     affected_slugs: [...(input.affected_slugs ?? [])],
+    acl_roles: roles.length > 0 ? roles : ["public"],
     created_at: input.created_at ?? new Date(),
   });
 }

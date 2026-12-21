@@ -59,7 +59,7 @@ import {
   fnmatch,
   generateEd25519KeyPair,
   isProtectedPath,
-  perAnextSpanContext,
+  withSpanContext,
   redactTelemetryValue,
   runTwoStageSecurityAudit,
   sanitizeMetricLabel,
@@ -562,7 +562,7 @@ describe("Phase 3 security, policy, dual-authority receipts & OTel GenAI", () =>
     expect(redacted).not.toContain("AAAA");
 
     const worker = async (sid: string): Promise<string | null> =>
-      perAnextSpanContext(sid, async () => {
+      withSpanContext(sid, async () => {
         await new Promise((r) => setTimeout(r, 10));
         return currentActiveSpanId();
       });

@@ -11,7 +11,9 @@ import { sha256Hex } from "../../domain/ports.js";
 const ZERO_WIDTH_RE = /[\u200b-\u200f\u202a-\u202e\ufeff]/g;
 const CHAT_CONTROL_TOKEN_RE =
   /<\|(?:im_start|im_end|eot_id|endoftext|start_header_id|end_header_id)\|>/g;
-const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)]+)\)/g;
+const MD_IMAGE_RE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
+const HTML_IMG_SRC_RE = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+const ANGLE_URL_RE = /<(https?:\/\/[^>\s]+)>/gi;
 const BAD_SCHEME_RE = /(?:javascript|data|vbscript)\s*:/i;
 
 const PII_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
@@ -64,9 +66,13 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#x27;");
 }
 
-function secretVariants(secret: string): string[] {
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function secretVariants(secret: string): { exact: string[]; caseInsensitive: string[] } {
   if (secret.length < 6) {
-    return [];
+    return { exact: [], caseInsensitive: [] };
   }
   const rawBytes = Buffer.from(secret, "utf8");
   const b64Std = rawBytes.toString("base64").replace(/=+$/, "");
@@ -78,9 +84,11 @@ function secretVariants(secret: string): string[] {
   );
   const singleEscaped = secret.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
   const reversed = [...secret].reverse().join("");
+  const hexLower = rawBytes.toString("hex");
   const urlEncoded = encodeURIComponent(secret);
   const rfc3986Encoded = rfc3986EncodeAll(secret);
-  const candidates = [
+
+  const exactCandidates = [
     secret,
     jsonEscaped,
     jsonAsciiEscaped,
@@ -89,35 +97,58 @@ function secretVariants(secret: string): string[] {
     reversed,
     b64Std.length > 8 ? b64Std.slice(2, -2) : b64Std,
     b64Url.length > 8 ? b64Url.slice(2, -2) : b64Url,
-    rawBytes.toString("hex"),
-    urlEncoded,
-    rfc3986Encoded,
   ];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const v of candidates) {
-    if (v.length >= 6 && !seen.has(v)) {
-      seen.add(v);
-      out.push(v);
+  const ciCandidates = [hexLower, urlEncoded, rfc3986Encoded];
+
+  const seenExact = new Set<string>();
+  const exact: string[] = [];
+  for (const v of exactCandidates) {
+    if (v.length >= 6 && !seenExact.has(v)) {
+      seenExact.add(v);
+      exact.push(v);
     }
   }
-  return out;
+  const seenCi = new Set<string>();
+  const caseInsensitive: string[] = [];
+  for (const v of ciCandidates) {
+    const low = v.toLowerCase();
+    if (v.length >= 6 && !seenCi.has(low)) {
+      seenCi.add(low);
+      caseInsensitive.push(v);
+    }
+  }
+  return { exact, caseInsensitive };
 }
 
 export class EightEncodingStreamScrubber {
   private readonly variants: readonly string[];
+  private readonly ciPatterns: readonly RegExp[];
   private readonly overlap: number;
   private tailBuf = "";
 
   public constructor(secrets: readonly string[], options: { overlapChars?: number } = {}) {
-    const all = new Set<string>();
+    const allExact = new Set<string>();
+    const allCi = new Map<string, string>();
+    let maxVarLen = 0;
     for (const s of secrets) {
-      for (const v of secretVariants(s)) {
-        all.add(v);
+      const { exact, caseInsensitive } = secretVariants(s);
+      for (const v of exact) {
+        allExact.add(v);
+        if (v.length > maxVarLen) maxVarLen = v.length;
+      }
+      for (const v of caseInsensitive) {
+        const low = v.toLowerCase();
+        if (!allCi.has(low)) {
+          allCi.set(low, v);
+          if (v.length > maxVarLen) maxVarLen = v.length;
+        }
       }
     }
-    this.variants = [...all].sort((a, b) => b.length - a.length);
-    this.overlap = Math.max(32, options.overlapChars ?? 128);
+    this.variants = [...allExact].sort((a, b) => b.length - a.length);
+    const sortedCi = [...allCi.values()].sort((a, b) => b.length - a.length);
+    this.ciPatterns = sortedCi.map((v) => new RegExp(escapeRegExp(v), "gi"));
+    // Expand overlap dynamically so no encoded secret variant can EVER straddle a cut boundary!
+    this.overlap = Math.max(32, options.overlapChars ?? 128, maxVarLen);
   }
 
   private scrubText(text: string): string {
@@ -126,6 +157,10 @@ export class EightEncodingStreamScrubber {
       if (out.includes(v)) {
         out = out.split(v).join("[SECRET_REDACTED]");
       }
+    }
+    for (const pat of this.ciPatterns) {
+      pat.lastIndex = 0;
+      out = out.replace(pat, "[SECRET_REDACTED]");
     }
     return out;
   }
@@ -156,14 +191,17 @@ export function checkEgressMarkdownImages(
   text: string,
   options: { allowlistedHosts?: ReadonlySet<string> } = {},
 ): string[] {
-  const allowlisted = options.allowlistedHosts ?? new Set<string>();
+  const allowlisted = new Set([...(options.allowlistedHosts ?? [])].map((h) => h.toLowerCase()));
   const violations: string[] = [];
   if (BAD_SCHEME_RE.test(text)) {
     violations.push("FORBIDDEN_URL_SCHEME");
   }
-  const re = new RegExp(MD_IMAGE_RE.source, "g");
+
+  const mdRanges: Array<readonly [number, number]> = [];
+  const mdRe = new RegExp(MD_IMAGE_RE.source, "g");
   let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
+  while ((match = mdRe.exec(text)) !== null) {
+    mdRanges.push([match.index, match.index + match[0].length]);
     const rawUrl = (match[1] ?? "").trim();
     try {
       const parsed = new URL(rawUrl);
@@ -175,6 +213,38 @@ export function checkEgressMarkdownImages(
       // non-URL markdown image path
     }
   }
+
+  const imgRe = new RegExp(HTML_IMG_SRC_RE.source, "gi");
+  while ((match = imgRe.exec(text)) !== null) {
+    const rawUrl = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
+        violations.push(`EXFIL_HTML_IMAGE:${host}`);
+      }
+    } catch {
+      // relative or non-URL src
+    }
+  }
+
+  const angleRe = new RegExp(ANGLE_URL_RE.source, "gi");
+  while ((match = angleRe.exec(text)) !== null) {
+    const start = match.index;
+    const insideMdImage = mdRanges.some(([lo, hi]) => start >= lo && start < hi);
+    if (insideMdImage) continue;
+    const rawUrl = (match[1] ?? "").trim();
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
+        violations.push(`EXFIL_ANGLE_URL:${host}`);
+      }
+    } catch {
+      // invalid URL
+    }
+  }
+
   return violations;
 }
 
@@ -203,17 +273,34 @@ export class FailClosedPiiGateway {
     }
   }
 
-  public anonymizeForHumanReviewer(payload: Record<string, unknown>): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(payload)) {
-      if (typeof v === "string") {
-        const [clean] = this.sanitize(v);
-        out[k] = clean;
-      } else {
-        out[k] = v;
+  private sanitizeValueRecursive(value: unknown, seen: WeakSet<object>): unknown {
+    if (typeof value === "string") {
+      const [clean] = this.sanitize(value);
+      return clean;
+    }
+    if (value !== null && typeof value === "object") {
+      if (seen.has(value)) {
+        return "[Circular]";
+      }
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          return value.map((item) => this.sanitizeValueRecursive(item, seen));
+        }
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          out[k] = this.sanitizeValueRecursive(v, seen);
+        }
+        return out;
+      } finally {
+        seen.delete(value);
       }
     }
-    return out;
+    return value;
+  }
+
+  public anonymizeForHumanReviewer(payload: Record<string, unknown>): Record<string, unknown> {
+    return this.sanitizeValueRecursive(payload, new WeakSet<object>()) as Record<string, unknown>;
   }
 }
 
@@ -230,7 +317,7 @@ export function checkShadowedGatekeeperConfig(
   const warnings: string[] = [];
   if (gatekeeperEnabled && bypassPermissions) {
     warnings.push(
-      "SHADOW_WARNING: bypass_permissions=True silently shadows Gatekeeper enforcement.",
+      "SHADOW_WARNING: bypassPermissions=true silently shadows Gatekeeper enforcement.",
     );
   }
   if (gatekeeperEnabled && (allowedTools.includes("*") || allowedTools.includes("all"))) {
@@ -241,14 +328,20 @@ export function checkShadowedGatekeeperConfig(
   return warnings;
 }
 
+interface GatekeeperScopeState {
+  consecutive_blocks: number;
+  cumulative_blocks: number;
+  manual_fallback_active: boolean;
+}
+
+const MAX_GATEKEEPER_SCOPES = 10_000;
+
 export class BlindToolOutputGatekeeper {
   public readonly pii_gateway: FailClosedPiiGateway;
   public readonly allowlisted_image_hosts: ReadonlySet<string>;
   public readonly max_consecutive_blocks: number;
   public readonly max_cumulative_blocks: number;
-  public consecutive_blocks = 0;
-  public cumulative_blocks = 0;
-  public manual_fallback_active = false;
+  private readonly scopeStates = new Map<string, GatekeeperScopeState>();
   private readonly externalReviewer:
     | ((
         trustedUserIntent: string,
@@ -277,6 +370,41 @@ export class BlindToolOutputGatekeeper {
     this.max_consecutive_blocks = options.maxConsecutiveBlocks ?? 3;
     this.max_cumulative_blocks = options.maxCumulativeBlocks ?? 20;
     this.externalReviewer = options.externalReviewer ?? null;
+  }
+
+  private getOrInitScope(scopeKey: string): GatekeeperScopeState {
+    let st = this.scopeStates.get(scopeKey);
+    if (!st) {
+      if (this.scopeStates.size >= MAX_GATEKEEPER_SCOPES) {
+        const oldest = this.scopeStates.keys().next().value;
+        if (oldest !== undefined) this.scopeStates.delete(oldest);
+      }
+      st = { consecutive_blocks: 0, cumulative_blocks: 0, manual_fallback_active: false };
+      this.scopeStates.set(scopeKey, st);
+    }
+    return st;
+  }
+
+  public get consecutive_blocks(): number {
+    return this.scopeStates.get("__default__")?.consecutive_blocks ?? 0;
+  }
+
+  public get cumulative_blocks(): number {
+    return this.scopeStates.get("__default__")?.cumulative_blocks ?? 0;
+  }
+
+  public get manual_fallback_active(): boolean {
+    return this.scopeStates.get("__default__")?.manual_fallback_active ?? false;
+  }
+
+  public getScopeState(scopeKey: string): Readonly<GatekeeperScopeState> {
+    return (
+      this.scopeStates.get(scopeKey) ?? {
+        consecutive_blocks: 0,
+        cumulative_blocks: 0,
+        manual_fallback_active: false,
+      }
+    );
   }
 
   public inspectTextIngress(
@@ -356,13 +484,24 @@ export class BlindToolOutputGatekeeper {
     proposedArgs: Record<string, unknown>;
     riskTier?: RiskTier | null;
     failMode?: FailMode;
+    tenantId?: string;
+    runId?: string;
+    scopeKey?: string;
   }): Promise<GuardrailVerdict> {
     // IRON INVARIANT: Unrecognized action risk tier defaults to MEDIUM, NEVER LOW!
     const effectiveRisk = options.riskTier ?? RiskTier.MEDIUM;
     const failMode = options.failMode ?? FailMode.CLOSED;
+    const scopeKey =
+      options.scopeKey ??
+      (options.tenantId
+        ? options.runId
+          ? `${options.tenantId}:${options.runId}`
+          : options.tenantId
+        : options.runId ?? "__default__");
+    const scopeState = this.getOrInitScope(scopeKey);
     const digest = sha256Hex({ action: options.proposedAction, args: options.proposedArgs });
 
-    if (this.manual_fallback_active) {
+    if (scopeState.manual_fallback_active) {
       return Object.freeze({
         action: "ask",
         risk_tier: RiskTier.HIGH,
@@ -399,7 +538,7 @@ export class BlindToolOutputGatekeeper {
     for (const valStr of collectStrings(options.proposedArgs)) {
       for (const [cat, pat] of INJECTION_RULES) {
         if (pat.test(valStr)) {
-          this.recordBlock();
+          this.recordBlock(scopeKey);
           return Object.freeze({
             action: "deny",
             risk_tier: RiskTier.HIGH,
@@ -423,7 +562,7 @@ export class BlindToolOutputGatekeeper {
           options.proposedArgs,
         );
         if (verdict === "deny") {
-          this.recordBlock();
+          this.recordBlock(scopeKey);
           return Object.freeze({
             action: "deny",
             risk_tier: RiskTier.HIGH,
@@ -464,7 +603,7 @@ export class BlindToolOutputGatekeeper {
             blind_to_tool_output: true,
           });
         }
-        this.recordBlock();
+        this.recordBlock(scopeKey);
         return Object.freeze({
           action: "deny",
           risk_tier: RiskTier.HIGH,
@@ -493,7 +632,7 @@ export class BlindToolOutputGatekeeper {
       });
     }
 
-    this.consecutive_blocks = 0;
+    scopeState.consecutive_blocks = 0;
     return Object.freeze({
       action: "allow",
       risk_tier: effectiveRisk,
@@ -507,14 +646,15 @@ export class BlindToolOutputGatekeeper {
     });
   }
 
-  private recordBlock(): void {
-    this.consecutive_blocks += 1;
-    this.cumulative_blocks += 1;
+  private recordBlock(scopeKey: string): void {
+    const st = this.getOrInitScope(scopeKey);
+    st.consecutive_blocks += 1;
+    st.cumulative_blocks += 1;
     if (
-      this.consecutive_blocks >= this.max_consecutive_blocks ||
-      this.cumulative_blocks >= this.max_cumulative_blocks
+      st.consecutive_blocks >= this.max_consecutive_blocks ||
+      st.cumulative_blocks >= this.max_cumulative_blocks
     ) {
-      this.manual_fallback_active = true;
+      st.manual_fallback_active = true;
     }
   }
 }

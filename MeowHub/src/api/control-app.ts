@@ -25,18 +25,19 @@ import {
   BearerAuthError,
   BudgetExceededError,
   buildWebRequestFromFastify,
+  getMcpAuthPrincipal,
   installStandardHttpGovernance,
   KillSwitchPayloadSchema,
   makeBearerAdminPreHandler,
   normalizeKillSwitchLevel,
   registerMcpBearerAuthHook,
+  resolveAllowedHosts,
   StandardKillSwitchLevel,
   timingSafeEqualStr,
   UnpricedModelError,
   verifySignedBearerToken,
   writeWebResponseToFastify,
 } from "@meowai/core";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -53,12 +54,12 @@ import {
 } from "../models.js";
 import { HostedSessionNotFoundError, MeowHubRuntime } from "../runtime.js";
 import { VERSION } from "../version.js";
-import { buildMcpServer } from "./mcp-server.js";
+import { buildMcpServer, type HubCallerPrincipal } from "./mcp-server.js";
 
 const CreateHostedSessionRequestSchema = z.object({
-  principal_id: z.string().default("usr_lead_eng"),
-  org_id: z.string().default("org-default"),
-  team_id: z.string().default("platform-team"),
+  principal_id: z.string().optional(),
+  org_id: z.string().optional(),
+  team_id: z.string().optional(),
   project_id: z.string().default("default-project"),
   harness_kind: z.enum(HarnessKind).default(HarnessKind.CLAUDE_CODE),
   permission_tier: z.enum(UnifiedPermissionTier).default(UnifiedPermissionTier.STRICT_ASK),
@@ -93,11 +94,112 @@ const HUB_KS_MAP: Readonly<Record<StandardKillSwitchLevel, KillSwitchLevel>> = {
 
 export interface MeowHubControlApp extends FastifyInstance {
   runtime: MeowHubRuntime;
-  mcpServer: McpServer;
 }
 
 export interface CreateControlAppOptions {
   rateLimitRpm?: number | null;
+  allowedHosts?: readonly string[] | null;
+}
+
+function extractHostName(rawHost: string | undefined): string {
+  if (typeof rawHost !== "string") return "";
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1) return "";
+    return trimmed.slice(1, closeIdx);
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === 0) return "";
+  return (colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx)).replace(/\.+$/, "");
+}
+
+function authenticateBearerHeader(
+  rt: MeowHubRuntime,
+  authHeader: string | null,
+): HubCallerPrincipal {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    throw new BearerAuthError("AUTH_CONTEXT_MISSING", "Missing Bearer token", {
+      statusCode: 401,
+    });
+  }
+  const raw = authHeader.slice(7).trim();
+  if (!raw) {
+    throw new BearerAuthError("AUTH_CONTEXT_MISSING", "Empty Bearer token", {
+      statusCode: 401,
+    });
+  }
+
+  // 1. Static admin Bearer token
+  if (rt.settings.admin_bearer_token && timingSafeEqualStr(raw, rt.settings.admin_bearer_token)) {
+    return {
+      principal_id: "usr_lead_eng",
+      org_id: "org-default",
+      team_id: "platform-team",
+      roles: ["admin", "approver"],
+      is_admin: true,
+      auth_scheme: "admin_bearer",
+    };
+  }
+
+  // 2. Virtual Key (`mh_vk_...` or any issued key)
+  try {
+    const principal = rt.identity.authenticateVirtualKey(raw);
+    const roles: string[] = [];
+    if (principal.capabilities.includes("ops.kill_switch.write")) {
+      roles.push("admin");
+    }
+    if (principal.capabilities.includes("harness.approval.resolve")) {
+      roles.push("approver");
+    }
+    return {
+      principal_id: principal.principal_id,
+      org_id: principal.org_id,
+      team_id: principal.team_id,
+      roles,
+      is_admin: roles.includes("admin"),
+      auth_scheme: "virtual_key",
+    };
+  } catch (err) {
+    if (err instanceof AuthzDeniedError && err.message !== "INVALID_VIRTUAL_KEY") {
+      throw new BearerAuthError(err.message, `Virtual key rejected: ${err.message}`, {
+        statusCode: 401,
+      });
+    }
+  }
+
+  // 3. Signed `v1.*` Bearer token (`aud: "meowhub"`)
+  const claims = verifySignedBearerToken(authHeader, {
+    secret: rt.settings.hmac_signing_secret,
+    expectedAudience: "meowhub",
+  });
+  const principalRec = rt.identity.getPrincipal(claims.user_id);
+  if (principalRec?.disabled) {
+    throw new BearerAuthError("PRINCIPAL_DISABLED_TOMBSTONE", "Principal is disabled", {
+      statusCode: 401,
+    });
+  }
+  const roles = [...claims.roles];
+  const isAdmin = roles.some((r) => r.trim().toLowerCase() === "admin");
+  return {
+    principal_id: claims.user_id,
+    org_id: claims.tenant_id,
+    team_id: principalRec?.team_id ?? null,
+    roles,
+    is_admin: isAdmin,
+    auth_scheme: "signed_bearer",
+  };
+}
+
+function hasApproverRole(caller: HubCallerPrincipal): boolean {
+  return (
+    caller.is_admin ||
+    caller.roles.some((r) => {
+      const norm = r.trim().toLowerCase();
+      return norm === "admin" || norm === "approver";
+    })
+  );
 }
 
 async function handleStatelessHubMcp(
@@ -105,7 +207,14 @@ async function handleStatelessHubMcp(
   reply: FastifyReply,
   rt: MeowHubRuntime,
 ): Promise<unknown> {
-  const perReqServer = buildMcpServer(rt);
+  const caller = getMcpAuthPrincipal<HubCallerPrincipal>(request);
+  if (!caller) {
+    return reply
+      .code(401)
+      .header("WWW-Authenticate", 'Bearer resource_metadata="/.well-known/oauth-protected-resource"')
+      .send({ error: "AUTH_CONTEXT_MISSING", message: "Verified MCP principal required." });
+  }
+  const perReqServer = buildMcpServer(rt, caller);
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
   });
@@ -125,32 +234,72 @@ export function createControlApp(
   options: CreateControlAppOptions = {},
 ): MeowHubControlApp {
   const rt = runtime ?? new MeowHubRuntime(new HubSettings());
-  const mcpServer = buildMcpServer(rt);
+  const ownsRuntime = !runtime;
 
   const app = Fastify({ logger: false }) as unknown as MeowHubControlApp;
-  app.runtime = rt;
-  app.mcpServer = mcpServer;
+  app.decorate("runtime", rt);
+
+  if (ownsRuntime) {
+    app.addHook("onClose", async () => {
+      rt.close();
+    });
+  }
+
+  const allowedHosts = resolveAllowedHosts(rt.settings.service_name, {
+    extraHosts: ["meowhub", ...(options.allowedHosts ?? [])],
+    envVars: ["MEOWHUB_ALLOWED_HOSTS", "MEOW_ALLOWED_HOSTS"],
+  });
+
+  // Fail-closed Host allowlist guard (anti-DNS-rebinding)
+  app.addHook("onRequest", async (request, reply) => {
+    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
+    const hostName = extractHostName(rawHost);
+    if (!hostName || !allowedHosts.has(hostName)) {
+      return reply.code(403).send({ detail: "UNTRUSTED_HOST_HEADER" });
+    }
+    return undefined;
+  });
 
   const requireAdmin = makeBearerAdminPreHandler({
     adminToken: rt.settings.admin_bearer_token,
   });
 
-  const verifyMcpBearer = (auth: string | null): Record<string, unknown> => {
-    if (!auth || !auth.startsWith("Bearer ")) {
-      throw new BearerAuthError("AUTH_CONTEXT_MISSING", "Missing Bearer token", {
+  const requestPrincipals = new WeakMap<FastifyRequest, HubCallerPrincipal>();
+  const requireApiAuth = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const rawAuth =
+      typeof request.headers["authorization"] === "string"
+        ? request.headers["authorization"]
+        : null;
+    try {
+      const caller = authenticateBearerHeader(rt, rawAuth);
+      requestPrincipals.set(request, caller);
+    } catch (err) {
+      const status =
+        err instanceof BearerAuthError && (err.statusCode === 401 || err.statusCode === 403)
+          ? err.statusCode
+          : 401;
+      const code = err instanceof BearerAuthError ? err.code : "AUTH_INVALID";
+      reply
+        .code(status)
+        .header("WWW-Authenticate", "Bearer")
+        .header("Cache-Control", "private, no-store")
+        .send({ detail: code });
+      return reply;
+    }
+  };
+
+  const getCaller = (request: FastifyRequest): HubCallerPrincipal => {
+    const caller = requestPrincipals.get(request);
+    if (!caller) {
+      throw new BearerAuthError("AUTH_CONTEXT_MISSING", "Missing verified caller context", {
         statusCode: 401,
       });
     }
-    const raw = auth.slice(7).trim();
-    if (timingSafeEqualStr(raw, rt.settings.admin_bearer_token)) {
-      return { principal: "meowhub_admin_bearer" };
-    }
-    verifySignedBearerToken(auth, {
-      secret: rt.settings.hmac_signing_secret,
-      expectedAudience: "meowhub",
-    });
-    return { principal: "meowhub_signed_bearer" };
+    return caller;
   };
+
+  const verifyMcpBearer = (auth: string | null): HubCallerPrincipal =>
+    authenticateBearerHeader(rt, auth);
 
   installStandardHttpGovernance(app, {
     serviceName: rt.settings.service_name,
@@ -213,18 +362,37 @@ export function createControlApp(
     kill_switch: rt.kill_switch.state.level,
   }));
 
-  app.post("/v1/sessions", async (request, reply) => {
+  app.post("/v1/sessions", { preHandler: [requireApiAuth] }, async (request, reply) => {
     const parsed = CreateHostedSessionRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ detail: parsed.error.message });
     }
+    const caller = getCaller(request);
     const req = parsed.data;
+
+    if (!caller.is_admin) {
+      if (req.principal_id !== undefined && req.principal_id !== caller.principal_id) {
+        return reply.code(403).send({ detail: "PRINCIPAL_IMPERSONATION_DENIED" });
+      }
+      if (req.org_id !== undefined && req.org_id !== caller.org_id) {
+        return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+      }
+    }
+
+    const effectivePrincipalId = caller.is_admin
+      ? (req.principal_id ?? caller.principal_id)
+      : caller.principal_id;
+    const effectiveOrgId = caller.is_admin ? (req.org_id ?? caller.org_id) : caller.org_id;
+    const effectiveTeamId = caller.is_admin
+      ? (req.team_id ?? caller.team_id ?? "platform-team")
+      : (caller.team_id ?? req.team_id ?? "platform-team");
+
     let rec;
     try {
       rec = await rt.createHostedSession({
-        principal_id: req.principal_id,
-        org_id: req.org_id,
-        team_id: req.team_id,
+        principal_id: effectivePrincipalId,
+        org_id: effectiveOrgId,
+        team_id: effectiveTeamId,
         project_id: req.project_id,
         harness_kind: req.harness_kind,
         permission_tier: req.permission_tier,
@@ -257,44 +425,64 @@ export function createControlApp(
     };
   });
 
-  app.get("/v1/sessions", async () => ({
-    sessions: rt.listSessions(),
-  }));
+  app.get("/v1/sessions", { preHandler: [requireApiAuth] }, async (request) => {
+    const caller = getCaller(request);
+    return {
+      sessions: caller.is_admin
+        ? rt.listSessions()
+        : rt.listSessions({ org_id: caller.org_id }),
+    };
+  });
 
   app.get<{
     Params: { session_id: string };
     Querystring: { since_seq?: string };
-  }>("/v1/sessions/:session_id/history", async (request, reply) => {
-    let sinceSeq = 0;
-    if (request.query.since_seq !== undefined) {
-      const rawSince = String(request.query.since_seq).trim();
-      if (!/^-?\d+$/.test(rawSince)) {
-        return reply.code(422).send({ detail: `INVALID_SINCE_SEQ:${rawSince}` });
+  }>(
+    "/v1/sessions/:session_id/history",
+    { preHandler: [requireApiAuth] },
+    async (request, reply) => {
+      let sinceSeq = 0;
+      if (request.query.since_seq !== undefined) {
+        const rawSince = String(request.query.since_seq).trim();
+        if (!/^-?\d+$/.test(rawSince)) {
+          return reply.code(422).send({ detail: `INVALID_SINCE_SEQ:${rawSince}` });
+        }
+        const parsedSeq = Number.parseInt(rawSince, 10);
+        if (!Number.isSafeInteger(parsedSeq)) {
+          return reply.code(422).send({ detail: `INVALID_SINCE_SEQ:${rawSince}` });
+        }
+        sinceSeq = parsedSeq;
       }
-      const parsedSeq = Number.parseInt(rawSince, 10);
-      if (!Number.isSafeInteger(parsedSeq)) {
-        return reply.code(422).send({ detail: `INVALID_SINCE_SEQ:${rawSince}` });
+      const caller = getCaller(request);
+      try {
+        const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
+        const frames = rt.readHistory(request.params.session_id, { since_seq: sinceSeq });
+        return { session_id: request.params.session_id, since_seq: sinceSeq, frames };
+      } catch (err) {
+        if (err instanceof HostedSessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
       }
-      sinceSeq = parsedSeq;
-    }
-    try {
-      const frames = rt.readHistory(request.params.session_id, { since_seq: sinceSeq });
-      return { session_id: request.params.session_id, since_seq: sinceSeq, frames };
-    } catch (err) {
-      if (err instanceof HostedSessionNotFoundError) {
-        return reply.code(404).send({ detail: err.message });
-      }
-      throw err;
-    }
-  });
+    },
+  );
 
   app.get<{ Params: { session_id: string } }>(
     "/v1/sessions/:session_id/stream",
+    { preHandler: [requireApiAuth] },
     async (request, reply) => {
+      const caller = getCaller(request);
       const rawLast = request.headers["last-event-id"];
       const lastStr = typeof rawLast === "string" ? rawLast.trim() : "";
       const afterSeq = /^\d+$/.test(lastStr) ? Number.parseInt(lastStr, 10) : 0;
       try {
+        const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
         const sseBody = rt.formatAguiSse(request.params.session_id, { after_seq: afterSeq });
         return reply
           .code(200)
@@ -313,12 +501,18 @@ export function createControlApp(
 
   app.post<{ Params: { session_id: string } }>(
     "/v1/sessions/:session_id/prompt",
+    { preHandler: [requireApiAuth] },
     async (request, reply) => {
       const parsed = PromptRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
       }
+      const caller = getCaller(request);
       try {
+        const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
         return await rt.promptSession(request.params.session_id, {
           prompt: parsed.data.prompt,
           trigger_prod_release_approval: parsed.data.trigger_prod_release_approval,
@@ -344,9 +538,14 @@ export function createControlApp(
 
   app.post<{ Params: { session_id: string } }>(
     "/v1/sessions/:session_id/suspend",
+    { preHandler: [requireApiAuth] },
     async (request, reply) => {
+      const caller = getCaller(request);
       try {
         const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
         const cursor = rec.handle.doSuspendTurn();
         rec.status = "suspended";
         return { session_id: request.params.session_id, suspended_cursor_seq: cursor };
@@ -361,18 +560,31 @@ export function createControlApp(
 
   app.post<{ Params: { session_id: string } }>(
     "/v1/sessions/:session_id/approve",
+    { preHandler: [requireApiAuth] },
     async (request, reply) => {
       const parsed = ApproveHitlRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
       }
+      const caller = getCaller(request);
+      if (!hasApproverRole(caller)) {
+        return reply.code(403).send({ detail: "APPROVER_ROLE_REQUIRED" });
+      }
       let res: Record<string, unknown>;
       try {
+        const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
+        if (!caller.is_admin && rec.principal_id === caller.principal_id) {
+          return reply.code(403).send({ detail: "SELF_APPROVAL_FORBIDDEN" });
+        }
         res = rt.resolveHitlApproval(request.params.session_id, {
           ticket_id: parsed.data.ticket_id,
           decision: parsed.data.decision,
           hmac_signature: parsed.data.hmac_signature,
           presented_args: parsed.data.presented_args ?? null,
+          approver_principal_id: caller.principal_id,
         });
       } catch (err) {
         if (err instanceof HostedSessionNotFoundError) {
@@ -389,8 +601,14 @@ export function createControlApp(
 
   app.post<{ Params: { session_id: string } }>(
     "/v1/sessions/:session_id/abort",
+    { preHandler: [requireApiAuth] },
     async (request, reply) => {
+      const caller = getCaller(request);
       try {
+        const rec = rt.requireSession(request.params.session_id);
+        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
+          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        }
         const summary = rt.closeSession(request.params.session_id);
         return { aborted: true, session: summary };
       } catch (err) {
@@ -423,13 +641,28 @@ export function createControlApp(
 
   app.get<{ Querystring: { org_id?: string } }>(
     "/v1/billing/chargeback",
-    async (request) => rt.finops.chargebackReport({ orgId: request.query.org_id ?? null }),
+    { preHandler: [requireApiAuth] },
+    async (request, reply) => {
+      const caller = getCaller(request);
+      if (!caller.is_admin && request.query.org_id && request.query.org_id !== caller.org_id) {
+        return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+      }
+      const targetOrg = caller.is_admin ? (request.query.org_id ?? null) : caller.org_id;
+      return rt.finops.chargebackReport({ orgId: targetOrg });
+    },
   );
 
   app.get<{ Querystring: { org_id?: string } }>(
     "/v1/audit/soc2-evidence",
-    async (request) =>
-      rt.audit.exportSoc2EvidenceBundle({ orgId: request.query.org_id ?? "org-default" }),
+    { preHandler: [requireApiAuth] },
+    async (request, reply) => {
+      const caller = getCaller(request);
+      if (!caller.is_admin && request.query.org_id && request.query.org_id !== caller.org_id) {
+        return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+      }
+      const targetOrg = caller.is_admin ? (request.query.org_id ?? "org-default") : caller.org_id;
+      return rt.audit.exportSoc2EvidenceBundle({ orgId: targetOrg });
+    },
   );
 
   app.post(
@@ -458,7 +691,7 @@ export function createControlApp(
     },
   );
 
-  app.post("/v1/eval/benchmark", async (request, reply) => {
+  app.post("/v1/eval/benchmark", { preHandler: [requireApiAuth] }, async (request, reply) => {
     const parsed = BenchmarkRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ detail: parsed.error.message });

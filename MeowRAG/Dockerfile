@@ -15,23 +15,22 @@ RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && np
 
 FROM node:24-slim AS runtime
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    MEOWRAG_SQLITE_PATH=/data/meowrag.db
 
 RUN groupadd -g 10001 meowrag && useradd -u 10001 -g 10001 -m meowrag \
  && mkdir -p /data && chown -R 10001:10001 /data
 
 WORKDIR /workspace/MeowRAG
-COPY --from=builder /workspace/MeowCore/package.json /workspace/MeowCore/package.json
-COPY --from=builder /workspace/MeowCore/dist /workspace/MeowCore/dist
-COPY --from=builder /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
-COPY --from=builder /workspace/MeowRAG/package.json ./
-COPY --from=builder /workspace/MeowRAG/node_modules ./node_modules
-COPY --from=builder /workspace/MeowRAG/dist ./dist
-COPY MeowRAG/src/storage/postgres/schema.sql ./src/storage/postgres/schema.sql
-COPY MeowRAG/config ./config
-COPY MeowRAG/.agents ./.agents
-
-RUN chown -R 10001:10001 /workspace
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowRAG/package.json ./
+COPY --from=builder --chown=10001:10001 /workspace/MeowRAG/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowRAG/dist ./dist
+COPY --chown=10001:10001 MeowRAG/src/storage/postgres/schema.sql ./src/storage/postgres/schema.sql
+COPY --chown=10001:10001 MeowRAG/config ./config
+COPY --chown=10001:10001 MeowRAG/.agents ./.agents
 
 USER 10001:10001
 EXPOSE 8000

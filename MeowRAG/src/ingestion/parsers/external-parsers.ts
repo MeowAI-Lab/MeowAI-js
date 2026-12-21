@@ -2,10 +2,151 @@
  * Wave 4 (P1): External Heavy Document Parsers (Docling HTTP sidecar + Remote MinerU HTTP client).
  */
 
+import crypto from "node:crypto";
+
+import {
+  SsrfBlockedError,
+  pinnedFetch,
+  validateUrlSsrfAsync as coreValidateUrlSsrfAsync,
+} from "@meowai/core";
+
 import { ContentStatus } from "../../domain/models.js";
 import type { DocumentParserProtocol } from "../../domain/protocols.js";
-import { stripDocumentMetadata, validateIngestionUrlSsrfAsync } from "../security.js";
+import {
+  IngestionSecurityError,
+  stripDocumentMetadata,
+  validateIngestionUrlSsrfAsync,
+} from "../security.js";
 import { HybridDocumentParser } from "./hybrid-parser.js";
+
+function sanitizeMultipartFilename(filename: string): string {
+  return filename.replace(/[\r\n"\\]/g, "_").slice(0, 256) || "upload.bin";
+}
+
+function buildMultipartBody(params: {
+  filename: string;
+  fileBytes: Buffer;
+  fields?: Record<string, string>;
+}): { body: Buffer; contentType: string } {
+  const boundary = `----MeowRAGBoundary${crypto.randomBytes(12).toString("hex")}`;
+  const chunks: Buffer[] = [];
+  const safeName = sanitizeMultipartFilename(params.filename);
+
+  chunks.push(
+    Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
+        "Content-Type: application/octet-stream\r\n\r\n",
+      "utf8",
+    ),
+  );
+  chunks.push(params.fileBytes);
+  chunks.push(Buffer.from("\r\n", "utf8"));
+
+  for (const [key, val] of Object.entries(params.fields ?? {})) {
+    const safeKey = key.replace(/[\r\n"\\]/g, "_");
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${val}\r\n`,
+        "utf8",
+      ),
+    );
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+  return {
+    body: Buffer.concat(chunks),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+async function dispatchParserPost(params: {
+  targetUrl: string;
+  allowPrivate: boolean;
+  fetchImpl: ParserFetchLike | null;
+  headers?: Record<string, string>;
+  filename: string;
+  fileBytes: Buffer;
+  fields?: Record<string, string>;
+  timeoutMs: number;
+}): Promise<Response> {
+  if (params.fetchImpl) {
+    if (!params.allowPrivate) {
+      await validateIngestionUrlSsrfAsync(params.targetUrl);
+    }
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([new Uint8Array(params.fileBytes)], { type: "application/octet-stream" }),
+      sanitizeMultipartFilename(params.filename),
+    );
+    for (const [k, v] of Object.entries(params.fields ?? {})) {
+      form.append(k, v);
+    }
+    return params.fetchImpl(params.targetUrl, {
+      method: "POST",
+      headers: params.headers,
+      body: form,
+      redirect: "manual",
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+  }
+
+  if (!params.allowPrivate) {
+    // Dial-time IP-pinned fetch via @meowai/core (eliminates DNS Rebinding TOCTOU)
+    let pinned;
+    try {
+      pinned = await coreValidateUrlSsrfAsync(params.targetUrl);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        throw new IngestionSecurityError(err.message);
+      }
+      throw new IngestionSecurityError(err instanceof Error ? err.message : String(err));
+    }
+    const { body, contentType } = buildMultipartBody({
+      filename: params.filename,
+      fileBytes: params.fileBytes,
+      fields: params.fields,
+    });
+    const { response, close } = await pinnedFetch(params.targetUrl, {
+      method: "POST",
+      headers: {
+        ...(params.headers ?? {}),
+        "Content-Type": contentType,
+      },
+      body,
+      timeoutMs: params.timeoutMs,
+      redirect: "manual",
+      pinnedTarget: pinned,
+    });
+    try {
+      const text = await response.text();
+      return new Response(text, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } finally {
+      await close();
+    }
+  }
+
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([new Uint8Array(params.fileBytes)], { type: "application/octet-stream" }),
+    sanitizeMultipartFilename(params.filename),
+  );
+  for (const [k, v] of Object.entries(params.fields ?? {})) {
+    form.append(k, v);
+  }
+  return globalThis.fetch(params.targetUrl, {
+    method: "POST",
+    headers: params.headers,
+    body: form,
+    redirect: "manual",
+    signal: AbortSignal.timeout(params.timeoutMs),
+  });
+}
 
 export type ParserFetchLike = (
   input: string | URL | Request,
@@ -51,9 +192,6 @@ export class DoclingDocumentParser implements DocumentParserProtocol {
     }
 
     const targetUrl = `${this.sidecarUrl.replace(/\/+$/, "")}/v1/convert/file`;
-    if (!this.allowPrivate) {
-      await validateIngestionUrlSsrfAsync(targetUrl);
-    }
 
     let payload: Buffer = Buffer.from(rawBytes);
     let stripped = false;
@@ -63,14 +201,13 @@ export class DoclingDocumentParser implements DocumentParserProtocol {
       stripped = info.stripped;
     }
 
-    const form = new FormData();
-    form.append("file", new Blob([new Uint8Array(payload)], { type: "application/octet-stream" }), options.filename);
-    const doFetch = this.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    const resp = await doFetch(targetUrl, {
-      method: "POST",
-      body: form,
-      redirect: "manual",
-      signal: AbortSignal.timeout(this.timeoutMs),
+    const resp = await dispatchParserPost({
+      targetUrl,
+      allowPrivate: this.allowPrivate,
+      fetchImpl: this.fetchImpl,
+      filename: options.filename,
+      fileBytes: payload,
+      timeoutMs: this.timeoutMs,
     });
     if (!resp.ok) {
       throw new Error(`DOCLING_HTTP_ERROR: HTTP ${resp.status}`);
@@ -122,9 +259,6 @@ export class RemoteMinerUHttpParser implements DocumentParserProtocol {
     options: { filename: string; stripMetadata?: boolean },
   ): Promise<[string, Record<string, unknown>]> {
     const targetUrl = `${this.baseUrl}${this.endpointPath}`;
-    if (!this.allowPrivate && !this.fetchImpl) {
-      await validateIngestionUrlSsrfAsync(targetUrl);
-    }
 
     let payload: Buffer = Buffer.from(rawBytes);
     let stripped = false;
@@ -137,18 +271,15 @@ export class RemoteMinerUHttpParser implements DocumentParserProtocol {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (this.apiKey) headers["Authorization"] = `Bearer ${this.apiKey}`;
 
-    const form = new FormData();
-    form.append("file", new Blob([new Uint8Array(payload)], { type: "application/octet-stream" }), options.filename);
-    form.append("parse_method", "auto");
-    form.append("return_md", "true");
-
-    const doFetch = this.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    const resp = await doFetch(targetUrl, {
-      method: "POST",
+    const resp = await dispatchParserPost({
+      targetUrl,
+      allowPrivate: this.allowPrivate,
+      fetchImpl: this.fetchImpl,
       headers,
-      body: form,
-      redirect: "manual",
-      signal: AbortSignal.timeout(Math.max(1000, Math.round(this.timeoutSeconds * 1000))),
+      filename: options.filename,
+      fileBytes: payload,
+      fields: { parse_method: "auto", return_md: "true" },
+      timeoutMs: Math.max(1000, Math.round(this.timeoutSeconds * 1000)),
     });
     if (!resp.ok) {
       throw new Error(`MINERU_HTTP_ERROR: HTTP ${resp.status}`);
@@ -202,7 +333,7 @@ export function buildDocumentParserFromEnv(
       throw new Error("MEOWRAG_MINERU_URL must be set when MEOWRAG_PARSER_MODE=mineru");
     }
     const allowPriv = ["1", "true", "yes"].includes(
-      (env["MEOWRAG_MINERU_ALLOW_PRIVATE"] ?? "true").trim().toLowerCase(),
+      (env["MEOWRAG_MINERU_ALLOW_PRIVATE"] ?? "false").trim().toLowerCase(),
     );
     return new RemoteMinerUHttpParser(mineruUrl, {
       apiKey: env["MEOWRAG_MINERU_API_KEY"] || null,

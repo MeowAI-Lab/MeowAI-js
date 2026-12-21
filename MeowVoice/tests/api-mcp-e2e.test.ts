@@ -3,6 +3,7 @@
  */
 
 import crypto from "node:crypto";
+import { issueHmacUiChallenge } from "@meowai/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
@@ -57,6 +58,9 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const address = await app.listen({ host: "127.0.0.1", port: 0 });
       const wsBase = address.replace(/^http/, "ws");
 
+      const authHdr = { authorization: `Bearer ${settings.auth_bearer_token}` };
+      const adminHdr = { authorization: `Bearer ${settings.admin_bearer_token}` };
+
       // 1. /healthz
       const hz = await app.inject({ method: "GET", url: "/healthz" });
       expect(hz.statusCode).toBe(200);
@@ -66,6 +70,7 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const created = await app.inject({
         method: "POST",
         url: "/v1/sessions",
+        headers: authHdr,
         payload: { prompt: "请提交高危审批工单处理 ITEM-100 两件", direction: "webrtc" },
       });
       expect(created.statusCode).toBe(200);
@@ -74,21 +79,52 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const initialTurn = body["initial_turn"] as Record<string, unknown>;
       const ticket = initialTurn["pending_approval"] as Record<string, unknown>;
       expect(ticket).toBeTruthy();
+      // NEVER emit hmac_challenge inside /turn response
+      expect("hmac_challenge" in ticket).toBe(false);
 
-      // 3. Audio-Stripped AG-UI SSE control stream (zero raw audio!)
+      // 3. Audio-Stripped AG-UI SSE control stream (zero raw audio & zero hmac_challenge!)
       const sse = await app.inject({
         method: "GET",
         url: `/v1/sessions/${sid}/stream?once=true`,
+        headers: authHdr,
       });
       expect(sse.statusCode).toBe(200);
       expect(sse.body).toContain("event: run_started");
       expect(sse.body).toContain("event: approval_required");
       expect(sse.body).not.toContain('"audio_pcm":');
+      expect(sse.body).not.toContain("hmac_challenge");
 
-      // 4. Tampered approval rejected (403); valid HMAC + plan_hash approved (200)
+      // 4. Non-approver self-approval rejected (403); tampered approval rejected (403); valid admin + independently computed HMAC approved (200)
+      const supervisorChallenge = issueHmacUiChallenge(
+        {
+          ticketId: String(ticket["ticket_id"]),
+          tenantId: String(ticket["tenant_id"]),
+          actionDigest: String(ticket["action_digest"]),
+          expectedVersion: Number(ticket["expected_version"] ?? 1),
+          policyVersion: String(ticket["policy_version"] ?? "v1"),
+          expiresAt: String(ticket["expires_at"]),
+          nonce: crypto.randomBytes(8).toString("hex"),
+        },
+        settings.hitl_hmac_secret,
+      );
+
+      const selfApr = await app.inject({
+        method: "POST",
+        url: `/v1/sessions/${sid}/approve`,
+        headers: authHdr,
+        payload: {
+          ticket_id: String(ticket["ticket_id"]),
+          decision: "approved",
+          hmac_challenge: supervisorChallenge,
+          expected_plan_hash: String(ticket["plan_hash"]),
+        },
+      });
+      expect(selfApr.statusCode).toBe(403);
+
       const badApr = await app.inject({
         method: "POST",
         url: `/v1/sessions/${sid}/approve`,
+        headers: adminHdr,
         payload: {
           ticket_id: String(ticket["ticket_id"]),
           decision: "approved",
@@ -100,10 +136,11 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const goodApr = await app.inject({
         method: "POST",
         url: `/v1/sessions/${sid}/approve`,
+        headers: adminHdr,
         payload: {
           ticket_id: String(ticket["ticket_id"]),
           decision: "approved",
-          hmac_challenge: String(ticket["hmac_challenge"]),
+          hmac_challenge: supervisorChallenge,
           expected_plan_hash: String(ticket["plan_hash"]),
         },
       });
@@ -114,6 +151,7 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const rtc = await app.inject({
         method: "POST",
         url: "/v1/voice/webrtc/offer",
+        headers: authHdr,
         payload: { session_id: sid, sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" },
       });
       expect(rtc.statusCode).toBe(200);
@@ -219,7 +257,6 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
         ).statusCode,
       ).toBe(403);
 
-      const adminHdr = { authorization: `Bearer ${settings.admin_bearer_token}` };
       const ks = await app.inject({
         method: "POST",
         url: "/v1/admin/kill-switch",
@@ -240,6 +277,7 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const blockedNew = await app.inject({
         method: "POST",
         url: "/v1/sessions",
+        headers: authHdr,
         payload: { direction: "webrtc" },
       });
       expect(blockedNew.statusCode).toBe(503);
@@ -254,12 +292,17 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
       const ev = await app.inject({
         method: "POST",
         url: "/v1/eval/run",
+        headers: authHdr,
         payload: { runs_per_case: 1 },
       });
       expect(ev.statusCode).toBe(200);
       expect((ev.json() as Record<string, unknown>)["all_passed"]).toBe(true);
 
-      const ab = await app.inject({ method: "POST", url: `/v1/sessions/${sid}/abort` });
+      const ab = await app.inject({
+        method: "POST",
+        url: `/v1/sessions/${sid}/abort`,
+        headers: authHdr,
+      });
       expect(ab.statusCode).toBe(200);
       expect((ab.json() as Record<string, unknown>)["aborted"]).toBe(true);
     } finally {

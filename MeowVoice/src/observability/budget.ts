@@ -51,6 +51,7 @@ export class SessionBudgetLedger {
   public audio_output_tokens = 0;
   public telephony_seconds = 0.0;
   private readonly _events: Array<Record<string, string>> = [];
+  private readonly _max_events = 2_000;
 
   public constructor(input: {
     session_id: string;
@@ -106,6 +107,9 @@ export class SessionBudgetLedger {
       delta_fraction: delta.toString(),
       total_fraction: this.spent_usd.toString(),
     });
+    if (this._events.length > this._max_events) {
+      this._events.splice(0, this._events.length - this._max_events);
+    }
     return this.spent_usd;
   }
 
