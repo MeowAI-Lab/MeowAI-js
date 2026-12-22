@@ -10,9 +10,19 @@ describe("MeowHarness HTTP security negative suite", () => {
   it("enforces Host DNS rebinding guard, OAuth aud check, and kill-switch RBAC", async () => {
     const app = createApp();
     try {
+      // GET /healthz & GET /readyz are exempt for K8s kubelet Pod-IP probes, while API endpoints enforce Host guard
       expect(
-        (await app.inject({ method: "GET", url: "/healthz", headers: { host: "evil.attacker.example" } }))
+        (await app.inject({ method: "GET", url: "/healthz", headers: { host: "10.244.0.9:8090" } }))
           .statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/v1/sessions",
+            headers: { host: "evil.attacker.example", authorization: "Bearer dev-eng-token" },
+          })
+        ).statusCode,
       ).toBe(403);
 
       expect(
@@ -198,12 +208,12 @@ describe("MeowHarness HTTP security negative suite", () => {
       await rlApp.close();
     }
 
-    // 2. Empty allowedHosts Set MUST fail-closed (403), never fail-open
+    // 2. Empty allowedHosts Set MUST fail-closed (403) on non-probe routes, never fail-open
     const closedApp = createApp(null, { allowedHosts: new Set() });
     try {
       const denied = await closedApp.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/acp/manifest",
         headers: { host: "localhost:8090" },
       });
       expect(denied.statusCode).toBe(403);

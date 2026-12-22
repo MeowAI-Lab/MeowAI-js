@@ -131,6 +131,59 @@ interface RawChunkRow {
   bm25_rank?: number;
 }
 
+function parseSafeAclRoles(raw: unknown): string[] | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return null;
+  }
+}
+
+function canCtxAccessRawAcl(ctx: RequestContext, rawAcl: unknown): boolean {
+  const roles = parseSafeAclRoles(rawAcl);
+  if (roles === null) {
+    return false;
+  }
+  return ctx.canAccessRoles(new Set(roles));
+}
+
+function parseSafeJsonObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string") {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Malformed legacy metadata falls back safely to empty object
+  }
+  return {};
+}
+
+function parseSafeEmbedding(raw: string | null): number[] | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((v) => typeof v === "number" && Number.isFinite(v))) {
+      return parsed;
+    }
+  } catch {
+    // Malformed legacy embedding ignored safely
+  }
+  return null;
+}
+
 function buildSqliteAclPredicate(
   columnExpr: string,
   roles: readonly string[],
@@ -138,7 +191,10 @@ function buildSqliteAclPredicate(
   const effectiveRoles = [...new Set(["public", ...roles])];
   const placeholders = effectiveRoles.map(() => "?").join(", ");
   return {
-    sql: `(json_array_length(${columnExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${columnExpr}) WHERE value IN (${placeholders})))`,
+    sql:
+      `(CASE WHEN json_valid(${columnExpr}) AND json_type(${columnExpr}) = 'array' ` +
+      `THEN (json_array_length(${columnExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${columnExpr}) WHERE value IN (${placeholders}))) ` +
+      `ELSE 0 END)`,
     params: effectiveRoles,
   };
 }
@@ -231,27 +287,29 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
   }
 
   private static rowToDoc(row: RawDocRow): Document {
+    const roles = parseSafeAclRoles(row.acl_roles);
     return createDocument({
       tenant_id: row.tenant_id,
       doc_id: row.doc_id,
       title: row.title,
       category: row.category,
       content: row.content,
-      acl_roles: JSON.parse(row.acl_roles) as string[],
+      acl_roles: roles ?? ["__malformed_acl_deny__"],
       version: Number(row.version),
       updated_at: new Date(row.updated_at),
       content_hash: row.content_hash,
       status: row.status as ContentStatus,
       taint_level: row.taint_level as TaintLevel,
-      metadata: JSON.parse(row.metadata) as Record<string, unknown>,
+      metadata: parseSafeJsonObject(row.metadata),
     });
   }
 
   private static rowToChunk(row: RawChunkRow): Chunk {
-    const metadata = JSON.parse(row.metadata) as Record<string, unknown>;
+    const metadata = parseSafeJsonObject(row.metadata);
     if (metadata["category"] === undefined && row.doc_category !== undefined) {
       metadata["category"] = row.doc_category;
     }
+    const roles = parseSafeAclRoles(row.acl_roles);
     return createChunk({
       tenant_id: row.tenant_id,
       chunk_id: row.chunk_id,
@@ -263,10 +321,10 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       start_line: Number(row.start_line),
       end_line: Number(row.end_line),
       page_no: row.page_no != null ? Number(row.page_no) : null,
-      acl_roles: JSON.parse(row.acl_roles) as string[],
+      acl_roles: roles ?? ["__malformed_acl_deny__"],
       updated_at: new Date(row.updated_at),
       content_hash: row.content_hash,
-      embedding: row.embedding ? (JSON.parse(row.embedding) as number[]) : null,
+      embedding: parseSafeEmbedding(row.embedding),
       taint_level: row.taint_level as TaintLevel,
       metadata,
     });
@@ -297,8 +355,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
           .prepare("SELECT acl_roles FROM documents WHERE tenant_id = ? AND doc_id = ?")
           .get(doc.tenant_id, doc.doc_id) as { acl_roles: string } | undefined;
         if (existingRow) {
-          const existingRoles = JSON.parse(existingRow.acl_roles) as string[];
-          if (!callerCtx.canAccessRoles(existingRoles)) {
+          if (!canCtxAccessRawAcl(callerCtx, existingRow.acl_roles)) {
             throw new TenantAccessDeniedError(
               `Caller lacks ACL permission to overwrite existing document '${doc.doc_id}'.`,
             );
@@ -422,8 +479,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
             | { acl_roles: string }
             | undefined;
           if (existingRow) {
-            const existingRoles = JSON.parse(existingRow.acl_roles) as string[];
-            if (!callerCtx.canAccessRoles(existingRoles)) {
+            if (!canCtxAccessRawAcl(callerCtx, existingRow.acl_roles)) {
               throw new TenantAccessDeniedError(
                 `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
               );
@@ -494,9 +550,8 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     const row = this.db
       .prepare("SELECT * FROM documents WHERE tenant_id = ? AND doc_id = ?")
       .get(ctx.tenant_id, docId) as RawDocRow | undefined;
-    if (!row) return null;
-    const doc = SQLiteKnowledgeStore.rowToDoc(row);
-    return ctx.canAccessRoles(doc.acl_roles) ? doc : null;
+    if (!row || !canCtxAccessRawAcl(ctx, row.acl_roles)) return null;
+    return SQLiteKnowledgeStore.rowToDoc(row);
   }
 
   public async deleteDocument(ctx: RequestContext, docId: string): Promise<boolean> {
@@ -505,7 +560,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       const row = this.db
         .prepare("SELECT * FROM documents WHERE tenant_id = ? AND doc_id = ?")
         .get(ctx.tenant_id, docId) as RawDocRow | undefined;
-      if (!row || !ctx.canAccessRoles(SQLiteKnowledgeStore.rowToDoc(row).acl_roles)) {
+      if (!row || !canCtxAccessRawAcl(ctx, row.acl_roles)) {
         this.db.exec("COMMIT");
         return false;
       }
@@ -529,7 +584,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       const row = this.db
         .prepare("SELECT * FROM documents WHERE tenant_id = ? AND doc_id = ?")
         .get(ctx.tenant_id, docId) as RawDocRow | undefined;
-      if (!row || !ctx.canAccessRoles(SQLiteKnowledgeStore.rowToDoc(row).acl_roles)) {
+      if (!row || !canCtxAccessRawAcl(ctx, row.acl_roles)) {
         this.db.exec("COMMIT");
         return 0;
       }
@@ -566,8 +621,8 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     const sql = `SELECT * FROM documents WHERE ${clauses.join(" AND ")} ORDER BY doc_id`;
     const rows = this.db.prepare(sql).all(...params) as unknown as RawDocRow[];
     return rows
-      .map((r) => SQLiteKnowledgeStore.rowToDoc(r))
-      .filter((d) => ctx.canAccessRoles(d.acl_roles));
+      .filter((r) => canCtxAccessRawAcl(ctx, r.acl_roles))
+      .map((r) => SQLiteKnowledgeStore.rowToDoc(r));
   }
 
   public async getOutline(ctx: RequestContext, docId: string): Promise<OutlineItem[]> {
@@ -688,9 +743,10 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       const ftsRows = this.db.prepare(ftsSql).all(...ftsParams) as unknown as RawChunkRow[];
       const exactCodes = query.match(/[A-Z]{2,}(?:-[A-Z0-9]+)+/g) ?? [];
       for (const r of ftsRows) {
-        const docRoles = new Set(JSON.parse(r.doc_acl_roles ?? '["public"]') as string[]);
+        if (!canCtxAccessRawAcl(ctx, r.doc_acl_roles) || !canCtxAccessRawAcl(ctx, r.acl_roles)) {
+          continue;
+        }
         const ch = SQLiteKnowledgeStore.rowToChunk(r);
-        if (!(ctx.canAccessRoles(docRoles) && ctx.canAccessRoles(ch.acl_roles))) continue;
         seenChunks.set(ch.chunk_id, ch);
         let lexScore = 1.0 / (1.0 + Math.max(0.0, Number(r.bm25_rank ?? 0) + 10.0));
         if (exactCodes.some((code) => ch.content.includes(code))) {
@@ -722,12 +778,12 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       for (const r of denseRows) {
         const cid = String(r.chunk_id);
         if (seenChunks.has(cid)) continue;
-        const docRoles = new Set(JSON.parse(r.doc_acl_roles ?? '["public"]') as string[]);
-        const ch = SQLiteKnowledgeStore.rowToChunk(r);
-        if (ctx.canAccessRoles(docRoles) && ctx.canAccessRoles(ch.acl_roles)) {
-          seenChunks.set(cid, ch);
-          denseCandidates.push(ch);
+        if (!canCtxAccessRawAcl(ctx, r.doc_acl_roles) || !canCtxAccessRawAcl(ctx, r.acl_roles)) {
+          continue;
         }
+        const ch = SQLiteKnowledgeStore.rowToChunk(r);
+        seenChunks.set(cid, ch);
+        denseCandidates.push(ch);
       }
     }
 

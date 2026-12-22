@@ -84,7 +84,7 @@ function toStringArray(val: unknown): string[] {
       .map((s) => s.trim())
       .filter(Boolean);
   }
-  return ["public"];
+  return ["__malformed_acl_deny__"];
 }
 
 function toRecord(val: unknown): Record<string, unknown> {
@@ -273,7 +273,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
 
       if (callerCtx && !callerCtx.acl_roles.has("admin")) {
         const existingRes = await client.query(
-          "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2",
+          "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2 FOR UPDATE",
           [doc.tenant_id, doc.doc_id],
         );
         const existingRow = existingRes.rows[0];
@@ -285,7 +285,17 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
             );
           }
         }
-        // Re-bind RLS to the caller's exact roles before executing the write
+      }
+
+      // Purge all prior chunks for this verified parent doc under tenant-scoped admin RLS
+      // so non-admin updates never leave orphaned mismatched-ACL chunks behind under FORCE RLS.
+      await client.query("DELETE FROM chunks WHERE tenant_id = $1 AND doc_id = $2", [
+        doc.tenant_id,
+        doc.doc_id,
+      ]);
+
+      // Re-bind RLS to the caller's exact roles before executing document & chunk INSERTs
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
         await PostgresKnowledgeStore.bindRls(client, callerCtx);
       }
 
@@ -322,10 +332,6 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
           JSON.stringify(doc.metadata),
         ],
       );
-      await client.query("DELETE FROM chunks WHERE tenant_id = $1 AND doc_id = $2", [
-        doc.tenant_id,
-        doc.doc_id,
-      ]);
       for (const ch of chunks) {
         const vecLit = parseVectorLiteral(ch.embedding);
         const searchToks = buildCjkSearchTokens(
@@ -384,6 +390,42 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       }
     }
     await this.withTransaction(async (client) => {
+      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+        // Inspect parent document ACLs under tenant-scoped admin RLS first so FORCE RLS
+        // never hides restricted parent rows from caller authorization checks.
+        const checkedDocs = new Set<string>();
+        let inspectedTenant: string | null = null;
+        for (const ch of chunks) {
+          const dk = `${ch.tenant_id}\0${ch.doc_id}`;
+          if (checkedDocs.has(dk)) continue;
+          checkedDocs.add(dk);
+          if (inspectedTenant !== ch.tenant_id) {
+            await PostgresKnowledgeStore.bindRls(
+              client,
+              new RequestContext({
+                tenant_id: ch.tenant_id,
+                user_id: callerCtx.user_id,
+                acl_roles: ["admin"],
+              }),
+            );
+            inspectedTenant = ch.tenant_id;
+          }
+          const parentRes = await client.query(
+            "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2",
+            [ch.tenant_id, ch.doc_id],
+          );
+          const parentRow = parentRes.rows[0];
+          if (parentRow) {
+            const parentRoles = toStringArray(parentRow["acl_roles"]);
+            if (!callerCtx.canAccessRoles(parentRoles)) {
+              throw new TenantAccessDeniedError(
+                `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
+              );
+            }
+          }
+        }
+      }
+
       let boundTenant: string | null = null;
       for (const ch of chunks) {
         if (boundTenant !== ch.tenant_id) {

@@ -19,13 +19,20 @@ describe("HTTP security negative tests", () => {
       roles: ["engineer"],
     });
     try {
-      // 1. Untrusted Host -> 403 DNS Rebinding Guard
+      // 1. Untrusted Host -> 403 DNS Rebinding Guard on API routes (while GET /healthz & /readyz allow K8s Pod-IP probes)
       const badHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/v1/health",
         headers: { host: "evil.attacker.example" },
       });
       expect(badHost.statusCode).toBe(403);
+
+      const kubeProbe = await app.inject({
+        method: "GET",
+        url: "/healthz",
+        headers: { host: "10.244.0.15:8095" },
+      });
+      expect(kubeProbe.statusCode).toBe(200);
 
       // 2. Anonymous or forged unsigned Bearer -> 401
       const anon = await app.inject({

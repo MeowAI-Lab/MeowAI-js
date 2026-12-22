@@ -14,7 +14,12 @@ import type { RequestContext } from "../../domain/context.js";
 import { MeowWikiError } from "../../domain/errors.js";
 import { SignedReceiptSchema } from "../../security/approval.js";
 import { SAFE_BIZ_DATE_RE } from "../../wiki/dreaming.js";
-import { createRawSource, frontmatterToYamlDict, parseWikiMarkdown } from "../../wiki/models.js";
+import {
+  createRawSource,
+  frontmatterToYamlDict,
+  parseWikiMarkdown,
+  renderWikiMarkdown,
+} from "../../wiki/models.js";
 import {
   WIKI_VIEW_KINDS,
   WikiMultiViewCompiler,
@@ -24,7 +29,7 @@ import {
 import { safeUtf8Filename } from "../../wiki/raw-store.js";
 import type { WikiService } from "../../wiki/service.js";
 import { SAFE_SKILL_NAME_RE, exportWikiSkillZip } from "../../wiki/skill-exporter.js";
-import type { BearerAuthVerifier } from "../auth.js";
+import { type BearerAuthVerifier, requireWikiWriter } from "../auth.js";
 
 const WikiRawSourcePayloadSchema = z
   .object({
@@ -85,6 +90,7 @@ const WikiResumeApprovalPayloadSchema = z
 const WikiRollbackPayloadSchema = z
   .object({
     target_version: z.number().int().min(1),
+    allow_human_override: z.boolean().optional().default(false),
   })
   .strict();
 
@@ -213,6 +219,7 @@ export function registerWikiRestRoutes(
   // ------------------------------------------------------------------
   app.post("/v1/wiki/sources", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
     const body = WikiRawSourcePayloadSchema.parse(req.body);
     reply.header("Cache-Control", "private, no-store");
@@ -278,6 +285,7 @@ export function registerWikiRestRoutes(
 
   app.delete("/v1/wiki/sources/:source_id", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_retract_source");
     const { source_id } = req.params as { source_id: string };
     const res = await wikiService.ingest_engine.retractSource(ctx, source_id);
@@ -289,6 +297,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/compile/:source_id", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
     const { source_id } = req.params as { source_id: string };
     const force = queryBool(req, "force", true);
@@ -370,6 +379,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/rollback/*", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_rollback");
     const slug = safeDecodePathParam(String((req.params as Record<string, string>)["*"] ?? ""));
     if (slug === null) {
@@ -379,6 +389,7 @@ export function registerWikiRestRoutes(
     try {
       const restored = await wikiService.store.rollbackPage(ctx, slug, {
         targetVersion: body.target_version,
+        allowHumanOverride: body.allow_human_override,
       });
       return {
         slug: restored.frontmatter.slug,
@@ -473,6 +484,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/file-back", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_file_back");
     const body = WikiFileBackPayloadSchema.parse(req.body);
     return wikiService.query_engine.fileBack(ctx, {
@@ -489,6 +501,7 @@ export function registerWikiRestRoutes(
   // ------------------------------------------------------------------
   app.post("/v1/wiki/propose-edit", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
     const body = WikiProposeEditPayloadSchema.parse(req.body);
     try {
@@ -512,6 +525,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/approvals/:ticket_id/resume", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
     const { ticket_id } = req.params as { ticket_id: string };
     const body = WikiResumeApprovalPayloadSchema.parse(req.body);
@@ -555,6 +569,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/lint/autofix", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_autofix");
     const body = WikiAutoFixPayloadSchema.parse(req.body ?? {});
     return wikiService.linter.autoFix(ctx, {
@@ -564,6 +579,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/dream", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     const body = WikiDreamPayloadSchema.parse(req.body ?? {});
     if (body.dry_run) {
       wikiService.control_plane.assertServiceAvailable();
@@ -653,6 +669,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/raw/sessions", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
     const body = WikiRawSessionPayloadSchema.parse(req.body ?? {});
     assertCleanWritebackSession({
@@ -677,6 +694,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/revisions/:version/rollback", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
+    requireWikiWriter(ctx);
     wikiService.control_plane.assertWriteAllowed("wiki_rollback");
     const rawVer = (req.params as { version: string }).version;
     if (!/^\d+$/.test(rawVer)) {
@@ -698,13 +716,16 @@ export function registerWikiRestRoutes(
       return reply.code(404).send({ detail: `Wiki page '${slug}' not found.` });
     }
     const [targetFm, targetBody] = parseWikiMarkdown(target.markdown);
+    const restoredFm = {
+      ...current.frontmatter,
+      summary: targetFm.summary,
+    };
+    const candidateMd = renderWikiMarkdown(restoredFm, targetBody);
     const restored = {
       ...current,
       body: targetBody,
-      frontmatter: {
-        ...current.frontmatter,
-        summary: targetFm.summary,
-      },
+      markdown: candidateMd,
+      frontmatter: restoredFm,
     };
     const saved = await wikiService.store.savePage(restored, {
       reason: `saga_rollback_to_v${version}`,

@@ -132,6 +132,10 @@ export function doesBackendSupportEditAndApprove(backend: string): boolean {
   return false;
 }
 
+export function doesBackendSupportRespond(backend: string): boolean {
+  return backend !== "meowvoice" && backend !== "meowhub";
+}
+
 function hasUnsafePathSegments(rawPath: string): boolean {
   const pathOnly = rawPath.split(/[?#]/, 1)[0] ?? "";
   for (const segment of pathOnly.split("/")) {
@@ -166,9 +170,11 @@ export function buildNormalizedStartRequest(params: {
   readonly backend: RealBackendKind;
   readonly input: string;
   readonly sessionId: string;
+  readonly tenantId?: string;
   readonly mode?: HarnessMode;
 }): { readonly url: string; readonly method: "POST"; readonly body: Record<string, unknown>; readonly twoStepStream: boolean } {
   const reg = getBackendRegistry()[params.backend];
+  const effectiveTenantId = params.tenantId?.trim() || "tenant_default";
   switch (params.backend) {
     case "meowrag":
       return {
@@ -209,14 +215,14 @@ export function buildNormalizedStartRequest(params: {
       return {
         url: `${reg.baseUrl}/v1/sessions`,
         method: "POST",
-        body: { prompt: params.input, direction: "webrtc", tenant_id: "org-default" },
+        body: { prompt: params.input, direction: "webrtc", tenant_id: effectiveTenantId },
         twoStepStream: true,
       };
     case "meowhub":
       return {
         url: `${reg.baseUrl}/v1/sessions`,
         method: "POST",
-        body: { prompt: params.input, harness_kind: "claude-code", org_id: "org-default" },
+        body: { prompt: params.input, harness_kind: "claude-code", org_id: effectiveTenantId },
         twoStepStream: true,
       };
   }
@@ -401,7 +407,7 @@ export function buildNormalizedApprovalResumeRequest(params: {
       (!isEdited ? params.remoteHmacChallenge : undefined) ??
       mintMeowVoiceApprovalChallenge({
         ticketId: params.ticketId,
-        tenantId: params.tenantId ?? "org-default",
+        tenantId: params.tenantId ?? "tenant_default",
         toolName: params.toolName ?? "high_risk_action",
         args: effectiveArgs,
         actionDigest: effectiveDigest,
@@ -465,6 +471,232 @@ export function buildNormalizedApprovalResumeRequest(params: {
     };
   }
   return null;
+}
+
+export interface RemoteReconciliationResult {
+  readonly confirmedStatus: "executed" | "rejected" | "responded" | "pending" | "unknown";
+  readonly detail: string;
+}
+
+function classifyRemoteStatusString(raw: unknown): RemoteReconciliationResult["confirmedStatus"] | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().toLowerCase();
+  if (s === "completed" || s === "executed" || s === "approved" || s === "committed") {
+    return "executed";
+  }
+  if (s === "rejected" || s === "denied" || s === "aborted" || s === "cancelled" || s === "expired") {
+    return "rejected";
+  }
+  if (s === "responded" || s === "responded_by_human" || s === "respond") {
+    return "responded";
+  }
+  if (s === "pending" || s === "interrupted" || s === "awaiting_approval" || s === "running") {
+    return "pending";
+  }
+  return null;
+}
+
+function parseSseDataObjects(rawSse: string): Array<{ event: string; data: Record<string, unknown> }> {
+  const out: Array<{ event: string; data: Record<string, unknown> }> = [];
+  let curEvent = "message";
+  for (const line of rawSse.split("\n")) {
+    const trimmed = line.trimEnd();
+    if (!trimmed) {
+      curEvent = "message";
+      continue;
+    }
+    if (trimmed.startsWith("event:")) {
+      curEvent = trimmed.slice(6).trim() || "message";
+      continue;
+    }
+    if (trimmed.startsWith("data:")) {
+      const jsonStr = trimmed.slice(5).trim();
+      if (!jsonStr || jsonStr === "[DONE]") continue;
+      try {
+        const parsed = JSON.parse(jsonStr) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          out.push({ event: curEvent, data: parsed as Record<string, unknown> });
+        }
+      } catch {
+        // Ignore malformed SSE line
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Query a dispatchable backend's authoritative run/session ledger before reconciling an
+ * EMILIA `INDETERMINATE_RECONCILE_REQUIRED` ticket. Always fails closed to `"unknown"` on
+ * unreachable/404/ambiguous responses so Console NEVER fabricates `EXECUTED` Ed25519 receipts!
+ */
+export async function queryRemoteApprovalReconciliationStatus(params: {
+  readonly backend: RealBackendKind;
+  readonly remoteRunId: string;
+  readonly ticketId: string;
+  readonly principal: SessionPrincipal;
+  readonly traceparent: string;
+}): Promise<RemoteReconciliationResult> {
+  const reg = getBackendRegistry()[params.backend];
+  const safeRunId = assertSafeRemoteRunId(params.remoteRunId);
+  let url: string;
+  let acceptHeader = "application/json";
+
+  if (params.backend === "meowflow" || params.backend === "meowharness") {
+    url = `${reg.baseUrl}/v1/runs/${safeRunId}/stream`;
+    acceptHeader = "text/event-stream, application/json";
+  } else if (params.backend === "meowhub") {
+    url = `${reg.baseUrl}/v1/sessions/${safeRunId}/history`;
+    acceptHeader = "application/json";
+  } else if (params.backend === "meowvoice") {
+    url = `${reg.baseUrl}/v1/sessions/${safeRunId}/stream?once=true`;
+    acceptHeader = "text/event-stream, application/json";
+  } else {
+    return {
+      confirmedStatus: "unknown",
+      detail: `Backend '${params.backend}' has no remote reconciliation endpoint.`,
+    };
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        ...buildBackendAuthHeaders(params.backend, params.principal, params.traceparent),
+        Accept: acceptHeader,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      return {
+        confirmedStatus: "unknown",
+        detail: `Remote status probe ${url} returned HTTP ${res.status}; execution unconfirmed.`,
+      };
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const textBody = await res.text();
+
+    if (contentType.includes("application/json") || textBody.trim().startsWith("{")) {
+      try {
+        const data = JSON.parse(textBody) as Record<string, unknown>;
+        // MeowHub `/v1/sessions/:id/history` returns `{ frames: [...] }`
+        if (Array.isArray(data.frames)) {
+          let sawPending = false;
+          for (const rawFrame of data.frames) {
+            if (!rawFrame || typeof rawFrame !== "object" || Array.isArray(rawFrame)) continue;
+            const frame = rawFrame as Record<string, unknown>;
+            const inner =
+              frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
+                ? (frame.payload as Record<string, unknown>)
+                : frame;
+            const frameTicketId = String(inner.ticket_id ?? inner.ticketId ?? "");
+            const evName = String(inner.event ?? frame.event ?? frame.event_type ?? "");
+            if (frameTicketId && frameTicketId !== params.ticketId) continue;
+            if (evName === "approval_settled" || evName === "approval_resolved") {
+              const cls = classifyRemoteStatusString(inner.status ?? inner.decision);
+              if (cls && cls !== "pending") {
+                return {
+                  confirmedStatus: cls,
+                  detail: `MeowHub history confirmed ticket ${params.ticketId} settled as ${cls}.`,
+                };
+              }
+            }
+            if (evName === "approval_required" || evName === "approval_requested") {
+              sawPending = true;
+            }
+          }
+          if (sawPending) {
+            return {
+              confirmedStatus: "pending",
+              detail: `Remote ledger shows ticket ${params.ticketId} is still pending without settlement.`,
+            };
+          }
+        }
+        const directCls = classifyRemoteStatusString(
+          data.ticket_status ?? data.approval_status ?? data.decision ?? data.status,
+        );
+        if (directCls) {
+          return {
+            confirmedStatus: directCls,
+            detail: `Remote backend ${params.backend} reported status '${directCls}'.`,
+          };
+        }
+      } catch {
+        // Fall through to SSE inspection
+      }
+    }
+
+    // Inspect SSE replay frames (MeowFlow / MeowHarness / MeowVoice)
+    const frames = parseSseDataObjects(textBody);
+    let sawPending = false;
+    let terminalObserved: RemoteReconciliationResult["confirmedStatus"] | null = null;
+    for (const f of frames) {
+      const evType = String(f.data.event_type ?? f.event);
+      const payload =
+        f.data.payload && typeof f.data.payload === "object" && !Array.isArray(f.data.payload)
+          ? (f.data.payload as Record<string, unknown>)
+          : f.data;
+      const frameTicketId = String(payload.ticket_id ?? payload.ticketId ?? "");
+
+      if (evType === "approval_resolved" || evType === "approval_settled") {
+        if (!frameTicketId || frameTicketId === params.ticketId) {
+          const cls = classifyRemoteStatusString(payload.decision ?? payload.status);
+          if (cls && cls !== "pending") {
+            return {
+              confirmedStatus: cls,
+              detail: `Remote ${params.backend} stream confirmed ticket ${params.ticketId} as ${cls}.`,
+            };
+          }
+        }
+      }
+      if (
+        payload.approval_status !== undefined &&
+        (!frameTicketId || frameTicketId === params.ticketId)
+      ) {
+        const cls = classifyRemoteStatusString(payload.approval_status);
+        if (cls && cls !== "pending") {
+          return {
+            confirmedStatus: cls,
+            detail: `Remote ${params.backend} confirmed approval_status='${cls}' for ${params.ticketId}.`,
+          };
+        }
+      }
+      if (evType === "completed" || evType === "run_completed") {
+        terminalObserved = "executed";
+      } else if (evType === "aborted" || evType === "run_aborted") {
+        terminalObserved = "rejected";
+      } else if (
+        evType === "interrupt_required" ||
+        evType === "approval_required" ||
+        evType === "approval_requested"
+      ) {
+        sawPending = true;
+      }
+    }
+    if (terminalObserved) {
+      return {
+        confirmedStatus: terminalObserved,
+        detail: `Remote ${params.backend} stream ended with terminal state '${terminalObserved}'.`,
+      };
+    }
+    if (sawPending) {
+      return {
+        confirmedStatus: "pending",
+        detail: `Remote ${params.backend} still reports pending interrupt; execution unconfirmed.`,
+      };
+    }
+    return {
+      confirmedStatus: "unknown",
+      detail: `Remote ${params.backend} did not return a definitive status for ticket ${params.ticketId}.`,
+    };
+  } catch (err) {
+    return {
+      confirmedStatus: "unknown",
+      detail: `Failed to query remote ${params.backend} status: ${err instanceof Error ? err.message : "connection failed"}`,
+    };
+  }
 }
 
 /** Build exact Abort URL (normalizes MeowRAG `/cancel` vs MeowFlow/MeowHarness `/abort`). */

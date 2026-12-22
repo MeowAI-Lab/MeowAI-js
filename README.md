@@ -23,7 +23,7 @@ make up-kb        # 知识库套件：MeowRAG (:8000) + MeowWiki (:8020) + MeowC
 make up-sop       # 严肃审批套件：Gate + Flow + RAG + Wiki + Console
 make up-gate      # System-1 套件：MeowGate (:8095) + MeowConsole (:3000)
 make up-harness   # 纯 Harness 套件：Harness (:8090) + Gate + Wiki + Console
-make up-voice     # 实时音视频套件：Voice (:8030) + RAG + Wiki + Flow + Console
+make up-voice     # 实时音视频套件：Voice (:8030) + Gate + RAG + Wiki + Flow + Console (:3000/:3001)
 make up-hub       # 多 Harness 平台套件：Hub (:8040/:8041) + Harness (:8090) + Console
 make status       # 查看全部端口 /healthz 状态
 make down         # 一键优雅停机
@@ -102,7 +102,7 @@ flowchart TB
 | **B. 严肃审批 / 业务自动化 SOP** | `MeowCore` + `MeowGate` + `MeowFlow` + `MeowRAG`/`MeowWiki` + `MeowConsole` | `make up-sop` | `MeowHub`、`MeowVoice` |
 | **C. 高频分类 / 票据抽取 / 百万级批清洗** | `MeowCore` + `MeowGate`（可单独立项） | `make up-gate` | 其余所有重型 Agent 模板 |
 | **D. 研发代码自治 / 深度调研交付** | `MeowCore` + `MeowHarness` + `MeowGate` + `MeowWiki` + `MeowConsole` | `make up-harness` | `MeowVoice`、`MeowHub` |
-| **E. 语音客服 / 智能外呼 / 实时音视频陪练** | `MeowCore` + `MeowVoice` + `MeowRAG`/`MeowWiki` + `MeowFlow` + `MeowConsole` | `make up-voice` | `MeowHub`、`MeowHarness` |
+| **E. 语音客服 / 智能外呼 / 实时音视频陪练** | `MeowCore` + `MeowVoice` + `MeowGate` + `MeowRAG`/`MeowWiki` + `MeowFlow` + `MeowConsole` | `make up-voice` | `MeowHub`、`MeowHarness` |
 | **F. 内部研发多 Harness 托管平台** | `MeowCore` + `MeowHub` + `MeowHarness` + `MeowConsole` | `make up-hub` | `MeowVoice`（除非同时做语音研发助手） |
 
 ---

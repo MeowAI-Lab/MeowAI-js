@@ -312,6 +312,14 @@ export class TeamFinOpsLedger {
       return Rational.ZERO;
     }
     if (this.dedupTokens.has(res.dedup_token)) {
+      if (res.status === "RESERVED" || res.status === "LOCKED_FAIL_CLOSED") {
+        res.status = "RELEASED";
+        this.addTeamReserved(
+          res.attribution.org_id,
+          res.attribution.team_id,
+          Rational.ZERO.sub(res.reserved_usd),
+        );
+      }
       return res.actual_usd;
     }
 

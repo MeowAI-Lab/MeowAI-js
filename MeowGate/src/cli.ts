@@ -28,8 +28,8 @@ export type ParsedCliCommand =
   | { readonly kind: "route"; readonly text: string; readonly tenantId: string }
   | {
       readonly kind: "serve";
-      readonly host: string;
-      readonly port: number;
+      readonly host?: string;
+      readonly port?: number;
       readonly sqlitePath: string;
     }
   | { readonly kind: "mcp-stdio"; readonly sqlitePath: string }
@@ -159,16 +159,22 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     if (values.host !== undefined && !values.host.trim()) {
       return { kind: "error", message: "Invalid --host: empty value\n", exitCode: 2 };
     }
-    const host = values.host?.trim() ?? "127.0.0.1";
-    let port = 8095;
+    const host = values.host !== undefined ? values.host.trim() : undefined;
+    let port: number | undefined;
     if (values.port !== undefined) {
-      port = parseStrictPort(values.port);
-      if (Number.isNaN(port)) {
+      const parsedPort = parseStrictPort(values.port);
+      if (Number.isNaN(parsedPort)) {
         return { kind: "error", message: `Invalid --port value: ${values.port}\n`, exitCode: 2 };
       }
+      port = parsedPort;
     }
     const sqlitePath = resolveSqlitePath(values["sqlite-path"]);
-    return { kind: "serve", host, port, sqlitePath };
+    return {
+      kind: "serve",
+      ...(host !== undefined ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      sqlitePath,
+    };
   }
 
   if (cmd === "mcp-stdio") {
@@ -237,12 +243,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     case "serve": {
       const logger = configureRuntimeLogging("MeowGate", { level: "INFO" });
       const settings = new GateSettings({
-        host: parsed.host,
-        port: parsed.port,
+        ...(parsed.host !== undefined ? { host: parsed.host } : {}),
+        ...(parsed.port !== undefined ? { port: parsed.port } : {}),
         sqlite_path: parsed.sqlitePath,
       });
       assertSingleWorkerForSqlite({
-        databaseUrl: process.env["DATABASE_URL"] ?? null,
+        databaseUrl: null,
         sqlitePath: settings.sqlite_path,
       });
       const app = createApp(buildDefaultSidecar({ sqlitePath: settings.sqlite_path }), {

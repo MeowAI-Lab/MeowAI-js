@@ -7,6 +7,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Inbox, KeyRound } from "lucide-react";
 import type { ApprovalTicketView, DualAuthorityReceipt } from "@/shared/crypto-types";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
 import { useTheme } from "@/components/ThemeProvider";
@@ -14,21 +15,27 @@ import { useTheme } from "@/components/ThemeProvider";
 export default function ApprovalInboxPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [tickets, setTickets] = useState<ApprovalTicketView[]>([]);
   const [receipts, setReceipts] = useState<DualAuthorityReceipt[]>([]);
   const [killSwitchLevel, setKillSwitchLevel] = useState("normal");
 
   const loadAll = useCallback(async () => {
-    const [authRes, aprRes] = await Promise.all([
-      fetch("/api/auth/persona"),
-      fetch("/api/approvals"),
-    ]);
+    const authRes = await fetch("/api/auth/persona");
+    if (authRes.status === 401) {
+      setPrincipal(null);
+      setCsrfToken("");
+      setAuthRequired(true);
+      return;
+    }
     if (authRes.ok) {
       const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setAuthRequired(false);
     }
+    const aprRes = await fetch("/api/approvals");
     if (aprRes.ok) {
       const d = (await aprRes.json()) as {
         tickets: ApprovalTicketView[];
@@ -44,18 +51,26 @@ export default function ApprovalInboxPage() {
   useEffect(() => {
     let active = true;
     const run = async () => {
-      const [authRes, aprRes] = await Promise.all([
-        fetch("/api/auth/persona"),
-        fetch("/api/approvals"),
-      ]);
+      const authRes = await fetch("/api/auth/persona");
       if (!active) return;
+      if (authRes.status === 401) {
+        if (active) {
+          setPrincipal(null);
+          setCsrfToken("");
+          setAuthRequired(true);
+        }
+        return;
+      }
       if (authRes.ok) {
         const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setAuthRequired(false);
         }
       }
+      const aprRes = await fetch("/api/approvals");
+      if (!active) return;
       if (aprRes.ok) {
         const d = (await aprRes.json()) as {
           tickets: ApprovalTicketView[];
@@ -85,7 +100,21 @@ export default function ApprovalInboxPage() {
       const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(d.principal);
       setCsrfToken(d.csrfToken);
+      setAuthRequired(false);
+      await loadAll();
     }
+  }
+
+  async function handleLogout() {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken },
+    });
+    setPrincipal(null);
+    setCsrfToken("");
+    setTickets([]);
+    setReceipts([]);
+    setAuthRequired(true);
   }
 
   return (
@@ -93,6 +122,7 @@ export default function ApprovalInboxPage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
         pendingApprovalCount={
@@ -103,6 +133,16 @@ export default function ApprovalInboxPage() {
         killSwitchLevel={killSwitchLevel}
       />
 
+      {authRequired ? (
+        <SignInGate
+          onAuthenticated={async ({ principal: p, csrfToken: c }) => {
+            setPrincipal(p);
+            setCsrfToken(c);
+            setAuthRequired(false);
+            await loadAll();
+          }}
+        />
+      ) : (
       <main className="mx-auto max-w-5xl space-y-6 px-4 py-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -160,6 +200,7 @@ export default function ApprovalInboxPage() {
           )}
         </section>
       </main>
+      )}
     </div>
   );
 }

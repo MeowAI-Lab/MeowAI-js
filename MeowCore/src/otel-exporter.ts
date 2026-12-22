@@ -176,18 +176,29 @@ export class OtlpHttpSpanExporter {
   }
 }
 
+import { createRequire } from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+async function importOptionalOtelPeer(specifier: string): Promise<Record<string, unknown>> {
+  try {
+    const cwdRequire = createRequire(path.join(process.cwd(), "package.json"));
+    const resolved = cwdRequire.resolve(specifier);
+    return (await import(pathToFileURL(resolved).href)) as Record<string, unknown>;
+  } catch {
+    return (await import(specifier)) as Record<string, unknown>;
+  }
+}
+
 export async function buildNativeOtelTracerProvider(options: {
   serviceName?: string;
   otlpEndpoint?: string | null;
 } = {}): Promise<unknown> {
   const serviceName = options.serviceName ?? "meow-service";
   try {
-    const resPkg = "@opentelemetry/resources";
-    const tracePkg = "@opentelemetry/sdk-trace-node";
-    const expPkg = "@opentelemetry/exporter-trace-otlp-http";
-    const resMod = (await import(resPkg)) as Record<string, unknown>;
-    const traceMod = (await import(tracePkg)) as Record<string, unknown>;
-    const expMod = (await import(expPkg)) as Record<string, unknown>;
+    const resMod = await importOptionalOtelPeer("@opentelemetry/resources");
+    const traceMod = await importOptionalOtelPeer("@opentelemetry/sdk-trace-node");
+    const expMod = await importOptionalOtelPeer("@opentelemetry/exporter-trace-otlp-http");
 
     const resourceFromAttributes = resMod["resourceFromAttributes"] as
       | ((attrs: Record<string, string>) => unknown)

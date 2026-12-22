@@ -61,8 +61,10 @@ export async function createSandboxProxyServer(options = {}) {
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
+    "img-src data: blob:",
     "connect-src 'none'",
     "frame-src 'self' data: blob:",
+    "base-uri 'none'",
     `frame-ancestors ${cspAncestors}`,
   ].join("; ");
 

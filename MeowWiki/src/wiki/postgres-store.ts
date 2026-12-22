@@ -193,7 +193,13 @@ export class PostgresWikiStore {
     const rlsRoles = callerCtx ? callerCtx.acl_roles : fm.acl_roles;
 
     await this.withTransaction(async (client) => {
-      await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
+      if (expectedVersion !== null || callerCtx !== null) {
+        // Bind tenant-scoped admin inspection first so FORCE ROW LEVEL SECURITY never hides
+        // an existing restricted row from optimistic-lock or ACL-overwrite verification.
+        await PostgresWikiStore.bindRls(client, fm.tenant_id, ["admin"]);
+      } else {
+        await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
+      }
       // Serialize concurrent writers per (tenant_id, slug) inside transaction
       await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey.toString()]);
 
@@ -207,7 +213,7 @@ export class PostgresWikiStore {
         if (firstRow && callerCtx !== null) {
           const existingAcl = Array.isArray(firstRow["acl_roles"])
             ? (firstRow["acl_roles"] as string[])
-            : ["public"];
+            : ["__malformed_acl_deny__"];
           if (!callerCtx.canAccessRoles(new Set(existingAcl))) {
             throw new TenantAccessDeniedError(
               `Caller lacks ACL permission to overwrite wiki_page:${fm.slug}.`,
@@ -224,6 +230,8 @@ export class PostgresWikiStore {
           }
           effectiveVersion = Math.max(fm.version, actualVersion + 1);
         }
+        // Re-bind strict caller/target RLS context before executing DML
+        await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
       }
 
       await client.query(
@@ -313,7 +321,7 @@ export class PostgresWikiStore {
                ts_rank_cd(fts_tsv, plainto_tsquery('simple', $1)) AS score
         FROM wiki_pages
         WHERE tenant_id = $2
-          AND ('public' = ANY(acl_roles) OR acl_roles && $3::TEXT[])
+          AND ('public' = ANY(acl_roles) OR 'admin' = ANY($3::TEXT[]) OR acl_roles && $3::TEXT[])
           AND fts_tsv @@ plainto_tsquery('simple', $4)
         ORDER BY score DESC
         LIMIT $5

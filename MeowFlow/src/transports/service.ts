@@ -12,6 +12,7 @@ import {
   OpenAICompatibleConfig,
   isDevEnvironment,
   resolveLlmProviderMode,
+  resolveStrictEnvironment,
   timingSafeEqualStr,
   validateProductionSecret,
   verifySignedBearerToken,
@@ -19,7 +20,7 @@ import {
 
 import type { FlowSettings } from "../config.js";
 
-import { PolicyDeniedError, ToolResultEnvelope } from "../domain/errors.js";
+import { PolicyDeniedError, ToolResultEnvelope, WorkflowBlockedError } from "../domain/errors.js";
 import {
   ApprovalDecisionType,
   type ConfidentialityLabel,
@@ -87,21 +88,17 @@ export interface A2ATaskRecord {
   artifacts: Array<Record<string, unknown>>;
 }
 
-export function resolveFlowEnvironment(explicitEnv?: string | null): string {
-  const candidates = [
-    explicitEnv,
-    process.env["MEOWFLOW_ENVIRONMENT"],
-    process.env["MEOWFLOW_ENV"],
-    process.env["MEOW_ENVIRONMENT"],
-    process.env["MEOW_ENV"],
-    process.env["NODE_ENV"],
-  ];
-  for (const val of candidates) {
-    if (typeof val === "string" && val.trim()) {
-      return val.trim().toLowerCase();
-    }
-  }
-  return "dev";
+export const DEFAULT_DEV_FLOW_HMAC_SECRET =
+  "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
+
+export function resolveFlowEnvironment(
+  explicitEnv?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveStrictEnvironment("MEOWFLOW", env, {
+    explicitEnvironment: explicitEnv ?? null,
+    fallbackToMeow: true,
+  });
 }
 
 export class OAuthResourceConfig {
@@ -120,23 +117,46 @@ export class OAuthResourceConfig {
       validTokens?: Record<string, Record<string, unknown>>;
       hmacSecret?: string | null;
       environment?: string | null;
+      env?: NodeJS.ProcessEnv;
     } = {},
   ) {
+    const procEnv = options.env ?? process.env;
     this.resource_id = options.resourceId ?? "https://meowflow.local/mcp";
     this.authorization_servers = Object.freeze([
       ...(options.authorizationServers ?? ["https://auth.meowflow.local"]),
     ]);
     this.expected_audience = options.expectedAudience ?? "https://meowflow.local/mcp";
-    this.environment = resolveFlowEnvironment(options.environment);
-    this.hmacSecret =
-      options.hmacSecret !== undefined
-        ? (options.hmacSecret?.trim() || null)
-        : (
-            process.env["MEOWFLOW_HMAC_SECRET"] ??
-            process.env["MEOW_HMAC_SECRET"] ??
-            ""
-          ).trim() || null;
-    this.valid_tokens = { ...(options.validTokens ?? {}) };
+    this.environment = resolveFlowEnvironment(options.environment, procEnv);
+    const isDev = isDevEnvironment(this.environment);
+
+    const rawStaticTokens = { ...(options.validTokens ?? {}) };
+    if (!isDev && Object.keys(rawStaticTokens).length > 0) {
+      throw new Error(
+        `[SECURITY] Static OAuth validTokens are forbidden in non-dev environment '${this.environment}'. ` +
+          "Use signed Bearer tokens (v1.<payload>.<sig>) with a strong MEOWFLOW_HMAC_SECRET.",
+      );
+    }
+    this.valid_tokens = isDev ? rawStaticTokens : {};
+
+    const envHmac = (
+      procEnv["MEOWFLOW_HMAC_SECRET"] ??
+      procEnv["MEOW_HMAC_SECRET"] ??
+      ""
+    ).trim();
+    const explicitHmac =
+      typeof options.hmacSecret === "string" ? options.hmacSecret.trim() : null;
+
+    if (!isDev) {
+      const prodSecret = options.hmacSecret !== undefined ? (explicitHmac ?? "") : envHmac;
+      validateProductionSecret(prodSecret, {
+        fieldName: "MEOWFLOW_HMAC_SECRET",
+        environment: this.environment,
+        minLength: 32,
+      });
+      this.hmacSecret = prodSecret;
+    } else {
+      this.hmacSecret = explicitHmac || envHmac || DEFAULT_DEV_FLOW_HMAC_SECRET;
+    }
   }
 
   public metadataDocument(): Record<string, unknown> {
@@ -189,7 +209,12 @@ export class OAuthResourceConfig {
       }
     }
 
-    // 2. Constant-time lookup against configured static tokens (disabled in non-dev by default)
+    // 2. Constant-time lookup against configured static tokens (strictly disabled in non-dev)
+    if (!isDevEnvironment(this.environment)) {
+      throw new PolicyDeniedError("Invalid or expired Bearer token.", {
+        ruleId: "OAUTH_INVALID_TOKEN",
+      });
+    }
     let matchedClaims: Record<string, unknown> | null = null;
     for (const [candidateToken, claimsObj] of Object.entries(this.valid_tokens)) {
       if (timingSafeEqualStr(token, candidateToken)) {
@@ -351,8 +376,9 @@ export class MeowFlowService {
   ) {
     // Default to live system clock/UUID; keep DeterministicEnv.deterministic() opt-in for tests.
     this.env = options.env ?? new DeterministicEnv();
-    this.environment =
-      options.settings?.environment ?? resolveFlowEnvironment(options.environment);
+    this.environment = resolveFlowEnvironment(
+      options.settings?.environment ?? options.environment,
+    );
     const resolvedHmacSecret =
       options.hmacSecret ??
       options.settings?.hmac_secret ??
@@ -365,42 +391,67 @@ export class MeowFlowService {
     this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
 
     if (options.oauthConfig) {
+      if (
+        !isDevEnvironment(this.environment) &&
+        (isDevEnvironment(options.oauthConfig.environment) ||
+          Object.keys(options.oauthConfig.valid_tokens).length > 0)
+      ) {
+        throw new Error(
+          `[SECURITY] Dev OAuthResourceConfig cannot be attached to non-dev MeowFlowService ('${this.environment}').`,
+        );
+      }
       this.oauth_config = options.oauthConfig;
     } else if (isDevEnvironment(this.environment)) {
+      const devTokens: Record<string, Record<string, unknown>> = {
+        "dev-sales-token": {
+          tenant_id: "tenant_default",
+          user_id: "alice",
+          roles: ["sales"],
+          scopes: ["read", "write"],
+          aud: "https://meowflow.local/mcp",
+        },
+        "dev-admin-token": {
+          tenant_id: "tenant_default",
+          user_id: "admin_bob",
+          roles: ["admin"],
+          scopes: ["read", "write", "admin"],
+          aud: "https://meowflow.local/mcp",
+        },
+        "wrong-aud-token": {
+          tenant_id: "tenant_default",
+          user_id: "mallory",
+          roles: ["sales"],
+          scopes: ["read"],
+          aud: "https://other-service.example",
+        },
+      };
+      const envDevTok = (process.env["MEOWFLOW_DEV_TOKEN"] ?? "").trim();
+      if (envDevTok) {
+        devTokens[envDevTok] = {
+          tenant_id: "tenant_default",
+          user_id: "alice",
+          roles: ["sales"],
+          scopes: ["read", "write"],
+          aud: "https://meowflow.local/mcp",
+        };
+      }
+      const envAdminTok = (process.env["MEOWFLOW_ADMIN_TOKEN"] ?? "").trim();
+      if (envAdminTok) {
+        devTokens[envAdminTok] = {
+          tenant_id: "tenant_default",
+          user_id: "admin_bob",
+          roles: ["admin"],
+          scopes: ["read", "write", "admin"],
+          aud: "https://meowflow.local/mcp",
+        };
+      }
       this.oauth_config = new OAuthResourceConfig({
         environment: this.environment,
-        hmacSecret: resolvedHmacSecret,
-        validTokens: {
-          "dev-sales-token": {
-            tenant_id: "tenant_default",
-            user_id: "alice",
-            roles: ["sales"],
-            scopes: ["read", "write"],
-            aud: "https://meowflow.local/mcp",
-          },
-          "dev-admin-token": {
-            tenant_id: "tenant_default",
-            user_id: "admin_bob",
-            roles: ["admin"],
-            scopes: ["read", "write", "admin"],
-            aud: "https://meowflow.local/mcp",
-          },
-          "wrong-aud-token": {
-            tenant_id: "tenant_default",
-            user_id: "mallory",
-            roles: ["sales"],
-            scopes: ["read"],
-            aud: "https://other-service.example",
-          },
-        },
+        hmacSecret: resolvedHmacSecret ?? DEFAULT_DEV_FLOW_HMAC_SECRET,
+        validTokens: devTokens,
       });
     } else {
-      // Production/non-dev: fail closed if HMAC secret is missing or weak; zero static dev tokens!
-      validateProductionSecret(resolvedHmacSecret ?? "", {
-        fieldName: "MEOWFLOW_HMAC_SECRET",
-        environment: this.environment,
-        minLength: 24,
-      });
+      // Production/non-dev: fail closed inside OAuthResourceConfig (minLength 32, zero static tokens!)
       this.oauth_config = new OAuthResourceConfig({
         environment: this.environment,
         hmacSecret: resolvedHmacSecret,
@@ -604,6 +655,11 @@ export class MeowFlowService {
       if (ctx.resume_command === null) {
         const payload = {
           action: "workflow_high_risk_commit",
+          tool_name: "workflow_high_risk_commit",
+          args: {
+            query: state["query"] ?? "",
+            tenant_id: state["tenant_id"] ?? "",
+          },
           query: state["query"] ?? "",
           tenant_id: state["tenant_id"] ?? "",
         };
@@ -868,6 +924,7 @@ export class MeowFlowService {
     if (graphRes.status === "aborted" || controller.aborted) {
       runningRec.status = "aborted";
       runningRec.checkpoint_id = graphRes.checkpoint_id;
+      runningRec.pending_interrupt = null;
       runningRec.executed_nodes = executedNodes;
       this.saveRun(runningRec);
       return cloneRun(runningRec);
@@ -1043,12 +1100,18 @@ export class MeowFlowService {
     if (!rec || rec.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Run '${options.runId}' not found`);
     }
+    if (rec.status === "completed" || rec.status === "failed") {
+      throw new WorkflowBlockedError(
+        `Cannot abort run '${options.runId}' in terminal state '${rec.status}'.`,
+      );
+    }
     const controller = this.activeRunControllers.get(options.runId);
     if (controller) {
       controller.aborted = true;
       controller.abortController.abort(new Error(`Run aborted by '${options.principal.user_id}'`));
     }
     rec.status = "aborted";
+    rec.pending_interrupt = null;
     this.saveRun(rec);
     this.appendEvent(options.runId, "aborted", { by: options.principal.user_id });
     return cloneRun(rec);

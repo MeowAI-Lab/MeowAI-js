@@ -213,6 +213,7 @@ export interface ApprovedPlanRecord {
  */
 export class PlanModeController {
   private _mode: PermissionMode;
+  private allowPlanExitViaApproval = false;
   public readonly plan_model: string;
   public readonly act_model: string;
   public readonly in_isolated_sandbox: boolean;
@@ -254,6 +255,18 @@ export class PlanModeController {
       throw new PolicyDeniedError(
         "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
         { ruleId: "BYPASS_OUTSIDE_SANDBOX_DENY" },
+      );
+    }
+    if (
+      this._mode === PermissionMode.PLAN &&
+      next !== PermissionMode.PLAN &&
+      (!this.allowPlanExitViaApproval ||
+        this.current_plan === null ||
+        this.current_plan.approved_by === null)
+    ) {
+      throw new PolicyDeniedError(
+        "Cannot transition from PLAN mode to an ACT mode without an approved plan; use approvePlanAndEnterAct().",
+        { ruleId: "PLAN_APPROVAL_REQUIRED" },
       );
     }
     this._mode = next;
@@ -310,7 +323,12 @@ export class PlanModeController {
       });
     }
     this.current_plan.approved_by = options.approverId;
-    this.mode = targetMode;
+    this.allowPlanExitViaApproval = true;
+    try {
+      this.mode = targetMode;
+    } finally {
+      this.allowPlanExitViaApproval = false;
+    }
     this.history.push(targetMode);
     return this.current_plan;
   }

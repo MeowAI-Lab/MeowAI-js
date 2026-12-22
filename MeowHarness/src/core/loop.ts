@@ -701,7 +701,14 @@ export class PureHarnessLoop {
 
       const actualUsd = await runBudget.settle(res, response.usage, { actualModel: billedModel });
       this.compaction.calibrateAfterResponse(estIn, response.usage);
+      const rawResponse = response;
       response = runFides.guardModelOutput(response);
+      if (response !== rawResponse) {
+        emit("output_blocked", {
+          response_id: response.response_id,
+          reason: response.message.content,
+        });
+      }
       if (this.evidence_registry !== null && response.message.content) {
         const [cleanedTxt, viols] = this.evidence_registry.verifyCitations(
           response.message.content,

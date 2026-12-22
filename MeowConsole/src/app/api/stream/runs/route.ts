@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { parseFractionOrDecimalToMicroUsd } from "@/shared/cost-math";
 import { StartRunRequestSchema } from "@/shared/protocol";
 import {
   attachSessionCookies,
@@ -125,6 +126,31 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     });
   };
 
+  const runStartMs = Date.now();
+  let firstTokenMs: number | undefined;
+  let observedCostMicroUsd = "0";
+  let observedCacheHitRatio = 0;
+
+  const recordRunTelemetrySpan = (opts: {
+    readonly status: "UNSET" | "OK" | "ERROR";
+    readonly stopReason?: string;
+  }): void => {
+    runtimeSvc.telemetry.recordSpan({
+      traceId: trace.traceId,
+      spanId: trace.spanId,
+      operation: `chat.stream.${backend}`,
+      backend,
+      tenantId: principal.tenantId,
+      spanKind: "SERVER",
+      status: opts.status,
+      stopReason: opts.stopReason,
+      ttftMs: firstTokenMs !== undefined ? Math.max(0, firstTokenMs - runStartMs) : undefined,
+      durationMs: Math.max(1, Date.now() - runStartMs),
+      costMicroUsd: observedCostMicroUsd,
+      cacheHitRatio: observedCacheHitRatio,
+    });
+  };
+
   if (backend === "agui_external") {
     const extUrlRaw = (process.env.AGUI_EXTERNAL_URL ?? "").trim();
     if (!extUrlRaw) {
@@ -143,10 +169,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         tenantId: principal.tenantId,
         ownerId: principal.userId,
       });
+      recordRunTelemetrySpan({ status: "ERROR", stopReason: "error" });
       runtimeSvc.finishActiveRun(runId);
     } else {
       void (async () => {
         let assistantText = "";
+        let failed = false;
         try {
           const safeExtUrl = validateExternalAguiUrl(extUrlRaw);
           const upstream = await fetch(safeExtUrl, {
@@ -176,6 +204,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           });
           assistantText =
             typeof data.answer === "string" ? data.answer : JSON.stringify(data, null, 2);
+          firstTokenMs = Date.now();
           runtimeSvc.eventLog.append({
             runId,
             sessionId: session.sessionId,
@@ -203,6 +232,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           });
           persistAssistantMessage(assistantText);
         } catch (err) {
+          failed = true;
           if (!activeRun.controller.signal.aborted) {
             runtimeSvc.eventLog.append({
               runId,
@@ -221,6 +251,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             });
           }
         } finally {
+          recordRunTelemetrySpan({
+            status: failed ? "ERROR" : "UNSET",
+            stopReason: failed ? "error" : "stop",
+          });
           runtimeSvc.finishActiveRun(runId);
         }
       })();
@@ -231,11 +265,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       let accumulatedText = "";
       let assistantPersisted = false;
       let pausedForApproval = false;
+      let spanStatus: "UNSET" | "OK" | "ERROR" = "UNSET";
+      let spanStopReason = "stop";
       try {
         const startReq = buildNormalizedStartRequest({
           backend,
           input,
           sessionId: session.sessionId,
+          tenantId: principal.tenantId,
           mode,
         });
         const headers = {
@@ -291,6 +328,24 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                     // Safely ignore malformed SSE JSON frame without crashing stream
                     continue;
                   }
+                  if (!activeRun.remoteRunId) {
+                    const frameRunId =
+                      typeof rawJson.run_id === "string" && rawJson.run_id.trim()
+                        ? rawJson.run_id.trim()
+                        : typeof rawJson.session_id === "string" && rawJson.session_id.trim()
+                          ? rawJson.session_id.trim()
+                          : rawJson.payload &&
+                              typeof rawJson.payload === "object" &&
+                              !Array.isArray(rawJson.payload) &&
+                              typeof (rawJson.payload as Record<string, unknown>).run_id === "string" &&
+                              String((rawJson.payload as Record<string, unknown>).run_id).trim()
+                            ? String((rawJson.payload as Record<string, unknown>).run_id).trim()
+                            : undefined;
+                    if (frameRunId) {
+                      runtimeSvc.setActiveRunRemoteId(runId, frameRunId);
+                    }
+                  }
+
                   const norm = normalizeBackendSseFrame({
                     backend,
                     eventName: curEvent,
@@ -298,42 +353,85 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                   });
 
                   if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
+                    if (firstTokenMs === undefined && norm.payload.delta.length > 0) {
+                      firstTokenMs = Date.now();
+                    }
                     accumulatedText += norm.payload.delta;
+                  }
+
+                  if (norm.type === "run_error") {
+                    spanStatus = "ERROR";
+                    spanStopReason = "error";
+                  } else if (norm.type === "run_completed") {
+                    if (typeof norm.payload.finishReason === "string") {
+                      spanStopReason = norm.payload.finishReason;
+                    }
+                    const exactCost = norm.payload.cost_usd_exact ?? norm.payload.costUsdExact;
+                    if (typeof exactCost === "string" && exactCost.trim()) {
+                      try {
+                        observedCostMicroUsd = parseFractionOrDecimalToMicroUsd(exactCost.trim()).toString();
+                      } catch {
+                        // Ignore malformed cost string
+                      }
+                    }
+                  } else if (norm.type === "usage_updated" && norm.payload.usage && typeof norm.payload.usage === "object") {
+                    const u = norm.payload.usage as Record<string, unknown>;
+                    if (typeof u.costMicroUsd === "string" && /^\d+$/.test(u.costMicroUsd)) {
+                      observedCostMicroUsd = u.costMicroUsd;
+                    }
+                    if (typeof u.cacheHitRatio === "number" && Number.isFinite(u.cacheHitRatio)) {
+                      observedCacheHitRatio = u.cacheHitRatio;
+                    }
                   }
 
                   if (norm.type === "approval_required") {
                     pausedForApproval = true;
+                    spanStopReason = "approval-pending";
+                    const nestedPayload =
+                      norm.payload.payload &&
+                      typeof norm.payload.payload === "object" &&
+                      !Array.isArray(norm.payload.payload)
+                        ? (norm.payload.payload as Record<string, unknown>)
+                        : undefined;
+                    const readOptionalStr = (
+                      ...keys: string[]
+                    ): string | undefined => {
+                      for (const source of [norm.payload, nestedPayload]) {
+                        if (!source) continue;
+                        for (const key of keys) {
+                          const val = source[key];
+                          if (typeof val === "string" && val.trim().length > 0) {
+                            return val.trim();
+                          }
+                        }
+                      }
+                      return undefined;
+                    };
+                    const readOptionalRecord = (
+                      ...keys: string[]
+                    ): Record<string, unknown> | undefined => {
+                      for (const source of [norm.payload, nestedPayload]) {
+                        if (!source) continue;
+                        for (const key of keys) {
+                          const val = source[key];
+                          if (val && typeof val === "object" && !Array.isArray(val)) {
+                            return val as Record<string, unknown>;
+                          }
+                        }
+                      }
+                      return undefined;
+                    };
                     const rawTicketId =
-                      typeof norm.payload.ticket_id === "string" && norm.payload.ticket_id.trim()
-                        ? norm.payload.ticket_id.trim()
-                        : typeof norm.payload.ticketId === "string" && norm.payload.ticketId.trim()
-                          ? norm.payload.ticketId.trim()
-                          : `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+                      readOptionalStr("ticket_id", "ticketId") ??
+                      `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
                     let ticketView = runtimeSvc.approvals.getTicket(rawTicketId, principal.tenantId);
                     if (!ticketView) {
                       const toolName =
-                        typeof norm.payload.tool_name === "string"
-                          ? norm.payload.tool_name
-                          : typeof norm.payload.toolName === "string"
-                            ? norm.payload.toolName
-                            : "high_risk_action";
+                        readOptionalStr("tool_name", "toolName") ?? "high_risk_action";
                       const rawArgs =
-                        norm.payload.args &&
-                        typeof norm.payload.args === "object" &&
-                        !Array.isArray(norm.payload.args)
-                          ? (norm.payload.args as Record<string, unknown>)
-                          : norm.payload.proposed_args &&
-                              typeof norm.payload.proposed_args === "object" &&
-                              !Array.isArray(norm.payload.proposed_args)
-                            ? (norm.payload.proposed_args as Record<string, unknown>)
-                            : {};
-                      const riskTierRaw =
-                        typeof norm.payload.risk_tier === "string"
-                          ? norm.payload.risk_tier
-                          : typeof norm.payload.riskTier === "string"
-                            ? norm.payload.riskTier
-                            : "";
+                        readOptionalRecord("args", "proposed_args", "arguments") ?? {};
+                      const riskTierRaw = readOptionalStr("risk_tier", "riskTier") ?? "";
                       const riskTier =
                         riskTierRaw === "L0_READ" ||
                         riskTierRaw === "L1_REVERSIBLE_WRITE" ||
@@ -341,68 +439,36 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                         riskTierRaw === "L3_CRITICAL_RESTRICTED"
                           ? riskTierRaw
                           : "L2_HIGH_RISK_WRITE";
-                      const readOptionalStr = (
-                        obj: Record<string, unknown>,
-                        ...keys: string[]
-                      ): string | undefined => {
-                        for (const key of keys) {
-                          const val = obj[key];
-                          if (typeof val === "string" && val.trim().length > 0) {
-                            return val.trim();
-                          }
-                        }
-                        return undefined;
-                      };
-                      const planHash = readOptionalStr(norm.payload, "plan_hash", "planHash");
+                      const planHash = readOptionalStr("plan_hash", "planHash");
                       const remoteHmacChallenge = readOptionalStr(
-                        norm.payload,
                         "hmac_challenge",
                         "hmacChallenge",
                       );
                       const remoteHmacSignature = readOptionalStr(
-                        norm.payload,
                         "hmac_signature",
                         "hmacSignature",
                       );
-                      const remoteToolCallId = readOptionalStr(
-                        norm.payload,
-                        "tool_call_id",
-                        "toolCallId",
-                      );
-                      const remoteInputDigest = readOptionalStr(
-                        norm.payload,
-                        "input_digest",
-                        "inputDigest",
-                      );
-                      const remoteActionDigest = readOptionalStr(
-                        norm.payload,
-                        "action_digest",
-                        "actionDigest",
-                      );
+                      const remoteToolCallId = readOptionalStr("tool_call_id", "toolCallId");
+                      const remoteInputDigest = readOptionalStr("input_digest", "inputDigest");
+                      const remoteActionDigest = readOptionalStr("action_digest", "actionDigest");
                       const remoteTenantId = readOptionalStr(
-                        norm.payload,
                         "tenant_id",
                         "tenantId",
                         "org_id",
                         "orgId",
                       );
                       const remotePolicyVersion = readOptionalStr(
-                        norm.payload,
                         "policy_version",
                         "policyVersion",
                       );
                       const summary =
-                        typeof norm.payload.summary === "string"
-                          ? norm.payload.summary
-                          : typeof norm.payload.reason === "string"
-                            ? norm.payload.reason
-                            : `Upstream ${backend} requested approval for '${toolName}'`;
+                        readOptionalStr("summary", "reason") ??
+                        `Upstream ${backend} requested approval for '${toolName}'`;
                       const targetResourceId =
-                        typeof norm.payload.target_resource_id === "string"
-                          ? norm.payload.target_resource_id
-                          : typeof norm.payload.targetResourceId === "string"
-                            ? norm.payload.targetResourceId
-                            : `${backend}:${activeRun.remoteRunId ?? runId}`;
+                        readOptionalStr("target_resource_id", "targetResourceId") ??
+                        `${backend}:${activeRun.remoteRunId ?? runId}`;
+                      const rawExpectedVer =
+                        norm.payload.expected_version ?? nestedPayload?.expected_version;
 
                       ticketView = runtimeSvc.approvals.createTicket({
                         ticketId: rawTicketId,
@@ -419,10 +485,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                         blastRadiusSummary: `${backend} tool execution (${toolName})`,
                         rawProposedArgs: rawArgs,
                         expectedVersion:
-                          typeof norm.payload.expected_version === "number" &&
-                          Number.isInteger(norm.payload.expected_version) &&
-                          norm.payload.expected_version >= 0
-                            ? norm.payload.expected_version
+                          typeof rawExpectedVer === "number" &&
+                          Number.isInteger(rawExpectedVer) &&
+                          rawExpectedVer >= 0
+                            ? rawExpectedVer
                             : 1,
                         policyVersion: runtimeSvc.getOpsSnapshot(principal.tenantId).activePolicyVersion,
                         planHash,
@@ -477,6 +543,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
         const contentType = upstream.headers.get("content-type") ?? "";
         if (contentType.includes("text/event-stream") && upstream.body) {
+          const headerRunId = upstream.headers.get("x-meow-run-id")?.trim();
+          if (headerRunId) {
+            runtimeSvc.setActiveRunRemoteId(runId, headerRunId);
+          }
           await consumeSseStream(upstream.body);
           const isPausedApproval =
             pausedForApproval ||
@@ -487,6 +557,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             !isPausedApproval &&
             !activeRun.controller.signal.aborted
           ) {
+            spanStatus = "ERROR";
+            spanStopReason = "error";
             runtimeSvc.eventLog.append({
               runId,
               sessionId: session.sessionId,
@@ -568,6 +640,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                   assistantPersisted = true;
                 }
               } else {
+                spanStatus = "ERROR";
+                spanStopReason = "error";
                 runtimeSvc.eventLog.append({
                   runId,
                   sessionId: session.sessionId,
@@ -597,10 +671,26 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               tenantId: principal.tenantId,
               ownerId: principal.userId,
             });
+            if (Array.isArray(data.citations) && data.citations.length > 0) {
+              runtimeSvc.eventLog.append({
+                runId,
+                sessionId: session.sessionId,
+                backend,
+                type: "citation_ready",
+                payload: { citations: data.citations },
+                revision: activeRun.revision,
+                traceparent: trace.traceparent,
+                tenantId: principal.tenantId,
+                ownerId: principal.userId,
+              });
+            }
             const answerText =
               typeof data.answer === "string"
                 ? data.answer
                 : "```json\n" + JSON.stringify(data, null, 2) + "\n```";
+            if (answerText.length > 0 && firstTokenMs === undefined) {
+              firstTokenMs = Date.now();
+            }
             accumulatedText += answerText;
             runtimeSvc.eventLog.append({
               runId,
@@ -613,12 +703,34 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               tenantId: principal.tenantId,
               ownerId: principal.userId,
             });
+            const refused = data.refused === true;
+            const refusalReason =
+              typeof data.refusal_reason === "string" && data.refusal_reason.trim()
+                ? data.refusal_reason.trim()
+                : undefined;
+            const verificationWarnings = Array.isArray(data.verification_warnings)
+              ? data.verification_warnings.filter((w): w is string => typeof w === "string" && w.trim().length > 0)
+              : [];
+            const needsHumanVerification = data.needs_human_verification === true;
+            const exactCost = data.cost_usd_exact ?? data.costUsdExact;
+            if (typeof exactCost === "string" && exactCost.trim()) {
+              try {
+                observedCostMicroUsd = parseFractionOrDecimalToMicroUsd(exactCost.trim()).toString();
+              } catch {
+                // Ignore malformed cost string
+              }
+            }
             runtimeSvc.eventLog.append({
               runId,
               sessionId: session.sessionId,
               backend,
               type: "run_completed",
-              payload: { finishReason: "stop" },
+              payload: {
+                finishReason: refused ? "content-filter" : "stop",
+                ...(refused ? { refused: true, refusalReason, reason: refusalReason } : {}),
+                ...(needsHumanVerification ? { needsHumanVerification: true } : {}),
+                ...(verificationWarnings.length > 0 ? { verificationWarnings } : {}),
+              },
               revision: activeRun.revision,
               traceparent: trace.traceparent,
               tenantId: principal.tenantId,
@@ -631,6 +743,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           }
         }
       } catch (err) {
+        spanStatus = "ERROR";
+        spanStopReason = "error";
         if (!activeRun.controller.signal.aborted) {
           const errMessage = err instanceof Error ? err.message : "connection refused";
           const isSsrf = errMessage.startsWith("SSRF_BLOCKED:");
@@ -653,6 +767,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           });
         }
       } finally {
+        // Record OTel GenAI SERVER span (streaming UNSET does not false-alert per Ch15 Trap 2)
+        recordRunTelemetrySpan({
+          status: spanStatus,
+          stopReason: activeRun.controller.signal.aborted ? "user-stop" : spanStopReason,
+        });
         // Persist completed assistant text if not yet persisted, and clean up activeRuns on terminal runs!
         if (!assistantPersisted && runtimeSvc.eventLog.isTerminal(runId) && accumulatedText.trim()) {
           persistAssistantMessage(accumulatedText);

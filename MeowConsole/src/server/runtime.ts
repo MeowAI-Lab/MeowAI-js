@@ -372,6 +372,19 @@ export class ConsoleRuntime {
     s.updatedAt = new Date().toISOString();
   }
 
+  /**
+   * Append a resumed assistant message into an existing tenant session without hijacking
+   * ownership (used when an independent approver resumes another user's paused HITL run).
+   */
+  appendRunAssistantMessage(tenantId: string, sessionId: string, msg: UIMessage): boolean {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.tenantId !== tenantId || s.deleted) return false;
+    s.messages.push(msg);
+    s.messageCount = s.messages.length;
+    s.updatedAt = new Date().toISOString();
+    return true;
+  }
+
   renameOrTagSession(
     principal: SessionPrincipal,
     sessionId: string,
@@ -435,15 +448,31 @@ export class ConsoleRuntime {
     return summary;
   }
 
-  // --- Conflicts (Durable Human Adjudication, Tenant-Isolated) ---
+  private canAccessOwnedItem(
+    entryTenantId: string,
+    entryOwnerId: string,
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): boolean {
+    if (entryTenantId !== tenantId) return false;
+    if (!principal) return true;
+    if (principal.roles.includes("admin")) return true;
+    if (entryOwnerId === "system") return true;
+    return entryOwnerId === principal.userId;
+  }
+
+  // --- Conflicts (Durable Human Adjudication, Tenant + Owner Isolated) ---
   registerConflict(tenantId: string, record: ConflictRecord, ownerId = "system"): void {
     this.conflicts.set(tenantKey(tenantId, record.conflictId), { tenantId, ownerId, record });
   }
 
-  listConflicts(tenantId: string): ConflictRecord[] {
+  listConflicts(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): ConflictRecord[] {
     const out: ConflictRecord[] = [];
     for (const entry of this.conflicts.values()) {
-      if (entry.tenantId === tenantId) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
         out.push(entry.record);
       }
     }
@@ -456,10 +485,13 @@ export class ConsoleRuntime {
     resolution: "resolved_a" | "resolved_b" | "marked_obsolete",
     resolvedBy: string,
     note: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
   ): ConflictRecord | null {
     const key = tenantKey(tenantId, conflictId);
     const existing = this.conflicts.get(key);
-    if (!existing || existing.tenantId !== tenantId) return null;
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return null;
+    }
     const updated: ConflictRecord = {
       ...existing.record,
       status: resolution,
@@ -470,25 +502,35 @@ export class ConsoleRuntime {
     return updated;
   }
 
-  // --- User Memory Privacy Panel (RTBF Physical Erase, Tenant-Isolated) ---
+  // --- User Memory Privacy Panel (RTBF Physical Erase, Tenant + Owner Isolated) ---
   upsertMemory(tenantId: string, item: MemoryItem, ownerId = "system"): void {
     this.memories.set(tenantKey(tenantId, item.memoryId), { tenantId, ownerId, item });
   }
 
-  listMemories(tenantId: string): MemoryItem[] {
+  listMemories(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): MemoryItem[] {
     const out: MemoryItem[] = [];
     for (const entry of this.memories.values()) {
-      if (entry.tenantId === tenantId) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
         out.push(entry.item);
       }
     }
     return out;
   }
 
-  updateMemory(tenantId: string, memoryId: string, content: string): MemoryItem | null {
+  updateMemory(
+    tenantId: string,
+    memoryId: string,
+    content: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): MemoryItem | null {
     const key = tenantKey(tenantId, memoryId);
     const existing = this.memories.get(key);
-    if (!existing || existing.tenantId !== tenantId) return null;
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return null;
+    }
     const next: MemoryItem = {
       ...existing.item,
       content,
@@ -498,15 +540,27 @@ export class ConsoleRuntime {
     return next;
   }
 
-  forgetMemory(tenantId: string, memoryId: string): { deleted: boolean; receiptId: string } {
-    const deleted = this.memories.delete(tenantKey(tenantId, memoryId));
+  forgetMemory(
+    tenantId: string,
+    memoryId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): { deleted: boolean; receiptId: string } {
+    const key = tenantKey(tenantId, memoryId);
+    const existing = this.memories.get(key);
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return { deleted: false, receiptId: `rtbf_${randomUUID().slice(0, 10)}` };
+    }
+    const deleted = this.memories.delete(key);
     return { deleted, receiptId: `rtbf_${randomUUID().slice(0, 10)}` };
   }
 
-  forgetAllMemories(tenantId: string): { deletedCount: number; receiptId: string } {
+  forgetAllMemories(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): { deletedCount: number; receiptId: string } {
     let deletedCount = 0;
     for (const [key, entry] of this.memories.entries()) {
-      if (entry.tenantId === tenantId) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
         this.memories.delete(key);
         deletedCount += 1;
       }
@@ -514,14 +568,18 @@ export class ConsoleRuntime {
     return { deletedCount, receiptId: `rtbf_all_${randomUUID().slice(0, 10)}` };
   }
 
-  // --- Spill-URI Blob Store (for >30KB tool outputs, Tenant-Isolated) ---
+  // --- Spill-URI Blob Store (for >30KB tool outputs, Tenant + Owner Isolated) ---
   putSpillBlob(tenantId: string, uri: string, content: string, ownerId = "system"): void {
     this.spillBlobs.set(tenantKey(tenantId, uri), { tenantId, ownerId, content });
   }
 
-  getSpillBlob(tenantId: string, uri: string): string {
+  getSpillBlob(
+    tenantId: string,
+    uri: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): string {
     const entry = this.spillBlobs.get(tenantKey(tenantId, uri));
-    if (!entry || entry.tenantId !== tenantId) {
+    if (!entry || !this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
       return JSON.stringify({ spillUri: uri, status: "not_found", previewLines: [] }, null, 2);
     }
     return entry.content;

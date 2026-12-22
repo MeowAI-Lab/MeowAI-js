@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS meow_schema_versions (
 -- 1. Authoritative Documents Table
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS documents (
-    tenant_id      TEXT        NOT NULL,
+    tenant_id      TEXT        NOT NULL CHECK (tenant_id <> ''),
     doc_id         TEXT        NOT NULL,
     title          TEXT        NOT NULL,
     category       TEXT        NOT NULL DEFAULT 'general',
@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_acl_gin    ON documents USING GIN (acl_
 -- 2. Chunks & Hybrid Search Index (pgvector HNSW + FTS GIN)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS chunks (
-    tenant_id      TEXT        NOT NULL,
+    tenant_id      TEXT        NOT NULL CHECK (tenant_id <> ''),
     chunk_id       TEXT        NOT NULL,
     doc_id         TEXT        NOT NULL,
     title          TEXT        NOT NULL DEFAULT '',
@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_chunks_fts_gin     ON chunks USING GIN (fts_tsv);
 -- 3. Track 0 Structured Business Catalog (Enterprise SKU Catalog)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sku_catalog (
-    tenant_id       TEXT           NOT NULL,
+    tenant_id       TEXT           NOT NULL CHECK (tenant_id <> ''),
     sku             TEXT           NOT NULL,
     name            TEXT           NOT NULL,
     category        TEXT           NOT NULL,
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS sku_catalog (
 -- 4. Multi-Replica User Memories (Phase 2) + Bi-Temporal Validity
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS user_memories (
-    tenant_id      TEXT        NOT NULL,
+    tenant_id      TEXT        NOT NULL CHECK (tenant_id <> ''),
     memory_id      TEXT        NOT NULL,
     scope          TEXT        NOT NULL, -- session | user: | app: | temp:
     owner_id       TEXT        NOT NULL,
@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS user_memories (
 -- 5. L2 Approval Tickets (Optimistic Locking + Idempotency Key)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS approval_tickets (
-    tenant_id         TEXT        NOT NULL,
+    tenant_id         TEXT        NOT NULL CHECK (tenant_id <> ''),
     ticket_id         TEXT        NOT NULL,
     idempotency_key   TEXT        NOT NULL,
     target_doc_id     TEXT,
@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS approval_tickets (
 CREATE TABLE IF NOT EXISTS run_events (
     run_id       TEXT        NOT NULL,
     seq          INTEGER     NOT NULL,
-    tenant_id    TEXT        NOT NULL,
+    tenant_id    TEXT        NOT NULL CHECK (tenant_id <> ''),
     event_type   TEXT        NOT NULL,
     payload      JSONB       NOT NULL DEFAULT '{}'::JSONB,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -162,7 +162,7 @@ ALTER TABLE run_events       FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS documents_tenant_acl_policy ON documents;
 CREATE POLICY documents_tenant_acl_policy ON documents
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
             OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
@@ -170,13 +170,13 @@ CREATE POLICY documents_tenant_acl_policy ON documents
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
     );
 
 DROP POLICY IF EXISTS chunks_tenant_acl_policy ON chunks;
 CREATE POLICY chunks_tenant_acl_policy ON chunks
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
             OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
@@ -184,25 +184,25 @@ CREATE POLICY chunks_tenant_acl_policy ON chunks
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
     );
 
 DROP POLICY IF EXISTS sku_catalog_tenant_policy ON sku_catalog;
 CREATE POLICY sku_catalog_tenant_policy ON sku_catalog
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS user_memories_tenant_policy ON user_memories;
 CREATE POLICY user_memories_tenant_policy ON user_memories
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS approval_tickets_tenant_policy ON approval_tickets;
 CREATE POLICY approval_tickets_tenant_policy ON approval_tickets
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS run_events_tenant_policy ON run_events;
 CREATE POLICY run_events_tenant_policy ON run_events
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));

@@ -218,7 +218,7 @@ export function createApp(
   runtime?: MeowVoiceRuntime | null,
   options: CreateAppOptions = {},
 ): MeowVoiceApp {
-  const resolvedSettings = options.settings ?? new VoiceSettings();
+  const resolvedSettings = runtime?.settings ?? options.settings ?? new VoiceSettings();
   const defaultAllowLiveSiblings =
     resolvedSettings.profile === RuntimeProfile.PRODUCTION ||
     !isDevEnvironment(resolvedSettings.environment);
@@ -398,9 +398,28 @@ export function createApp(
     return reply.code(403).send({ detail: "INVALID_ADMIN_BEARER_TOKEN" });
   };
 
+  // Fail-closed global Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
+  app.addHook("onRequest", async (request, reply) => {
+    const pathOnly = (request.url ?? "").split("?", 1)[0];
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (pathOnly === "/healthz" || pathOnly === "/readyz")
+    ) {
+      return undefined;
+    }
+    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
+    try {
+      validateHostHeader(rawHost, rt.settings.allowed_hosts);
+    } catch {
+      return reply.code(403).send({ detail: "UNTRUSTED_HOST_HEADER" });
+    }
+    return undefined;
+  });
+
   // Install HTTP rate-limiting & metrics governance BEFORE MCP Bearer auth so unauthenticated /mcp floods hit 429
   installStandardHttpGovernance(app, {
     serviceName: rt.settings.service_name,
+    environment: rt.settings.environment,
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     redisUrl: rt.settings.redis_url,
     killSwitchProvider: () => rt.kill_switch.state.level,
@@ -429,13 +448,25 @@ export function createApp(
     media_worker: rt.media_worker.stats,
   }));
 
-  app.get("/readyz", async () => ({
-    status: "ready",
-    ready: true,
-    service: rt.settings.service_name,
-    version: VERSION,
-    kill_switch: rt.kill_switch.state.level,
-  }));
+  app.get("/readyz", async (_request, reply) => {
+    if (rt.kill_switch.state.level === KillSwitchLevel.GLOBAL_KILL) {
+      return reply.code(503).send({
+        status: "not_ready",
+        ready: false,
+        reason: "kill_switch_global_kill",
+        service: rt.settings.service_name,
+        version: VERSION,
+        kill_switch: rt.kill_switch.state.level,
+      });
+    }
+    return {
+      status: "ready",
+      ready: true,
+      service: rt.settings.service_name,
+      version: VERSION,
+      kill_switch: rt.kill_switch.state.level,
+    };
+  });
 
   app.post(
     "/v1/sessions",
@@ -534,7 +565,7 @@ export function createApp(
       const sessionId = request.params.session_id;
       let ctx: VoiceSessionContext;
       try {
-        ctx = rt.getSession(sessionId);
+        ctx = await rt.resolveSession(sessionId);
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
@@ -628,7 +659,7 @@ export function createApp(
       const req = parsed.data;
       let ctx: VoiceSessionContext;
       try {
-        ctx = rt.getSession(request.params.session_id);
+        ctx = await rt.resolveSession(request.params.session_id);
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
@@ -661,7 +692,7 @@ export function createApp(
       const sessionId = request.params.session_id;
       let ctx: VoiceSessionContext;
       try {
-        ctx = rt.getSession(sessionId);
+        ctx = await rt.resolveSession(sessionId);
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
@@ -708,7 +739,7 @@ export function createApp(
       const sessionId = request.params.session_id;
       let ctx: VoiceSessionContext;
       try {
-        ctx = rt.getSession(sessionId);
+        ctx = await rt.resolveSession(sessionId);
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
@@ -750,7 +781,7 @@ export function createApp(
       const sessionId = request.params.session_id;
       let ctx: VoiceSessionContext;
       try {
-        ctx = rt.getSession(sessionId);
+        ctx = await rt.resolveSession(sessionId);
       } catch (err) {
         if (err instanceof SessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
@@ -777,7 +808,7 @@ export function createApp(
       }
       const req = parsed.data;
       try {
-        const ctx = rt.getSession(req.session_id);
+        const ctx = await rt.resolveSession(req.session_id);
         const tenantErr = assertSessionTenantAccess(principal, request, ctx);
         if (tenantErr) {
           return reply.code(403).send({ detail: tenantErr });
@@ -947,7 +978,7 @@ export function createApp(
         const ctx = await rt.createSession({ direction: "inbound", audio_format: fmt });
         const ephemeralStreamToken = rt.ws_governor.issueEphemeralStreamToken({
           session_id: ctx.session_id,
-          ttl_seconds: 300,
+          ttl_seconds: rt.settings.ws_hard_session_max_seconds,
         });
         const twiml = buildTwimlStreamResponse({
           wss_url: `wss://${validatedHost}/v1/voice/ws/${ctx.session_id}`,
@@ -1051,6 +1082,9 @@ export function createApp(
           rt.ws_governor.checkLiveSession(guardState, token, {
             session_id: sessionId,
             tenant_id: sessionCtx.tenant_id,
+            allow_live_carrier_stream: isTwilioStream,
+            is_session_active: () =>
+              rt.hasActiveSession(sessionId) && rt.kill_switch.state.allowInboundAiVoice(),
           });
           if (rawBuf.byteLength > rt.settings.ws_preauth_max_payload_bytes) {
             throw new WsSecurityError(
@@ -1071,10 +1105,24 @@ export function createApp(
                 1008,
               );
             }
+            if (evName === "media") {
+              const media = (msg["media"] as Record<string, unknown> | undefined) ?? {};
+              const payloadB64 = String(media["payload"] ?? "");
+              const ulawBytes = payloadB64 ? Buffer.from(payloadB64, "base64") : Buffer.alloc(0);
+              await rt.ingestAudioFrame(sessionId, ulawBytes, {
+                src_format: new AudioFormat({
+                  codec: AudioCodec.G711_ULAW,
+                  sample_rate_hz: 8000,
+                }),
+                dst_format: new AudioFormat({
+                  codec: AudioCodec.PCM16,
+                  sample_rate_hz: sessionCtx.audio_format.sample_rate_hz,
+                }),
+              });
+              return;
+            }
             const parsedEv = twilioBridge.handleInboundJson(rawText);
-            if (parsedEv.event_type === "media") {
-              sessionCtx.pci_gate.writeRecordingChunk(parsedEv.pcm16_audio);
-            } else if (parsedEv.event_type === "mark" && parsedEv.mark_name) {
+            if (parsedEv.event_type === "mark" && parsedEv.mark_name) {
               sessionCtx.playback.acknowledgeCarrierMark(parsedEv.mark_name);
             } else if (parsedEv.event_type === "dtmf") {
               const dtmfObj = (msg["dtmf"] as Record<string, unknown> | undefined) ?? {};
@@ -1219,7 +1267,7 @@ export function createApp(
           }
 
           try {
-            sessionCtx = rt.getSession(sessionId);
+            sessionCtx = await rt.resolveSession(sessionId);
           } catch {
             safeClose(4404, sanitizeWsCloseReason("SESSION_NOT_FOUND"));
             return false;

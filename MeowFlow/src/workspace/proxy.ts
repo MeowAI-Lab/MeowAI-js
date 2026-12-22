@@ -252,14 +252,21 @@ export interface ReversedTunnelSession {
 
 export class ZeroCredentialEgressProxy {
   public readonly ssrf_guard: DnsPinningSsrfGuard;
+  public readonly max_active_tunnels: number;
   private readonly hostCredentials = new Map<string, Record<string, string>>();
   private readonly activeTunnels = new Map<string, ReversedTunnelSession>();
 
   public constructor(options: {
     ssrfGuard: DnsPinningSsrfGuard;
     hostCredentials?: Record<string, Record<string, string>> | null;
+    maxActiveTunnels?: number;
   }) {
     this.ssrf_guard = options.ssrfGuard;
+    const cap = options.maxActiveTunnels ?? 1024;
+    if (!Number.isInteger(cap) || cap < 1) {
+      throw new Error("maxActiveTunnels must be a positive integer");
+    }
+    this.max_active_tunnels = cap;
     for (const [host, creds] of Object.entries(options.hostCredentials ?? {})) {
       this.hostCredentials.set(host.trim().toLowerCase().replace(/\.+$/, ""), { ...creds });
     }
@@ -273,6 +280,12 @@ export class ZeroCredentialEgressProxy {
       throw new PolicyDeniedError(
         `Invalid tunnel jobId '${jobId}': must match /^[A-Za-z0-9_-]{1,128}$/.`,
         { ruleId: "INVALID_JOB_ID" },
+      );
+    }
+    if (!this.activeTunnels.has(jobId) && this.activeTunnels.size >= this.max_active_tunnels) {
+      throw new PolicyDeniedError(
+        `Active tunnel capacity exceeded (${this.max_active_tunnels}). Close idle tunnels first.`,
+        { ruleId: "TUNNEL_LIMIT_EXCEEDED" },
       );
     }
     const udsDir = options.udsDir ?? "/tmp/meowflow_uds";
@@ -298,10 +311,86 @@ export class ZeroCredentialEgressProxy {
     }
   }
 
+  private static extractCallerHostHeader(
+    callerHeaders?: Record<string, string> | null,
+  ): string | null {
+    let found: string | null = null;
+    for (const [k, v] of Object.entries(callerHeaders ?? {})) {
+      if (k.toLowerCase() === "host") {
+        if (found !== null) {
+          throw new PolicyDeniedError("Multiple Host headers are forbidden.", {
+            ruleId: "HOST_HEADER_MISMATCH",
+          });
+        }
+        found = String(v);
+      }
+    }
+    return found;
+  }
+
+  private static validateCallerHostMatchesPinned(
+    pinned: PinnedEndpoint,
+    rawHostHeader: string | null,
+  ): void {
+    if (rawHostHeader === null) return;
+    const trimmed = rawHostHeader.trim();
+    if (!trimmed || /[\s@/?#\\]/.test(trimmed)) {
+      throw new PolicyDeniedError(`Malformed caller Host header '${rawHostHeader}'.`, {
+        ruleId: "HOST_HEADER_MISMATCH",
+      });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(`http://${trimmed}`);
+    } catch {
+      throw new PolicyDeniedError(`Malformed caller Host header '${rawHostHeader}'.`, {
+        ruleId: "HOST_HEADER_MISMATCH",
+      });
+    }
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new PolicyDeniedError(`Malformed caller Host header '${rawHostHeader}'.`, {
+        ruleId: "HOST_HEADER_MISMATCH",
+      });
+    }
+    const headerHost = parsed.hostname
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.+$/, "");
+    if (!headerHost || headerHost !== pinned.host) {
+      throw new PolicyDeniedError(
+        `Caller Host header '${headerHost || rawHostHeader}' does not match pinned host '${pinned.host}'.`,
+        { ruleId: "HOST_HEADER_MISMATCH" },
+      );
+    }
+    if (parsed.port) {
+      const parsedPort = Number.parseInt(parsed.port, 10);
+      if (parsedPort !== pinned.port) {
+        throw new PolicyDeniedError(
+          `Caller Host header port '${parsed.port}' does not match pinned port '${pinned.port}'.`,
+          { ruleId: "HOST_HEADER_MISMATCH" },
+        );
+      }
+    }
+  }
+
   private mergeHostCredentials(
     pinned: PinnedEndpoint,
     callerHeaders?: Record<string, string> | null,
+    validatedHostHeader?: string | null,
   ): readonly [PinnedEndpoint, Record<string, string>] {
+    const rawHost =
+      validatedHostHeader !== undefined
+        ? validatedHostHeader
+        : ZeroCredentialEgressProxy.extractCallerHostHeader(callerHeaders);
+    ZeroCredentialEgressProxy.validateCallerHostMatchesPinned(pinned, rawHost);
+
     const injected = this.hostCredentials.get(pinned.host);
     const hasInjected = injected !== undefined && Object.keys(injected).length > 0;
     if (hasInjected && pinned.scheme !== "https") {
@@ -315,7 +404,10 @@ export class ZeroCredentialEgressProxy {
     );
     const merged: Record<string, string> = {};
     for (const [k, v] of Object.entries(callerHeaders ?? {})) {
-      if (!injectedLowerKeys.has(k.toLowerCase())) {
+      const lowerKey = k.toLowerCase();
+      // Always strip caller Host header so spoofed Host cannot be smuggled upstream.
+      if (lowerKey === "host") continue;
+      if (!injectedLowerKeys.has(lowerKey)) {
         merged[k] = v;
       }
     }
@@ -334,8 +426,9 @@ export class ZeroCredentialEgressProxy {
     callerHeaders?: Record<string, string> | null;
   }): readonly [PinnedEndpoint, Record<string, string>] {
     this.assertTunnelSession(options.jobId, options.tunnelToken);
-    const pinned = this.ssrf_guard.validateAndPin(options.url);
-    return this.mergeHostCredentials(pinned, options.callerHeaders);
+    const callerHost = ZeroCredentialEgressProxy.extractCallerHostHeader(options.callerHeaders);
+    const pinned = this.ssrf_guard.validateAndPin(options.url, { hostHeader: callerHost });
+    return this.mergeHostCredentials(pinned, options.callerHeaders, callerHost);
   }
 
   public async prepareOutboundRequestAsync(options: {
@@ -345,8 +438,11 @@ export class ZeroCredentialEgressProxy {
     callerHeaders?: Record<string, string> | null;
   }): Promise<readonly [PinnedEndpoint, Record<string, string>]> {
     this.assertTunnelSession(options.jobId, options.tunnelToken);
-    const pinned = await this.ssrf_guard.validateAndPinAsync(options.url);
-    return this.mergeHostCredentials(pinned, options.callerHeaders);
+    const callerHost = ZeroCredentialEgressProxy.extractCallerHostHeader(options.callerHeaders);
+    const pinned = await this.ssrf_guard.validateAndPinAsync(options.url, {
+      hostHeader: callerHost,
+    });
+    return this.mergeHostCredentials(pinned, options.callerHeaders, callerHost);
   }
 
   public async fetchOutboundAsync(options: {
@@ -373,9 +469,15 @@ export class ZeroCredentialEgressProxy {
       sni_host: pinned.host,
       safe_accept_encoding: "identity, gzip",
     };
+    const outboundHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === "accept-encoding") continue;
+      outboundHeaders[k] = v;
+    }
+    outboundHeaders["Accept-Encoding"] = pinnedTarget.safe_accept_encoding;
     const res = await pinnedFetch(options.url, {
       method: options.method ?? "GET",
-      headers,
+      headers: outboundHeaders,
       body: options.body,
       timeoutMs: options.timeoutMs ?? 15_000,
       redirect: "manual",
@@ -457,6 +559,7 @@ function assertSafeArchiveEntryPath(rawName: string, kind: "ZIP" | "TAR"): void 
     !rawName ||
     rawName.includes("\0") ||
     rawName.includes("\\") ||
+    rawName.includes(":") ||
     rawName.startsWith("/") ||
     WINDOWS_DRIVE_RE.test(rawName)
   ) {
@@ -467,6 +570,12 @@ function assertSafeArchiveEntryPath(rawName: string, kind: "ZIP" | "TAR"): void 
     throw new PolicyDeniedError(`${label} blocked: '${rawName}'`, { ruleId: slipRule });
   }
   for (const seg of segments) {
+    if (seg !== "" && seg !== "." && (seg.endsWith(".") || seg.endsWith(" "))) {
+      throw new PolicyDeniedError(
+        `${label} blocked trailing dot/space segment in '${rawName}'`,
+        { ruleId: slipRule },
+      );
+    }
     if (PROTECTED_ARCHIVE_SEGMENTS.has(seg.toLowerCase())) {
       throw new PolicyDeniedError(
         `${kind} protected path blocked: '${rawName}'`,
@@ -543,8 +652,16 @@ export class SafeArchiveGuard {
         { ruleId: "ZIP_ENTRY_CAP" },
       );
     }
+    const seenNames = new Set<string>();
     for (const info of infos) {
       assertSafeArchiveEntryPath(info.filename, "ZIP");
+      const normKey = info.filename.replace(/\/+$/, "").toLowerCase();
+      if (seenNames.has(normKey)) {
+        throw new PolicyDeniedError(`Duplicate ZIP entry blocked: '${info.filename}'.`, {
+          ruleId: "ZIP_DUPLICATE_ENTRY",
+        });
+      }
+      seenNames.add(normKey);
       const mode = info.externalAttr >>> 16;
       if ((mode & 0o170000) === 0o120000) {
         throw new PolicyDeniedError(`ZIP symlink blocked: '${info.filename}'`, {
@@ -627,7 +744,7 @@ export class SafeArchiveGuard {
         );
       }
 
-      if (info.crc32 !== 0 && (zlib.crc32(actualPayload) >>> 0) !== info.crc32) {
+      if ((zlib.crc32(actualPayload) >>> 0) !== info.crc32) {
         throw new PolicyDeniedError(`ZIP CRC-32 mismatch on '${info.filename}'.`, {
           ruleId: "ZIP_CRC_MISMATCH",
         });
@@ -699,6 +816,7 @@ export class SafeArchiveGuard {
         { ruleId: "TAR_ENTRY_CAP" },
       );
     }
+    const compressedSize = Math.max(1, buf.length);
     for (const m of members) {
       assertSafeArchiveEntryPath(m.name, "TAR");
       if (m.typeflag === "2" || m.typeflag === "1") {
@@ -718,6 +836,11 @@ export class SafeArchiveGuard {
       if (totalBytes > this.max_uncompressed_bytes) {
         throw new PolicyDeniedError("TAR uncompressed byte cap exceeded.", {
           ruleId: "TAR_BOMB_BYTES",
+        });
+      }
+      if (totalBytes / compressedSize > this.max_expansion_ratio) {
+        throw new PolicyDeniedError("TAR expansion ratio exceeded (Tar Bomb blocked).", {
+          ruleId: "TAR_BOMB_RATIO",
         });
       }
       names.push(m.name);

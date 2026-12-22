@@ -112,7 +112,8 @@ describe("Wave 4 Docker CLI runner & durable PG/Temporal bridges", () => {
     expect(typeof bridge.buildWorker).toBe("function");
     await expect(
       bridge.buildWorker({ workflowsPath: "/tmp/workflows.js", activities: {} }),
-    ).rejects.toThrow(/@temporalio\/client and @temporalio\/worker/);
+    ).rejects.toThrow(/@temporalio\/worker/);
+    await expect(bridge.connect()).rejects.toThrow(/@temporalio\/client/);
 
     const executedSql: Array<[string, unknown[] | undefined]> = [];
     let savedRow: Record<string, unknown> | null = null;

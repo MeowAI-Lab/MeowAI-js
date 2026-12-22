@@ -7,6 +7,7 @@ import {
   type MeowBaseSettingsInput,
   loadPrefixedBaseSettingsEnv,
   parseEnvIntStrict,
+  resolveStrictEnvironment,
 } from "@meowai/core";
 
 export interface FlowSettingsInput extends MeowBaseSettingsInput {
@@ -24,19 +25,19 @@ export class FlowSettings extends MeowBaseSettings {
   public readonly database_url: string | null;
   public readonly redis_url: string | null;
 
-  public constructor(init: FlowSettingsInput = {}) {
-    const envBase = loadPrefixedBaseSettingsEnv("MEOWFLOW_", process.env, {
+  public constructor(init: FlowSettingsInput = {}, env: NodeJS.ProcessEnv = process.env) {
+    const envBase = loadPrefixedBaseSettingsEnv("MEOWFLOW_", env, {
+      fallbackToMeow: true,
+    });
+    const resolvedEnv = resolveStrictEnvironment("MEOWFLOW", env, {
+      explicitEnvironment: init.environment ?? null,
       fallbackToMeow: true,
     });
     const baseInput: MeowBaseSettingsInput = {
       ...envBase,
       service_name: init.service_name ?? envBase.service_name ?? "meowflow",
+      environment: resolvedEnv,
     };
-    const resolvedEnv =
-      init.environment ??
-      envBase.environment ??
-      (process.env["NODE_ENV"]?.trim().toLowerCase() === "production" ? "production" : undefined);
-    if (resolvedEnv !== undefined) baseInput.environment = resolvedEnv;
     if (init.telemetry_privacy_mode !== undefined) {
       baseInput.telemetry_privacy_mode = init.telemetry_privacy_mode;
     }
@@ -55,8 +56,8 @@ export class FlowSettings extends MeowBaseSettings {
 
     super(baseInput);
 
-    this.host = init.host ?? process.env["MEOWFLOW_HOST"] ?? "127.0.0.1";
-    const rawPort = process.env["MEOWFLOW_PORT"];
+    this.host = init.host ?? env["MEOWFLOW_HOST"] ?? "127.0.0.1";
+    const rawPort = env["MEOWFLOW_PORT"];
     const resolvedPort =
       init.port !== undefined
         ? init.port
@@ -70,14 +71,14 @@ export class FlowSettings extends MeowBaseSettings {
     this.sqlite_path =
       init.sqlite_path !== undefined
         ? init.sqlite_path
-        : (process.env["MEOWFLOW_SQLITE_PATH"] ?? null);
+        : (env["MEOWFLOW_SQLITE_PATH"] ?? null);
     this.database_url =
       init.database_url !== undefined
         ? init.database_url
-        : (process.env["MEOWFLOW_DATABASE_URL"] ?? process.env["DATABASE_URL"] ?? null);
+        : (env["MEOWFLOW_DATABASE_URL"] ?? env["DATABASE_URL"] ?? null);
     this.redis_url =
       init.redis_url !== undefined
         ? init.redis_url
-        : (process.env["MEOWFLOW_REDIS_URL"] ?? process.env["REDIS_URL"] ?? null);
+        : (env["MEOWFLOW_REDIS_URL"] ?? env["REDIS_URL"] ?? null);
   }
 }

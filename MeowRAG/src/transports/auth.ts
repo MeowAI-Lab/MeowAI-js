@@ -11,7 +11,12 @@
 
 import crypto from "node:crypto";
 
-import { isDevEnvironment, resolveAllowedHosts, validateProductionSecret } from "@meowai/core";
+import {
+  isDevEnvironment,
+  resolveAllowedHosts,
+  resolveStrictEnvironment,
+  validateProductionSecret,
+} from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { RequestContext } from "../domain/context.js";
@@ -20,19 +25,14 @@ import { AuthContextError } from "../domain/errors.js";
 export const DEFAULT_DEV_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowrag.local/api";
 
-export function resolveRuntimeEnvironment(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit =
-    env["MEOWRAG_ENVIRONMENT"] ??
-    env["MEOWRAG_ENV"] ??
-    env["MEOW_ENVIRONMENT"] ??
-    env["MEOW_ENV"];
-  if (explicit !== undefined && explicit.trim() !== "") {
-    return explicit.trim();
-  }
-  if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
-    return "production";
-  }
-  return "dev";
+export function resolveRuntimeEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { explicitEnvironment?: string | null } = {},
+): string {
+  return resolveStrictEnvironment("MEOWRAG", env, {
+    explicitEnvironment: options.explicitEnvironment ?? null,
+    fallbackToMeow: true,
+  });
 }
 
 export function resolveJwtSecret(options: {
@@ -45,7 +45,9 @@ export function resolveJwtSecret(options: {
   const env = options.env ?? process.env;
   const envVarName = options.envVarName ?? "MEOWRAG_JWT_SECRET";
   const devFallback = options.devFallback ?? DEFAULT_DEV_JWT_SECRET;
-  const runtimeEnv = options.environment ?? resolveRuntimeEnvironment(env);
+  const runtimeEnv = resolveRuntimeEnvironment(env, {
+    explicitEnvironment: options.environment ?? null,
+  });
 
   let candidate: string | undefined;
   if (options.secret !== undefined && options.secret !== null) {
@@ -330,15 +332,21 @@ export function registerDnsRebindingGuard(
         ],
   );
 
+  const k8sProbePaths = new Set(["/healthz", "/readyz"]);
+
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost =
-      typeof request.headers["host"] === "string" ? request.headers["host"] : undefined;
-    const hostHeader = extractHostnameFromHostHeader(rawHost);
-    if (!hostHeader || !allowedHosts.has(hostHeader)) {
-      return reply.status(403).send({
-        error: "DNS_REBINDING_BLOCKED",
-        message: "Missing or disallowed Host header.",
-      });
+    const reqPath = (request.url.split("?")[0] ?? "").trim();
+    const isK8sProbe = request.method.toUpperCase() === "GET" && k8sProbePaths.has(reqPath);
+    if (!isK8sProbe) {
+      const rawHost =
+        typeof request.headers["host"] === "string" ? request.headers["host"] : undefined;
+      const hostHeader = extractHostnameFromHostHeader(rawHost);
+      if (!hostHeader || !allowedHosts.has(hostHeader)) {
+        return reply.status(403).send({
+          error: "DNS_REBINDING_BLOCKED",
+          message: "Missing or disallowed Host header.",
+        });
+      }
     }
 
     const originHeader = String(request.headers["origin"] ?? "").trim().toLowerCase();

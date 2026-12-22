@@ -13,7 +13,8 @@ RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
 WORKDIR /workspace/MeowHub
 COPY MeowHub/package.json MeowHub/package-lock.json MeowHub/tsconfig.json MeowHub/README.md ./
 COPY MeowHub/src ./src
-RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
+RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 

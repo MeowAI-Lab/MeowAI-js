@@ -197,17 +197,35 @@ describe("S3/S4 Cache, Budget, Resilience, Router & Batch Engine", () => {
     expect(actual.equals(Rational.of(108, 10000))).toBe(true);
     expect(bud.reserved_usd.equals(Rational.ZERO)).toBe(true);
 
+    const beforeUncertain = bud.settledRunUsdFor("__default_run__");
     const rid2 = bud.reserve({
       modelId: "balanced-sonnet",
       inputTokens: 1000,
       maxOutputTokens: 1000,
     });
-    bud.settle(rid2, { usage: createNormalizedUsage(), completed: false });
-    expect(bud.blocked).toBe(true);
-    expect(bud.reserved_usd.gt(Rational.ZERO)).toBe(true);
+    const worstCharged = bud.settle(rid2, { usage: createNormalizedUsage(), completed: false });
+    expect(bud.isRunBlocked("__default_run__")).toBe(true);
+    expect(bud.isGlobalBlocked()).toBe(false);
+    expect(bud.settledRunUsdFor("__default_run__").equals(beforeUncertain.add(worstCharged))).toBe(
+      true,
+    );
+    expect(bud.reserved_usd.equals(Rational.ZERO)).toBe(true);
     expect(() =>
       bud.reserve({ modelId: "fast-mini", inputTokens: 10, maxOutputTokens: 10 }),
     ).toThrow(BudgetExceededError);
+    // Other independent runs/tenants MUST NOT be bricked by one run's timeout!
+    const ridOther = bud.reserve({
+      modelId: "fast-mini",
+      inputTokens: 10,
+      maxOutputTokens: 10,
+      tenantId: "tenant_other",
+      runId: "run_other_ok",
+    });
+    expect(ridOther.startsWith("res_")).toBe(true);
+    bud.settle(ridOther, {
+      usage: createNormalizedUsage({ input_uncached_tokens: 10, output_tokens: 10 }),
+      completed: true,
+    });
 
     // 5. Cross-provider 529 fallback strips private cache_control & Refusal fallback tracks iterations!
     const scripted = new ScriptedGateway([

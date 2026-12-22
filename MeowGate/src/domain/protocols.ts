@@ -48,4 +48,5 @@ export interface ProviderBatchProtocol {
   getBatchStatus(batchId: string): Promise<BatchJobRecord>;
   getBatchResults(batchId: string): Promise<BatchItemResult[]>;
   cancelBatch(batchId: string): Promise<BatchJobRecord>;
+  rehydrateRemoteBatchId?(batchId: string, remoteId: string): void;
 }

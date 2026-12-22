@@ -11,6 +11,7 @@ import {
   Activity,
   BookMarked,
   Inbox,
+  LogOut,
   MessageSquare,
   Moon,
   Shield,
@@ -29,6 +30,7 @@ export interface ClientPrincipal {
 interface TopNavBarProps {
   readonly principal: ClientPrincipal | null;
   readonly onSwitchPersona: (persona: "engineer" | "approver" | "admin") => Promise<void>;
+  readonly onLogout?: () => Promise<void>;
   readonly theme: "dark" | "light";
   readonly onToggleTheme: () => void;
   readonly totalCostMicroUsd?: string;
@@ -40,6 +42,7 @@ interface TopNavBarProps {
 export function TopNavBar({
   principal,
   onSwitchPersona,
+  onLogout,
   theme,
   onToggleTheme,
   totalCostMicroUsd = "0",
@@ -145,6 +148,19 @@ export function TopNavBar({
               </option>
             </select>
           </label>
+
+          {principal && onLogout && (
+            <button
+              type="button"
+              onClick={() => void onLogout()}
+              aria-label="退出登录"
+              data-testid="logout-button"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">退出</span>
+            </button>
+          )}
 
           <button
             type="button"

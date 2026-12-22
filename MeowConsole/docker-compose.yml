@@ -7,7 +7,12 @@ services:
         NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
     ports:
       - "${BIND_ADDR:-127.0.0.1}:3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - meowconsole_data:/data
     environment:
+      MEOWCONSOLE_RUNTIME_MODE: ${MEOWCONSOLE_RUNTIME_MODE:-local_demo}
       NEXT_PUBLIC_APP_ORIGIN: ${NEXT_PUBLIC_APP_ORIGIN:-http://127.0.0.1:3000}
       NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
       MEOWCONSOLE_SQLITE_PATH: /data/meowconsole.db
@@ -41,3 +46,6 @@ services:
       timeout: 3s
       retries: 5
     restart: unless-stopped
+
+volumes:
+  meowconsole_data:

@@ -1,7 +1,17 @@
+# MeowConsole Kubernetes Manifest (Strict Production Fail-Closed)
+# Required Kubernetes Secret `meowconsole-secrets` keys:
+#   MEOWCONSOLE_SESSION_SECRET (>=32B), MEOWCONSOLE_HMAC_SECRET (>=32B),
+#   MEOWCONSOLE_LOGIN_PASSCODE (>=16B) OR (MEOWCONSOLE_TRUST_OIDC_HEADERS=true + MEOWCONSOLE_OIDC_PROXY_SECRET),
+#   plus per-backend secrets (MEOWRAG_JWT_SECRET, MEOWWIKI_JWT_SECRET, MEOWGATE_HMAC_SECRET,
+#   MEOWGATE_ADMIN_TOKEN, MEOWFLOW_HMAC_SECRET, MEOWHARNESS_HMAC_SECRET, MEOWVOICE_AUTH_BEARER_TOKEN,
+#   MEOWVOICE_ADMIN_BEARER_TOKEN, MEOWVOICE_HITL_HMAC_SECRET, MEOWHUB_ADMIN_BEARER_TOKEN,
+#   MEOWHUB_HMAC_SIGNING_SECRET, MEOWHUB_HITL_HMAC_SECRET).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: meowconsole
+  labels:
+    app: meowconsole
 spec:
   # Single replica by default when backed by local SQLite/in-memory stores.
   # Increase replicas only after pointing session/event stores to external shared persistence.
@@ -16,18 +26,30 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: app
           image: meowai/meowconsole:0.1.0
           ports:
             - containerPort: 3000
+          envFrom:
+            - secretRef:
+                name: meowconsole-secrets
           env:
+            - name: MEOWCONSOLE_RUNTIME_MODE
+              value: "production"
             - name: NEXT_PUBLIC_APP_ORIGIN
               value: "https://console.meowai.local"
             - name: NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN
               value: "https://sandbox.meowai.local"
             - name: MEOWCONSOLE_SQLITE_PATH
               value: /data/meowconsole.db
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: data
               mountPath: /data
@@ -37,12 +59,18 @@ spec:
             httpGet:
               path: /api/ops/health
               port: 3000
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /api/ops/health
               port: 3000
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 15
             periodSeconds: 20
       volumes:
@@ -55,6 +83,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: meowconsole-sandbox-proxy
+  labels:
+    app: meowconsole-sandbox-proxy
 spec:
   replicas: 2
   selector:
@@ -67,6 +97,8 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
       containers:
         - name: proxy
           image: meowai/meowconsole:0.1.0
@@ -80,6 +112,11 @@ spec:
               value: "3001"
             - name: SANDBOX_ALLOWED_ANCESTORS
               value: "https://console.meowai.local"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           readinessProbe:
             httpGet:
               path: /healthz

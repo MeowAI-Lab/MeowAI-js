@@ -212,7 +212,10 @@ export function registerRestRoutes(
 
   app.get("/readyz", async (_req, reply) => {
     const payload = container.buildHealthPayload();
-    return reply.code(container.ready ? 200 : 503).send(payload);
+    const isReady =
+      Boolean(payload["ready"]) &&
+      container.control_plane.kill_switch_level !== StandardKillSwitchLevel.GLOBAL_KILL;
+    return reply.code(isReady ? 200 : 503).send(payload);
   });
 
   // ------------------------------------------------------------------
@@ -238,7 +241,7 @@ export function registerRestRoutes(
       answer: redactedAnswer,
       citations: redactedCitations,
     };
-    if (body.session_id) {
+    if (body.session_id && !container.control_plane.is_read_only) {
       container.sessions.appendTurn(
         ctx,
         body.session_id,
@@ -282,7 +285,15 @@ export function registerRestRoutes(
     async function* eventGenerator(): AsyncGenerator<string> {
       try {
         yield ": ping\n\n";
+        const evStarted = await container.event_store.append(ctx.run_id, "run_started", {
+          run_id: ctx.run_id,
+          tenant_id: ctx.tenant_id,
+          mode: body.mode,
+        });
+        yield formatSseFrame(evStarted.event_type, evStarted.payload, evStarted.seq);
+
         const evPlan = await container.event_store.append(ctx.run_id, "plan_updated", {
+          run_id: ctx.run_id,
           question_len: body.question.length,
           mode: body.mode,
         });
@@ -298,7 +309,7 @@ export function registerRestRoutes(
         }
         const replayed = await container.event_store.replaySince(ctx.run_id, evPlan.seq);
         for (const ev of replayed) {
-          if (ev.event_type === "completed") continue;
+          if (ev.event_type === "completed" || ev.event_type === "run_started") continue;
           yield formatSseFrame(ev.event_type, ev.payload, ev.seq);
         }
 
@@ -316,8 +327,8 @@ export function registerRestRoutes(
         });
         yield formatSseFrame(evDelta.event_type, evDelta.payload, evDelta.seq);
 
-        // A-07: Persist stream session turn so GET /v1/sessions reflects streamed conversations!
-        if (body.session_id) {
+        // A-07: Persist stream session turn so GET /v1/sessions reflects streamed conversations (guarded in read-only mode)
+        if (body.session_id && !container.control_plane.is_read_only) {
           container.sessions.appendTurn(
             ctx,
             body.session_id,
@@ -358,6 +369,7 @@ export function registerRestRoutes(
 
     reply
       .type("text/event-stream; charset=utf-8")
+      .header("X-Meow-Run-Id", ctx.run_id)
       .header("Cache-Control", "no-cache, no-transform, private")
       .header("X-Accel-Buffering", "no")
       .header("Connection", "keep-alive");
@@ -367,6 +379,7 @@ export function registerRestRoutes(
 
   app.get("/v1/runs/:run_id/events", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const { run_id } = request.params as { run_id: string };
     if (!container.active_runs.canAccess(run_id, ctx)) {
       return reply.code(404).send({ detail: "Run not found or access denied." });
@@ -392,6 +405,7 @@ export function registerRestRoutes(
 
   app.post("/v1/runs/:run_id/cancel", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const { run_id } = request.params as { run_id: string };
     if (!container.active_runs.canAccess(run_id, ctx)) {
       return reply.code(404).send({ detail: "Run not found or access denied." });
@@ -402,6 +416,7 @@ export function registerRestRoutes(
 
   app.post("/v1/runs/:run_id/steer", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = getAuthCtx(request);
+    container.control_plane.assertServiceAvailable();
     const { run_id } = request.params as { run_id: string };
     if (!container.active_runs.canAccess(run_id, ctx)) {
       return reply.code(404).send({ detail: "Run not found or access denied." });
@@ -478,7 +493,7 @@ export function registerRestRoutes(
     "/v1/sessions/:session_id/fork",
     async (request: FastifyRequest, reply: FastifyReply) => {
       const ctx = getAuthCtx(request);
-      container.control_plane.assertServiceAvailable();
+      container.control_plane.assertWriteAllowed();
       const { session_id } = request.params as { session_id: string };
       const body = ForkSessionPayloadSchema.parse(request.body ?? {});
       const forked = container.sessions.forkSession(ctx, session_id, {

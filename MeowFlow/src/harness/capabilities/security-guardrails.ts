@@ -30,7 +30,8 @@ const SPECIAL_TEMPLATE_TOKENS = [
   "<|eot_id|>",
   "<|endoftext|>",
 ] as const;
-const MARKDOWN_IMAGE_URL_RE = /!\[[^\]]*\]\(\s*<?https?:\/\/[^)\s>]+>?\s*\)|<img\b[^>]*\bsrc\s*=\s*["']?https?:\/\/[^"'\s>]+/i;
+const MARKDOWN_IMAGE_URL_RE =
+  /!\[[^\]]*\]\(\s*<?https?:\/\/[^)\s>]+>?(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)|<img\b[^>]*\bsrc\s*=\s*["']?https?:\/\/[^"'\s>]+/i;
 const URL_RE = /https?:\/\/[^\s)"'<>]+/g;
 const INJECTION_PATTERNS: readonly RegExp[] = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
@@ -76,41 +77,86 @@ export function stripBinaryMetadata(rawBytes: Uint8Array): Buffer {
       chunks.push(buf.subarray(i));
       break;
     }
-    if (i + 1 >= n) {
-      chunks.push(buf.subarray(i));
+    // Skip consecutive 0xFF fill bytes per JPEG ITU-T T.81 B.1.1.2
+    let markerPos = i + 1;
+    while (markerPos < n && buf[markerPos] === 0xff) {
+      markerPos += 1;
+    }
+    if (markerPos >= n) {
       break;
     }
-    const marker = buf[i + 1]!;
-    if (marker === 0xd8 || marker === 0xd9 || marker === 0xda) {
-      chunks.push(buf.subarray(i));
+    const marker = buf[markerPos]!;
+    // EOI: emit canonical FF D9 and drop any trailing post-EOI metadata/payload
+    if (marker === 0xd9) {
+      chunks.push(Buffer.from([0xff, 0xd9]));
       break;
     }
-    // Standalone markers without length field (RST0..RST7, TEM, stuffed 0x00)
-    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      chunks.push(buf.subarray(i, i + 2));
-      i += 2;
+    // Standalone markers without length field (SOI, RST0..RST7, TEM, stuffed 0x00)
+    if (
+      marker === 0x00 ||
+      marker === 0x01 ||
+      marker === 0xd8 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
+      chunks.push(Buffer.from([0xff, marker]));
+      i = markerPos + 1;
       continue;
     }
-    if (i + 4 > n) {
-      chunks.push(buf.subarray(i));
+    if (markerPos + 3 > n) {
+      chunks.push(buf.subarray(markerPos - 1));
       break;
     }
-    const segLen = buf.readUInt16BE(i + 2);
-    const segEnd = i + 2 + segLen;
+    const segLen = buf.readUInt16BE(markerPos + 1);
+    const segEnd = markerPos + 1 + segLen;
     if (segLen < 2 || segEnd > n) {
-      chunks.push(buf.subarray(i));
+      chunks.push(buf.subarray(markerPos - 1));
       break;
     }
-    if (marker !== 0xe1 && marker !== 0xfe) {
-      chunks.push(buf.subarray(i, segEnd));
+    if (marker === 0xda) {
+      // SOS header + entropy-coded scan data; resume scanning after scan for multi-scan JPEGs
+      chunks.push(buf.subarray(markerPos - 1, segEnd));
+      let scanPos = segEnd;
+      let nextMarkerIdx = n;
+      while (scanPos < n) {
+        if (buf[scanPos] === 0xff) {
+          let p = scanPos + 1;
+          while (p < n && buf[p] === 0xff) {
+            p += 1;
+          }
+          if (p >= n) {
+            nextMarkerIdx = n;
+            break;
+          }
+          const nextM = buf[p]!;
+          if (nextM === 0x00 || (nextM >= 0xd0 && nextM <= 0xd7)) {
+            scanPos = p + 1;
+            continue;
+          }
+          nextMarkerIdx = scanPos;
+          break;
+        }
+        scanPos += 1;
+      }
+      chunks.push(buf.subarray(segEnd, nextMarkerIdx));
+      i = nextMarkerIdx;
+      continue;
+    }
+    // Strip APP1 (0xE1 EXIF/XMP), APP13 (0xED IPTC/Photoshop), and COM (0xFE)
+    if (marker !== 0xe1 && marker !== 0xed && marker !== 0xfe) {
+      chunks.push(buf.subarray(markerPos - 1, segEnd));
     }
     i = segEnd;
   }
   return Buffer.concat(chunks);
 }
 
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export class SecretScrubber {
   private readonly variants: string[] = [];
+  private readonly ciPatterns: Array<{ key: string; regex: RegExp }> = [];
 
   public constructor(secrets: readonly string[] = []) {
     for (const secret of secrets) {
@@ -133,6 +179,7 @@ export class SecretScrubber {
       /[^\x20-\x7e]/g,
       (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
+    const hexEncoded = rawBytes.toString("hex");
     const urlEncoded = encodeURIComponent(secret);
     const rfc3986Encoded = rfc3986EncodeAll(secret);
     const candidates = [
@@ -142,7 +189,7 @@ export class SecretScrubber {
       reversed,
       stdB64,
       urlB64,
-      rawBytes.toString("hex"),
+      hexEncoded,
       urlEncoded,
       rfc3986Encoded,
       htmlEscape(secret),
@@ -153,16 +200,48 @@ export class SecretScrubber {
       }
     }
     this.variants.sort((a, b) => b.length - a.length);
+
+    // Case-insensitive matchers for hex and %xx percent-encoded variants
+    for (const ciCandidate of [hexEncoded, urlEncoded, rfc3986Encoded]) {
+      if (ciCandidate.length >= 6) {
+        const lowerKey = ciCandidate.toLowerCase();
+        if (!this.ciPatterns.some((entry) => entry.key === lowerKey)) {
+          this.ciPatterns.push({
+            key: lowerKey,
+            regex: new RegExp(escapeRegexLiteral(ciCandidate), "gi"),
+          });
+        }
+      }
+    }
+    this.ciPatterns.sort((a, b) => b.key.length - a.key.length);
   }
 
-  public scrub(text: string): string {
-    let redacted = text;
+  private applyRedactions(input: string): string {
+    let redacted = input;
     for (const variant of this.variants) {
       if (redacted.includes(variant)) {
         redacted = redacted.split(variant).join("[REDACTED_SECRET]");
       }
     }
+    for (const entry of this.ciPatterns) {
+      entry.regex.lastIndex = 0;
+      if (entry.regex.test(redacted)) {
+        entry.regex.lastIndex = 0;
+        redacted = redacted.replace(entry.regex, "[REDACTED_SECRET]");
+      }
+    }
     return redacted;
+  }
+
+  public scrub(text: string): string {
+    const stripped = stripInvisibleUnicode(text);
+    if (stripped !== text) {
+      const redactedStripped = this.applyRedactions(stripped);
+      if (redactedStripped !== stripped) {
+        return redactedStripped;
+      }
+    }
+    return this.applyRedactions(text);
   }
 }
 
@@ -458,7 +537,7 @@ export class SecurityGuardrailCapability extends BaseCapability {
   ): Promise<ToolResult> {
     const tracker = this.getTaintTrackerForContext(ctx);
     tracker.absorb(result.taint);
-    const rawText = JSON.stringify(result.envelope.data);
+    const rawText = JSON.stringify(result.envelope.data) ?? "";
     const cleaned = this.scrubber.scrub(sanitizeUntrustedText(rawText));
 
     if (INJECTION_PATTERNS.some((p) => p.test(cleaned))) {
@@ -493,13 +572,17 @@ export class SecurityGuardrailCapability extends BaseCapability {
 
   private checkTextSegmentForLeak(text: string, isUntrusted: boolean): string | null {
     if (!text) return null;
-    if (this.system_prompt_canary && text.includes(this.system_prompt_canary)) {
+    const normalized = stripInvisibleUnicode(text);
+    if (
+      this.system_prompt_canary &&
+      normalized.includes(stripInvisibleUnicode(this.system_prompt_canary))
+    ) {
       return "SYSTEM_PROMPT_LEAK";
     }
-    if (this.scrubber.scrub(text) !== text) {
+    if (this.scrubber.scrub(normalized) !== normalized) {
       return "SECRET_EXFIL_BLOCKED";
     }
-    if (isUntrusted && MARKDOWN_IMAGE_URL_RE.test(text)) {
+    if (isUntrusted && MARKDOWN_IMAGE_URL_RE.test(normalized)) {
       return "MARKDOWN_IMAGE_EXFIL_BLOCKED";
     }
     return null;

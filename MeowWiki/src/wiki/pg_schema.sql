@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS meow_schema_versions (
 
 -- 1. Immutable Primary Sources (`raw/sources/`)
 CREATE TABLE IF NOT EXISTS wiki_raw_sources (
-    tenant_id    TEXT        NOT NULL,
+    tenant_id    TEXT        NOT NULL CHECK (tenant_id <> ''),
     source_id    TEXT        NOT NULL,
     title        TEXT        NOT NULL,
     rel_path     TEXT        NOT NULL,
@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_raw_acl ON wiki_raw_sources USING GIN (acl_r
 
 -- 2. Compiled Wiki Pages (`wiki/`) with GIN Full-Text Search
 CREATE TABLE IF NOT EXISTS wiki_pages (
-    tenant_id           TEXT        NOT NULL,
+    tenant_id           TEXT        NOT NULL CHECK (tenant_id <> ''),
     slug                TEXT        NOT NULL,
     page_id             TEXT        NOT NULL,
     title               TEXT        NOT NULL,
@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_pages_fts   ON wiki_pages USING GIN (fts_tsv
 
 -- 3. Explicit Wikilink Graph Edges (`[[target]]`)
 CREATE TABLE IF NOT EXISTS wiki_page_links (
-    tenant_id   TEXT NOT NULL,
+    tenant_id   TEXT NOT NULL CHECK (tenant_id <> ''),
     source_slug TEXT NOT NULL,
     target_slug TEXT NOT NULL,
     PRIMARY KEY (tenant_id, source_slug, target_slug),
@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_links_target ON wiki_page_links (tenant_id, 
 
 -- 4. Source-to-Page Contribution Ledger (Incremental Compile & Deletion Cascade)
 CREATE TABLE IF NOT EXISTS wiki_contributions (
-    tenant_id     TEXT        NOT NULL,
+    tenant_id     TEXT        NOT NULL CHECK (tenant_id <> ''),
     source_id     TEXT        NOT NULL,
     page_slug     TEXT        NOT NULL,
     source_sha256 TEXT        NOT NULL,
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS wiki_contributions (
 
 -- 5. Immutable Page Revision History (1-Click Rollback)
 CREATE TABLE IF NOT EXISTS wiki_page_revisions (
-    tenant_id   TEXT        NOT NULL,
+    tenant_id   TEXT        NOT NULL CHECK (tenant_id <> ''),
     revision_id TEXT        NOT NULL,
     slug        TEXT        NOT NULL,
     version     INTEGER     NOT NULL,
@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_rev_slug ON wiki_page_revisions (tenant_id, 
 
 -- 6. HITL Review Queue
 CREATE TABLE IF NOT EXISTS wiki_review_queue (
-    tenant_id    TEXT        NOT NULL,
+    tenant_id    TEXT        NOT NULL CHECK (tenant_id <> ''),
     review_id    TEXT        NOT NULL,
     kind         TEXT        NOT NULL,
     slug         TEXT        NOT NULL,
@@ -124,7 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_review_acl ON wiki_review_queue USING GIN (a
 
 -- 7. Append-Only Episodic Changelog (`wiki/log.md`)
 CREATE TABLE IF NOT EXISTS wiki_log_entries (
-    tenant_id      TEXT        NOT NULL,
+    tenant_id      TEXT        NOT NULL CHECK (tenant_id <> ''),
     entry_id       TEXT        NOT NULL,
     operation      TEXT        NOT NULL,
     summary        TEXT        NOT NULL,
@@ -155,16 +155,18 @@ ALTER TABLE wiki_log_entries    FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS wiki_raw_acl_policy ON wiki_raw_sources;
 CREATE POLICY wiki_raw_acl_policy ON wiki_raw_sources
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     );
@@ -172,48 +174,52 @@ CREATE POLICY wiki_raw_acl_policy ON wiki_raw_sources
 DROP POLICY IF EXISTS wiki_pages_acl_policy ON wiki_pages;
 CREATE POLICY wiki_pages_acl_policy ON wiki_pages
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     );
 
 DROP POLICY IF EXISTS wiki_links_tenant_policy ON wiki_page_links;
 CREATE POLICY wiki_links_tenant_policy ON wiki_page_links
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS wiki_contrib_tenant_policy ON wiki_contributions;
 CREATE POLICY wiki_contrib_tenant_policy ON wiki_contributions
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS wiki_rev_tenant_policy ON wiki_page_revisions;
 CREATE POLICY wiki_rev_tenant_policy ON wiki_page_revisions
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 DROP POLICY IF EXISTS wiki_review_acl_policy ON wiki_review_queue;
 CREATE POLICY wiki_review_acl_policy ON wiki_review_queue
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     );
@@ -221,16 +227,18 @@ CREATE POLICY wiki_review_acl_policy ON wiki_review_queue
 DROP POLICY IF EXISTS wiki_log_acl_policy ON wiki_log_entries;
 CREATE POLICY wiki_log_acl_policy ON wiki_log_entries
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )
     WITH CHECK (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     );

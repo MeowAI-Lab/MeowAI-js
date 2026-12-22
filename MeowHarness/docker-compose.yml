@@ -12,10 +12,13 @@ services:
     depends_on:
       - opa
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
+      MEOWHARNESS_HMAC_SECRET: ${MEOWHARNESS_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWHARNESS_DEV_TOKEN: ${MEOWHARNESS_DEV_TOKEN:-dev-eng-token}
       MEOWHARNESS_ADMIN_TOKEN: ${MEOWHARNESS_ADMIN_TOKEN:-dev-admin-token}
+      MEOWHARNESS_ADMIN_BEARER_TOKEN: ${MEOWHARNESS_ADMIN_BEARER_TOKEN:-dev-admin-token}
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8090:8090"

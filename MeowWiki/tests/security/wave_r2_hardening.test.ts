@@ -100,14 +100,14 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
     try {
       const ipv6Ok = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/agent-card.json",
         headers: { host: "[::1]:8020" },
       });
       expect(ipv6Ok.statusCode).toBe(200);
 
       const blankHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/agent-card.json",
         headers: { host: "   " },
       });
       expect(blankHost.statusCode).toBe(403);
@@ -231,13 +231,45 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
     }
     expect((schemaSql.match(/WITH CHECK/g) ?? []).length).toBeGreaterThanOrEqual(7);
 
-    // PG store upsertPage rejects cross-ACL overwrite when existing row is ["finance"]
-    const executed: string[] = [];
+    // PG store upsertPage simulates real PG16 FORCE RLS filtering on app.tenant_id & app.acl_roles:
+    // inspecting with admin bind reveals the ["finance"] row so TypeScript cleanly rejects with 403 TenantAccessDeniedError!
+    const executed: Array<{ sql: string; params?: readonly unknown[] }> = [];
+    const storedRows = [
+      {
+        tenant_id: "t1",
+        slug: "decisions/secret-budget",
+        version: 2,
+        acl_roles: ["finance"],
+      },
+    ];
+    let rlsTenant = "";
+    let rlsRoles: string[] = [];
     const fakeClient: PgClientLike = {
-      async query(sql: string) {
-        executed.push(sql.trim());
+      async query(sql: string, params?: readonly unknown[]) {
+        executed.push({ sql: sql.trim(), params });
+        if (sql.includes("set_config('app.tenant_id'")) {
+          rlsTenant = String(params?.[0] ?? "");
+          return { rows: [] };
+        }
+        if (sql.includes("set_config('app.acl_roles'")) {
+          rlsRoles = String(params?.[0] ?? "")
+            .split(",")
+            .map((r) => r.trim())
+            .filter(Boolean);
+          return { rows: [] };
+        }
         if (sql.includes("FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE")) {
-          return { rows: [{ version: 2, acl_roles: ["finance"] }] };
+          // Enforce real PG16 FORCE RLS visibility predicate
+          const matching = storedRows.filter((row) => {
+            if (!rlsTenant || row.tenant_id !== rlsTenant) return false;
+            if (row.tenant_id !== params?.[0] || row.slug !== params?.[1]) return false;
+            return (
+              row.acl_roles.includes("public") ||
+              rlsRoles.includes("admin") ||
+              row.acl_roles.some((r) => rlsRoles.includes(r))
+            );
+          });
+          return { rows: matching.map((m) => ({ version: m.version, acl_roles: m.acl_roles })) };
         }
         return { rows: [] };
       },
@@ -264,8 +296,10 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
     await expect(pgStore.upsertPage(page, { callerCtx: pubCtx })).rejects.toThrow(
       TenantAccessDeniedError,
     );
-    expect(executed.some((s) => s.includes("set_config('app.tenant_id'"))).toBe(true);
-    expect(executed.some((s) => s.includes("INSERT INTO wiki_pages"))).toBe(false);
+    expect(
+      executed.some((e) => e.sql.includes("set_config('app.acl_roles'") && e.params?.[0] === "admin"),
+    ).toBe(true);
+    expect(executed.some((e) => e.sql.includes("INSERT INTO wiki_pages"))).toBe(false);
     await pgStore[Symbol.asyncDispose]();
 
     // CLI honors MEOWWIKI_HOST, MEOWWIKI_PORT, MEOWWIKI_SQLITE_PATH
@@ -327,6 +361,11 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
       userId: "pub_user",
       aclRoles: ["public"],
     });
+    const engTok = issueDevJwt({
+      tenantId: "tenant_iso",
+      userId: "eng_user",
+      aclRoles: ["public", "engineer"],
+    });
     const tenantBAdminTok = issueDevJwt({
       tenantId: "tenant_b",
       userId: "admin_b",
@@ -338,7 +377,7 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
       const stringFalseRes = await app.inject({
         method: "POST",
         url: "/v1/wiki/raw/sessions",
-        headers: { host: "localhost", authorization: `Bearer ${pubTok}` },
+        headers: { host: "localhost", authorization: `Bearer ${engTok}` },
         payload: {
           session_id: "s_bypass",
           title: "Bypass Attempt",
@@ -373,11 +412,11 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
       });
       expect(finIngest.statusCode).toBe(201);
 
-      // Public caller tries to overwrite finance raw source (auto_compile: false & true) -> 403!
+      // Authorized writer without finance role tries to overwrite finance raw source -> 403 TENANT_ACCESS_DENIED!
       const overwriteRaw = await app.inject({
         method: "POST",
         url: "/v1/wiki/sources",
-        headers: { host: "localhost", authorization: `Bearer ${pubTok}` },
+        headers: { host: "localhost", authorization: `Bearer ${engTok}` },
         payload: {
           source_id: "src_fin_secret",
           title: "Hijacked Public Title",
@@ -388,6 +427,7 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
         },
       });
       expect(overwriteRaw.statusCode).toBe(403);
+      expect(overwriteRaw.json()["error"]).toBe("TENANT_ACCESS_DENIED");
 
       const stillSecret = await svc.store.getRawSource(finCtx, "src_fin_secret");
       expect(stillSecret?.content).toContain("42%");
@@ -684,7 +724,7 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
       expect(fb1["slug"]).not.toBe(fb2["slug"]);
       expect(String(fb1["slug"])).toMatch(/^syntheses\/doc-[a-f0-9]{8}$/);
 
-      // 4. retractSource intersects surviving ACLs (NEVER unions public + finance into public!)
+      // 4. retractSource uses wiki_contributions per-slug so unrelated finance sources NEVER bleed into public pages
       await svc.ingest_engine.ingestSource(
         ctx,
         createRawSource({
@@ -707,7 +747,6 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
           acl_roles: ["finance"],
         }),
       );
-      // Add a third source referencing RET-777 and link it to the entity page, then retract it
       await svc.ingest_engine.ingestSource(
         ctx,
         createRawSource({
@@ -720,16 +759,22 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
         }),
       );
       await svc.ingest_engine.retractSource(ctx, "src_extra_retract");
-      // Surviving entity page for RET-777 (whose surviving sources include a finance source) must NOT leak finance!
       const pubOnlyCtx = new RequestContext({
         tenant_id: "t_p1",
         user_id: "pub_reader",
         acl_roles: ["public"],
       });
-      const entRet = await svc.store.getPage(ctx, "entities/ret-777");
+      // Public entity page rebuilds ONLY from its surviving contributor (src_pub_part), NOT unrelated src_fin_part
+      const entRet = await svc.store.getPage(pubOnlyCtx, "entities/ret-777");
       expect(entRet).not.toBeNull();
-      expect(entRet!.frontmatter.acl_roles).toEqual(["finance"]);
-      expect(await svc.store.getPage(pubOnlyCtx, "entities/ret-777")).toBeNull();
+      expect(entRet!.frontmatter.acl_roles).toEqual(["public"]);
+      expect(entRet!.body).toContain("100mm");
+      expect(entRet!.body).not.toContain("88 USD");
+      // Finance entity page remains strictly isolated to ["finance"]
+      expect(await svc.store.getPage(pubOnlyCtx, "entities/ret-777--finance")).toBeNull();
+      expect((await svc.store.getPage(ctx, "entities/ret-777--finance"))?.frontmatter.acl_roles).toEqual([
+        "finance",
+      ]);
     } finally {
       await svc.shutdown();
     }
@@ -844,7 +889,7 @@ describe("Wave R2 MeowWiki Security, Isolation & Node 24+ Hardening", () => {
     // 7. REST malformed % -> 400, invalid skill_name & biz_date -> 422
     const restSvc = await WikiService.createStandalone();
     const restApp = createWikiOnlyApp(restSvc);
-    const tok = issueDevJwt({ tenantId: "t_val", userId: "u_val", aclRoles: ["public"] });
+    const tok = issueDevJwt({ tenantId: "t_val", userId: "u_val", aclRoles: ["public", "engineer"] });
     const restHdrs = { host: "localhost", authorization: `Bearer ${tok}` };
     try {
       const badPct = await restApp.inject({

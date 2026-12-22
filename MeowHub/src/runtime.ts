@@ -19,12 +19,14 @@ import type { HarnessSessionHandle } from "./harnesses/base.js";
 import { ADAPTER_REGISTRY } from "./harnesses/registry.js";
 import { EnterpriseMcpKnowledgeGateway } from "./integrations/siblings.js";
 import {
+  ApprovalStatus,
   type BillingAttribution,
   createBillingAttribution,
   createPrincipalRecord,
   type HarnessEventFrame,
   HarnessKind,
   type HubSessionStatus,
+  type PrincipalRecord,
   SandboxBackendKind,
   type SessionSummary,
   UnifiedPermissionTier,
@@ -63,6 +65,75 @@ export interface HostedSessionRecord {
   readonly created_at: string;
   status: HubSessionStatus;
   readonly binding_ids: string[];
+  readonly tunnel_token: string;
+  readonly registered_secrets: string[];
+  readonly external_proxy_synced: boolean;
+}
+
+export interface MeowHubRuntimeOptions {
+  /** Synchronize session credential bindings and tunnel tokens to external `:8041` egress proxy. */
+  sync_external_proxy?: boolean;
+  /** Override Bearer token used when calling external `:8041` control endpoints. */
+  proxy_control_token?: string;
+  /** Optional custom `fetch` implementation for `:8041` proxy synchronization (useful in tests). */
+  proxy_fetch?: typeof fetch;
+}
+
+function normalizePemEnv(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.includes("\\n") ? trimmed.replace(/\\n/g, "\n") : trimmed;
+}
+
+function loadEd25519KeyPairFromEnv(
+  roleLabel: "APPROVER" | "AGENT",
+): { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject } | null {
+  const privPem = normalizePemEnv(process.env[`MEOWHUB_${roleLabel}_PRIVATE_KEY_PEM`]);
+  const pubPem = normalizePemEnv(process.env[`MEOWHUB_${roleLabel}_PUBLIC_KEY_PEM`]);
+  if (!privPem && !pubPem) return null;
+  if (!privPem) {
+    throw new Error(
+      `SECURITY REDLINE: MEOWHUB_${roleLabel}_PUBLIC_KEY_PEM requires MEOWHUB_${roleLabel}_PRIVATE_KEY_PEM for receipt signing`,
+    );
+  }
+  const privateKey = crypto.createPrivateKey(privPem);
+  const publicKey = pubPem ? crypto.createPublicKey(pubPem) : crypto.createPublicKey(privateKey);
+  return { publicKey, privateKey };
+}
+
+function buildPinnedKeyRegistry(isProd: boolean): PinnedKeyRegistry {
+  const approverEnv = loadEd25519KeyPairFromEnv("APPROVER");
+  const agentEnv = loadEd25519KeyPairFromEnv("AGENT");
+  if (approverEnv || agentEnv) {
+    const reg = new PinnedKeyRegistry();
+    const approverKp = approverEnv ?? crypto.generateKeyPairSync("ed25519");
+    const agentKp = agentEnv ?? crypto.generateKeyPairSync("ed25519");
+    reg.register({
+      key_id: process.env["MEOWHUB_APPROVER_KEY_ID"]?.trim() || "approver-ed25519-k1",
+      role: "human_approver",
+      public_key: approverKp.publicKey,
+      private_key: approverKp.privateKey,
+    });
+    reg.register({
+      key_id: process.env["MEOWHUB_AGENT_KEY_ID"]?.trim() || "agent-ed25519-k1",
+      role: "agent_executor",
+      public_key: agentKp.publicKey,
+      private_key: agentKp.privateKey,
+    });
+    if (isProd && (!approverEnv || !agentEnv)) {
+      process.stderr.write(
+        "[MeowHub] WARNING: Partial Ed25519 receipt key configuration in production; configure both MEOWHUB_APPROVER_PRIVATE_KEY_PEM and MEOWHUB_AGENT_PRIVATE_KEY_PEM for cross-restart receipt verification.\n",
+      );
+    }
+    return reg;
+  }
+  if (isProd) {
+    process.stderr.write(
+      "[MeowHub] WARNING: Using ephemeral in-memory Ed25519 receipt keys in production; configure MEOWHUB_APPROVER_PRIVATE_KEY_PEM and MEOWHUB_AGENT_PRIVATE_KEY_PEM for persistent cross-restart receipt verification.\n",
+    );
+  }
+  return PinnedKeyRegistry.createDefaultDevRegistry();
 }
 
 /**
@@ -94,18 +165,36 @@ export class MeowHubRuntime {
   public readonly effect_ledger: CrashSafeToolEffectLedger;
   public readonly mcp_gateway: EnterpriseMcpKnowledgeGateway;
 
-  private readonly _sessions = new Map<string, HostedSessionRecord>();
+  public readonly sync_external_proxy: boolean;
 
-  public constructor(settings?: HubSettings | null) {
+  private readonly _sessions = new Map<string, HostedSessionRecord>();
+  private readonly _proxy_control_token: string;
+  private readonly _proxy_fetch: typeof fetch;
+  private readonly _pending_proxy_cleanups = new Set<Promise<void>>();
+
+  public constructor(settings?: HubSettings | null, options: MeowHubRuntimeOptions = {}) {
     this.settings = settings ?? new HubSettings();
     this.vault_cipher = new Aes256GcmVaultCipher(
       Buffer.from(this.settings.vault_master_key_hex, "hex"),
     );
-    this.key_registry = PinnedKeyRegistry.createDefaultDevRegistry();
 
     const isProd =
       this.settings.profile === RuntimeProfile.PRODUCTION ||
       !isDevEnvironment(this.settings.environment);
+    this.key_registry = buildPinnedKeyRegistry(isProd);
+
+    const envSyncRaw = process.env["MEOWHUB_SYNC_EXTERNAL_PROXY"];
+    this.sync_external_proxy =
+      options.sync_external_proxy ??
+      (envSyncRaw !== undefined
+        ? envSyncRaw.trim().toLowerCase() === "true" || envSyncRaw.trim() === "1"
+        : this.settings.profile === RuntimeProfile.PRODUCTION);
+    this._proxy_control_token = (
+      options.proxy_control_token ??
+      process.env["MEOWHUB_PROXY_CONTROL_TOKEN"] ??
+      this.settings.admin_bearer_token
+    ).trim();
+    this._proxy_fetch = options.proxy_fetch ?? fetch;
     this.dns_guard = new DialTimeDnsPinningGuard({
       allowedDomains: [
         "api.openai.com",
@@ -136,7 +225,7 @@ export class MeowHubRuntime {
     this.identity = new EnterpriseIdentityAndScimManager();
     this.opa = new FiveTierOpaPolicyEngine();
     this.hitl = new ServerAuthoritativeHitlEngine({
-      hmac_secret: this.settings.hmac_signing_secret,
+      hmac_secret: this.settings.hitl_hmac_secret,
       key_registry: this.key_registry,
     });
 
@@ -221,6 +310,164 @@ export class MeowHubRuntime {
     );
   }
 
+  /**
+   * JIT-provision a standard human principal for a verified signed `v1.*` Bearer caller
+   * without granting superadmin privileges and without resurrecting SCIM-offboarded tombstones.
+   */
+  public ensureSignedBearerPrincipal(input: {
+    principal_id: string;
+    org_id: string;
+    team_id?: string | null;
+    roles: readonly string[];
+  }): PrincipalRecord {
+    const existing = this.identity.getPrincipal(input.principal_id);
+    if (existing) {
+      if (existing.disabled) {
+        throw new AuthzDeniedError("PRINCIPAL_DISABLED_TOMBSTONE");
+      }
+      return existing;
+    }
+    const normRoles = new Set(input.roles.map((r) => r.trim().toLowerCase()));
+    const capabilities = [
+      "harness.session.create",
+      "harness.session.read",
+      "harness.session.prompt",
+    ];
+    if (normRoles.has("approver") || normRoles.has("admin")) {
+      capabilities.push("harness.approval.resolve");
+    }
+    if (normRoles.has("admin") || normRoles.has("finops")) {
+      capabilities.push("finops.billing.read", "eval.benchmark.run");
+    }
+    return this.identity.upsertPrincipal(
+      createPrincipalRecord({
+        principal_id: input.principal_id,
+        org_id: input.org_id,
+        team_id: input.team_id || "platform-team",
+        kind: "human",
+        capabilities,
+        allowed_harnesses: Object.values(HarnessKind),
+      }),
+    );
+  }
+
+  private egressProxyBaseUrl(): string {
+    return `http://${this.settings.egress_proxy_host}:${this.settings.egress_proxy_port}`;
+  }
+
+  private isProductionMode(): boolean {
+    return (
+      this.settings.profile === RuntimeProfile.PRODUCTION ||
+      !isDevEnvironment(this.settings.environment)
+    );
+  }
+
+  private async pushSessionToExternalProxy(input: {
+    bindings: Array<{
+      binding_id: string;
+      placeholder: string;
+      real_secret: string;
+      allowed_host: string;
+      allowed_path_prefix: string;
+      allowed_methods: string[];
+      allow_body_substitution: boolean;
+    }>;
+    tunnel_token: string;
+  }): Promise<{ synced: boolean; placeholders: Map<string, string> }> {
+    const baseUrl = this.egressProxyBaseUrl();
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      authorization: `Bearer ${this._proxy_control_token}`,
+    };
+    const pushedBindingIds: string[] = [];
+    const placeholders = new Map<string, string>();
+    let tunnelPushed = false;
+
+    try {
+      for (const b of input.bindings) {
+        const resp = await this._proxy_fetch(`${baseUrl}/proxy/bindings`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(b),
+        });
+        if (!resp.ok) {
+          throw new Error(`EGRESS_PROXY_BINDING_SYNC_HTTP_${resp.status}:${b.binding_id}`);
+        }
+        const data = (await resp.json()) as Record<string, unknown>;
+        pushedBindingIds.push(b.binding_id);
+        const returnedPh = typeof data["placeholder"] === "string" ? data["placeholder"] : b.placeholder;
+        placeholders.set(b.binding_id, returnedPh);
+      }
+
+      const tunResp = await this._proxy_fetch(`${baseUrl}/proxy/tunnels`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ token: input.tunnel_token }),
+      });
+      if (!tunResp.ok) {
+        throw new Error(`EGRESS_PROXY_TUNNEL_SYNC_HTTP_${tunResp.status}`);
+      }
+      tunnelPushed = true;
+      return { synced: true, placeholders };
+    } catch (err) {
+      await this.revokeSessionFromExternalProxy(
+        pushedBindingIds,
+        tunnelPushed ? input.tunnel_token : null,
+      );
+      if (this.isProductionMode()) {
+        throw new Error(
+          `EGRESS_PROXY_SYNC_FAILED:${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return { synced: false, placeholders: new Map() };
+    }
+  }
+
+  private async revokeSessionFromExternalProxy(
+    bindingIds: readonly string[],
+    tunnelToken: string | null,
+  ): Promise<void> {
+    const baseUrl = this.egressProxyBaseUrl();
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this._proxy_control_token}`,
+    };
+    for (const bid of bindingIds) {
+      try {
+        await this._proxy_fetch(
+          `${baseUrl}/proxy/bindings/${encodeURIComponent(bid)}`,
+          { method: "DELETE", headers },
+        );
+      } catch {
+        // Best-effort cleanup when external proxy is unavailable
+      }
+    }
+    if (tunnelToken) {
+      try {
+        await this._proxy_fetch(
+          `${baseUrl}/proxy/tunnels/${encodeURIComponent(tunnelToken)}`,
+          { method: "DELETE", headers },
+        );
+      } catch {
+        // Best-effort cleanup when external proxy is unavailable
+      }
+    }
+  }
+
+  private scheduleExternalProxyRevocation(
+    bindingIds: readonly string[],
+    tunnelToken: string,
+  ): Promise<void> {
+    const p = this.revokeSessionFromExternalProxy(bindingIds, tunnelToken).finally(() => {
+      this._pending_proxy_cleanups.delete(p);
+    });
+    this._pending_proxy_cleanups.add(p);
+    return p;
+  }
+
+  public async flushPendingProxyRevocations(): Promise<void> {
+    await Promise.allSettled([...this._pending_proxy_cleanups]);
+  }
+
   public async createHostedSession(
     options: {
       principal_id?: string;
@@ -279,8 +526,11 @@ export class MeowHubRuntime {
     }
 
     const sid = `mhs_${crypto.randomBytes(6).toString("hex")}`;
+    const tunnelToken = `mht_${crypto.randomBytes(24).toString("hex")}`;
     const bridgeKp = createBridgeAuthKeypair(sid);
     const createdBindingIds: string[] = [];
+    const registeredSecrets: string[] = [];
+    let externalProxySynced = false;
 
     let bGh;
     let bLlm;
@@ -306,16 +556,51 @@ export class MeowHubRuntime {
       createdBindingIds.push(bLlm.binding_id);
 
       this.dlp.registerSecret(bGh.real_secret);
+      registeredSecrets.push(bGh.real_secret);
       this.dlp.registerSecret(bLlm.real_secret);
+      registeredSecrets.push(bLlm.real_secret);
+
+      let ghPlaceholder = bGh.placeholder;
+      let llmPlaceholder = bLlm.placeholder;
+      if (this.sync_external_proxy) {
+        const syncRes = await this.pushSessionToExternalProxy({
+          bindings: [
+            {
+              binding_id: bGh.binding_id,
+              placeholder: bGh.placeholder,
+              real_secret: bGh.real_secret,
+              allowed_host: bGh.allowed_host,
+              allowed_path_prefix: bGh.allowed_path_prefix,
+              allowed_methods: [...bGh.allowed_methods],
+              allow_body_substitution: bGh.allow_body_substitution,
+            },
+            {
+              binding_id: bLlm.binding_id,
+              placeholder: bLlm.placeholder,
+              real_secret: bLlm.real_secret,
+              allowed_host: bLlm.allowed_host,
+              allowed_path_prefix: bLlm.allowed_path_prefix,
+              allowed_methods: [...bLlm.allowed_methods],
+              allow_body_substitution: bLlm.allow_body_substitution,
+            },
+          ],
+          tunnel_token: tunnelToken,
+        });
+        externalProxySynced = syncRes.synced;
+        ghPlaceholder = syncRes.placeholders.get(bGh.binding_id) ?? ghPlaceholder;
+        llmPlaceholder = syncRes.placeholders.get(bLlm.binding_id) ?? llmPlaceholder;
+      }
+
       const placeholders = {
-        GITHUB_TOKEN: bGh.placeholder,
-        ANTHROPIC_API_KEY: bLlm.placeholder,
+        GITHUB_TOKEN: ghPlaceholder,
+        ANTHROPIC_API_KEY: llmPlaceholder,
       };
 
-      const proxyUrl = `http://${this.settings.egress_proxy_host}:${this.settings.egress_proxy_port}`;
+      const proxyUrl = this.egressProxyBaseUrl();
       [sbx, sbxEnv] = createLocalIsolatedSandbox({
         session_id: sid,
         egress_proxy_url: proxyUrl,
+        tunnel_token: tunnelToken,
         bridge_public_key_env: bridgeKp.sandboxEnvFragment(),
         placeholders,
       });
@@ -326,6 +611,10 @@ export class MeowHubRuntime {
       this.reaper.killForSession(sid);
       for (const bid of createdBindingIds) {
         this.broker.revokeBinding(bid);
+      }
+      this.dlp.unregisterSecrets(registeredSecrets);
+      if (externalProxySynced) {
+        await this.revokeSessionFromExternalProxy(createdBindingIds, tunnelToken);
       }
       this.drf.releaseSandbox(tenantKey, { vcpus: 2.0, ramGb: 4.0 });
       throw err;
@@ -347,6 +636,10 @@ export class MeowHubRuntime {
       this.reaper.killForSession(sid);
       for (const bid of createdBindingIds) {
         this.broker.revokeBinding(bid);
+      }
+      this.dlp.unregisterSecrets(registeredSecrets);
+      if (externalProxySynced) {
+        await this.revokeSessionFromExternalProxy(createdBindingIds, tunnelToken);
       }
       this.drf.releaseSandbox(tenantKey, { vcpus: 2.0, ramGb: 4.0 });
       throw err;
@@ -392,6 +685,9 @@ export class MeowHubRuntime {
       created_at: utcNowIso(),
       status: "active",
       binding_ids: createdBindingIds,
+      tunnel_token: tunnelToken,
+      registered_secrets: registeredSecrets,
+      external_proxy_synced: externalProxySynced,
     };
     this._sessions.set(sid, rec);
     return rec;
@@ -455,7 +751,7 @@ export class MeowHubRuntime {
           });
           rec.status = "awaiting_approval";
           // Security invariant: NEVER emit hmac_signature in SSE/history frames or prompt response!
-          // Authorized approver clients (MeowConsole) compute the HMAC independently using MEOWHUB_HMAC_SIGNING_SECRET.
+          // Authorized approver clients (MeowConsole) compute the HMAC independently using MEOWHUB_HITL_HMAC_SECRET.
           const payload = {
             ticket_id: ticket.ticket_id,
             session_id: ticket.session_id,
@@ -545,10 +841,16 @@ export class MeowHubRuntime {
       return { ok: false, code };
     }
     rec.status = "active";
+    const executed = ticket.status === ApprovalStatus.SETTLED;
+    const responseText = executed
+      ? `Approved and settled ${ticket.tool_name} (${ticket.ticket_id}).`
+      : `Rejected ${ticket.tool_name} (${ticket.ticket_id}).`;
     rec.handle.emit("durable", {
       event: "approval_settled",
       ticket_id: ticket.ticket_id,
       status: ticket.status,
+      executed,
+      response_text: responseText,
       human_receipt_hash: ticket.human_receipt?.receipt_hash ?? null,
       agent_receipt_hash: ticket.agent_receipt?.receipt_hash ?? null,
     });
@@ -556,6 +858,10 @@ export class MeowHubRuntime {
       ok: true,
       code,
       status: ticket.status,
+      ticket_id: ticket.ticket_id,
+      session_id: sessionId,
+      response_text: responseText,
+      executed,
       human_receipt_id: ticket.human_receipt?.receipt_id ?? null,
       agent_receipt_id: ticket.agent_receipt?.receipt_id ?? null,
       receipt_chain_head: this.hitl.receipt_chain_head,
@@ -572,6 +878,10 @@ export class MeowHubRuntime {
           killed.push(...this.reaper.killForSession(rec.session_id));
           for (const bid of rec.binding_ids) {
             this.broker.revokeBinding(bid);
+          }
+          this.dlp.unregisterSecrets(rec.registered_secrets);
+          if (rec.external_proxy_synced) {
+            void this.scheduleExternalProxyRevocation(rec.binding_ids, rec.tunnel_token);
           }
           rec.status = "killed";
           this.drf.releaseSandbox(`${rec.attribution.org_id}/${rec.attribution.team_id}`);
@@ -595,6 +905,12 @@ export class MeowHubRuntime {
     return res;
   }
 
+  public async scimOffboardUserAsync(principalId: string): Promise<Record<string, unknown>> {
+    const res = this.scimOffboardUser(principalId);
+    await this.flushPendingProxyRevocations();
+    return res;
+  }
+
   public closeSession(sessionId: string): SessionSummary {
     const rec = this.requireSession(sessionId);
     if (rec.status === "closed" || rec.status === "killed") {
@@ -604,10 +920,20 @@ export class MeowHubRuntime {
     for (const bid of rec.binding_ids) {
       this.broker.revokeBinding(bid);
     }
+    this.dlp.unregisterSecrets(rec.registered_secrets);
+    if (rec.external_proxy_synced) {
+      void this.scheduleExternalProxyRevocation(rec.binding_ids, rec.tunnel_token);
+    }
     this.drf.releaseSandbox(`${rec.attribution.org_id}/${rec.attribution.team_id}`);
     rec.status = "closed";
     rec.handle.emit("durable", { event: "run_completed", reason: "closed" });
     return this.summarizeSession(sessionId);
+  }
+
+  public async closeSessionAsync(sessionId: string): Promise<SessionSummary> {
+    const summary = this.closeSession(sessionId);
+    await this.flushPendingProxyRevocations();
+    return summary;
   }
 
   public close(): void {
@@ -620,6 +946,7 @@ export class MeowHubRuntime {
 
   public async [Symbol.asyncDispose](): Promise<void> {
     this.close();
+    await this.flushPendingProxyRevocations();
   }
 
   public summarizeSession(sessionId: string): SessionSummary {

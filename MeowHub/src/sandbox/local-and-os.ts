@@ -23,13 +23,22 @@ export const MINIMAL_SAFE_ENV_KEYS: ReadonlySet<string> = new Set([
   "TZ",
 ]);
 
-/** Construct minimal zero-secret sandbox env with isolated `$HOME` (fixes OpenHands #3492). */
+/**
+ * Construct minimal zero-secret sandbox env with isolated `$HOME`.
+ *
+ * NOTE: MeowHub `:8041` is a JSON REST egress gateway (`POST /proxy/forward`) authenticated
+ * by `MEOWHUB_TUNNEL_TOKEN`, NOT an HTTP `CONNECT` proxy. Therefore `MEOWHUB_EGRESS_PROXY_URL`
+ * and `MEOWHUB_TUNNEL_TOKEN` are exported by default; `HTTP_PROXY`/`HTTPS_PROXY` are only
+ * set when an external HTTP CONNECT bridge is explicitly opted in (`set_http_proxy_env: true`).
+ */
 export function buildMinimalSandboxEnv(input: {
   isolated_home: string;
   egress_proxy_url: string;
+  tunnel_token?: string | null;
   bridge_public_key_env: Record<string, string>;
   placeholders: Record<string, string>;
   clear_pay_per_token_api_keys?: boolean;
+  set_http_proxy_env?: boolean;
 }): Record<string, string> {
   const env: Record<string, string> = {
     PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -41,9 +50,15 @@ export function buildMinimalSandboxEnv(input: {
     XDG_CONFIG_HOME: `${input.isolated_home}/.config`,
     CLAUDE_CONFIG_DIR: `${input.isolated_home}/.claude`,
     CODEX_HOME: `${input.isolated_home}/.codex`,
-    HTTPS_PROXY: input.egress_proxy_url,
-    HTTP_PROXY: input.egress_proxy_url,
-    NO_PROXY: "",
+    MEOWHUB_EGRESS_PROXY_URL: input.egress_proxy_url,
+    ...(input.tunnel_token ? { MEOWHUB_TUNNEL_TOKEN: input.tunnel_token } : {}),
+    ...(input.set_http_proxy_env
+      ? {
+          HTTPS_PROXY: input.egress_proxy_url,
+          HTTP_PROXY: input.egress_proxy_url,
+          NO_PROXY: "",
+        }
+      : {}),
     ...input.bridge_public_key_env,
     ...input.placeholders,
   };
@@ -72,9 +87,11 @@ export function truncateStderrBounded(
 export function createLocalIsolatedSandbox(input: {
   session_id: string;
   egress_proxy_url: string;
+  tunnel_token?: string | null;
   bridge_public_key_env: Record<string, string>;
   placeholders: Record<string, string>;
   base_dir?: string | null;
+  set_http_proxy_env?: boolean;
 }): [NetworkSandboxSession, Record<string, string>] {
   const ownsTempRoot = !input.base_dir;
   const root = input.base_dir
@@ -88,8 +105,10 @@ export function createLocalIsolatedSandbox(input: {
   const env = buildMinimalSandboxEnv({
     isolated_home: home,
     egress_proxy_url: input.egress_proxy_url,
+    tunnel_token: input.tunnel_token ?? null,
     bridge_public_key_env: input.bridge_public_key_env,
     placeholders: input.placeholders,
+    set_http_proxy_env: input.set_http_proxy_env,
   });
   const sbx = new NetworkSandboxSession({
     sandbox_id: `sbx_loc_${crypto.randomBytes(5).toString("hex")}`,

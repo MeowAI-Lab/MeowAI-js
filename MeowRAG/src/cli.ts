@@ -153,7 +153,7 @@ async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> 
       cfg.sqlite_path ||
       (process.env["MEOWRAG_SQLITE_PATH"] ?? "").trim() ||
       ".meowrag_state.db";
-    assertSingleWorkerForSqlite({ databaseUrl: cfg.database_url, sqlitePath: resolvedDb });
+    assertSingleWorkerForSqlite({ databaseUrl: null, sqlitePath: resolvedDb });
     container = await ServiceContainer.createLocalOffline({
       storageMode: "sqlite",
       sqlitePath: resolvedDb,

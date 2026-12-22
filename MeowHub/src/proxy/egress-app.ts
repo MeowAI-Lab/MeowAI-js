@@ -7,6 +7,7 @@ import {
   isDevEnvironment,
   pinnedFetch,
   resolveAllowedHosts,
+  resolveStrictEnvironment,
   timingSafeEqualStr,
 } from "@meowai/core";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
@@ -101,15 +102,20 @@ async function readResponseTextCapped(resp: Response, maxBytes: number): Promise
 }
 
 const RegisterBindingRequestSchema = z.object({
-  binding_id: z.string(),
+  binding_id: z.string().min(1),
   real_secret: z.string(),
-  allowed_host: z.string(),
+  allowed_host: z.string().min(1),
   allowed_path_prefix: z.string().default("/"),
   allowed_methods: z.array(z.string()).default(["GET", "POST"]),
   allow_body_substitution: z.boolean().default(false),
   aws_region: z.string().nullable().optional(),
   aws_service: z.string().nullable().optional(),
   aws_access_key_id: z.string().nullable().optional(),
+  placeholder: z.string().min(24).optional(),
+});
+
+const RegisterTunnelTokenSchema = z.object({
+  token: z.string().min(8),
 });
 
 const ForwardEgressRequestSchema = z.object({
@@ -201,14 +207,14 @@ export async function defaultLiveFetcher(input: {
 
 export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}): EgressProxyApp {
   const rawProfile = (process.env["MEOWHUB_PROFILE"] ?? "").trim().toLowerCase();
-  const rawEnv = (
-    process.env["MEOWHUB_ENVIRONMENT"] ??
-    process.env["MEOW_ENVIRONMENT"] ??
-    process.env["MEOW_ENV"] ??
-    process.env["NODE_ENV"] ??
-    "dev"
-  ).trim();
-  const isProd = options.production_mode ?? (rawProfile === "production" || !isDevEnvironment(rawEnv));
+  const strictEnv = resolveStrictEnvironment("MEOWHUB", process.env, { fallbackToMeow: true });
+  const effectiveEnv =
+    options.production_mode === true || rawProfile === "production"
+      ? "production"
+      : options.production_mode === false
+        ? "dev"
+        : strictEnv;
+  const isProd = options.production_mode ?? !isDevEnvironment(effectiveEnv);
 
   const guard =
     options.dns_guard ??
@@ -218,6 +224,7 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     });
   const credBroker = options.broker ?? new ZeroCredentialBroker();
   const dlp = options.redactor ?? new EightEncodingStreamRedactor();
+  const bindingSecrets = new Map<string, string>();
   const envMode = (process.env["MEOWHUB_PROXY_FORWARD_MODE"] ?? (isProd ? "live" : "simulate"))
     .trim()
     .toLowerCase();
@@ -320,8 +327,15 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     tunnelTokens.delete(token.trim());
   });
 
-  // Fail-closed Host allowlist guard (anti-DNS-rebinding)
+  // Fail-closed Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
   app.addHook("onRequest", async (request, reply) => {
+    const pathOnly = (request.url ?? "").split("?", 1)[0];
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (pathOnly === "/healthz" || pathOnly === "/readyz")
+    ) {
+      return undefined;
+    }
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
     const hostName = extractHostName(rawHost);
     if (!hostName || !allowedHosts.has(hostName)) {
@@ -332,6 +346,7 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
 
   installStandardHttpGovernance(app, {
     serviceName: "meowhub-egress-proxy",
+    environment: effectiveEnv,
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     redisUrl: options.redis_url ?? null,
   });
@@ -343,6 +358,13 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     allow_redirects: false,
     live_forward: useLiveHttp,
     allowed_domains_count: guard.allowedDomains.size,
+  }));
+
+  app.get("/readyz", async () => ({
+    status: "ready",
+    ready: true,
+    service: "meowhub-egress-proxy",
+    version: VERSION,
   }));
 
   app.post(
@@ -365,8 +387,14 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
           aws_region: req.aws_region ?? null,
           aws_service: req.aws_service ?? null,
           aws_access_key_id: req.aws_access_key_id ?? null,
+          placeholder: req.placeholder ?? null,
         });
+        const prevSecret = bindingSecrets.get(req.binding_id);
+        if (prevSecret !== undefined && typeof dlp.unregisterSecret === "function") {
+          dlp.unregisterSecret(prevSecret);
+        }
         dlp.registerSecret(req.real_secret);
+        bindingSecrets.set(req.binding_id, req.real_secret);
         return {
           binding_id: b.binding_id,
           placeholder: b.placeholder,
@@ -379,6 +407,45 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
         }
         throw err;
       }
+    },
+  );
+
+  app.delete<{ Params: { binding_id: string } }>(
+    "/proxy/bindings/:binding_id",
+    { preHandler: [requireControlPlaneAuth] },
+    async (request) => {
+      const bindingId = request.params.binding_id;
+      credBroker.revokeBinding(bindingId);
+      const oldSecret = bindingSecrets.get(bindingId);
+      if (oldSecret !== undefined) {
+        bindingSecrets.delete(bindingId);
+        if (typeof dlp.unregisterSecret === "function") {
+          dlp.unregisterSecret(oldSecret);
+        }
+      }
+      return { ok: true, binding_id: bindingId, revoked: true };
+    },
+  );
+
+  app.post(
+    "/proxy/tunnels",
+    { preHandler: [requireControlPlaneAuth] },
+    async (request, reply) => {
+      const parsed = RegisterTunnelTokenSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      app.registerTunnelToken(parsed.data.token);
+      return { ok: true, registered: true };
+    },
+  );
+
+  app.delete<{ Params: { token: string } }>(
+    "/proxy/tunnels/:token",
+    { preHandler: [requireControlPlaneAuth] },
+    async (request) => {
+      app.revokeTunnelToken(request.params.token);
+      return { ok: true, revoked: true };
     },
   );
 

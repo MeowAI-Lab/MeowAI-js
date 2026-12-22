@@ -663,12 +663,15 @@ export class ServiceContainer {
       const resolvedWikiJwtSecret =
         options.wikiJwtSecret !== undefined
           ? options.wikiJwtSecret
-          : options.wikiBaseUrl && !options.wikiServiceToken
-            ? resolveJwtSecret({
-                envVarName: "MEOWWIKI_JWT_SECRET",
-                devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
-                environment: runtimeEnv,
-              })
+          : options.wikiBaseUrl
+            ? process.env["MEOWWIKI_JWT_SECRET"]?.trim() ||
+              (!options.wikiServiceToken
+                ? resolveJwtSecret({
+                    envVarName: "MEOWWIKI_JWT_SECRET",
+                    devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+                    environment: runtimeEnv,
+                  })
+                : null)
             : null;
       aux =
         options.remoteWikiClient ??
@@ -902,12 +905,14 @@ export class ServiceContainer {
 
   public buildHealthPayload(): Record<string, unknown> {
     const ks = this.control_plane.kill_switch_level;
+    const killed = this.control_plane.kill_switch_active;
+    const effectiveReady = this.ready && !killed;
     return {
-      status: this.ready ? "ready" : "draining",
-      ready: this.ready,
+      status: effectiveReady ? "ready" : killed ? "killed" : "draining",
+      ready: effectiveReady,
       service: "MeowRAG",
       kill_switch: ks,
-      kill_switch_active: this.control_plane.kill_switch_active,
+      kill_switch_active: killed,
       shedded_tools: [...this.control_plane.shedded_tools].sort(),
     };
   }

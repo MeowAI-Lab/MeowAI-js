@@ -16,13 +16,21 @@ describe("HTTP security negative tests", () => {
   it("blocks untrusted Host, anonymous runs, wrong RFC 8707 audience, and unauthorized kill-switch", async () => {
     const app = createApp();
     try {
-      // 1. Untrusted Host -> 403 DNS Rebinding Guard
+      // 1. Untrusted Host -> 403 DNS Rebinding Guard on non-probe routes
       const rebind = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/health",
         headers: { host: "evil.attacker.example" },
       });
       expect(rebind.statusCode).toBe(403);
+
+      // K8s kubelet Pod-IP probes on GET /healthz & /readyz are exempt from Host guard
+      const kubeProbe = await app.inject({
+        method: "GET",
+        url: "/healthz",
+        headers: { host: "10.244.0.12:8010" },
+      });
+      expect(kubeProbe.statusCode).toBe(200);
 
       // 2. Anonymous run & wrong RFC 8707 audience -> 401/403
       const anonRun = await app.inject({
@@ -199,12 +207,12 @@ describe("HTTP security negative tests", () => {
       await rlApp.close();
     }
 
-    // 3. Explicit empty allowedHosts Set is fail-closed (403 on non-empty Host)
+    // 3. Explicit empty allowedHosts Set is fail-closed (403 on non-probe routes)
     const emptyHostApp = createApp(null, { allowedHosts: new Set() });
     try {
       const denied = await emptyHostApp.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/health",
         headers: { host: "localhost:8010" },
       });
       expect(denied.statusCode).toBe(403);

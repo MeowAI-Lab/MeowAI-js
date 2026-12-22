@@ -250,8 +250,15 @@ export function createControlApp(
     envVars: ["MEOWHUB_ALLOWED_HOSTS", "MEOW_ALLOWED_HOSTS"],
   });
 
-  // Fail-closed Host allowlist guard (anti-DNS-rebinding)
+  // Fail-closed Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
   app.addHook("onRequest", async (request, reply) => {
+    const pathOnly = (request.url ?? "").split("?", 1)[0];
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (pathOnly === "/healthz" || pathOnly === "/readyz")
+    ) {
+      return undefined;
+    }
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
     const hostName = extractHostName(rawHost);
     if (!hostName || !allowedHosts.has(hostName)) {
@@ -260,9 +267,33 @@ export function createControlApp(
     return undefined;
   });
 
-  const requireAdmin = makeBearerAdminPreHandler({
+  const staticAdminCheck = makeBearerAdminPreHandler({
     adminToken: rt.settings.admin_bearer_token,
   });
+  const requireAdmin = async (request: FastifyRequest, reply: FastifyReply): Promise<unknown> => {
+    const rawAuth =
+      typeof request.headers["authorization"] === "string"
+        ? request.headers["authorization"].trim()
+        : "";
+    if (rawAuth.startsWith("Bearer v1.")) {
+      try {
+        const caller = authenticateBearerHeader(rt, rawAuth);
+        if (!caller.is_admin) {
+          return reply.code(403).send({ detail: "ADMIN_ROLE_REQUIRED" });
+        }
+        return undefined;
+      } catch (err) {
+        const status =
+          err instanceof BearerAuthError && (err.statusCode === 401 || err.statusCode === 403)
+            ? err.statusCode
+            : 403;
+        return reply
+          .code(status)
+          .send({ detail: err instanceof BearerAuthError ? err.code : "ADMIN_TOKEN_INVALID" });
+      }
+    }
+    return staticAdminCheck(request, reply);
+  };
 
   const requestPrincipals = new WeakMap<FastifyRequest, HubCallerPrincipal>();
   const requireApiAuth = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
@@ -303,6 +334,7 @@ export function createControlApp(
 
   installStandardHttpGovernance(app, {
     serviceName: rt.settings.service_name,
+    environment: rt.settings.environment,
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     redisUrl: rt.settings.redis_url,
     killSwitchProvider: () => rt.kill_switch.state.level,
@@ -354,13 +386,25 @@ export function createControlApp(
     siblings: rt.mcp_gateway.siblingUrls(),
   }));
 
-  app.get("/readyz", async () => ({
-    status: "ready",
-    ready: true,
-    service: rt.settings.service_name,
-    version: VERSION,
-    kill_switch: rt.kill_switch.state.level,
-  }));
+  app.get("/readyz", async (_request, reply) => {
+    if (rt.kill_switch.state.level === KillSwitchLevel.GLOBAL_KILL) {
+      return reply.code(503).send({
+        status: "not_ready",
+        ready: false,
+        reason: "kill_switch_global_kill",
+        service: rt.settings.service_name,
+        version: VERSION,
+        kill_switch: rt.kill_switch.state.level,
+      });
+    }
+    return {
+      status: "ready",
+      ready: true,
+      service: rt.settings.service_name,
+      version: VERSION,
+      kill_switch: rt.kill_switch.state.level,
+    };
+  });
 
   app.post("/v1/sessions", { preHandler: [requireApiAuth] }, async (request, reply) => {
     const parsed = CreateHostedSessionRequestSchema.safeParse(request.body ?? {});
@@ -389,6 +433,18 @@ export function createControlApp(
 
     let rec;
     try {
+      if (
+        caller.auth_scheme === "signed_bearer" &&
+        effectiveOrgId === caller.org_id &&
+        effectivePrincipalId === caller.principal_id
+      ) {
+        rt.ensureSignedBearerPrincipal({
+          principal_id: caller.principal_id,
+          org_id: caller.org_id,
+          team_id: effectiveTeamId,
+          roles: caller.roles,
+        });
+      }
       rec = await rt.createHostedSession({
         principal_id: effectivePrincipalId,
         org_id: effectiveOrgId,
@@ -609,7 +665,7 @@ export function createControlApp(
         if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
           return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
         }
-        const summary = rt.closeSession(request.params.session_id);
+        const summary = await rt.closeSessionAsync(request.params.session_id);
         return { aborted: true, session: summary };
       } catch (err) {
         if (err instanceof HostedSessionNotFoundError) {
@@ -632,7 +688,7 @@ export function createControlApp(
         return reply.code(403).send({ detail: "INVALID_SCIM_BEARER_TOKEN" });
       }
       try {
-        return rt.scimOffboardUser(request.params.principal_id);
+        return await rt.scimOffboardUserAsync(request.params.principal_id);
       } catch (err) {
         return reply.code(404).send({ detail: err instanceof Error ? err.message : String(err) });
       }

@@ -23,7 +23,7 @@ import {
   toBase64UrlUnpadded,
 } from "@/server/crypto/jcs";
 import {
-  DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET,
+  DEFAULT_MEOWHUB_HITL_HMAC_SECRET,
   DEFAULT_MEOWVOICE_HITL_HMAC_SECRET,
   verifyHmacUiChallenge,
 } from "@/server/crypto/receipts";
@@ -282,21 +282,40 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     expect(claims.roles).toContain("admin");
     expect(claims.exp).toBeGreaterThan(claims.iat);
 
-    // MeowVoice: admin receives admin bearer token; engineer receives standard bearer token
+    // MeowVoice: admin receives admin bearer token; non-admin engineer & approver receive scoped signed `v1.*` tokens!
+    const { principal: approverPrincipal } = createSignedSessionToken("approver");
     const voiceAdminHeaders = buildBackendAuthHeaders("meowvoice", adminPrincipal);
+    const voiceApproverHeaders = buildBackendAuthHeaders("meowvoice", approverPrincipal);
     const voiceEngHeaders = buildBackendAuthHeaders("meowvoice", engPrincipal);
     expect(voiceAdminHeaders.Authorization).toBe(
       `Bearer ${process.env.MEOWVOICE_ADMIN_BEARER_TOKEN || "meowvoice-dev-admin-token"}`,
     );
-    expect(voiceEngHeaders.Authorization).toBe(
-      `Bearer ${process.env.MEOWVOICE_BEARER_TOKEN || process.env.MEOWVOICE_AUTH_BEARER_TOKEN || "meowvoice-dev-token"}`,
-    );
+    for (const [hdrs, expectedPrincipal] of [
+      [voiceApproverHeaders, approverPrincipal],
+      [voiceEngHeaders, engPrincipal],
+    ] as const) {
+      expect(hdrs.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+      const [, vPayloadB64] = hdrs.Authorization!.slice(7).split(".") as [string, string, string];
+      const vClaims = JSON.parse(fromBase64UrlUnpadded(vPayloadB64).toString("utf8")) as {
+        audience: string;
+        tenant_id: string;
+        user_id: string;
+        roles: string[];
+      };
+      expect(vClaims.audience).toBe("meowvoice");
+      expect(vClaims.tenant_id).toBe(expectedPrincipal.tenantId);
+      expect(vClaims.user_id).toBe(expectedPrincipal.userId);
+      expect(vClaims.roles).toEqual(expectedPrincipal.roles);
+      expect(vClaims.roles).not.toContain("admin");
+    }
 
-    // MeowHub: reads MEOWHUB_ADMIN_BEARER_TOKEN / MEOWHUB_ADMIN_TOKEN with dev default
+    // MeowHub: admin receives MEOWHUB_ADMIN_BEARER_TOKEN; approver receives scoped `v1.*` (never admin!)
     const hubHeaders = buildBackendAuthHeaders("meowhub", adminPrincipal);
     expect(hubHeaders.Authorization).toBe(
       `Bearer ${process.env.MEOWHUB_ADMIN_BEARER_TOKEN || process.env.MEOWHUB_ADMIN_TOKEN || "meowhub-dev-admin-token"}`,
     );
+    const hubApproverHeaders = buildBackendAuthHeaders("meowhub", approverPrincipal);
+    expect(hubApproverHeaders.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
   });
 
   it("starts with pure empty state, forks sessions losslessly, and records single-side SERVER cost only", () => {
@@ -368,11 +387,11 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
 
   it("aligns MeowVoice & MeowHub HITL approval dispatch tokens cryptographically with backend algorithms", () => {
     const prevVoiceSecret = process.env.MEOWVOICE_HITL_HMAC_SECRET;
-    const prevHubSecret = process.env.MEOWHUB_HMAC_SIGNING_SECRET;
+    const prevHubSecret = process.env.MEOWHUB_HITL_HMAC_SECRET;
 
     try {
       delete process.env.MEOWVOICE_HITL_HMAC_SECRET;
-      delete process.env.MEOWHUB_HMAC_SIGNING_SECRET;
+      delete process.env.MEOWHUB_HITL_HMAC_SECRET;
 
       // 1. MeowVoice minted fallback JCS challenge matches CryptoApprovalBridge.verifyAndResolve exactly
       const voiceArgs = { utterance: "批准高危工单发运", tenant_id: "org-default" };
@@ -475,7 +494,7 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
       ]);
       const expectedHubMacDefault = createHmac(
         "sha256",
-        Buffer.from(DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET, "utf8"),
+        Buffer.from(DEFAULT_MEOWHUB_HITL_HMAC_SECRET, "utf8"),
       )
         .update(expectedHubArrayPayload, "utf8")
         .digest("hex");
@@ -496,11 +515,11 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
       expect(hubReq?.body.hmac_signature).toBe(expectedHubMacDefault);
       expect(String(hubReq?.body.hmac_signature)).toMatch(/^[0-9a-f]{64}$/);
 
-      // 2b. MeowHub honors MEOWHUB_HMAC_SIGNING_SECRET env override & forwards captured remoteHmacSignature verbatim
-      process.env.MEOWHUB_HMAC_SIGNING_SECRET = "meowhub-custom-signing-secret-must-be-32bytes!";
+      // 2b. MeowHub honors dedicated MEOWHUB_HITL_HMAC_SECRET env override & forwards captured remoteHmacSignature verbatim
+      process.env.MEOWHUB_HITL_HMAC_SECRET = "meowhub-custom-hitl-secret-must-be-32bytes!";
       const expectedHubMacCustom = createHmac(
         "sha256",
-        Buffer.from("meowhub-custom-signing-secret-must-be-32bytes!", "utf8"),
+        Buffer.from("meowhub-custom-hitl-secret-must-be-32bytes!", "utf8"),
       )
         .update(expectedHubArrayPayload, "utf8")
         .digest("hex");
@@ -564,8 +583,8 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     } finally {
       if (prevVoiceSecret === undefined) delete process.env.MEOWVOICE_HITL_HMAC_SECRET;
       else process.env.MEOWVOICE_HITL_HMAC_SECRET = prevVoiceSecret;
-      if (prevHubSecret === undefined) delete process.env.MEOWHUB_HMAC_SIGNING_SECRET;
-      else process.env.MEOWHUB_HMAC_SIGNING_SECRET = prevHubSecret;
+      if (prevHubSecret === undefined) delete process.env.MEOWHUB_HITL_HMAC_SECRET;
+      else process.env.MEOWHUB_HITL_HMAC_SECRET = prevHubSecret;
     }
   });
 });

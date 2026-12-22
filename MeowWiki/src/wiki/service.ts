@@ -60,6 +60,7 @@ export class WikiService {
   public mcp_chunk_timeout_seconds: number;
   public ready = true;
   private readonly continuationTasks = new Map<string, WikiContinuationEntry>();
+  private readonly proposalReviewIds = new Map<string, string>();
   private readonly continuationTtlMs: number;
   private readonly maxContinuationTasks: number;
 
@@ -182,21 +183,38 @@ export class WikiService {
         blast_radius_backlinks: backlinks,
       },
     });
-    const review = await this.store.createReview(
-      createWikiReviewItem({
-        tenant_id: ctx.tenant_id,
-        kind: "edit_proposal",
-        slug: options.slug,
-        severity: "MEDIUM",
-        summary: `L2 Wiki 编辑提案 (${ticket.ticket_id}): ${options.reason.slice(0, 120)}`,
-        diff_preview: diffText,
-        acl_roles: page.frontmatter.acl_roles,
-      }),
-    );
+    const reviewCacheKey = `${ctx.tenant_id}\0${ticket.ticket_id}`;
+    let reviewId = this.proposalReviewIds.get(reviewCacheKey);
+    if (!reviewId) {
+      const existingReviews = await this.store.listReviews(ctx, { status: null });
+      const matched = existingReviews.find(
+        (r) =>
+          r.kind === "edit_proposal" &&
+          r.slug === options.slug &&
+          r.summary.includes(`(${ticket.ticket_id})`),
+      );
+      if (matched) {
+        reviewId = matched.review_id;
+      } else {
+        const review = await this.store.createReview(
+          createWikiReviewItem({
+            tenant_id: ctx.tenant_id,
+            kind: "edit_proposal",
+            slug: options.slug,
+            severity: "MEDIUM",
+            summary: `L2 Wiki 编辑提案 (${ticket.ticket_id}): ${options.reason.slice(0, 120)}`,
+            diff_preview: diffText,
+            acl_roles: page.frontmatter.acl_roles,
+          }),
+        );
+        reviewId = review.review_id;
+      }
+      this.proposalReviewIds.set(reviewCacheKey, reviewId);
+    }
 
     return {
       ticket_id: ticket.ticket_id,
-      review_id: review.review_id,
+      review_id: reviewId,
       slug: options.slug,
       expected_version: options.expectedVersion,
       payload_sha256: ticket.payload_sha256,
@@ -315,6 +333,7 @@ export class WikiService {
   public async shutdown(): Promise<void> {
     this.ready = false;
     this.continuationTasks.clear();
+    this.proposalReviewIds.clear();
     this.store.close();
   }
 

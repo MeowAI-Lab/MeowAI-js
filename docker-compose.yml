@@ -8,9 +8,9 @@
 #   docker compose --profile hub up --build                      # Multi-Harness Platform Kit
 #   docker compose --profile all up --build                      # Full Enterprise Suite
 #
-# Note: All published host ports bind to 127.0.0.1 by default (override BIND_ADDR only behind TLS/firewall).
-# To connect containers to `--profile infra`, set COMPOSE_DATABASE_URL and COMPOSE_REDIS_URL in `.env`
-# using Docker service hostnames (`postgres:5432` and `redis:6379`) — never `localhost`.
+# Local dev compose defaults to `NODE_ENV=development` + `MEOW_ENV=dev` + `MEOWCONSOLE_RUNTIME_MODE=local_demo`.
+# For strict production deployments, set `NODE_ENV=production`, `MEOW_ENV=production`,
+# `MEOWCONSOLE_RUNTIME_MODE=production`, `MEOWCONSOLE_LOGIN_PASSCODE` (or OIDC proxy), and >=32B random secrets.
 
 x-logging: &default-logging
   driver: json-file
@@ -33,6 +33,7 @@ x-app-hardening: &app-hardening
   logging: *default-logging
 
 x-shared-env: &shared-env
+  NODE_ENV: ${NODE_ENV:-development}
   MEOW_ENV: ${MEOW_ENV:-dev}
   MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
   MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
@@ -132,7 +133,7 @@ services:
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
     volumes:
-      - meowai_js_state:/data
+      - meowai_js_rag_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -162,8 +163,9 @@ services:
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowwiki
       MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
+      MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
     volumes:
-      - meowai_js_state:/data
+      - meowai_js_wiki_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8020/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -194,7 +196,7 @@ services:
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
       MEOWGATE_ADMIN_TOKEN: ${MEOWGATE_ADMIN_TOKEN:-meowgate-dev-admin-token}
     volumes:
-      - meowai_js_state:/data
+      - meowai_js_gate_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8095/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -223,10 +225,11 @@ services:
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowflow
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
+      MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
       MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN:-dev-admin-token}
     volumes:
-      - meowai_js_state:/data
+      - meowai_js_flow_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8010/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -251,10 +254,12 @@ services:
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowharness
       MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
+      MEOWHARNESS_HMAC_SECRET: ${MEOWHARNESS_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWHARNESS_DEV_TOKEN: ${MEOWHARNESS_DEV_TOKEN:-dev-eng-token}
       MEOWHARNESS_ADMIN_TOKEN: ${MEOWHARNESS_ADMIN_TOKEN:-dev-admin-token}
+      MEOWHARNESS_ADMIN_BEARER_TOKEN: ${MEOWHARNESS_ADMIN_BEARER_TOKEN:-dev-admin-token}
     volumes:
-      - meowai_js_state:/data
+      - meowai_js_harness_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -297,10 +302,11 @@ services:
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
+      MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
       MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN:-dev-admin-token}
-      MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_BEARER_TOKEN:-meowvoice-dev-token}
-      MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
       MEOWVOICE_HITL_HMAC_SECRET: ${MEOWVOICE_HITL_HMAC_SECRET:-meowvoice-dev-hitl-hmac-secret-32bytes!!}
     healthcheck:
@@ -337,8 +343,10 @@ services:
       MEOWHUB_EGRESS_PROXY_PORT: "8041"
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-admin-token}
       MEOWHUB_SCIM_BEARER_TOKEN: ${MEOWHUB_SCIM_BEARER_TOKEN:-meowhub-dev-scim-token}
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
+      MEOWHUB_HITL_HMAC_SECRET: ${MEOWHUB_HITL_HMAC_SECRET:-meowhub-dev-hitl-hmac-secret-must-be-32bytes!}
       MEOWHUB_VAULT_MASTER_KEY_HEX: ${MEOWHUB_VAULT_MASTER_KEY_HEX:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8040/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -357,11 +365,13 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8041:8041"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub-proxy
       MEOWHUB_HEALTH_PORT: "8041"
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-admin-token}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8041/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -371,8 +381,9 @@ services:
 
   # ============================================================================
   # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000 / :3001)
-  # Note: MeowConsole runs Next.js in NODE_ENV=production; supply strong secrets
-  # via `.env` when running containerized production deployments.
+  # Defaults to `MEOWCONSOLE_RUNTIME_MODE=local_demo` for zero-friction local Compose.
+  # Set `MEOWCONSOLE_RUNTIME_MODE=production` + strong secrets + `MEOWCONSOLE_LOGIN_PASSCODE`
+  # (or trusted OIDC proxy) for strict fail-closed production deployments.
   # ============================================================================
   meowconsole:
     <<: *app-hardening
@@ -410,6 +421,8 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:3000:3000"
     environment:
+      MEOWCONSOLE_RUNTIME_MODE: ${MEOWCONSOLE_RUNTIME_MODE:-local_demo}
+      MEOWCONSOLE_LOGIN_PASSCODE: ${MEOWCONSOLE_LOGIN_PASSCODE:-}
       MEOWRAG_URL: http://meowrag:8000
       MEOWWIKI_URL: http://meowwiki:8020
       MEOWFLOW_URL: http://meowflow:8010
@@ -420,19 +433,25 @@ services:
       NEXT_PUBLIC_APP_ORIGIN: ${NEXT_PUBLIC_APP_ORIGIN:-http://127.0.0.1:3000}
       NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
       MEOWCONSOLE_SQLITE_PATH: /data/meowconsole.db
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
       MEOWGATE_ADMIN_TOKEN: ${MEOWGATE_ADMIN_TOKEN:-meowgate-dev-admin-token}
+      MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
       MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN:-dev-admin-token}
+      MEOWHARNESS_HMAC_SECRET: ${MEOWHARNESS_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWHARNESS_DEV_TOKEN: ${MEOWHARNESS_DEV_TOKEN:-dev-eng-token}
       MEOWHARNESS_ADMIN_TOKEN: ${MEOWHARNESS_ADMIN_TOKEN:-dev-admin-token}
-      MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWHARNESS_ADMIN_BEARER_TOKEN: ${MEOWHARNESS_ADMIN_BEARER_TOKEN:-dev-admin-token}
+      MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
       MEOWVOICE_HITL_HMAC_SECRET: ${MEOWVOICE_HITL_HMAC_SECRET:-meowvoice-dev-hitl-hmac-secret-32bytes!!}
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
+      MEOWHUB_HITL_HMAC_SECRET: ${MEOWHUB_HITL_HMAC_SECRET:-meowhub-dev-hitl-hmac-secret-must-be-32bytes!}
       MEOWCONSOLE_SESSION_SECRET: ${MEOWCONSOLE_SESSION_SECRET:-meowconsole-dev-session-secret-change-in-prod-32b}
       MEOWCONSOLE_HMAC_SECRET: ${MEOWCONSOLE_HMAC_SECRET:-meowconsole-dev-approval-hmac-secret-change-in-prod-32b}
     volumes:
@@ -467,5 +486,9 @@ services:
 volumes:
   meowai_js_pgdata:
   meowai_js_minio:
-  meowai_js_state:
+  meowai_js_rag_state:
+  meowai_js_wiki_state:
+  meowai_js_gate_state:
+  meowai_js_flow_state:
+  meowai_js_harness_state:
   meowai_js_console_state:

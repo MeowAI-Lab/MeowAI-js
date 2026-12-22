@@ -44,6 +44,68 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function rewriteTableRefsOutsideStringLiterals(
+  sql: string,
+  allowedTables: ReadonlySet<string>,
+): string {
+  const segments: Array<{ isLiteral: boolean; text: string }> = [];
+  let buf = "";
+  let inSingle = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (inSingle) {
+      buf += ch;
+      if (ch === "'") {
+        if (i + 1 < sql.length && sql[i + 1] === "'") {
+          buf += sql[i + 1]!;
+          i += 1;
+        } else {
+          segments.push({ isLiteral: true, text: buf });
+          buf = "";
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      if (buf.length > 0) {
+        segments.push({ isLiteral: false, text: buf });
+      }
+      buf = "'";
+      inSingle = true;
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.length > 0) {
+    segments.push({ isLiteral: inSingle, text: buf });
+  }
+
+  const rewritten = segments.map((seg) => {
+    if (seg.isLiteral) {
+      return seg.text;
+    }
+    let out = seg.text;
+    for (const tbl of allowedTables) {
+      const re = new RegExp(
+        `\\b(FROM|JOIN)\\s+${escapeRegExp(tbl)}\\b` +
+          `(\\s+(?:AS\\s+)?(?!WHERE\\b|JOIN\\b|LEFT\\b|RIGHT\\b|INNER\\b|OUTER\\b|CROSS\\b|ON\\b|GROUP\\b|HAVING\\b|ORDER\\b|LIMIT\\b|UNION\\b)[a-zA-Z_][a-zA-Z0-9_]*)?`,
+        "gi",
+      );
+      out = out.replace(re, (_full, kw: string, tail?: string) => {
+        if (tail) {
+          return `${kw} (SELECT * FROM ${tbl} WHERE tenant_id = :_ctx_tenant_id)${tail}`;
+        }
+        return `${kw} (SELECT * FROM ${tbl} WHERE tenant_id = :_ctx_tenant_id) AS ${tbl}`;
+      });
+    }
+    return out;
+  });
+
+  return rewritten.join("");
+}
+
 function stripSingleQuotedLiterals(sql: string): string {
   let out = "";
   let inSingle = false;
@@ -339,21 +401,8 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     await this.validateSql(sql);
     const normalizedSql = sql.trim().replace(/;+$/, "").trim();
 
-    // Check 8 runtime enforcement (dual layer: tenant-scoped SQLite VIEW + explicit subquery rewrite)
-    let scopedSql = normalizedSql;
-    for (const tbl of this.allowedTables) {
-      const re = new RegExp(
-        `\\b(FROM|JOIN)\\s+${escapeRegExp(tbl)}\\b` +
-          `(\\s+(?:AS\\s+)?(?!WHERE\\b|JOIN\\b|LEFT\\b|RIGHT\\b|INNER\\b|OUTER\\b|CROSS\\b|ON\\b|GROUP\\b|HAVING\\b|ORDER\\b|LIMIT\\b|UNION\\b)[a-zA-Z_][a-zA-Z0-9_]*)?`,
-        "gi",
-      );
-      scopedSql = scopedSql.replace(re, (_full, kw: string, tail?: string) => {
-        if (tail) {
-          return `${kw} (SELECT * FROM ${tbl} WHERE tenant_id = :_ctx_tenant_id)${tail}`;
-        }
-        return `${kw} (SELECT * FROM ${tbl} WHERE tenant_id = :_ctx_tenant_id) AS ${tbl}`;
-      });
-    }
+    // Check 8 runtime enforcement (dual layer: tenant-scoped SQLite VIEW + string-literal-safe subquery rewrite)
+    const scopedSql = rewriteTableRefsOutsideStringLiterals(normalizedSql, this.allowedTables);
 
     const bindParams: Record<string, SQLInputValue> = {};
     if (params) {

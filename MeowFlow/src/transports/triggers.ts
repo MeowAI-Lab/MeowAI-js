@@ -3,12 +3,17 @@
  */
 
 import crypto from "node:crypto";
-
-import { SqliteTombstoneRecordStore } from "@meowai/core";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { PolicyDeniedError } from "../domain/errors.js";
 import { PermissionTier } from "../domain/models.js";
 import { type ClockPort, SystemClock } from "../domain/ports.js";
+
+function buildWebhookDedupKey(turnId: string, callId: string): string {
+  return `${turnId.length}:${turnId}:${callId.length}:${callId}`;
+}
 
 export interface SyncRedisSetNxLike {
   set(key: string, value: string, options: { nx: boolean; ex: number }): unknown;
@@ -93,7 +98,7 @@ export class WebhookHmacVerifier {
   private readonly dedupTtlSeconds: number;
   private readonly maxSeenKeys: number;
   private readonly seenKeys = new Map<string, number>();
-  private readonly sqliteStore: SqliteTombstoneRecordStore | null;
+  private sqliteDb: DatabaseSync | null = null;
   private readonly redisClient: SyncRedisSetNxLike | AsyncRedisSetNxLike | null;
   private readonly redisStyle: "auto" | "ioredis" | "node-redis";
 
@@ -112,19 +117,35 @@ export class WebhookHmacVerifier {
     this.maxAgeSeconds = Math.max(1, Math.trunc(options.maxAgeSeconds ?? 300));
     this.clock = options.clock ?? new SystemClock();
     this.requireTimestamp = options.requireTimestamp ?? false;
-    this.dedupTtlSeconds = Math.max(60, Math.trunc(options.dedupTtlSeconds ?? 86_400));
+    this.dedupTtlSeconds = Math.max(1, Math.trunc(options.dedupTtlSeconds ?? 86_400));
     this.maxSeenKeys = Math.max(64, Math.trunc(options.maxSeenKeys ?? 50_000));
-    this.sqliteStore =
-      options.sqlitePath !== undefined && options.sqlitePath !== null
-        ? new SqliteTombstoneRecordStore(options.sqlitePath)
-        : null;
+    if (options.sqlitePath !== undefined && options.sqlitePath !== null) {
+      if (options.sqlitePath !== ":memory:") {
+        fs.mkdirSync(path.dirname(path.resolve(options.sqlitePath)), { recursive: true });
+      }
+      const db = new DatabaseSync(options.sqlitePath);
+      if (options.sqlitePath !== ":memory:") {
+        db.exec("PRAGMA journal_mode = WAL;");
+      }
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS webhook_dedup_markers (
+          dedup_key TEXT PRIMARY KEY,
+          expires_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_webhook_dedup_expires
+          ON webhook_dedup_markers (expires_at_ms);
+      `);
+      this.sqliteDb = db;
+    }
     this.redisClient = options.redisClient ?? null;
     this.redisStyle = options.redisStyle ?? "auto";
   }
 
   public close(): void {
-    if (this.sqliteStore !== null) {
-      this.sqliteStore.close();
+    if (this.sqliteDb !== null) {
+      this.sqliteDb.close();
+      this.sqliteDb = null;
     }
   }
 
@@ -173,13 +194,46 @@ export class WebhookHmacVerifier {
   }
 
   private claimLocalDedupKey(composite: string): boolean {
-    if (this.sqliteStore !== null) {
-      return this.sqliteStore.markDedupOnce({
-        namespace: "webhook_dedup",
-        markerId: composite,
-      });
-    }
     const nowMs = this.clock.nowUtc().getTime();
+    const expiresAtMs = nowMs + this.dedupTtlSeconds * 1000;
+    if (this.sqliteDb !== null) {
+      const db = this.sqliteDb;
+      db.exec("BEGIN IMMEDIATE;");
+      try {
+        // Prune expired TTL entries so the dedup table stays bounded over long uptimes.
+        db.prepare("DELETE FROM webhook_dedup_markers WHERE expires_at_ms <= ?").run(nowMs);
+        const existing = db
+          .prepare("SELECT expires_at_ms FROM webhook_dedup_markers WHERE dedup_key = ?")
+          .get(composite) as { expires_at_ms: number } | undefined;
+        if (existing !== undefined) {
+          db.exec("COMMIT;");
+          return false;
+        }
+        const countRow = db
+          .prepare("SELECT COUNT(*) AS cnt FROM webhook_dedup_markers")
+          .get() as { cnt: number };
+        if (countRow.cnt >= this.maxSeenKeys) {
+          const toEvict = countRow.cnt - this.maxSeenKeys + 1;
+          db.prepare(
+            "DELETE FROM webhook_dedup_markers WHERE dedup_key IN (" +
+              "SELECT dedup_key FROM webhook_dedup_markers ORDER BY expires_at_ms ASC LIMIT ?" +
+              ")",
+          ).run(toEvict);
+        }
+        db.prepare(
+          "INSERT INTO webhook_dedup_markers(dedup_key, expires_at_ms) VALUES (?, ?)",
+        ).run(composite, expiresAtMs);
+        db.exec("COMMIT;");
+        return true;
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+    }
     const existingExp = this.seenKeys.get(composite);
     if (existingExp !== undefined && existingExp > nowMs) {
       return false;
@@ -194,12 +248,12 @@ export class WebhookHmacVerifier {
         this.seenKeys.delete(oldest);
       }
     }
-    this.seenKeys.set(composite, nowMs + this.dedupTtlSeconds * 1000);
+    this.seenKeys.set(composite, expiresAtMs);
     return true;
   }
 
   private claimDedupKey(turnId: string, callId: string): boolean {
-    const composite = `${turnId}:${callId}`;
+    const composite = buildWebhookDedupKey(turnId, callId);
     if (this.redisClient !== null) {
       if (isKnownAsyncRedisClient(this.redisClient)) {
         throw new Error("ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync");
@@ -226,7 +280,7 @@ export class WebhookHmacVerifier {
   }
 
   private async claimDedupKeyAsync(turnId: string, callId: string): Promise<boolean> {
-    const composite = `${turnId}:${callId}`;
+    const composite = buildWebhookDedupKey(turnId, callId);
     if (this.redisClient !== null) {
       const redisKey = `meowflow:webhook:dedup:${composite}`;
       const rawSet = this.redisClient.set as (...args: unknown[]) => unknown;

@@ -121,7 +121,12 @@ export function MCPAppHost({
     if (!originCheck.checked || !originCheck.ok) return;
     let active = true;
     void fetch(`/api/mcp-apps?uri=${encodeURIComponent(resourceUri)}`)
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) {
+          throw new Error(`HTTP_${r.status}`);
+        }
+        return r.json();
+      })
       .then((d: { html?: string }) => {
         if (active && d.html) setCachedHtml(d.html);
       })

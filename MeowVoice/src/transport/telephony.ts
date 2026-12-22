@@ -128,23 +128,29 @@ function twilioSignatureForUrl(
 }
 
 function urlPortVariants(rawUrl: string): string[] {
-  const match = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?/i.exec(rawUrl);
-  if (!match) {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
     return [rawUrl];
   }
-  const scheme = match[1]!.toLowerCase();
-  const netloc = match[2]!;
-  const path = match[3] ?? "";
-  const query = match[4] ?? "";
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    return [rawUrl];
+  }
+  const defaultPort = scheme === "https" ? "443" : "80";
+  const hostBracketed = parsed.hostname;
+  const pathAndQuery = `${parsed.pathname}${parsed.search}`;
   const variants = new Set<string>([rawUrl]);
 
-  if (netloc.includes(":")) {
-    const idx = netloc.lastIndexOf(":");
-    const hostOnly = netloc.slice(0, idx);
-    variants.add(`${scheme}://${hostOnly}${path}${query}`);
+  const escapedHost = hostBracketed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hasExplicitPort =
+    parsed.port.length > 0 || new RegExp(`^https?://${escapedHost}:\\d+`, "i").test(rawUrl);
+
+  if (hasExplicitPort) {
+    variants.add(`${scheme}://${hostBracketed}${pathAndQuery}`);
   } else {
-    const defaultPort = scheme === "https" ? "443" : "80";
-    variants.add(`${scheme}://${netloc}:${defaultPort}${path}${query}`);
+    variants.add(`${scheme}://${hostBracketed}:${defaultPort}${pathAndQuery}`);
   }
   return Array.from(variants);
 }

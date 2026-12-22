@@ -5,7 +5,8 @@
 ## 1. 架构定位（第一性原理）
 - **宏观流程写死，局部能力插拔**：外层确定性状态图 + 持久化引擎锁死鉴权、审批、幂等落库与补偿；中层正交 `CapabilityBus` 插拔全部 Harness 零件；底层按需挂载统一零密钥 `Workspace / Sandbox`。
 - **零框架锁定**：`src/domain/` 严禁引入 Fastify、MCP SDK、Temporal 或任何外部模型 SDK。
-- **异步单一内核**：全核心逻辑均为原生 `async` TypeScript Strict 单一实现。
+- **异步单一内核**：全核心逻辑（含 `LocalWorkspaceFilesystem` 与非 Git `WorkspaceCheckpointer` 热路径）均采用原生 `async` + `node:fs/promises` TypeScript Strict 实现。
+- **持久化后端成熟度**：默认 `SQLiteCheckpointer`（`node:sqlite`）面向单 Worker 持久化部署；`DBOSPostgresRuntime` / `PostgresDbosStore`（PG16 RLS）与 `TemporalDurableRuntime` / `TemporalLiveRuntimeBridge` 为 **Adapter / Experimental**（需外部安装 `pg` / `@temporalio/*` 并按生产环境独立联调）。
 
 ## 2. 不可违背的 10 条工程铁律
 1. **重放确定性**：状态图节点严禁直调 `Date.now()`、`randomUUID()`、`Math.random()` 或直接外部 IO；必须经 `ClockPort`/`IdGenPort`/`RngPort` 与受控 Activity。

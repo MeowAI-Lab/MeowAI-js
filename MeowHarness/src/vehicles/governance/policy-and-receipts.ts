@@ -177,6 +177,38 @@ function hasUnquotedRedirect(cmd: string): boolean {
   return false;
 }
 
+function hasUnquotedSubshellParens(cmd: string): boolean {
+  let inS = false;
+  let inD = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (inS) {
+      if (ch === "'") inS = false;
+      continue;
+    }
+    if (inD) {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inD = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inS = true;
+    } else if (ch === '"') {
+      inD = true;
+    } else if (ch === "(" || ch === ")") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSedInplaceFlag(arg: string): boolean {
   if (arg === "--in-place" || arg.startsWith("--in-place=")) return true;
   if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
@@ -188,12 +220,23 @@ function isSedInplaceFlag(arg: string): boolean {
   return false;
 }
 
-function shlexSplit(segment: string): string[] {
-  const tokens: string[] = [];
+interface ParsedShellToken {
+  readonly value: string;
+  readonly hasUnquotedGlob: boolean;
+  readonly hasExpandableVar: boolean;
+}
+
+function shlexSplitDetailed(segment: string): ParsedShellToken[] {
+  const tokens: ParsedShellToken[] = [];
   let current = "";
   let inSingle = false;
   let inDouble = false;
   let hasToken = false;
+  let hasUnquotedGlob = false;
+  let hasExpandableVar = false;
+
+  const isVarStarter = (ch: string | undefined): boolean =>
+    ch !== undefined && /[A-Za-z0-9_{?*@#!-]/.test(ch);
 
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i]!;
@@ -218,6 +261,9 @@ function shlexSplit(segment: string): string[] {
       } else if (ch === '"') {
         inDouble = false;
       } else {
+        if (ch === "$" && isVarStarter(segment[i + 1])) {
+          hasExpandableVar = true;
+        }
         current += ch;
       }
     } else if (ch === "'") {
@@ -236,11 +282,18 @@ function shlexSplit(segment: string): string[] {
       i += 1;
     } else if (/\s/.test(ch)) {
       if (hasToken) {
-        tokens.push(current);
+        tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar });
         current = "";
         hasToken = false;
+        hasUnquotedGlob = false;
+        hasExpandableVar = false;
       }
     } else {
+      if (ch === "*" || ch === "?" || ch === "[") {
+        hasUnquotedGlob = true;
+      } else if (ch === "$" && isVarStarter(segment[i + 1])) {
+        hasExpandableVar = true;
+      }
       current += ch;
       hasToken = true;
     }
@@ -250,9 +303,21 @@ function shlexSplit(segment: string): string[] {
     throw new Error("Unclosed quote");
   }
   if (hasToken) {
-    tokens.push(current);
+    tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar });
   }
   return tokens;
+}
+
+const ENV_OPTION_WITH_ARG = new Set(["-u", "--unset", "-C", "--chdir"]);
+const SHELL_WRAPPER_VERBS = new Set(["command", "exec", "nohup", "time"]);
+
+function tokenTouchesProtectedPath(tok: string): boolean {
+  if (isProtectedPath(tok)) return true;
+  const eqIdx = tok.indexOf("=");
+  if (eqIdx >= 0 && eqIdx + 1 < tok.length) {
+    if (isProtectedPath(tok.slice(eqIdx + 1))) return true;
+  }
+  return false;
 }
 
 /**
@@ -324,7 +389,8 @@ export class ShellAstGuard {
       command.includes("$(") ||
       command.includes("`") ||
       command.includes("<(") ||
-      command.includes(">(")
+      command.includes(">(") ||
+      hasUnquotedSubshellParens(command)
     ) {
       return createPolicyDecision({
         action: PolicyAction.DENY,
@@ -353,9 +419,9 @@ export class ShellAstGuard {
 
     const verdicts: PolicyDecision[] = [];
     for (const seg of segs) {
-      let toks: string[];
+      let parsedToks: ParsedShellToken[];
       try {
-        toks = shlexSplit(seg);
+        parsedToks = shlexSplitDetailed(seg);
       } catch {
         return createPolicyDecision({
           action: PolicyAction.DENY,
@@ -364,10 +430,13 @@ export class ShellAstGuard {
           bypass_immune: true,
         });
       }
+      const toks = parsedToks.map((t) => t.value);
       let idx = 0;
       while (idx < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(toks[idx]!)) {
         const assignTok = toks[idx]!;
-        const envName = assignTok.slice(0, assignTok.indexOf("="));
+        const eqIdx = assignTok.indexOf("=");
+        const envName = assignTok.slice(0, eqIdx);
+        const envVal = assignTok.slice(eqIdx + 1);
         if (isDangerousEnvName(envName)) {
           return createPolicyDecision({
             action: PolicyAction.DENY,
@@ -376,32 +445,132 @@ export class ShellAstGuard {
             bypass_immune: true,
           });
         }
+        if (envVal && isProtectedPath(envVal)) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "SHELL_PROTECTED_PATH",
+            reason: `Protected path '${envVal}' in assignment '${envName}'.`,
+            bypass_immune: true,
+          });
+        }
         idx += 1;
       }
-      if (idx >= toks.length) continue;
+      if (idx >= toks.length) {
+        // Standalone assignment segment (e.g. `F=foo`) MUST NOT silently get ALLOW!
+        verdicts.push(
+          createPolicyDecision({
+            action: PolicyAction.ASK,
+            rule_id: "SHELL_ASSIGNMENT_ASK",
+            reason: "Standalone shell variable assignment requires approval.",
+          }),
+        );
+        continue;
+      }
+
+      // Unwrap `env [opts] [K=V ...] <cmd>` and shell wrappers (`command`, `exec`, `nohup`, `time`)
+      while (idx < toks.length) {
+        const curVerb = path.posix.basename(toks[idx]!).toLowerCase();
+        if (curVerb === "env") {
+          let cursor = idx + 1;
+          let endOpts = false;
+          let foundWrapped = false;
+          while (cursor < toks.length) {
+            const a = toks[cursor]!;
+            if (!endOpts && (a === "--" || a === "-")) {
+              endOpts = true;
+              cursor += 1;
+              continue;
+            }
+            if (!endOpts && (a === "-S" || a.startsWith("--split-string"))) {
+              const splitPayload = a.startsWith("--split-string=")
+                ? a.slice("--split-string=".length)
+                : (toks[cursor + 1] ?? "");
+              if (splitPayload) {
+                const nested = this.inspectCommand(splitPayload);
+                if (nested.action === PolicyAction.DENY) {
+                  return nested;
+                }
+              }
+              return createPolicyDecision({
+                action: PolicyAction.DENY,
+                rule_id: "SHELL_ENV_SPLIT_DENY",
+                reason: "env -S / --split-string wrapper denied.",
+                bypass_immune: true,
+              });
+            }
+            if (!endOpts && ENV_OPTION_WITH_ARG.has(a)) {
+              const nextVal = toks[cursor + 1];
+              if (nextVal !== undefined && tokenTouchesProtectedPath(nextVal)) {
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_PROTECTED_PATH",
+                  reason: `Protected path '${nextVal}' in env option.`,
+                  bypass_immune: true,
+                });
+              }
+              cursor += 2;
+              continue;
+            }
+            if (!endOpts && a.startsWith("-")) {
+              cursor += 1;
+              continue;
+            }
+            if (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(a)) {
+              const eqIdx = a.indexOf("=");
+              const envName = a.slice(0, eqIdx);
+              const envVal = a.slice(eqIdx + 1);
+              if (isDangerousEnvName(envName)) {
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_DANGEROUS_ENV",
+                  reason: `Dangerous environment prefix '${envName}' denied.`,
+                  bypass_immune: true,
+                });
+              }
+              if (envVal && isProtectedPath(envVal)) {
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_PROTECTED_PATH",
+                  reason: `Protected path '${envVal}' in env assignment '${envName}'.`,
+                  bypass_immune: true,
+                });
+              }
+              cursor += 1;
+              continue;
+            }
+            // Reached the actual wrapped command invoked by `env`
+            idx = cursor;
+            foundWrapped = true;
+            break;
+          }
+          if (!foundWrapped) {
+            break;
+          }
+          continue;
+        }
+        if (SHELL_WRAPPER_VERBS.has(curVerb)) {
+          let cursor = idx + 1;
+          while (cursor < toks.length && toks[cursor]!.startsWith("-")) {
+            if (toks[cursor] === "--") {
+              cursor += 1;
+              break;
+            }
+            cursor += 1;
+          }
+          if (cursor < toks.length) {
+            idx = cursor;
+            continue;
+          }
+        }
+        break;
+      }
 
       const verbRaw = toks[idx]!;
       const verb = path.posix.basename(verbRaw).toLowerCase();
       const args = toks.slice(idx + 1);
 
-      if (verb === "env") {
-        for (const a of args) {
-          if (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(a)) {
-            const envName = a.slice(0, a.indexOf("="));
-            if (isDangerousEnvName(envName)) {
-              return createPolicyDecision({
-                action: PolicyAction.DENY,
-                rule_id: "SHELL_DANGEROUS_ENV",
-                reason: `Dangerous environment prefix '${envName}' denied.`,
-                bypass_immune: true,
-              });
-            }
-          }
-        }
-      }
-
       for (const tok of toks.slice(idx)) {
-        if (isProtectedPath(tok)) {
+        if (tokenTouchesProtectedPath(tok)) {
           return createPolicyDecision({
             action: PolicyAction.DENY,
             rule_id: "SHELL_PROTECTED_PATH",
@@ -431,15 +600,29 @@ export class ShellAstGuard {
           }
         }
       }
+
+      const hasDynamicExpansion = parsedToks
+        .slice(idx)
+        .some((t) => t.hasExpandableVar || t.hasUnquotedGlob);
       const prefixAllowed = this.allowed_prefixes.some((p) => seg === p || seg.startsWith(`${p} `));
       if (READONLY_VERBS.has(verb) || prefixAllowed) {
-        verdicts.push(
-          createPolicyDecision({
-            action: PolicyAction.ALLOW,
-            rule_id: "SHELL_RO_ALLOW",
-            reason: "Read-only.",
-          }),
-        );
+        if (hasDynamicExpansion) {
+          verdicts.push(
+            createPolicyDecision({
+              action: PolicyAction.ASK,
+              rule_id: "SHELL_DYNAMIC_EXPANSION_ASK",
+              reason: `Unexpanded shell variable or glob wildcard in '${verb}' requires approval.`,
+            }),
+          );
+        } else {
+          verdicts.push(
+            createPolicyDecision({
+              action: PolicyAction.ALLOW,
+              rule_id: "SHELL_RO_ALLOW",
+              reason: "Read-only.",
+            }),
+          );
+        }
       } else {
         verdicts.push(
           createPolicyDecision({

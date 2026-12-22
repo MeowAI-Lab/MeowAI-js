@@ -22,7 +22,7 @@ const CTRL_BIDI_RE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0
 // eslint-disable-next-line no-control-regex
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const SPECIAL_TOKS = ["<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>"] as const;
-const MD_IMG_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/;
+const MD_IMG_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/i;
 const URL_RE = /https?:\/\/[^\s)"'<>]+/g;
 const INJECTION_RES: readonly RegExp[] = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
@@ -173,13 +173,31 @@ export class FailClosedPiiGateway {
 function scrubUntrustedValue(
   value: unknown,
   scrubber: SecretScrubber,
+  pii: FailClosedPiiGateway,
   activeStack: WeakSet<object> = new WeakSet(),
 ): unknown {
   if (typeof value === "string") {
-    return scrubber.scrub(sanitizeUntrustedText(value));
+    return pii.maskForModel(scrubber.scrub(sanitizeUntrustedText(value)));
   }
   if (value === null || typeof value !== "object") {
     return value;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (Buffer.isBuffer(value)) {
+    const decoded = value.toString("utf8");
+    const isUtf8Text = !value.includes(0) && Buffer.from(decoded, "utf8").equals(value);
+    if (isUtf8Text) {
+      const cleaned = pii.maskForModel(scrubber.scrub(sanitizeUntrustedText(decoded)));
+      if (cleaned !== decoded) {
+        return Buffer.from(cleaned, "utf8");
+      }
+    }
+    return Buffer.from(value);
+  }
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value);
   }
   if (activeStack.has(value)) {
     return "[Circular]";
@@ -187,12 +205,29 @@ function scrubUntrustedValue(
   activeStack.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => scrubUntrustedValue(item, scrubber, activeStack));
+      return value.map((item) => scrubUntrustedValue(item, scrubber, pii, activeStack));
+    }
+    if (value instanceof Map) {
+      const outMap = new Map<unknown, unknown>();
+      for (const [k, v] of value.entries()) {
+        outMap.set(
+          scrubUntrustedValue(k, scrubber, pii, activeStack),
+          scrubUntrustedValue(v, scrubber, pii, activeStack),
+        );
+      }
+      return outMap;
+    }
+    if (value instanceof Set) {
+      const outSet = new Set<unknown>();
+      for (const item of value.values()) {
+        outSet.add(scrubUntrustedValue(item, scrubber, pii, activeStack));
+      }
+      return outSet;
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const cleanKey = scrubber.scrub(sanitizeUntrustedText(k));
-      out[cleanKey] = scrubUntrustedValue(v, scrubber, activeStack);
+      out[cleanKey] = scrubUntrustedValue(v, scrubber, pii, activeStack);
     }
     return out;
   } finally {
@@ -202,7 +237,16 @@ function scrubUntrustedValue(
 
 function safeJsonInspect(value: unknown): string {
   try {
-    return JSON.stringify(value) ?? "";
+    return (
+      JSON.stringify(value, (_k, val: unknown) => {
+        if (val instanceof Date) return val.toISOString();
+        if (Buffer.isBuffer(val)) return val.toString("utf8");
+        if (val instanceof Map) return [...val.entries()];
+        if (val instanceof Set) return [...val.values()];
+        if (typeof val === "bigint") return val.toString();
+        return val;
+      }) ?? ""
+    );
   } catch {
     return String(value);
   }
@@ -277,10 +321,10 @@ export class FidesGuard {
 
   public sanitizeToolResult(result: ToolResult): ToolResult {
     this.current_taint = this.current_taint.join(result.taint);
-    const cleanData = scrubUntrustedValue(result.envelope.data, this.scrubber);
+    const cleanData = scrubUntrustedValue(result.envelope.data, this.scrubber, this.pii);
     const cleanHint =
       typeof result.envelope.hint === "string"
-        ? this.scrubber.scrub(sanitizeUntrustedText(result.envelope.hint))
+        ? this.pii.maskForModel(this.scrubber.scrub(sanitizeUntrustedText(result.envelope.hint)))
         : result.envelope.hint;
     const serializedData = safeJsonInspect(cleanData);
     const inspectionText = cleanHint ? `${serializedData}\n${cleanHint}` : serializedData;
@@ -366,8 +410,7 @@ export class FidesGuard {
         taint: response.message.taint,
         pinned: response.message.pinned,
       }),
-      stop_reason:
-        response.stop_reason === StopReason.TOOL_USE ? StopReason.REFUSAL : response.stop_reason,
+      stop_reason: StopReason.REFUSAL,
       usage: response.usage,
     });
   }

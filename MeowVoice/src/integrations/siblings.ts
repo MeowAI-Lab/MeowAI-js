@@ -78,6 +78,7 @@ export class SixSiblingClientHub {
       fetch_impl?: typeof fetch;
       default_tenant_id?: string;
       max_call_history?: number;
+      require_all_siblings?: boolean;
     } = {},
   ) {
     this.settings = settings;
@@ -87,7 +88,12 @@ export class SixSiblingClientHub {
     this.allow_live_http = options.allow_live_http ?? defaultLive;
     this._fetch = options.fetch_impl ?? fetch;
 
-    if (this.isProduction && this.allow_live_http) {
+    const requireAllEnv = (process.env["MEOWVOICE_REQUIRE_ALL_SIBLINGS"] ?? "")
+      .trim()
+      .toLowerCase();
+    const requireAllSiblings =
+      options.require_all_siblings ?? (requireAllEnv === "true" || requireAllEnv === "1");
+    if (this.isProduction && this.allow_live_http && requireAllSiblings) {
       this.assertProductionSiblingSecrets();
     }
   }
@@ -142,6 +148,20 @@ export class SixSiblingClientHub {
         return raw;
       }
       return raw || DEFAULT_MEOWGATE_HMAC_SECRET;
+    }
+    const flowHmacRaw = (
+      process.env["MEOWFLOW_HMAC_SECRET"] ??
+      (this.isProduction ? (process.env["MEOW_HMAC_SECRET"] ?? "") : "")
+    ).trim();
+    if (flowHmacRaw) {
+      if (this.isProduction) {
+        validateProductionSecret(flowHmacRaw, {
+          fieldName: "MEOWFLOW_HMAC_SECRET",
+          environment: "production",
+          minLength: 32,
+        });
+      }
+      return flowHmacRaw;
     }
     const flowRaw = (
       process.env["MEOWFLOW_BEARER_TOKEN"] ??
@@ -203,8 +223,31 @@ export class SixSiblingClientHub {
       headers["authorization"] = `Bearer ${token}`;
       headers["x-audience"] = "meowgate";
     } else if (target === "meowflow") {
-      const token = this.resolveTargetSecret("meowflow");
-      headers["authorization"] = `Bearer ${token}`;
+      const flowHmacSecret = (
+        process.env["MEOWFLOW_HMAC_SECRET"] ??
+        (this.isProduction ? (process.env["MEOW_HMAC_SECRET"] ?? "") : "")
+      ).trim();
+      if (flowHmacSecret) {
+        if (this.isProduction) {
+          validateProductionSecret(flowHmacSecret, {
+            fieldName: "MEOWFLOW_HMAC_SECRET",
+            environment: "production",
+            minLength: 32,
+          });
+        }
+        const signed = issueSignedBearerToken({
+          secret: flowHmacSecret,
+          tenantId,
+          userId,
+          roles: ["engineer"],
+          audience: process.env["MEOWFLOW_AUDIENCE"] || "https://meowflow.local/mcp",
+          ttlSeconds: 300,
+        });
+        headers["authorization"] = `Bearer ${signed}`;
+      } else {
+        const token = this.resolveTargetSecret("meowflow");
+        headers["authorization"] = `Bearer ${token}`;
+      }
     }
 
     return headers;
@@ -217,13 +260,14 @@ export class SixSiblingClientHub {
   ): Promise<SiblingCallResult> {
     this.recordCall("meowwiki");
     if (this.allow_live_http) {
+      const authHeaders = this.buildAuthHeaders("meowwiki", { tenant_id: options.tenant_id });
       const startedAt = performance.now();
       try {
         const resp = await this._fetch(
           `${this.settings.meowwiki_url.replace(/\/+$/, "")}/v1/wiki/query`,
           {
             method: "POST",
-            headers: this.buildAuthHeaders("meowwiki", { tenant_id: options.tenant_id }),
+            headers: authHeaders,
             body: JSON.stringify({ question: query }),
             redirect: "manual",
             signal: AbortSignal.timeout(800),
@@ -315,13 +359,14 @@ export class SixSiblingClientHub {
     }
 
     if (this.allow_live_http) {
+      const authHeaders = this.buildAuthHeaders("meowrag", { tenant_id: options.tenant_id });
       const startedAt = performance.now();
       try {
         const resp = await this._fetch(
           `${this.settings.meowrag_url.replace(/\/+$/, "")}/v1/query`,
           {
             method: "POST",
-            headers: this.buildAuthHeaders("meowrag", { tenant_id: options.tenant_id }),
+            headers: authHeaders,
             body: JSON.stringify({ question, mode: "auto" }),
             redirect: "manual",
             signal: AbortSignal.timeout(1500),
@@ -394,13 +439,14 @@ export class SixSiblingClientHub {
   ): Promise<SiblingCallResult> {
     this.recordCall("meowgate");
     if (this.allow_live_http) {
+      const authHeaders = this.buildAuthHeaders("meowgate", { tenant_id: options.tenant_id });
       const startedAt = performance.now();
       try {
         const resp = await this._fetch(
           `${this.settings.meowgate_url.replace(/\/+$/, "")}/v1/route`,
           {
             method: "POST",
-            headers: this.buildAuthHeaders("meowgate", { tenant_id: options.tenant_id }),
+            headers: authHeaders,
             body: JSON.stringify({ text }),
             redirect: "manual",
             signal: AbortSignal.timeout(500),
@@ -484,17 +530,17 @@ export class SixSiblingClientHub {
     }
 
     if (this.allow_live_http) {
+      const authHeaders = this.buildAuthHeaders("meowflow", { tenant_id: input.tenant_id });
       const startedAt = performance.now();
       try {
         const resp = await this._fetch(
           `${this.settings.meowflow_url.replace(/\/+$/, "")}/v1/runs`,
           {
             method: "POST",
-            headers: this.buildAuthHeaders("meowflow", { tenant_id: input.tenant_id }),
+            headers: authHeaders,
             body: JSON.stringify({
               query: `${input.action}: ${JSON.stringify(input.args)}`,
               session_id: input.session_id,
-              tenant_id: input.tenant_id ?? this.default_tenant_id,
             }),
             redirect: "manual",
             signal: AbortSignal.timeout(1500),

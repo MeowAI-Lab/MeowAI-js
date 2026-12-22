@@ -190,7 +190,11 @@ export class WsConnectionGovernor {
 
   private verifyEphemeralStreamToken(
     token: string,
-    options: { session_id?: string | null; now_ts?: number | null } = {},
+    options: {
+      session_id?: string | null;
+      now_ts?: number | null;
+      ignore_expiry_for_live_stream?: boolean;
+    } = {},
   ): boolean {
     const parts = token.split(".");
     if (parts.length !== 3 || parts[0] !== "vst1") {
@@ -218,7 +222,10 @@ export class WsConnectionGovernor {
       return false;
     }
     const now = options.now_ts ?? Math.floor(Date.now() / 1000);
-    if (typeof data["exp"] !== "number" || !Number.isInteger(data["exp"]) || now >= data["exp"]) {
+    if (typeof data["exp"] !== "number" || !Number.isInteger(data["exp"])) {
+      return false;
+    }
+    if (!options.ignore_expiry_for_live_stream && now >= data["exp"]) {
       return false;
     }
     if (options.session_id != null && data["sid"] !== options.session_id) {
@@ -314,7 +321,14 @@ export class WsConnectionGovernor {
   public checkLiveSession(
     state: WsConnectionGuardState,
     presentedToken: string,
-    options: { now_mono?: number | null; session_id?: string | null; tenant_id?: string | null } = {},
+    options: {
+      now_mono?: number | null;
+      now_ts?: number | null;
+      session_id?: string | null;
+      tenant_id?: string | null;
+      allow_live_carrier_stream?: boolean;
+      is_session_active?: (() => boolean) | null;
+    } = {},
   ): void {
     const ts = options.now_mono ?? nowMonotonicSeconds();
     if (ts - state.connected_at >= this.hard_session_max_seconds) {
@@ -324,13 +338,31 @@ export class WsConnectionGovernor {
         4408,
       );
     }
+    if (options.is_session_active && !options.is_session_active()) {
+      throw new WsSecurityError(
+        "WS_SESSION_INACTIVE_OR_KILLED",
+        "Voice session closed or kill switch active",
+        4401,
+      );
+    }
     if (ts - state.last_reauth_at >= this.reauth_interval_seconds) {
-      if (
-        !this.checkTokenValid(presentedToken, {
-          session_id: options.session_id,
-          tenant_id: options.tenant_id,
-        })
-      ) {
+      const isLiveCarrierStreamToken =
+        Boolean(options.allow_live_carrier_stream) &&
+        state.authenticated &&
+        presentedToken.startsWith("vst1.");
+      const tokenStillValid = isLiveCarrierStreamToken
+        ? !this._revoked_tokens.has(presentedToken) &&
+          this.verifyEphemeralStreamToken(presentedToken, {
+            session_id: options.session_id,
+            now_ts: options.now_ts,
+            ignore_expiry_for_live_stream: true,
+          })
+        : this.checkTokenValid(presentedToken, {
+            session_id: options.session_id,
+            tenant_id: options.tenant_id,
+            now_ts: options.now_ts,
+          });
+      if (!tokenStillValid) {
         throw new WsSecurityError(
           "WS_REAUTH_FAILED",
           "Session token revoked during periodic live check_auth()",

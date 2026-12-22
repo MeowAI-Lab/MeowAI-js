@@ -886,9 +886,10 @@ describe("Wave R2 MeowGate Hardening Regressions", () => {
         },
       },
     );
+    // Non-reasoning model requests logprobs & top_logprobs and returns parsed first_token_logprobs
     const lpResp = await oaiTransport.invoke({
       provider: ProviderName.OPENAI,
-      model: "o3-mini",
+      model: "gpt-4o-mini",
       systemPrompt: "sys",
       userPrompt: "usr",
       temperature: null,
@@ -896,7 +897,24 @@ describe("Wave R2 MeowGate Hardening Regressions", () => {
     });
     expect("temperature" in lastReqBody).toBe(false);
     expect(lastReqBody["logprobs"]).toBe(true);
+    expect(lastReqBody["top_logprobs"]).toBe(5);
     expect(lpResp.first_token_logprobs).toEqual({ A: -0.05, B: -2.8 });
+
+    // Reasoning model o3-mini omits temperature, omits logprobs/top_logprobs, and uses max_completion_tokens
+    await oaiTransport.invoke({
+      provider: ProviderName.OPENAI,
+      model: "o3-mini",
+      systemPrompt: "sys",
+      userPrompt: "usr",
+      temperature: 0.7,
+      maxTokens: 256,
+      requestLogprobs: true,
+    });
+    expect("temperature" in lastReqBody).toBe(false);
+    expect("logprobs" in lastReqBody).toBe(false);
+    expect("top_logprobs" in lastReqBody).toBe(false);
+    expect("max_tokens" in lastReqBody).toBe(false);
+    expect(lastReqBody["max_completion_tokens"]).toBe(256);
 
     const refResp = await oaiTransport.invoke({
       provider: ProviderName.OPENAI,
@@ -928,27 +946,41 @@ describe("Wave R2 MeowGate Hardening Regressions", () => {
     const userTok = issueGateBearerToken({ tenantId: "t1", userId: "u1" });
     const adminHdr = { authorization: `Bearer ${DEFAULT_DEV_GATE_ADMIN_TOKEN}` };
     try {
-      // IPv6 host [::1]:8095 is allowed
+      // IPv6 host [::1]:8095 is allowed on API routes
       const ipv6Ok = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/v1/health",
         headers: { host: "[::1]:8095" },
       });
       expect(ipv6Ok.statusCode).toBe(200);
 
-      // Whitespace/empty Host header & malformed Host fail closed with 403
+      // Whitespace/empty Host header & malformed Host fail closed with 403 on API routes
       const emptyHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/v1/health",
         headers: { host: "   " },
       });
       expect(emptyHost.statusCode).toBe(403);
       const badHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/v1/health",
         headers: { host: "invalid host!!" },
       });
       expect(badHost.statusCode).toBe(403);
+
+      // K8s kubelet Pod-IP probes on GET /healthz & GET /readyz are exempt from Host DNS-rebinding guard
+      const podProbeHealth = await app.inject({
+        method: "GET",
+        url: "/healthz",
+        headers: { host: "10.244.1.9:8095" },
+      });
+      expect(podProbeHealth.statusCode).toBe(200);
+      const podProbeReady = await app.inject({
+        method: "GET",
+        url: "/readyz",
+        headers: { host: "10.244.1.9:8095" },
+      });
+      expect(podProbeReady.statusCode).toBe(200);
 
       // TOOL_SHEDDING default sheds extraction lane -> /v1/extract/compliance returns 403
       await app.inject({

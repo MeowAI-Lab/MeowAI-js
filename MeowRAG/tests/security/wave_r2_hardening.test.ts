@@ -228,14 +228,14 @@ describe("Wave R2 Hardening Regression Suite (MeowRAG)", () => {
     try {
       const ipv6Ok = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/oauth-protected-resource",
         headers: { host: "[::1]:8000" },
       });
       expect(ipv6Ok.statusCode).toBe(200);
 
       const emptyHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/oauth-protected-resource",
         headers: { host: "   " },
       });
       expect(emptyHost.statusCode).toBe(403);

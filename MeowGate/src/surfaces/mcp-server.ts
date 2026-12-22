@@ -28,6 +28,15 @@ function toolResult(payload: Record<string, unknown>) {
   };
 }
 
+export function normalizeMcpRiskTier(raw: string | undefined): RiskTier {
+  const norm = (raw ?? "medium").trim().toLowerCase();
+  if (norm === "low") return RiskTier.LOW;
+  if (norm === "medium") return RiskTier.MEDIUM;
+  if (norm === "high") return RiskTier.HIGH;
+  // Fail closed to HIGH for unknown/unrecognized risk tiers (never downgrade "critical" etc. to MEDIUM).
+  return RiskTier.HIGH;
+}
+
 export function createStatelessMcpServer(
   sidecar: MeowGateSidecar,
   principal?: Principal | null,
@@ -101,12 +110,7 @@ export function createStatelessMcpServer(
       annotations: READONLY_TOOL_ANNOTATIONS,
     },
     async ({ trusted_user_intent, proposed_action, proposed_args, risk_tier }) => {
-      const rt =
-        risk_tier === "low"
-          ? RiskTier.LOW
-          : risk_tier === "high"
-            ? RiskTier.HIGH
-            : RiskTier.MEDIUM;
+      const rt = normalizeMcpRiskTier(risk_tier);
       const [verdict, tp] = await sidecar.guardActionBlind({
         trustedUserIntent: trusted_user_intent,
         proposedAction: proposed_action,

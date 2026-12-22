@@ -68,14 +68,30 @@ export function createApp(
   app.decorate("service", svc);
 
   // Register standard HTTP governance FIRST so unauthenticated /mcp floods hit 429 rate-limiting.
+  const metricsBearerToken =
+    (
+      process.env["MEOWHARNESS_METRICS_BEARER_TOKEN"] ??
+      process.env["MEOW_METRICS_BEARER_TOKEN"] ??
+      ""
+    ).trim() || undefined;
   installStandardHttpGovernance(app, {
     serviceName: "MeowHarness",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     killSwitchProvider: () => svc.control_plane.level,
+    environment: svc.settings.environment,
+    metricsBearerToken,
   });
 
-  // DNS Rebinding Guard: reject missing/empty or untrusted Host headers on all REST & MCP endpoints (fail-closed).
+  // DNS Rebinding Guard: reject missing/empty or untrusted Host headers on all REST & MCP endpoints (fail-closed),
+  // while exempting GET /healthz and GET /readyz for Kubernetes kubelet Pod-IP probes.
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const reqPath = (request.url.split("?")[0] ?? "").trim();
+    if (
+      request.method.toUpperCase() === "GET" &&
+      (reqPath === "/healthz" || reqPath === "/readyz")
+    ) {
+      return undefined;
+    }
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
     const hostName = rawHost.startsWith("[")
       ? (rawHost.slice(1).split("]")[0]?.trim().toLowerCase() ?? "")

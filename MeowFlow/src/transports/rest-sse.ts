@@ -144,7 +144,7 @@ export function registerFlowRestRoutes(
         return reply.code(422).send({ detail: parsed.error.message });
       }
       try {
-        return await service.aresumeRun({
+        const resumed = await service.aresumeRun({
           principal,
           runId: request.params.run_id,
           ticketId: parsed.data.ticket_id,
@@ -152,6 +152,16 @@ export function registerFlowRestRoutes(
           reason: parsed.data.reason,
           responseText: parsed.data.response_text,
         });
+        const activeTicketId =
+          resumed.pending_interrupt &&
+          typeof resumed.pending_interrupt["ticket_id"] === "string"
+            ? resumed.pending_interrupt["ticket_id"]
+            : parsed.data.ticket_id;
+        return {
+          ...resumed,
+          final_output: resumed.answer,
+          ticket_id: activeTicketId,
+        };
       } catch (err) {
         if (err instanceof PolicyDeniedError) {
           return reply.code(403).send({ detail: err.message });
@@ -188,8 +198,41 @@ export function registerFlowRestRoutes(
 
       const chunks: string[] = [": ping\n\n"];
       for (const evt of events) {
+        let wireData: Record<string, unknown> = { ...evt };
+        if (evt.event_type === "interrupt_required") {
+          const p = evt.payload;
+          const nested =
+            p["payload"] && typeof p["payload"] === "object" && !Array.isArray(p["payload"])
+              ? (p["payload"] as Record<string, unknown>)
+              : {};
+          const toolName =
+            typeof p["tool_name"] === "string" && p["tool_name"].trim()
+              ? p["tool_name"]
+              : typeof nested["tool_name"] === "string" && nested["tool_name"].trim()
+                ? nested["tool_name"]
+                : typeof nested["action"] === "string" && nested["action"].trim()
+                  ? nested["action"]
+                  : typeof p["node_name"] === "string"
+                    ? p["node_name"]
+                    : null;
+          const argsVal =
+            p["args"] && typeof p["args"] === "object" && !Array.isArray(p["args"])
+              ? p["args"]
+              : nested["args"] &&
+                  typeof nested["args"] === "object" &&
+                  !Array.isArray(nested["args"])
+                ? nested["args"]
+                : nested;
+          wireData = {
+            ...evt,
+            ticket_id: typeof p["ticket_id"] === "string" ? p["ticket_id"] : null,
+            tool_name: toolName,
+            args: argsVal,
+            action_digest: typeof p["action_digest"] === "string" ? p["action_digest"] : null,
+          };
+        }
         chunks.push(
-          `id: ${evt.seq}\nevent: ${evt.event_type}\ndata: ${JSON.stringify(evt)}\n\n`,
+          `id: ${evt.seq}\nevent: ${evt.event_type}\ndata: ${JSON.stringify(wireData)}\n\n`,
         );
       }
       return reply

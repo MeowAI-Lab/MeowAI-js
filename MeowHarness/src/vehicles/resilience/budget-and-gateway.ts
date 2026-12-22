@@ -81,24 +81,82 @@ export class ModelPrice {
   }
 }
 
+export interface ModelPricingRegistryOptions {
+  defaultFallbackPrice?: ModelPrice | null;
+}
+
+export interface DefaultPricingOptions {
+  defaultFallbackPrice?: ModelPrice | null;
+  extraModels?: readonly string[];
+  extraPrices?: Record<string, ModelPrice>;
+}
+
 export class ModelPricingRegistry {
   private readonly prices = new Map<string, ModelPrice>();
+  private readonly defaultFallbackPrice: ModelPrice | null;
 
-  public constructor(prices?: Record<string, ModelPrice> | null) {
+  public constructor(
+    prices?: Record<string, ModelPrice> | null,
+    options: ModelPricingRegistryOptions = {},
+  ) {
     for (const [k, v] of Object.entries(prices ?? {})) {
       this.prices.set(k, v);
     }
+    this.defaultFallbackPrice = options.defaultFallbackPrice ?? null;
+  }
+
+  public register(model: string, price: ModelPrice): this {
+    const cleaned = model.trim();
+    if (cleaned) {
+      this.prices.set(cleaned, price);
+    }
+    return this;
+  }
+
+  public has(model: string): boolean {
+    const direct = this.resolveRegistered(model);
+    return direct !== null || this.defaultFallbackPrice !== null;
+  }
+
+  private resolveRegistered(model: string): ModelPrice | null {
+    const direct = this.prices.get(model);
+    if (direct) return direct;
+    const trimmed = model.trim();
+    const directTrimmed = this.prices.get(trimmed);
+    if (directTrimmed) return directTrimmed;
+
+    // Normalize optional provider prefix (e.g. "openai/gpt-4o-mini" -> "gpt-4o-mini")
+    const slashIdx = trimmed.indexOf("/");
+    const candidate = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+    const normalized = candidate.toLowerCase();
+    const byNorm = this.prices.get(normalized);
+    if (byNorm) return byNorm;
+
+    // Support dated snapshot suffixes for known standard models (e.g. "gpt-4o-mini-2024-07-18")
+    let bestKey = "";
+    let bestPrice: ModelPrice | null = null;
+    for (const [key, price] of this.prices.entries()) {
+      const lk = key.toLowerCase();
+      if (normalized.startsWith(`${lk}-`) && lk.length > bestKey.length) {
+        bestKey = lk;
+        bestPrice = price;
+      }
+    }
+    return bestPrice;
   }
 
   public get(model: string): ModelPrice {
-    const price = this.prices.get(model);
-    if (!price) {
-      throw new UnpricedModelError(model);
+    const price = this.resolveRegistered(model);
+    if (price) {
+      return price;
     }
-    return price;
+    if (this.defaultFallbackPrice !== null) {
+      return this.defaultFallbackPrice;
+    }
+    throw new UnpricedModelError(model);
   }
 
-  public static default(): ModelPricingRegistry {
+  public static default(options: DefaultPricingOptions = {}): ModelPricingRegistry {
     const frontier = new ModelPrice({
       inputPerM: Rational.of(3, 1),
       outputPerM: Rational.of(15, 1),
@@ -117,14 +175,130 @@ export class ModelPricingRegistry {
       cacheReadPerM: Rational.of(42, 1000),
       cacheWritePerM: Rational.of(42, 1000),
     });
-    return new ModelPricingRegistry({
+
+    // Standard OpenAI model pricing (exact Rational USD per 1M tokens)
+    const gpt4o = new ModelPrice({
+      inputPerM: Rational.of(5, 2), // $2.50 / 1M
+      outputPerM: Rational.of(10, 1), // $10.00 / 1M
+      cacheReadPerM: Rational.of(5, 4), // $1.25 / 1M
+      cacheWritePerM: Rational.of(5, 2),
+    });
+    const gpt4oMini = new ModelPrice({
+      inputPerM: Rational.of(3, 20), // $0.15 / 1M
+      outputPerM: Rational.of(3, 5), // $0.60 / 1M
+      cacheReadPerM: Rational.of(3, 40), // $0.075 / 1M
+      cacheWritePerM: Rational.of(3, 20),
+    });
+    const gpt41 = new ModelPrice({
+      inputPerM: Rational.of(2, 1), // $2.00 / 1M
+      outputPerM: Rational.of(8, 1), // $8.00 / 1M
+      cacheReadPerM: Rational.of(1, 2), // $0.50 / 1M
+      cacheWritePerM: Rational.of(2, 1),
+    });
+    const gpt41Mini = new ModelPrice({
+      inputPerM: Rational.of(2, 5), // $0.40 / 1M
+      outputPerM: Rational.of(8, 5), // $1.60 / 1M
+      cacheReadPerM: Rational.of(1, 10), // $0.10 / 1M
+      cacheWritePerM: Rational.of(2, 5),
+    });
+    const gpt41Nano = new ModelPrice({
+      inputPerM: Rational.of(1, 10), // $0.10 / 1M
+      outputPerM: Rational.of(2, 5), // $0.40 / 1M
+      cacheReadPerM: Rational.of(1, 40), // $0.025 / 1M
+      cacheWritePerM: Rational.of(1, 10),
+    });
+    const o3 = new ModelPrice({
+      inputPerM: Rational.of(10, 1),
+      outputPerM: Rational.of(40, 1),
+      cacheReadPerM: Rational.of(5, 2),
+      cacheWritePerM: Rational.of(10, 1),
+    });
+    const o3Mini = new ModelPrice({
+      inputPerM: Rational.of(11, 10), // $1.10 / 1M
+      outputPerM: Rational.of(22, 5), // $4.40 / 1M
+      cacheReadPerM: Rational.of(11, 20), // $0.55 / 1M
+      cacheWritePerM: Rational.of(11, 10),
+    });
+
+    // Standard Anthropic model pricing
+    const claudeSonnet = new ModelPrice({
+      inputPerM: Rational.of(3, 1),
+      outputPerM: Rational.of(15, 1),
+      cacheReadPerM: Rational.of(3, 10),
+      cacheWritePerM: Rational.of(15, 4),
+    });
+    const claudeOpus = new ModelPrice({
+      inputPerM: Rational.of(15, 1),
+      outputPerM: Rational.of(75, 1),
+      cacheReadPerM: Rational.of(3, 2),
+      cacheWritePerM: Rational.of(75, 4),
+    });
+    const claudeHaiku = new ModelPrice({
+      inputPerM: Rational.of(4, 5), // $0.80 / 1M
+      outputPerM: Rational.of(4, 1), // $4.00 / 1M
+      cacheReadPerM: Rational.of(2, 25), // $0.08 / 1M
+      cacheWritePerM: Rational.of(1, 1),
+    });
+
+    // Standard Gemini model pricing
+    const geminiPro = new ModelPrice({
+      inputPerM: Rational.of(5, 4), // $1.25 / 1M
+      outputPerM: Rational.of(10, 1), // $10.00 / 1M
+      cacheReadPerM: Rational.of(5, 16),
+      cacheWritePerM: Rational.of(5, 4),
+    });
+    const geminiFlash = new ModelPrice({
+      inputPerM: Rational.of(3, 20), // $0.15 / 1M
+      outputPerM: Rational.of(3, 5), // $0.60 / 1M
+      cacheReadPerM: Rational.of(3, 80),
+      cacheWritePerM: Rational.of(3, 20),
+    });
+
+    const entries: Record<string, ModelPrice> = {
+      // Synthetic Harness aliases
       "frontier-default": frontier,
       "plan-reasoner": frontier,
       "act-coder": frontier,
       "fallback-frontier": frontier,
       "small-default": small,
       "system1-jev": system1,
+      // OpenAI standard models
+      "gpt-4o": gpt4o,
+      "gpt-4o-mini": gpt4oMini,
+      "gpt-4.1": gpt41,
+      "gpt-4.1-mini": gpt41Mini,
+      "gpt-4.1-nano": gpt41Nano,
+      o1: o3,
+      o3,
+      "o3-mini": o3Mini,
+      "o4-mini": o3Mini,
+      // Anthropic standard models
+      "claude-3-5-sonnet": claudeSonnet,
+      "claude-3-7-sonnet": claudeSonnet,
+      "claude-sonnet-4": claudeSonnet,
+      "claude-opus-4": claudeOpus,
+      "claude-3-5-haiku": claudeHaiku,
+      "claude-haiku-4": claudeHaiku,
+      // Gemini standard models
+      "gemini-2.5-pro": geminiPro,
+      "gemini-2.5-flash": geminiFlash,
+      "gemini-2.0-flash": geminiFlash,
+      "gemini-1.5-pro": geminiPro,
+      "gemini-1.5-flash": geminiFlash,
+      ...(options.extraPrices ?? {}),
+    };
+
+    const reg = new ModelPricingRegistry(entries, {
+      defaultFallbackPrice: options.defaultFallbackPrice ?? null,
     });
+    const modelFallback = options.defaultFallbackPrice ?? frontier;
+    for (const modelId of options.extraModels ?? []) {
+      const cleaned = modelId.trim();
+      if (cleaned && !reg.resolveRegistered(cleaned)) {
+        reg.register(cleaned, modelFallback);
+      }
+    }
+    return reg;
   }
 }
 

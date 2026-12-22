@@ -9,7 +9,9 @@
  */
 
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { ContentStatus } from "../../domain/models.js";
 import type { DocumentParserProtocol } from "../../domain/protocols.js";
@@ -21,6 +23,147 @@ export type PdfParseFn = (
   buf: Buffer,
   options?: { pagerender?: (pageData: unknown) => Promise<string> | string },
 ) => Promise<{ text?: string; numpages?: number }>;
+
+interface PdfParseV2Instance {
+  getText(): Promise<{
+    text?: string;
+    pages?: Array<{ num?: number; text?: string }>;
+    total?: number;
+  }>;
+  destroy?(): Promise<void> | void;
+}
+
+type PdfParseV2Ctor = new (options: { data: Buffer | Uint8Array }) => PdfParseV2Instance;
+
+/**
+ * Normalize either `pdf-parse` v2 (`PDFParse` class) or v1 (default/CJS function) into `PdfParseFn`.
+ */
+export function adaptPdfParseModule(mod: unknown): PdfParseFn | null {
+  if (!mod) {
+    return null;
+  }
+  if (typeof mod === "function") {
+    const maybeCtor = mod as { prototype?: { getText?: unknown } };
+    if (typeof maybeCtor.prototype?.getText === "function") {
+      return wrapPdfParseV2(mod as PdfParseV2Ctor);
+    }
+    return mod as PdfParseFn;
+  }
+  if (typeof mod === "object") {
+    const obj = mod as { PDFParse?: unknown; default?: unknown };
+    if (typeof obj.PDFParse === "function") {
+      return wrapPdfParseV2(obj.PDFParse as PdfParseV2Ctor);
+    }
+    if (obj.default && typeof obj.default === "object") {
+      const defObj = obj.default as { PDFParse?: unknown };
+      if (typeof defObj.PDFParse === "function") {
+        return wrapPdfParseV2(defObj.PDFParse as PdfParseV2Ctor);
+      }
+    }
+    if (typeof obj.default === "function") {
+      const defCtor = obj.default as { prototype?: { getText?: unknown } };
+      if (typeof defCtor.prototype?.getText === "function") {
+        return wrapPdfParseV2(obj.default as PdfParseV2Ctor);
+      }
+      return obj.default as PdfParseFn;
+    }
+  }
+  return null;
+}
+
+function wrapPdfParseV2(PDFParseCtor: PdfParseV2Ctor): PdfParseFn {
+  return async (buf, options) => {
+    const instance = new PDFParseCtor({ data: buf });
+    try {
+      const result = await instance.getText();
+      if (Array.isArray(result.pages) && result.pages.length > 0) {
+        if (options?.pagerender) {
+          for (const pg of result.pages) {
+            await options.pagerender(pg.text ?? "");
+          }
+        }
+        return {
+          text: result.pages.map((pg) => pg.text ?? "").join("\f"),
+          numpages: result.total ?? result.pages.length,
+        };
+      }
+      return {
+        text: result.text ?? "",
+        numpages: result.total ?? 1,
+      };
+    } finally {
+      await instance.destroy?.();
+    }
+  };
+}
+
+/**
+ * Load optional `pdf-parse` supporting BOTH:
+ * 1. v1 (`pdf-parse@1.x`): imports `pdf-parse/lib/pdf-parse.js` directly via `createRequire`
+ *    to bypass `pdf-parse@1.1.1`'s notorious `!module.parent` self-test ENOENT bug.
+ * 2. v2 (`pdf-parse@2.x`): imports `PDFParse` class via ESM dynamic import.
+ */
+export async function loadOptionalPdfParse(
+  options: { resolveFromDir?: string } = {},
+): Promise<PdfParseFn | null> {
+  const baseDirs = options.resolveFromDir
+    ? [options.resolveFromDir]
+    : [process.cwd()];
+
+  // 1. Prefer direct CJS subpath for pdf-parse v1 (avoids index.js !module.parent self-test ENOENT)
+  for (const dir of baseDirs) {
+    try {
+      const req = createRequire(path.join(dir, "package.json"));
+      const directV1: unknown = req("pdf-parse/lib/pdf-parse.js");
+      const adapted = adaptPdfParseModule(directV1);
+      if (adapted) {
+        return adapted;
+      }
+    } catch {
+      // Not installed as v1 in this dir; continue
+    }
+  }
+  if (!options.resolveFromDir) {
+    try {
+      const localReq = createRequire(import.meta.url);
+      const directV1: unknown = localReq("pdf-parse/lib/pdf-parse.js");
+      const adapted = adaptPdfParseModule(directV1);
+      if (adapted) {
+        return adapted;
+      }
+    } catch {
+      // Continue to v2 ESM resolution
+    }
+  }
+
+  // 2. Try pdf-parse v2 (`PDFParse` class) or safe package entry
+  for (const dir of baseDirs) {
+    try {
+      const req = createRequire(path.join(dir, "package.json"));
+      const resolved = req.resolve("pdf-parse");
+      const mod: unknown = await import(pathToFileURL(resolved).href);
+      const adapted = adaptPdfParseModule(mod);
+      if (adapted) {
+        return adapted;
+      }
+    } catch {
+      // Continue
+    }
+  }
+  if (!options.resolveFromDir) {
+    try {
+      const pkg = "pdf-parse";
+      const mod: unknown = await import(pkg);
+      const adapted = adaptPdfParseModule(mod);
+      if (adapted) {
+        return adapted;
+      }
+    } catch {
+      // Optional dependency not installed
+    }
+  }
+  return null;
+}
 
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -245,15 +388,7 @@ export class HybridDocumentParser implements DocumentParserProtocol {
   ): Promise<[string, Record<string, unknown>]> {
     let pdfParseFn: PdfParseFn | null = this.pdfParseImpl;
     if (!pdfParseFn) {
-      try {
-        const pkg = "pdf-parse";
-        const pdfMod = (await import(pkg)) as { default?: PdfParseFn };
-        if (typeof pdfMod.default === "function") {
-          pdfParseFn = pdfMod.default;
-        }
-      } catch {
-        pdfParseFn = null;
-      }
+      pdfParseFn = await loadOptionalPdfParse();
     }
 
     if (!pdfParseFn) {

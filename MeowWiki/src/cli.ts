@@ -151,7 +151,7 @@ export async function runCli(
           version: MEOWWIKI_VERSION,
           default_port: 8020,
           architecture:
-            "Standalone Zero-RAG Enterprise LLM Wiki (SQLite WAL+FTS5 / PG16 + Obsidian Vault + 4-Signal Graph + 3-Layer Merge + 2-Stage Lint + SKILL.md Export)",
+            "Standalone Zero-RAG Enterprise LLM Wiki (SQLite WAL+FTS5 default + PG16 RLS adapter [experimental] + Obsidian Vault + 4-Signal Graph + 3-Layer Merge + 2-Stage Lint + SKILL.md Export)",
           surfaces: [
             "REST+SSE",
             "Stateless MCP (HTTP & Stdio)",
@@ -168,11 +168,17 @@ export async function runCli(
   }
 
   if (args.cmd === "serve") {
-    configureRuntimeLogging("MeowWiki", { level: "INFO" });
+    const logger = configureRuntimeLogging("MeowWiki", { level: "INFO" });
     const settings = WikiSettings.fromEnv(env);
     const effectiveSqlitePath = args.sqlitePath || settings.sqlite_path || ":memory:";
+    if (settings.database_url) {
+      logger.warn(
+        "DATABASE_URL is configured, but standalone WikiService runtime currently executes on SQLiteWikiStore (single-worker WAL mode); PostgresWikiStore is an experimental adapter. Enforcing single-worker SQLite guard.",
+        { sqlite_path: effectiveSqlitePath },
+      );
+    }
     assertSingleWorkerForSqlite({
-      databaseUrl: settings.database_url,
+      databaseUrl: null,
       sqlitePath: effectiveSqlitePath,
       env,
     });

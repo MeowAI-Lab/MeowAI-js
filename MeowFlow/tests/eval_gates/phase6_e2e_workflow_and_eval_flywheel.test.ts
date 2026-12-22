@@ -227,7 +227,8 @@ describe("Phase 6 E2E workflow, Eval Flywheel & delivery gates", () => {
     expect(dockerfile).toContain("USER 10001:10001");
     expect(dockerfile).toContain("npm ci");
     expect(dockerfile).toContain("package-lock.json");
-    expect(dockerfile).toContain("pg ioredis");
+    expect(dockerfile).toContain("pg@^8.15.0");
+    expect(dockerfile).toContain("ioredis@^5.6.1");
     expect(dockerfile).toContain("/data");
 
     const nginx = fs.readFileSync(path.join(REPO_ROOT, "deploy/nginx.conf"), "utf8");
@@ -235,7 +236,8 @@ describe("Phase 6 E2E workflow, Eval Flywheel & delivery gates", () => {
     expect(nginx).toContain("X-Accel-Buffering no");
 
     const k8s = fs.readFileSync(path.join(REPO_ROOT, "deploy/k8s.yaml"), "utf8");
-    expect(k8s).toContain("meowflow_inflight_runs");
+    expect(k8s).toContain("meowflow-secrets");
+    expect(k8s).toContain("readOnlyRootFilesystem: true");
     expect(k8s).toContain("NetworkPolicy");
 
     const ci = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");

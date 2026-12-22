@@ -122,6 +122,13 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheWritePer1mUsd: Rational.of(3125, 10000),
     outputPer1mUsd: Rational.of(1, 1),
   }),
+  "backup-safe": new ModelPriceCard({
+    modelId: "backup-safe",
+    inputPer1mUsd: Rational.of(25, 100),
+    cacheReadPer1mUsd: Rational.of(25, 1000),
+    cacheWritePer1mUsd: Rational.of(3125, 10000),
+    outputPer1mUsd: Rational.of(1, 1),
+  }),
   "balanced-sonnet": new ModelPriceCard({
     modelId: "balanced-sonnet",
     inputPer1mUsd: Rational.of(3, 1),
@@ -136,7 +143,127 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheWritePer1mUsd: Rational.of(625, 100),
     outputPer1mUsd: Rational.of(25, 1),
   }),
+  "flagship-pro": new ModelPriceCard({
+    modelId: "flagship-pro",
+    inputPer1mUsd: Rational.of(5, 1),
+    cacheReadPer1mUsd: Rational.of(5, 10),
+    cacheWritePer1mUsd: Rational.of(625, 100),
+    outputPer1mUsd: Rational.of(25, 1),
+  }),
+  "gpt-4o-mini": new ModelPriceCard({
+    modelId: "gpt-4o-mini",
+    inputPer1mUsd: Rational.of(15, 100),
+    cacheReadPer1mUsd: Rational.of(75, 1000),
+    cacheWritePer1mUsd: Rational.of(15, 100),
+    outputPer1mUsd: Rational.of(6, 10),
+  }),
+  "gpt-4o": new ModelPriceCard({
+    modelId: "gpt-4o",
+    inputPer1mUsd: Rational.of(25, 10),
+    cacheReadPer1mUsd: Rational.of(125, 100),
+    cacheWritePer1mUsd: Rational.of(25, 10),
+    outputPer1mUsd: Rational.of(10, 1),
+  }),
+  "gpt-5-mini": new ModelPriceCard({
+    modelId: "gpt-5-mini",
+    inputPer1mUsd: Rational.of(25, 100),
+    cacheReadPer1mUsd: Rational.of(25, 1000),
+    cacheWritePer1mUsd: Rational.of(25, 100),
+    outputPer1mUsd: Rational.of(2, 1),
+  }),
+  "gpt-5": new ModelPriceCard({
+    modelId: "gpt-5",
+    inputPer1mUsd: Rational.of(125, 100),
+    cacheReadPer1mUsd: Rational.of(125, 1000),
+    cacheWritePer1mUsd: Rational.of(125, 100),
+    outputPer1mUsd: Rational.of(10, 1),
+  }),
+  "o3-mini": new ModelPriceCard({
+    modelId: "o3-mini",
+    inputPer1mUsd: Rational.of(11, 10),
+    cacheReadPer1mUsd: Rational.of(55, 100),
+    cacheWritePer1mUsd: Rational.of(11, 10),
+    outputPer1mUsd: Rational.of(44, 10),
+  }),
+  o3: new ModelPriceCard({
+    modelId: "o3",
+    inputPer1mUsd: Rational.of(2, 1),
+    cacheReadPer1mUsd: Rational.of(5, 10),
+    cacheWritePer1mUsd: Rational.of(2, 1),
+    outputPer1mUsd: Rational.of(8, 1),
+  }),
+  "o4-mini": new ModelPriceCard({
+    modelId: "o4-mini",
+    inputPer1mUsd: Rational.of(11, 10),
+    cacheReadPer1mUsd: Rational.of(275, 1000),
+    cacheWritePer1mUsd: Rational.of(11, 10),
+    outputPer1mUsd: Rational.of(44, 10),
+  }),
+  o1: new ModelPriceCard({
+    modelId: "o1",
+    inputPer1mUsd: Rational.of(15, 1),
+    cacheReadPer1mUsd: Rational.of(75, 10),
+    cacheWritePer1mUsd: Rational.of(15, 1),
+    outputPer1mUsd: Rational.of(60, 1),
+  }),
 });
+
+const CLAUDE_HAIKU_DEFAULT_CARD = new ModelPriceCard({
+  modelId: "claude-haiku-default",
+  inputPer1mUsd: Rational.of(8, 10),
+  cacheReadPer1mUsd: Rational.of(8, 100),
+  cacheWritePer1mUsd: Rational.of(1, 1),
+  outputPer1mUsd: Rational.of(4, 1),
+});
+
+const CLAUDE_OPUS_DEFAULT_CARD = new ModelPriceCard({
+  modelId: "claude-opus-default",
+  inputPer1mUsd: Rational.of(15, 1),
+  cacheReadPer1mUsd: Rational.of(15, 10),
+  cacheWritePer1mUsd: Rational.of(1875, 100),
+  outputPer1mUsd: Rational.of(75, 1),
+});
+
+const GEMINI_FLASH_DEFAULT_CARD = new ModelPriceCard({
+  modelId: "gemini-flash-default",
+  inputPer1mUsd: Rational.of(15, 100),
+  cacheReadPer1mUsd: Rational.of(375, 10000),
+  cacheWritePer1mUsd: Rational.of(15, 100),
+  outputPer1mUsd: Rational.of(6, 10),
+});
+
+const GEMINI_PRO_DEFAULT_CARD = new ModelPriceCard({
+  modelId: "gemini-pro-default",
+  inputPer1mUsd: Rational.of(125, 100),
+  cacheReadPer1mUsd: Rational.of(3125, 10000),
+  cacheWritePer1mUsd: Rational.of(125, 100),
+  outputPer1mUsd: Rational.of(10, 1),
+});
+
+function resolveStandardPrefixPriceCard(modelId: string): ModelPriceCard | null {
+  const norm = modelId.trim().toLowerCase();
+  const base = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
+  if (base.startsWith("gpt-4o-mini")) return DEFAULT_PRICE_CARDS["gpt-4o-mini"]!;
+  if (base.startsWith("gpt-4o")) return DEFAULT_PRICE_CARDS["gpt-4o"]!;
+  if (base.startsWith("gpt-5-mini") || base.startsWith("gpt-5-nano")) {
+    return DEFAULT_PRICE_CARDS["gpt-5-mini"]!;
+  }
+  if (base.startsWith("gpt-5")) return DEFAULT_PRICE_CARDS["gpt-5"]!;
+  if (base.startsWith("o3-mini")) return DEFAULT_PRICE_CARDS["o3-mini"]!;
+  if (base.startsWith("o4-mini")) return DEFAULT_PRICE_CARDS["o4-mini"]!;
+  if (base === "o3" || base.startsWith("o3-")) return DEFAULT_PRICE_CARDS["o3"]!;
+  if (base === "o1" || base.startsWith("o1-")) return DEFAULT_PRICE_CARDS["o1"]!;
+  if (base.startsWith("claude-")) {
+    if (base.includes("haiku")) return CLAUDE_HAIKU_DEFAULT_CARD;
+    if (base.includes("opus")) return CLAUDE_OPUS_DEFAULT_CARD;
+    return DEFAULT_PRICE_CARDS["balanced-sonnet"]!;
+  }
+  if (base.startsWith("gemini-")) {
+    if (base.includes("pro")) return GEMINI_PRO_DEFAULT_CARD;
+    return GEMINI_FLASH_DEFAULT_CARD;
+  }
+  return null;
+}
 
 interface Reservation {
   reservationId: string;
@@ -144,7 +271,7 @@ interface Reservation {
   tier: ServiceTier;
   amountUsd: Rational;
   runKey: string;
-  batchKey: string;
+  batchKey: string | null;
   tenantDayKey: string;
   tenantMonthKey: string;
 }
@@ -167,18 +294,23 @@ export class FiveWindowFractionBudget {
   private readonly prices: Map<string, ModelPriceCard>;
   private readonly caps: Record<string, Rational>;
   private readonly clock: ClockPort;
+  private readonly fallbackPriceCard: ModelPriceCard | null;
+  private readonly strictPricing: boolean;
   private readonly runSpent = new Map<string, Rational>();
   private readonly batchSpent = new Map<string, Rational>();
   private readonly tenantDaySpent = new Map<string, Rational>();
   private readonly tenantMonthSpent = new Map<string, Rational>();
+  private readonly blockedRuns = new Set<string>();
   private globalSpent: Rational = Rational.ZERO;
   private readonly pending = new Map<string, Reservation>();
   private seq = 0;
-  public blocked = false;
+  private globalBlocked = false;
 
   public constructor(
     options: {
       priceCards?: Record<string, ModelPriceCard> | null;
+      fallbackPriceCard?: ModelPriceCard | null;
+      strictPricing?: boolean;
       runCapUsd?: Rational;
       batchCapUsd?: Rational;
       tenantDayCapUsd?: Rational;
@@ -188,6 +320,8 @@ export class FiveWindowFractionBudget {
     } = {},
   ) {
     this.prices = new Map(Object.entries(options.priceCards ?? DEFAULT_PRICE_CARDS));
+    this.fallbackPriceCard = options.fallbackPriceCard ?? null;
+    this.strictPricing = options.strictPricing ?? true;
     this.clock = options.clock ?? new SystemClock();
     this.caps = {
       run: options.runCapUsd ?? Rational.of(1, 1),
@@ -198,12 +332,54 @@ export class FiveWindowFractionBudget {
     };
   }
 
-  public priceCard(modelId: string): ModelPriceCard {
-    const card = this.prices.get(modelId);
-    if (!card) {
-      throw new UnpricedModelError(modelId);
+  public get blocked(): boolean {
+    return this.globalBlocked;
+  }
+
+  public set blocked(value: boolean) {
+    this.globalBlocked = value;
+  }
+
+  public isGlobalBlocked(): boolean {
+    return this.globalBlocked;
+  }
+
+  public isRunBlocked(runId: string): boolean {
+    return this.globalBlocked || this.blockedRuns.has(runId);
+  }
+
+  public blockGlobal(): void {
+    this.globalBlocked = true;
+  }
+
+  public registerPriceCard(card: ModelPriceCard): void {
+    this.prices.set(card.model_id, card);
+  }
+
+  private addBlockedRun(runKey: string): void {
+    this.blockedRuns.delete(runKey);
+    this.blockedRuns.add(runKey);
+    if (this.blockedRuns.size > MAX_BUDGET_SCOPES) {
+      const oldest = this.blockedRuns.values().next().value;
+      if (oldest !== undefined) {
+        this.blockedRuns.delete(oldest);
+      }
     }
-    return card;
+  }
+
+  public priceCard(modelId: string): ModelPriceCard {
+    const exact = this.prices.get(modelId);
+    if (exact) {
+      return exact;
+    }
+    const prefixCard = resolveStandardPrefixPriceCard(modelId);
+    if (prefixCard) {
+      return prefixCard;
+    }
+    if (!this.strictPricing && this.fallbackPriceCard !== null) {
+      return this.fallbackPriceCard;
+    }
+    throw new UnpricedModelError(modelId);
   }
 
   public get reserved_usd(): Rational {
@@ -245,10 +421,18 @@ export class FiveWindowFractionBudget {
     runId?: string;
     batchId?: string;
   }): string {
-    if (this.blocked) {
+    if (this.globalBlocked) {
       throw new BudgetExceededError(
-        "Budget controller permanently blocked after Fail-Closed fault.",
+        "Budget controller globally blocked after Fail-Closed fault.",
         { window: "blocked" },
+      );
+    }
+    const tenantId = options.tenantId ?? "default";
+    const runKey = options.runId ?? "__default_run__";
+    if (this.blockedRuns.has(runKey)) {
+      throw new BudgetExceededError(
+        `Run '${runKey}' blocked after Fail-Closed uncertainty/timeout fault.`,
+        { window: "run_blocked" },
       );
     }
     const tier = options.tier ?? ServiceTier.STANDARD;
@@ -258,16 +442,15 @@ export class FiveWindowFractionBudget {
       maxOutputTokens: options.maxOutputTokens,
       tier,
     });
-    const tenantId = options.tenantId ?? "default";
-    const runKey = options.runId ?? "__default_run__";
-    const batchKey = options.batchId ?? `${tenantId}:__default_batch__`;
+    const rawBatchId = options.batchId?.trim() ?? "";
+    const batchKey = rawBatchId ? `${tenantId}:${rawBatchId}` : null;
     const nowIso = this.clock.nowUtc().toISOString();
     const dayStr = nowIso.slice(0, 10);
     const monthStr = nowIso.slice(0, 7);
     const tenantDayKey = `${tenantId}:${dayStr}`;
     const tenantMonthKey = `${tenantId}:${monthStr}`;
 
-    const checks: ReadonlyArray<readonly [string, Rational, Rational]> = [
+    const checks: Array<readonly [string, Rational, Rational]> = [
       [
         "run",
         (this.runSpent.get(runKey) ?? Rational.ZERO).add(
@@ -275,13 +458,17 @@ export class FiveWindowFractionBudget {
         ),
         this.caps["run"]!,
       ],
-      [
+    ];
+    if (batchKey !== null) {
+      checks.push([
         "batch",
         (this.batchSpent.get(batchKey) ?? Rational.ZERO).add(
           this.heldForPredicate((r) => r.batchKey === batchKey),
         ),
         this.caps["batch"]!,
-      ],
+      ]);
+    }
+    checks.push(
       [
         "tenant_day",
         (this.tenantDaySpent.get(tenantDayKey) ?? Rational.ZERO).add(
@@ -297,7 +484,7 @@ export class FiveWindowFractionBudget {
         this.caps["tenant_month"]!,
       ],
       ["global", this.globalSpent.add(this.reserved_usd), this.caps["global"]!],
-    ];
+    );
 
     for (const [win, used, cap] of checks) {
       if (used.add(worst).gt(cap)) {
@@ -332,23 +519,37 @@ export class FiveWindowFractionBudget {
         errorCode: "UNKNOWN_RESERVATION",
       });
     }
+    this.pending.delete(reservationId);
     if (options.completed === false) {
-      this.blocked = true;
+      // Fail-closed accounting: charge worst-case reserved amount and block ONLY this specific runId!
+      addBoundedRational(this.runSpent, res.runKey, res.amountUsd);
+      if (res.batchKey !== null) {
+        addBoundedRational(this.batchSpent, res.batchKey, res.amountUsd);
+      }
+      addBoundedRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd);
+      addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, res.amountUsd);
+      this.globalSpent = this.globalSpent.add(res.amountUsd);
+      this.addBlockedRun(res.runKey);
       return res.amountUsd;
     }
     const card = this.priceCard(res.modelId);
     const actual = card.exactUsageUsd(options.usage, { tier: res.tier });
-    this.pending.delete(reservationId);
     addBoundedRational(this.runSpent, res.runKey, actual);
-    addBoundedRational(this.batchSpent, res.batchKey, actual);
+    if (res.batchKey !== null) {
+      addBoundedRational(this.batchSpent, res.batchKey, actual);
+    }
     addBoundedRational(this.tenantDaySpent, res.tenantDayKey, actual);
     addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, actual);
     this.globalSpent = this.globalSpent.add(actual);
     return actual;
   }
 
-  public blockOnUncertainty(): void {
-    this.blocked = true;
+  public blockOnUncertainty(runId?: string): void {
+    if (runId !== undefined) {
+      this.addBlockedRun(runId);
+    } else {
+      this.globalBlocked = true;
+    }
   }
 }
 
@@ -441,9 +642,21 @@ export class DualBucketRateLimiter {
     }
   }
 
-  public releaseAndReconcile(options: { reservedTokens: number; actualTokens: number }): void {
+  public get available_request_tokens(): number {
+    this.refill();
+    return this.reqTokens;
+  }
+
+  public releaseAndReconcile(options: {
+    reservedTokens: number;
+    actualTokens: number;
+    refundRequestToken?: boolean;
+  }): void {
     try {
       this.refill();
+      if (options.refundRequestToken) {
+        this.reqTokens = Math.min(this.rpm_limit, this.reqTokens + 1.0);
+      }
       const delta = options.reservedTokens - Math.max(0, options.actualTokens);
       if (delta > 0) {
         this.tokTokens = Math.min(this.tpm_limit, this.tokTokens + delta);
@@ -554,11 +767,42 @@ export function cleanOptionsForFallback(
   return cleaned;
 }
 
+function toCallerAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  return new DOMException("The operation was aborted by the caller.", "AbortError");
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(toCallerAbortError(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(toCallerAbortError(signal!));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 async function withTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   seconds: number,
   parentSignal?: AbortSignal,
 ): Promise<T> {
+  if (parentSignal?.aborted) {
+    throw toCallerAbortError(parentSignal);
+  }
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
@@ -567,11 +811,7 @@ async function withTimeout<T>(
     controller.abort(parentSignal?.reason);
   };
   if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort(parentSignal.reason);
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
   }
 
   try {
@@ -658,10 +898,43 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     toolFree?: boolean;
     tenantId?: string;
     runId?: string;
+    batchId?: string;
     promptVersion?: string;
     useL1Cache?: boolean;
     signal?: AbortSignal;
   }): Promise<RawModelResponse> {
+    return this.invokeInternal(options, false);
+  }
+
+  private async invokeInternal(
+    options: {
+      provider: ProviderName;
+      model: string;
+      systemPrompt: string;
+      userPrompt: string;
+      jsonSchema?: Record<string, unknown> | null;
+      schemaName?: string | null;
+      strictSchema?: boolean;
+      temperature?: number | null;
+      maxTokens?: number;
+      reasoningEffort?: string;
+      serviceTier?: ServiceTier;
+      providerOptions?: Record<string, unknown> | null;
+      requestLogprobs?: boolean;
+      toolFree?: boolean;
+      tenantId?: string;
+      runId?: string;
+      batchId?: string;
+      promptVersion?: string;
+      useL1Cache?: boolean;
+      signal?: AbortSignal;
+    },
+    refusalFallbackUsed: boolean,
+  ): Promise<RawModelResponse> {
+    if (options.signal?.aborted) {
+      throw toCallerAbortError(options.signal);
+    }
+
     const temperature = options.temperature !== undefined ? options.temperature : 0.0;
     const maxTokens = options.maxTokens ?? 512;
     const reasoningEffort = options.reasoningEffort ?? "none";
@@ -701,6 +974,9 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     let lastErr: unknown = null;
 
     for (let idx = 0; idx < candidates.length; idx += 1) {
+      if (options.signal?.aborted) {
+        throw toCallerAbortError(options.signal);
+      }
       const target = candidates[idx]!;
       const targetKey = `${target.provider}:${target.model}`;
       const baseOpts =
@@ -712,6 +988,9 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
       let streak529 = 0;
 
       for (;;) {
+        if (options.signal?.aborted) {
+          throw toCallerAbortError(options.signal);
+        }
         try {
           this.breaker.assertAllowed(targetKey);
         } catch (err) {
@@ -726,11 +1005,10 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           1,
           Math.floor((options.systemPrompt.length + options.userPrompt.length) / 3),
         );
-        // Acquire rate_limiter BEFORE budget.reserve() so 429s never leak reservations.
-        const reservedTok = await this.rate_limiter.acquire({
-          estimatedTokens: estIn + maxTokens,
-        });
+        let acquiredLimiter = false;
+        let reservedTok = 0;
         let actualTok = 0;
+        let dispatchedToTransport = false;
         let resId: string | null = null;
         let refusalFallbackTarget: FallbackTarget | null = null;
         let refusalResp: RawModelResponse | null = null;
@@ -739,6 +1017,17 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
         let shouldBreakCandidate = false;
 
         try {
+          // Acquire rate_limiter BEFORE budget.reserve() so 429s never leak reservations,
+          // and retry transient local 429s cleanly inside the backoff loop.
+          reservedTok = await this.rate_limiter.acquire({
+            estimatedTokens: estIn + maxTokens,
+          });
+          acquiredLimiter = true;
+
+          if (options.signal?.aborted) {
+            throw toCallerAbortError(options.signal);
+          }
+
           resId = this.budget.reserve({
             modelId: target.model,
             inputTokens: estIn,
@@ -746,7 +1035,10 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             tier: serviceTier,
             tenantId,
             runId,
+            batchId: options.batchId,
           });
+
+          dispatchedToTransport = true;
           const resp = await withTimeout(
             (signal) =>
               this.transport.invoke({
@@ -778,6 +1070,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           this.breaker.recordSuccess(targetKey);
 
           if (
+            !refusalFallbackUsed &&
             (resp.stop_reason === StopReason.REFUSAL ||
               resp.stop_reason === StopReason.CONTENT_FILTER) &&
             this.refusal_fallback !== null &&
@@ -808,12 +1101,22 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
               { statusCode: 408, errorCode: "GATEWAY_TIMEOUT" },
             );
           }
+          if (options.signal?.aborted) {
+            // Caller abort short-circuits immediately WITHOUT poisoning circuit breakers!
+            if (resId !== null) {
+              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              resId = null;
+            }
+            throw toCallerAbortError(options.signal);
+          }
           if (err instanceof TransientInfraError) {
             if (resId !== null) {
               this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
               resId = null;
             }
-            this.breaker.recordFailure(targetKey);
+            if (err.error_code !== "RATE_LIMIT_LOCAL") {
+              this.breaker.recordFailure(targetKey);
+            }
             lastErr = err;
             attempts += 1;
             streak529 = err.status_code === 529 ? streak529 + 1 : 0;
@@ -836,35 +1139,42 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             throw err;
           }
         } finally {
-          this.rate_limiter.releaseAndReconcile({
-            reservedTokens: reservedTok,
-            actualTokens: actualTok,
-          });
+          if (acquiredLimiter) {
+            this.rate_limiter.releaseAndReconcile({
+              reservedTokens: reservedTok,
+              actualTokens: actualTok,
+              refundRequestToken: !dispatchedToTransport,
+            });
+          }
         }
 
-        // Concurrency permit is now released BEFORE recursing on refusal_fallback (prevents deadlock!)
+        // Concurrency permit is now released BEFORE recursing on refusal_fallback (max 1 hop, no deadlock!)
         if (refusalFallbackTarget !== null && refusalResp !== null) {
-          const fbRes = await this.invoke({
-            provider: refusalFallbackTarget.provider,
-            model: refusalFallbackTarget.model,
-            systemPrompt: options.systemPrompt,
-            userPrompt: options.userPrompt,
-            jsonSchema: options.jsonSchema ?? null,
-            schemaName: options.schemaName ?? null,
-            strictSchema: options.strictSchema ?? true,
-            temperature,
-            maxTokens,
-            reasoningEffort,
-            serviceTier,
-            providerOptions: cleanOptionsForFallback(options.providerOptions),
-            requestLogprobs,
-            toolFree,
-            tenantId,
-            runId,
-            promptVersion,
-            useL1Cache: false,
-            signal: options.signal,
-          });
+          const fbRes = await this.invokeInternal(
+            {
+              provider: refusalFallbackTarget.provider,
+              model: refusalFallbackTarget.model,
+              systemPrompt: options.systemPrompt,
+              userPrompt: options.userPrompt,
+              jsonSchema: options.jsonSchema ?? null,
+              schemaName: options.schemaName ?? null,
+              strictSchema: options.strictSchema ?? true,
+              temperature,
+              maxTokens,
+              reasoningEffort,
+              serviceTier,
+              providerOptions: cleanOptionsForFallback(options.providerOptions),
+              requestLogprobs,
+              toolFree,
+              tenantId,
+              runId,
+              batchId: options.batchId,
+              promptVersion,
+              useL1Cache: false,
+              signal: options.signal,
+            },
+            true,
+          );
           return Object.freeze({
             ...fbRes,
             iterations: refusalResp.iterations + fbRes.iterations,
@@ -876,7 +1186,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
         }
         if (shouldRetry) {
           if (retryDelaySeconds > 0) {
-            await new Promise((resolve) => setTimeout(resolve, retryDelaySeconds * 1000));
+            await sleepWithSignal(retryDelaySeconds * 1000, options.signal);
           }
           continue;
         }

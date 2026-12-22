@@ -241,7 +241,7 @@ export function safeExtractZipBytes(
 }
 
 const SENSITIVE_PDF_META_RE =
-  /\/(Author|Creator|Producer|Title|Subject|Keywords)\s*\([^)]*\)/gi;
+  /(\/(?:Author|Creator|Producer|Title|Subject|Keywords)\s*\()((?:\\.|[^\\)])*)(\))/gi;
 
 export function stripDocumentMetadata(
   rawBytes: Buffer | Uint8Array,
@@ -253,7 +253,12 @@ export function stripDocumentMetadata(
 
   if (lower.endsWith(".pdf")) {
     const latin = buf.toString("latin1");
-    const cleanedStr = latin.replace(SENSITIVE_PDF_META_RE, "/$1 ()");
+    // Space-pad replaced PDF metadata values to preserve exact byte lengths so PDF `xref` offsets remain valid!
+    const cleanedStr = latin.replace(
+      SENSITIVE_PDF_META_RE,
+      (_full, prefix: string, value: string, suffix: string) =>
+        `${prefix}${" ".repeat(value.length)}${suffix}`,
+    );
     const cleaned = Buffer.from(cleanedStr, "latin1");
     strippedInfo.stripped = !cleaned.equals(buf);
     return [cleaned, strippedInfo];

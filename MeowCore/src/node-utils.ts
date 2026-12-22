@@ -320,7 +320,11 @@ function parseTarSizeField(sizeBuf: Buffer): number {
  * - Verifies every 512-byte header checksum & strict octal/base-256 sizes
  * - Parses PAX extended headers (`x` local & `g` global) by UTF-8 byte length
  */
-export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): ParsedTarEntry[] {
+export function parseTarEntriesSafe(
+  raw: Buffer,
+  maxUncompressedBytes: number,
+  options: { maxEntries?: number } = {},
+): ParsedTarEntry[] {
   if (raw.length === 0) return [];
 
   // Reject unsupported compression magic fail-closed
@@ -368,6 +372,11 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
   const entries: ParsedTarEntry[] = [];
   let offset = 0;
   let cumulativeBytes = 0;
+  let metadataRecordCount = 0;
+  let cumulativeMetaBytes = 0;
+  const maxEntries = Math.max(1, Math.trunc(options.maxEntries ?? 10_000));
+  const maxMetadataRecords = Math.max(16, maxEntries * 4);
+  const maxMetadataBytes = Math.min(hardCap, 4 * 1024 * 1024);
   let globalPax = Object.create(null) as Record<string, string>;
   let nextPax = Object.create(null) as Record<string, string>;
   let nextLongName: string | null = null;
@@ -391,6 +400,18 @@ export function parseTarEntriesSafe(raw: Buffer, maxUncompressedBytes: number): 
     const dataStart = offset + 512;
 
     if (typeflag === "g" || typeflag === "x" || typeflag === "L" || typeflag === "K") {
+      metadataRecordCount += 1;
+      if (metadataRecordCount > maxMetadataRecords) {
+        throw new SandboxSecurityError(
+          `TAR_METADATA_RECORD_CAP_EXCEEDED:${metadataRecordCount}>${maxMetadataRecords}`,
+        );
+      }
+      cumulativeMetaBytes += headerSize;
+      if (cumulativeMetaBytes > maxMetadataBytes) {
+        throw new SandboxSecurityError(
+          `TAR_METADATA_BYTE_CAP_EXCEEDED:${cumulativeMetaBytes}>${maxMetadataBytes}`,
+        );
+      }
       const metaEnd = dataStart + headerSize;
       if (metaEnd > data.length) {
         throw new SandboxSecurityError(`TAR_TRUNCATED_ENTRY:offset=${offset}`);

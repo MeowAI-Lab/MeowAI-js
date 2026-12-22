@@ -6,13 +6,16 @@
  * - `installStandardHttpGovernance`, `makeTenantRateLimitPreHandler`, `registerMcpBearerAuthHook`, `mountMetricsRoute`
  */
 
+import { createRequire } from "node:module";
+import path from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import { pathToFileURL } from "node:url";
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { AtomicBoundedRateLimiter, type RateLimitVerdict } from "./billing.js";
-import { isDevEnvironment } from "./config-base.js";
+import { isDevEnvironment, resolveStrictEnvironment } from "./config-base.js";
 import { timingSafeEqualStr, utcNowIso } from "./crypto.js";
 import {
   EightEncodingStreamRedactor,
@@ -440,6 +443,17 @@ export interface AsyncRedisEvalLike {
   on?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
+async function importOptionalPeer(specifier: string): Promise<Record<string, unknown>> {
+  // Resolve from host service cwd first so symlinked `@meowai/core` finds peer deps installed in sibling repos.
+  try {
+    const cwdRequire = createRequire(path.join(process.cwd(), "package.json"));
+    const resolved = cwdRequire.resolve(specifier);
+    return (await import(pathToFileURL(resolved).href)) as Record<string, unknown>;
+  } catch {
+    return (await import(specifier)) as Record<string, unknown>;
+  }
+}
+
 export class TenantRateLimiter {
   public readonly maxRequestsPerMinute: number;
   private readonly local: AtomicBoundedRateLimiter;
@@ -448,6 +462,8 @@ export class TenantRateLimiter {
   private readonly ownsRedisClient: boolean;
   private readonly redisUrl: string | null;
   private redisInitPromise: Promise<AsyncRedisEvalLike | null> | null = null;
+  private redisLoadFailed = false;
+  private closed = false;
 
   public constructor(options: {
     maxRequestsPerMinute?: number;
@@ -468,22 +484,23 @@ export class TenantRateLimiter {
   }
 
   public get usesRedis(): boolean {
-    return this.redisClient !== null || Boolean(this.redisUrl);
+    if (this.closed) return false;
+    return this.redisClient !== null || (Boolean(this.redisUrl) && !this.redisLoadFailed);
   }
 
   private async resolveRedisClient(): Promise<AsyncRedisEvalLike | null> {
+    if (this.closed) return null;
     if (this.redisClient !== null) return this.redisClient;
-    if (!this.redisUrl) return null;
+    if (!this.redisUrl || this.redisLoadFailed) return null;
     if (!this.redisInitPromise) {
       this.redisInitPromise = (async () => {
         try {
-          const modName = "ioredis";
-          const mod = (await import(modName)) as {
+          const mod = (await importOptionalPeer("ioredis")) as {
             default?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
             Redis?: new (url: string, opts?: Record<string, unknown>) => AsyncRedisEvalLike;
           };
           const RedisCtor = mod.default ?? mod.Redis;
-          if (RedisCtor) {
+          if (RedisCtor && !this.closed) {
             const client = new RedisCtor(this.redisUrl!, {
               lazyConnect: true,
               maxRetriesPerRequest: 1,
@@ -491,9 +508,12 @@ export class TenantRateLimiter {
             // Attach error handler so transient Redis outages never emit unhandled EventEmitter errors
             client.on?.("error", () => undefined);
             this.redisClient = client;
+          } else {
+            this.redisLoadFailed = true;
           }
         } catch {
           this.redisClient = null;
+          this.redisLoadFailed = true;
         }
         return this.redisClient;
       })();
@@ -502,6 +522,16 @@ export class TenantRateLimiter {
   }
 
   public async close(): Promise<void> {
+    this.closed = true;
+    const pendingInit = this.redisInitPromise;
+    this.redisInitPromise = null;
+    if (pendingInit) {
+      try {
+        await pendingInit;
+      } catch {
+        // ignore failed lazy init on close
+      }
+    }
     if (this.ownsRedisClient && this.redisClient) {
       const client = this.redisClient;
       this.redisClient = null;
@@ -736,6 +766,7 @@ export function mountMetricsRoute(
     killSwitchProvider?: (() => string) | null;
     extraGaugesProvider?: (() => readonly ExtraGaugeTuple[]) | null;
     metricsBearerToken?: string | null;
+    environment?: string | null;
   },
 ): MeowMetricsRegistry {
   const state = getOrInitAppState(app);
@@ -753,12 +784,14 @@ export function mountMetricsRoute(
     options.metricsBearerToken !== undefined && options.metricsBearerToken !== null
       ? options.metricsBearerToken
       : (process.env["MEOW_METRICS_BEARER_TOKEN"] ?? "").trim();
-  const runtimeEnv = (
-    process.env["MEOW_ENVIRONMENT"] ??
-    process.env["MEOW_ENV"] ??
-    process.env["NODE_ENV"] ??
-    "dev"
-  ).trim();
+  const svcPrefix = options.serviceName
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_");
+  const runtimeEnv = resolveStrictEnvironment(svcPrefix || "MEOW", process.env, {
+    explicitEnvironment: options.environment ?? null,
+    fallbackToMeow: true,
+  });
   const requireAuthInProd = !isDevEnvironment(runtimeEnv);
 
   app.get("/metrics", async (request, reply) => {
@@ -801,6 +834,7 @@ export function installStandardHttpGovernance(
     killSwitchProvider?: (() => string) | null;
     extraGaugesProvider?: (() => readonly ExtraGaugeTuple[]) | null;
     metricsBearerToken?: string | null;
+    environment?: string | null;
     mountMetrics?: boolean;
     exemptPaths?: ReadonlySet<string>;
     deferWebsocketRateLimit?: boolean;
@@ -915,6 +949,7 @@ export function installStandardHttpGovernance(
       killSwitchProvider: options.killSwitchProvider,
       extraGaugesProvider: options.extraGaugesProvider,
       metricsBearerToken: options.metricsBearerToken,
+      environment: options.environment,
     });
   }
 

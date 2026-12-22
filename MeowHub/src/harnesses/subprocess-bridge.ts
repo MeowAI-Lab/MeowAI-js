@@ -86,12 +86,17 @@ function scrubBridgeValue(
   }
 }
 
-/** Build a scrubbed zero-secret child env with isolated `$HOME` and optional `:8041` egress proxy. */
+/**
+ * Build a scrubbed zero-secret child env with isolated `$HOME` and optional `:8041` JSON REST egress gateway env.
+ * `HTTP_PROXY`/`HTTPS_PROXY` are only exported when `set_http_proxy_env` is explicitly enabled.
+ */
 export function buildScrubbedCliEnv(input: {
   isolated_home: string;
   egress_proxy_url?: string | null;
+  tunnel_token?: string | null;
   placeholder_env?: Record<string, string> | null;
   base_env?: Record<string, string | undefined> | null;
+  set_http_proxy_env?: boolean;
 }): Record<string, string> {
   const src = input.base_env ?? process.env;
   const clean: Record<string, string> = {
@@ -103,9 +108,15 @@ export function buildScrubbedCliEnv(input: {
     XDG_CACHE_HOME: path.join(input.isolated_home, ".cache"),
   };
   if (input.egress_proxy_url) {
-    clean["HTTP_PROXY"] = input.egress_proxy_url;
-    clean["HTTPS_PROXY"] = input.egress_proxy_url;
-    clean["NO_PROXY"] = "127.0.0.1,localhost";
+    clean["MEOWHUB_EGRESS_PROXY_URL"] = input.egress_proxy_url;
+    if (input.set_http_proxy_env) {
+      clean["HTTP_PROXY"] = input.egress_proxy_url;
+      clean["HTTPS_PROXY"] = input.egress_proxy_url;
+      clean["NO_PROXY"] = "127.0.0.1,localhost";
+    }
+  }
+  if (input.tunnel_token) {
+    clean["MEOWHUB_TUNNEL_TOKEN"] = input.tunnel_token;
   }
   for (const [k, v] of Object.entries(input.placeholder_env ?? {})) {
     const upperK = k.toUpperCase();

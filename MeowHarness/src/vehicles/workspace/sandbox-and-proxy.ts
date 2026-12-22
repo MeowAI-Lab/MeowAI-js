@@ -438,16 +438,34 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
 export class DockerCliSandboxRunner {
   public readonly docker_bin: string;
   private readonly whichFn: (bin: string) => string | null;
+  private readonly hostEnv: NodeJS.ProcessEnv;
   private readonly activeContainers = new Set<string>();
 
   public constructor(
     options: {
       dockerBin?: string;
       whichFn?: ((bin: string) => string | null) | null;
+      hostEnv?: NodeJS.ProcessEnv | null;
     } = {},
   ) {
     this.docker_bin = options.dockerBin ?? "docker";
     this.whichFn = options.whichFn ?? defaultWhich;
+    this.hostEnv = options.hostEnv ?? process.env;
+  }
+
+  public buildHostDockerCliEnv(baseEnv: Record<string, string>): Record<string, string> {
+    const merged: Record<string, string> = { ...baseEnv };
+    for (const key of ["DOCKER_HOST", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"] as const) {
+      const val = this.hostEnv[key];
+      if (!merged[key] && val !== undefined && val !== "") {
+        merged[key] = val;
+      }
+    }
+    const hostHome = this.hostEnv["HOME"];
+    if ((!merged["HOME"] || merged["HOME"] === "/tmp") && hostHome !== undefined && hostHome !== "") {
+      merged["HOME"] = hostHome;
+    }
+    return merged;
   }
 
   public isAvailable(): boolean {
@@ -459,7 +477,10 @@ export class DockerCliSandboxRunner {
     this.activeContainers.delete(containerName);
     if (resolved === null || !containerName) return;
     try {
-      await execFileAsync(resolved, ["rm", "-f", containerName], { timeout: 5000 });
+      await execFileAsync(resolved, ["rm", "-f", containerName], {
+        timeout: 5000,
+        env: this.buildHostDockerCliEnv(buildMinimalSandboxEnv()),
+      });
     } catch {
       // ignore cleanup failure if container already removed
     }
@@ -506,8 +527,9 @@ export class DockerCliSandboxRunner {
       this.activeContainers.add(containerName);
     }
 
+    const hostCliEnv = this.buildHostDockerCliEnv(env);
     try {
-      const res = await execSubprocessWithTimeout(cmd, { env, timeoutSeconds });
+      const res = await execSubprocessWithTimeout(cmd, { env: hostCliEnv, timeoutSeconds });
       if (res.timedOut) {
         if (containerName !== null) {
           await this.forceRemoveContainer(containerName);
@@ -582,12 +604,13 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
       this.workspace_mount !== null
         ? ["-v", `${this.workspace_mount}:/workspace:rw`, "-w", "/workspace"]
         : [];
+    const execSuffix = crypto.randomBytes(6).toString("hex");
     return [
       "docker",
       "run",
       "--rm",
       "--name",
-      `mh_${this.sandbox_id}`,
+      `mh_${this.sandbox_id}_${execSuffix}`,
       ...MANDATORY_DOCKER_HARDENING_FLAGS,
       "--user",
       "10001:10001",
@@ -623,7 +646,7 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
   public async close(): Promise<void> {
     this.closed = true;
     if (this.dockerCliRunner !== null) {
-      await this.dockerCliRunner.forceRemoveContainer(`mh_${this.sandbox_id}`);
+      await this.dockerCliRunner.close();
     }
     if (this.journal !== null) {
       await this.journal.clear(this.sandbox_id);
@@ -1030,6 +1053,9 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttr = buf.readUInt32LE(cursor + 38);
     const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    if (cursor + 46 + nameLen + extraLen + commentLen > buf.length) {
+      throw new Error("Invalid ZIP central directory entry bounds");
+    }
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     entries.push({
       filename,
@@ -1094,15 +1120,6 @@ export class SafeArchiveGuard {
           ruleId: "ZIP_SYMLINK_DENY",
         });
       }
-      if (info.filename.endsWith("/")) {
-        names.push(info.filename);
-        continue;
-      }
-
-      // Fast reject if declared CD size already exceeds cap, but NEVER trust CD size alone!
-      if (total + info.fileSize > effectiveCap) {
-        throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
-      }
 
       const lfh = info.localHeaderOffset;
       if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
@@ -1113,6 +1130,29 @@ export class SafeArchiveGuard {
       const lfhNameLen = buf.readUInt16LE(lfh + 26);
       const lfhExtraLen = buf.readUInt16LE(lfh + 28);
       const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
+      if (dataStart > buf.length) {
+        throw new PolicyDeniedError(`Invalid ZIP local header bounds: ${info.filename}`, {
+          ruleId: "ZIP_MALFORMED_DENY",
+        });
+      }
+      const lfhFilename = buf.subarray(lfh + 30, lfh + 30 + lfhNameLen).toString("utf8");
+      if (lfhFilename !== info.filename) {
+        throw new PolicyDeniedError(
+          `ZIP LFH/CD filename mismatch: lfh='${lfhFilename}' vs cd='${info.filename}'`,
+          { ruleId: "ZIP_LFH_MISMATCH_DENY" },
+        );
+      }
+
+      if (info.filename.endsWith("/")) {
+        names.push(info.filename);
+        continue;
+      }
+
+      // Fast reject if declared CD size already exceeds cap, but NEVER trust CD size alone!
+      if (total + info.fileSize > effectiveCap) {
+        throw new PolicyDeniedError("ZIP bomb blocked", { ruleId: "ZIP_BOMB_DENY" });
+      }
+
       const dataEnd = dataStart + info.compressedSize;
       if (dataEnd > buf.length) {
         throw new PolicyDeniedError(`Invalid ZIP data range: ${info.filename}`, {

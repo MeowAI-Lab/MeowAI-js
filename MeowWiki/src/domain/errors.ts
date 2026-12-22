@@ -36,11 +36,30 @@ export class AuthContextError extends MeowWikiError {
 }
 
 export class TenantAccessDeniedError extends MeowWikiError {
-  public override readonly code = "TENANT_ACCESS_DENIED";
+  public override readonly code: string = "TENANT_ACCESS_DENIED";
 
-  public constructor(message = "Access denied by tenant/ACL boundary.") {
+  public constructor(
+    message = "Access denied by tenant/ACL boundary.",
+    options: MeowWikiErrorOptions = {},
+  ) {
     super(message, {
-      safePublicMessage: "You do not have permission to access the requested resource.",
+      safePublicMessage:
+        options.safePublicMessage ?? "You do not have permission to access the requested resource.",
+      recoverableHint: options.recoverableHint,
+      retryable: options.retryable,
+    });
+  }
+}
+
+export class WikiWriteForbiddenError extends TenantAccessDeniedError {
+  public override readonly code = "WIKI_WRITE_FORBIDDEN";
+
+  public constructor(
+    message = "Wiki write requires an authorized writer/editor/engineer/maintainer/admin role.",
+  ) {
+    super(message, {
+      safePublicMessage:
+        "WIKI_WRITE_FORBIDDEN: Wiki write requires an authorized role (admin, editor, engineer, writer, or maintainer).",
     });
   }
 }

@@ -36,6 +36,7 @@ import {
   DEFAULT_RESOURCE_AUD,
   buildProtectedResourceMetadata,
   registerDnsRebindingGuard,
+  resolveRuntimeEnvironment,
 } from "./auth.js";
 import { buildStandaloneWikiMcpServer } from "./mcp/wiki-server.js";
 import { registerWikiRestRoutes } from "./rest/wiki-router.js";
@@ -86,6 +87,8 @@ export interface CreateWikiAppOptions {
   maxBodyBytes?: number;
   vaultExportRoot?: string | null;
   rateLimitRpm?: number | null;
+  environment?: string | null;
+  metricsBearerToken?: string | null;
 }
 
 export interface MeowWikiApp extends FastifyInstance {
@@ -137,6 +140,9 @@ export function createWikiOnlyApp(
   const verifier = options.authVerifier ?? new BearerAuthVerifier({ expectedAudience: resourceUrl });
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
   const requireMcpAuth = options.requireMcpAuth ?? true;
+  const resolvedEnvironment = resolveRuntimeEnvironment(process.env, {
+    explicitEnvironment: options.environment ?? null,
+  });
 
   const mcpServer = buildStandaloneWikiMcpServer(wikiService, { allowWikiWrite });
 
@@ -171,6 +177,8 @@ export function createWikiOnlyApp(
     serviceName: "MeowWiki",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     killSwitchProvider: () => wikiService.control_plane.kill_switch_level,
+    environment: resolvedEnvironment,
+    metricsBearerToken: options.metricsBearerToken,
   });
 
   // Pre-body `/mcp` Bearer authentication hook (runs AFTER rate limiting so floods hit 429,
@@ -234,9 +242,12 @@ export function createWikiOnlyApp(
   }));
 
   app.get("/readyz", async (_request: FastifyRequest, reply: FastifyReply) => {
-    const ready = wikiService.ready;
+    const killed =
+      wikiService.control_plane.kill_switch_level === StandardKillSwitchLevel.GLOBAL_KILL ||
+      wikiService.control_plane.kill_switch_active;
+    const ready = wikiService.ready && !killed;
     return reply.code(ready ? 200 : 503).send({
-      status: ready ? "ready" : "draining",
+      status: ready ? "ready" : killed ? "killed" : "draining",
       ready,
       service: "MeowWiki",
       version: MEOWWIKI_VERSION,

@@ -11,7 +11,7 @@ COPY MeowRAG/src /workspace/MeowRAG/src
 
 RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
  && cd /workspace/MeowRAG && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
- && npm install --no-save --omit=dev --no-audit --no-fund pg ioredis
+ && npm install --no-save --omit=dev --no-audit --no-fund pg@^8.15.0 ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 

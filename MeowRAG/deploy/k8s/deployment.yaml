@@ -1,4 +1,7 @@
-# MeowRAG Kubernetes Production Manifest: Deployment + Concurrency HPA + Zero-Trust NetworkPolicy
+# MeowRAG Kubernetes Production Manifest: Deployment + Zero-Trust NetworkPolicy
+# Required Kubernetes Secret `meowrag-secrets` keys:
+#   MEOWRAG_JWT_SECRET (>=32B), MEOW_HMAC_SECRET (>=32B), MEOW_METRICS_BEARER_TOKEN,
+#   DATABASE_URL (PostgreSQL 16 + pgvector for multi-replica HA), REDIS_URL
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +9,8 @@ metadata:
   labels:
     app: meowrag-api
 spec:
+  # Multi-replica HA requires DATABASE_URL (PostgreSQL 16) + REDIS_URL in `meowrag-secrets`.
+  # Use replicas: 1 if running embedded SQLite mode.
   replicas: 2
   selector:
     matchLabels:
@@ -19,6 +24,8 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: meowrag-api
           image: ghcr.io/your-org/meowrag:0.1.0 # Pin immutable tag/digest; NEVER use :latest
@@ -26,21 +33,40 @@ spec:
           ports:
             - containerPort: 8000
               name: http
+          envFrom:
+            - secretRef:
+                name: meowrag-secrets
           env:
-            - name: MEOWRAG_ENV
+            - name: MEOWRAG_ENVIRONMENT
               value: "production"
-            - name: MEOWRAG_STORAGE_MODE
-              value: "postgres-redis-minio"
+            - name: MEOWRAG_SQLITE_PATH
+              value: "/data/meowrag.db"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /readyz
               port: 8000
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 5
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8000
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 10
             periodSeconds: 15
           lifecycle:
@@ -54,26 +80,11 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: meowrag-api-hpa
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: meowrag-api
-  minReplicas: 2
-  maxReplicas: 12
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: meowrag_inflight_sse_connections
-        target:
-          type: AverageValue
-          averageValue: "40"
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -107,7 +118,18 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app: egress-model-gateway
+              app: meowwiki
+      ports:
+        - protocol: TCP
+          port: 8020
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
       ports:
         - protocol: TCP
           port: 443

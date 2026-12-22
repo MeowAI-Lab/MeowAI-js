@@ -49,9 +49,11 @@ services:
       opa:
         condition: service_started
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
+      MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
       MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN:-dev-admin-token}
       DATABASE_URL: postgresql://meowflow:${POSTGRES_PASSWORD:-meowflow_dev_pass}@postgres:5432/meowflow

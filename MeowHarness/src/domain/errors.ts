@@ -170,6 +170,22 @@ export class TerminalBusinessError extends MeowHarnessError {
   }
 }
 
+export class RunConflictError extends MeowHarnessError {
+  public readonly statusCode = 409;
+
+  public constructor(
+    message: string,
+    options: { errorCode?: string; hint?: string } = {},
+  ) {
+    super(message, {
+      errorClass: ErrorClass.TERMINAL_BUSINESS,
+      errorCode: options.errorCode ?? "RUN_CONFLICT",
+      hint: options.hint ?? "Start a new run instead of resuming a terminal run.",
+      retryable: false,
+    });
+  }
+}
+
 export class BudgetExceededError extends MeowHarnessError {
   public constructor(message: string, options: { errorCode?: string } = {}) {
     super(message, {

@@ -40,7 +40,7 @@ import { ConcurrentToolSlotPool } from "./governance/tool-slots.js";
 import { SixSiblingClientHub } from "./integrations/siblings.js";
 import { MutePrivacyController } from "./media-worker/mute-privacy.js";
 import { ProvisionalVadEngine } from "./media-worker/vad.js";
-import { IsolatedMediaWorker } from "./media-worker/worker.js";
+import { IsolatedMediaWorker, type TranscodeResult } from "./media-worker/worker.js";
 import {
   AudioCodec,
   AudioFormat,
@@ -232,9 +232,12 @@ export class MeowVoiceRuntime {
         tenant_id: ctx.tenant_id,
         direction: ctx.direction,
         engine_mode: ctx.engine_mode,
+        codec: ctx.audio_format.codec,
+        sample_rate_hz: ctx.audio_format.sample_rate_hz,
         replica_id: this.settings.replica_id,
         status: ctx.status,
         revision,
+        created_at: ctx.created_at,
         updated_at: utcNowIso(),
       });
     } catch {
@@ -242,53 +245,26 @@ export class MeowVoiceRuntime {
     }
   }
 
-  private async deleteSessionFromRedis(sessionId: string): Promise<void> {
-    const store = await this.resolveRedisStore();
-    if (!store) return;
-    try {
-      await store.deleteSession(sessionId);
-    } catch {
-      // Ignore transient Redis errors during cleanup
-    }
-  }
-
-  public async createSession(
-    options: {
-      tenant_id?: string;
-      direction?: VoiceDirection;
-      engine_mode?: EngineMode | null;
-      audio_format?: AudioFormat | null;
-      session_id?: string | null;
-    } = {},
-  ): Promise<VoiceSessionContext> {
-    const direction = options.direction ?? "webrtc";
-    if (!this.kill_switch.state.allowInboundAiVoice()) {
-      throw new Error("KILL_SWITCH_GLOBAL_ACTIVE: transfer caller directly to human agent");
-    }
-    if (direction === "outbound" && !this.kill_switch.state.allowOutboundOrL2Writes()) {
-      throw new Error("KILL_SWITCH_OUTBOUND_PAUSED: outbound calls temporarily halted");
-    }
-
-    const sid = options.session_id || `vs_${crypto.randomBytes(6).toString("hex")}`;
-    const tenantId = options.tenant_id || this.domain_config.default_tenant_id;
-    const mode = options.engine_mode ?? this.settings.default_engine_mode;
-    const isTelephony = direction === "inbound" || direction === "outbound";
-    const fmt =
-      options.audio_format ??
-      new AudioFormat({
-        codec: isTelephony ? AudioCodec.G711_ULAW : AudioCodec.PCM16,
-        sample_rate_hz: isTelephony ? 8000 : 24000,
-      });
-
-    const ctx: VoiceSessionContext = {
+  private buildSessionContext(input: {
+    session_id: string;
+    tenant_id: string;
+    direction: VoiceDirection;
+    engine_mode: EngineMode;
+    audio_format: AudioFormat;
+    status?: VoiceSessionStatus;
+    created_at?: string;
+  }): VoiceSessionContext {
+    const { session_id: sid, tenant_id: tenantId, direction, engine_mode: mode, audio_format: fmt } =
+      input;
+    return {
       session_id: sid,
       tenant_id: tenantId,
       direction,
       engine_mode: mode,
       audio_format: fmt,
       trace_id: `tr_${crypto.randomBytes(8).toString("hex")}`,
-      created_at: utcNowIso(),
-      status: "active",
+      created_at: input.created_at ?? utcNowIso(),
+      status: input.status ?? "active",
       vad: new ProvisionalVadEngine({
         audioFormat: fmt,
         onsetPaddingSeconds: this.settings.vad_onset_padding_seconds,
@@ -341,6 +317,53 @@ export class MeowVoiceRuntime {
       turns: [],
       active_webrtc_call_id: null,
     };
+  }
+
+  private async deleteSessionFromRedis(sessionId: string): Promise<void> {
+    const store = await this.resolveRedisStore();
+    if (!store) return;
+    try {
+      await store.deleteSession(sessionId);
+    } catch {
+      // Ignore transient Redis errors during cleanup
+    }
+  }
+
+  public async createSession(
+    options: {
+      tenant_id?: string;
+      direction?: VoiceDirection;
+      engine_mode?: EngineMode | null;
+      audio_format?: AudioFormat | null;
+      session_id?: string | null;
+    } = {},
+  ): Promise<VoiceSessionContext> {
+    const direction = options.direction ?? "webrtc";
+    if (!this.kill_switch.state.allowInboundAiVoice()) {
+      throw new Error("KILL_SWITCH_GLOBAL_ACTIVE: transfer caller directly to human agent");
+    }
+    if (direction === "outbound" && !this.kill_switch.state.allowOutboundOrL2Writes()) {
+      throw new Error("KILL_SWITCH_OUTBOUND_PAUSED: outbound calls temporarily halted");
+    }
+
+    const sid = options.session_id || `vs_${crypto.randomBytes(6).toString("hex")}`;
+    const tenantId = options.tenant_id || this.domain_config.default_tenant_id;
+    const mode = options.engine_mode ?? this.settings.default_engine_mode;
+    const isTelephony = direction === "inbound" || direction === "outbound";
+    const fmt =
+      options.audio_format ??
+      new AudioFormat({
+        codec: isTelephony ? AudioCodec.G711_ULAW : AudioCodec.PCM16,
+        sample_rate_hz: isTelephony ? 8000 : 24000,
+      });
+
+    const ctx = this.buildSessionContext({
+      session_id: sid,
+      tenant_id: tenantId,
+      direction,
+      engine_mode: mode,
+      audio_format: fmt,
+    });
 
     this._sessions.set(sid, ctx);
     await this.session_registry.claimSession(sid, { replica_id: this.settings.replica_id });
@@ -384,18 +407,125 @@ export class MeowVoiceRuntime {
     return ctx;
   }
 
+  public hasActiveSession(sessionId: string): boolean {
+    const ctx = this._sessions.get(sessionId);
+    return ctx !== undefined && ctx.status !== "closed";
+  }
+
+  /**
+   * Resolve a session from local memory, falling back to `RedisVoiceSessionStore.loadSession()`
+   * to hydrate cross-replica sessions seamlessly when Redis is configured.
+   */
+  public async resolveSession(sessionId: string): Promise<VoiceSessionContext> {
+    const local = this._sessions.get(sessionId);
+    if (local) {
+      return local;
+    }
+    const store = await this.resolveRedisStore();
+    if (!store) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    let snap: Record<string, unknown> | null = null;
+    try {
+      snap = await store.loadSession(sessionId);
+    } catch {
+      snap = null;
+    }
+    if (!snap || snap["status"] === "closed") {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const rawDir = String(snap["direction"] ?? "webrtc");
+    const direction: VoiceDirection =
+      rawDir === "inbound" || rawDir === "outbound" || rawDir === "webrtc" ? rawDir : "webrtc";
+    const validModes = new Set<string>(Object.values(EngineMode));
+    const rawMode = String(snap["engine_mode"] ?? this.settings.default_engine_mode);
+    const engineMode = validModes.has(rawMode)
+      ? (rawMode as EngineMode)
+      : this.settings.default_engine_mode;
+    const validCodecs = new Set<string>(Object.values(AudioCodec));
+    const isTelephony = direction === "inbound" || direction === "outbound";
+    const rawCodec = String(snap["codec"] ?? (isTelephony ? AudioCodec.G711_ULAW : AudioCodec.PCM16));
+    const codec = validCodecs.has(rawCodec)
+      ? (rawCodec as AudioCodec)
+      : isTelephony
+        ? AudioCodec.G711_ULAW
+        : AudioCodec.PCM16;
+    const rawRate = Number(snap["sample_rate_hz"]);
+    const sampleRateHz =
+      Number.isInteger(rawRate) && rawRate > 0 ? rawRate : isTelephony ? 8000 : 24000;
+    const rawStatus = String(snap["status"] ?? "active");
+    const status: VoiceSessionStatus =
+      rawStatus === "active" ||
+      rawStatus === "awaiting_approval" ||
+      rawStatus === "rotated" ||
+      rawStatus === "closed"
+        ? rawStatus
+        : "active";
+    const tenantId =
+      typeof snap["tenant_id"] === "string" && snap["tenant_id"].trim()
+        ? snap["tenant_id"]
+        : this.domain_config.default_tenant_id;
+    const createdAt = typeof snap["created_at"] === "string" ? snap["created_at"] : utcNowIso();
+    const revision =
+      typeof snap["revision"] === "number" && Number.isFinite(snap["revision"])
+        ? Math.max(0, Math.trunc(snap["revision"]))
+        : 0;
+
+    const hydrated = this.buildSessionContext({
+      session_id: sessionId,
+      tenant_id: tenantId,
+      direction,
+      engine_mode: engineMode,
+      audio_format: new AudioFormat({ codec, sample_rate_hz: sampleRateHz }),
+      status,
+      created_at: createdAt,
+    });
+    this._sessions.set(sessionId, hydrated);
+    await this.session_registry.claimSession(sessionId, { replica_id: this.settings.replica_id });
+    await this.dst_store.getOrCreate(sessionId, { tenantId, initialRevision: revision });
+    await this.syncSessionToRedis(hydrated, revision);
+    return hydrated;
+  }
+
+  /**
+   * Ingest an inbound audio frame through `IsolatedMediaWorker.transcode()` (enforcing
+   * packet/byte backpressure and off-main-loop transcoding) and feed PCI recording gate.
+   */
+  public async ingestAudioFrame(
+    sessionId: string,
+    audioBytes: Uint8Array | Buffer,
+    options: {
+      src_format?: AudioFormat | null;
+      dst_format?: AudioFormat | null;
+    } = {},
+  ): Promise<TranscodeResult> {
+    const ctx = await this.resolveSession(sessionId);
+    const srcFmt = options.src_format ?? ctx.audio_format;
+    const dstFmt =
+      options.dst_format ??
+      new AudioFormat({
+        codec: AudioCodec.PCM16,
+        sample_rate_hz: ctx.audio_format.sample_rate_hz,
+      });
+    const transcoded = await this.media_worker.transcode(audioBytes, srcFmt, dstFmt);
+    ctx.pci_gate.writeRecordingChunk(transcoded.data);
+    return transcoded;
+  }
+
   /** Process one full realtime voice turn across security, PCI, engines, tools, compaction & OTel. */
   public async processUserTurn(
     sessionId: string,
     input: {
       utterance: string;
       user_audio?: Uint8Array | Buffer | null;
+      user_audio_format?: AudioFormat | null;
       use_scripted?: boolean;
       front_brain_delegated?: boolean;
       silence_elapsed_ms?: number;
     },
   ): Promise<Record<string, unknown>> {
-    const ctx = this.getSession(sessionId);
+    const ctx = await this.resolveSession(sessionId);
     if (!this.kill_switch.state.allowInboundAiVoice()) {
       return {
         blocked: true,
@@ -426,10 +556,17 @@ export class MeowVoiceRuntime {
 
     // 3. Persist monotonic revision ONCE BEFORE backend work (Ch13 §13.2)
     const revision = await this.dst_store.persistRevisionBump(sessionId);
-    const rawAudio =
-      input.user_audio && input.user_audio.length > 0
-        ? Buffer.from(input.user_audio)
-        : synthesizeSinePcm16(320.0, { sampleRateHz: ctx.audio_format.sample_rate_hz });
+    let rawAudio: Buffer;
+    if (input.user_audio && input.user_audio.length > 0) {
+      const transcoded = await this.media_worker.transcode(
+        input.user_audio,
+        input.user_audio_format ?? ctx.audio_format,
+        ctx.audio_format,
+      );
+      rawAudio = transcoded.data;
+    } else {
+      rawAudio = synthesizeSinePcm16(320.0, { sampleRateHz: ctx.audio_format.sample_rate_hz });
+    }
     ctx.pci_gate.writeRecordingChunk(rawAudio);
 
     // 4. Outbound hybrid funnel fast path
@@ -706,7 +843,7 @@ export class MeowVoiceRuntime {
       played_ms?: number | null;
     },
   ): Promise<Record<string, unknown>> {
-    const ctx = this.getSession(sessionId);
+    const ctx = await this.resolveSession(sessionId);
     if (
       typeof input.played_ms === "number" &&
       Number.isFinite(input.played_ms) &&
@@ -817,9 +954,19 @@ export class MeowVoiceRuntime {
       ed25519_signature_b64url?: string | null;
     },
   ): Promise<Record<string, unknown>> {
-    const ctx = this.getSession(sessionId);
-    if (!this.kill_switch.state.allowOutboundOrL2Writes()) {
-      return { ok: false, code: "KILL_SWITCH_L2_WRITES_BLOCKED" };
+    const ctx = await this.resolveSession(sessionId);
+    if (
+      input.decision === "approved" &&
+      !this.kill_switch.state.allowOutboundOrL2Writes()
+    ) {
+      return {
+        ok: false,
+        code: "KILL_SWITCH_L2_WRITES_BLOCKED",
+        status: "pending",
+        ticket_id: input.ticket_id,
+        session_id: sessionId,
+        executed: false,
+      };
     }
     const [ok, code, ticket] = this.approval_bridge.verifyAndResolve({
       ticket_id: input.ticket_id,
@@ -830,49 +977,104 @@ export class MeowVoiceRuntime {
       expected_plan_hash: input.expected_plan_hash,
       approver_key_id: input.approver_key_id,
       ed25519_signature_b64url: input.ed25519_signature_b64url,
+      defer_approve_commit: true,
     });
     if (!ok || !ticket) {
-      return { ok: false, code };
+      return { ok: false, code, ticket_id: input.ticket_id, session_id: sessionId, executed: false };
     }
 
-    ctx.status = "active";
+    if (input.decision === "rejected") {
+      ctx.status = "active";
+      const flowRes = await this.siblings.executeMeowflowSop({
+        session_id: sessionId,
+        tenant_id: ctx.tenant_id,
+        action: ticket.tool_name,
+        args: ticket.args,
+        approved: false,
+      });
+      const spoken = "值班主管已拒绝本次高危操作审批申请，我将为您转接人工沟通替代方案。";
+      const rev = await this.dst_store.currentRevision(sessionId);
+      this.control_bus.publish(
+        sessionId,
+        "text_delta",
+        {
+          delta: spoken,
+          approval_status: "rejected",
+          ticket_id: ticket.ticket_id,
+        },
+        { revision: rev },
+      );
+      await this.syncSessionToRedis(ctx, rev);
+      return {
+        ok: true,
+        code,
+        status: ticket.status,
+        ticket_id: ticket.ticket_id,
+        session_id: sessionId,
+        spoken_text: spoken,
+        response_text: spoken,
+        executed: false,
+        flow_result: flowRes.data,
+        sop_result: flowRes.data,
+      };
+    }
+
     const flowRes = await this.siblings.executeMeowflowSop({
       session_id: sessionId,
       tenant_id: ctx.tenant_id,
       action: ticket.tool_name,
       args: ticket.args,
-      approved: input.decision === "approved",
+      approved: true,
     });
 
-    if (input.decision === "approved" && !flowRes.ok) {
+    if (!flowRes.ok) {
+      // Do NOT commit ticket.status = "approved" when downstream SOP fails; mark indeterminate & resolvable.
+      this.approval_bridge.commitTicketStatus(ticket.ticket_id, "indeterminate");
+      ctx.status = "awaiting_approval";
       return {
         ok: false,
         code: "SIBLING_EXECUTION_FAILED",
+        status: "indeterminate",
+        ticket_id: ticket.ticket_id,
+        session_id: sessionId,
+        response_text: String(flowRes.data["error"] || "MeowFlow SOP execution failed"),
+        executed: false,
         flow_result: flowRes.data,
+        sop_result: flowRes.data,
       };
     }
 
-    const spoken =
-      input.decision === "approved"
-        ? String(flowRes.data["summary"] || "审批已通过，操作已完成。")
-        : "值班主管已拒绝本次高危操作审批申请，我将为您转接人工沟通替代方案。";
+    this.approval_bridge.commitTicketStatus(ticket.ticket_id, "approved");
+    ctx.status = "active";
+    const spoken = String(flowRes.data["summary"] || "审批已通过，操作已完成。");
     const rev = await this.dst_store.currentRevision(sessionId);
     this.control_bus.publish(
       sessionId,
       "text_delta",
       {
         delta: spoken,
-        approval_status: input.decision,
-        ticket_id: input.ticket_id,
+        approval_status: "approved",
+        ticket_id: ticket.ticket_id,
       },
       { revision: rev },
     );
     await this.syncSessionToRedis(ctx, rev);
-    return { ok: true, code, spoken_text: spoken, flow_result: flowRes.data };
+    return {
+      ok: true,
+      code,
+      status: ticket.status,
+      ticket_id: ticket.ticket_id,
+      session_id: sessionId,
+      spoken_text: spoken,
+      response_text: spoken,
+      executed: true,
+      flow_result: flowRes.data,
+      sop_result: flowRes.data,
+    };
   }
 
   public async closeSession(sessionId: string): Promise<CallSessionSummary> {
-    const ctx = this.getSession(sessionId);
+    const ctx = await this.resolveSession(sessionId);
     ctx.status = "closed";
     const summary = await this.summarizeSession(sessionId);
     ctx.playback.clearAll();
@@ -889,7 +1091,7 @@ export class MeowVoiceRuntime {
   }
 
   public async summarizeSession(sessionId: string): Promise<CallSessionSummary> {
-    const ctx = this.getSession(sessionId);
+    const ctx = await this.resolveSession(sessionId);
     const rev = await this.dst_store.currentRevision(sessionId);
     return {
       session_id: ctx.session_id,

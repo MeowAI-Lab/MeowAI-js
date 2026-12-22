@@ -31,17 +31,31 @@ export function parseFlagValue(args: readonly string[], flag: string): string | 
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
-  const { values, positionals } = parseArgs({
-    args: [...argv],
-    options: {
-      help: { type: "boolean", short: "h" },
-      runs: { type: "string" },
-      host: { type: "string" },
-      port: { type: "string" },
-    },
-    allowPositionals: true,
-    strict: false,
-  });
+  let values: {
+    help?: boolean;
+    runs?: string;
+    host?: string;
+    port?: string;
+  };
+  let positionals: string[];
+  try {
+    const parsed = parseArgs({
+      args: [...argv],
+      options: {
+        help: { type: "boolean", short: "h" },
+        runs: { type: "string" },
+        host: { type: "string" },
+        port: { type: "string" },
+      },
+      allowPositionals: true,
+      strict: true,
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
 
   const helpRequested = values.help === true;
   const command = positionals[0];

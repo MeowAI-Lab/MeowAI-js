@@ -263,6 +263,20 @@ export class CryptoApprovalBridge {
     return ticket;
   }
 
+  public getTicket(ticketId: string): PendingApprovalRequest | undefined {
+    return this._tickets.get(ticketId);
+  }
+
+  public commitTicketStatus(
+    ticketId: string,
+    status: PendingApprovalRequest["status"],
+  ): PendingApprovalRequest | null {
+    const ticket = this._tickets.get(ticketId) ?? null;
+    if (!ticket) return null;
+    ticket.status = status;
+    return ticket;
+  }
+
   /** Verify HMAC challenge, session/tenant binding, TTL, plan_hash immutability lock, and optional Ed25519 signature. */
   public verifyAndResolve(input: {
     ticket_id: string;
@@ -274,6 +288,7 @@ export class CryptoApprovalBridge {
     approver_key_id?: string | null;
     ed25519_signature_b64url?: string | null;
     now_utc?: Date | null;
+    defer_approve_commit?: boolean;
   }): [boolean, string, PendingApprovalRequest | null] {
     const ticket = this._tickets.get(input.ticket_id) ?? null;
     if (!ticket) {
@@ -285,7 +300,7 @@ export class CryptoApprovalBridge {
     if (input.expected_tenant_id != null && ticket.tenant_id !== input.expected_tenant_id) {
       return [false, "APPROVAL_TENANT_MISMATCH", ticket];
     }
-    if (ticket.status !== "pending") {
+    if (ticket.status !== "pending" && ticket.status !== "indeterminate") {
       return [false, "APPROVAL_TICKET_ALREADY_RESOLVED", ticket];
     }
 
@@ -347,7 +362,9 @@ export class CryptoApprovalBridge {
     }
 
     if (input.decision === "approved") {
-      ticket.status = "approved";
+      if (!input.defer_approve_commit) {
+        ticket.status = "approved";
+      }
       return [true, "APPROVED", ticket];
     }
     ticket.status = "rejected";
@@ -356,7 +373,9 @@ export class CryptoApprovalBridge {
 
   public listPending(sessionId?: string | null): PendingApprovalRequest[] {
     return Array.from(this._tickets.values()).filter(
-      (t) => t.status === "pending" && (sessionId == null || t.session_id === sessionId),
+      (t) =>
+        (t.status === "pending" || t.status === "indeterminate") &&
+        (sessionId == null || t.session_id === sessionId),
     );
   }
 

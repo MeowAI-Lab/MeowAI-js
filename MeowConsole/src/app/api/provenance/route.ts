@@ -22,12 +22,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   if (spillUri) {
     res = NextResponse.json({
       spillUri,
-      content: runtimeSvc.getSpillBlob(principal.tenantId, spillUri),
+      content: runtimeSvc.getSpillBlob(principal.tenantId, spillUri, principal),
     });
   } else {
     res = NextResponse.json({
-      conflicts: runtimeSvc.listConflicts(principal.tenantId),
-      memories: runtimeSvc.listMemories(principal.tenantId),
+      conflicts: runtimeSvc.listConflicts(principal.tenantId, principal),
+      memories: runtimeSvc.listMemories(principal.tenantId, principal),
     });
   }
   if (newlyIssuedCookie) {
@@ -80,17 +80,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       data.resolution,
       principal.userId,
       data.note,
+      principal,
     );
     if (!updated) return NextResponse.json({ error: "CONFLICT_NOT_FOUND" }, { status: 404 });
     return NextResponse.json({ conflict: updated });
   }
   if (data.action === "update_memory") {
-    const updated = runtimeSvc.updateMemory(principal.tenantId, data.memoryId, data.content);
+    const updated = runtimeSvc.updateMemory(principal.tenantId, data.memoryId, data.content, principal);
     if (!updated) return NextResponse.json({ error: "MEMORY_NOT_FOUND" }, { status: 404 });
     return NextResponse.json({ memory: updated });
   }
   if (data.action === "forget_memory") {
-    return NextResponse.json(runtimeSvc.forgetMemory(principal.tenantId, data.memoryId));
+    return NextResponse.json(runtimeSvc.forgetMemory(principal.tenantId, data.memoryId, principal));
   }
-  return NextResponse.json(runtimeSvc.forgetAllMemories(principal.tenantId));
+  return NextResponse.json(runtimeSvc.forgetAllMemories(principal.tenantId, principal));
 }

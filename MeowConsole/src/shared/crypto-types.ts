@@ -129,7 +129,9 @@ export const ApprovalRejectionCodeSchema = z.enum([
   "PLAN_HASH_DRIFT",
   "EDITED_ARGS_VALIDATION_FAILED",
   "EDIT_AND_APPROVE_UNSUPPORTED",
+  "RESPOND_UNSUPPORTED",
   "HUMAN_RESPONSE_REQUIRED",
   "INDETERMINATE_RECONCILE_REQUIRED",
+  "RECONCILIATION_UNCONFIRMED",
 ]);
 export type ApprovalRejectionCode = z.infer<typeof ApprovalRejectionCodeSchema>;

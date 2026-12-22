@@ -172,16 +172,17 @@ describe("Wave R2 MeowHarness P0 & P1 security and correctness regressions", () 
     const prodSvc = new MeowHarnessService({ settings: prodSettings, envVars: { NODE_ENV: "production" } });
     const app = createApp(prodSvc);
     try {
-      // Empty / whitespace / port-only Host rejected fail-closed with 403
+      // Empty / whitespace / port-only Host rejected fail-closed with 403 on API routes
+      // while GET /healthz & /readyz remain exempt for K8s kubelet Pod-IP probes
       const emptyHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/acp/manifest",
         headers: { host: "   " },
       });
       expect(emptyHost.statusCode).toBe(403);
       const portOnlyHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/acp/manifest",
         headers: { host: ":8090" },
       });
       expect(portOnlyHost.statusCode).toBe(403);

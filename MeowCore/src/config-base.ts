@@ -263,6 +263,54 @@ export function parseEnvStringList(raw: string): string[] {
 }
 
 /**
+ * Strict fail-closed runtime environment resolver.
+ *
+ * Security invariant: If ANY environment signal (`explicitEnvironment`, `<PREFIX>_ENVIRONMENT`,
+ * `<PREFIX>_ENV`, `<PREFIX>_PROFILE=production`, `MEOW_ENVIRONMENT`, `MEOW_ENV`, or `NODE_ENV=production`)
+ * indicates a non-dev environment, production/non-dev ALWAYS wins — a stray `MEOW_ENV=dev` can NEVER
+ * silently downgrade a `NODE_ENV=production` container into dev secret fallback mode.
+ */
+export function resolveStrictEnvironment(
+  prefix: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { explicitEnvironment?: string | null; fallbackToMeow?: boolean } = {},
+): string {
+  const p = prefix.endsWith("_") ? prefix : `${prefix}_`;
+  const fb = options.fallbackToMeow ?? true;
+  const candidates: string[] = [];
+
+  if (options.explicitEnvironment !== undefined && options.explicitEnvironment !== null) {
+    const cleaned = options.explicitEnvironment.trim();
+    if (cleaned) candidates.push(cleaned);
+  }
+  for (const key of [`${p}ENVIRONMENT`, `${p}ENV`]) {
+    const val = env[key]?.trim();
+    if (val) candidates.push(val);
+  }
+  const profileVal = env[`${p}PROFILE`]?.trim().toLowerCase();
+  if (profileVal === "production") {
+    candidates.push("production");
+  }
+  if (fb && p !== "MEOW_") {
+    for (const key of ["MEOW_ENVIRONMENT", "MEOW_ENV"]) {
+      const val = env[key]?.trim();
+      if (val) candidates.push(val);
+    }
+  }
+  const nodeEnv = env["NODE_ENV"]?.trim().toLowerCase();
+  if (nodeEnv === "production") {
+    candidates.push("production");
+  }
+
+  for (const cand of candidates) {
+    if (!isDevEnvironment(cand)) {
+      return cand;
+    }
+  }
+  return candidates[0] ?? "dev";
+}
+
+/**
  * Extract all `MeowBaseSettings` fields from `<PREFIX>_*` env vars, optionally falling back to `MEOW_*`.
  * Checks `!== undefined` (not truthiness) so explicitly empty secrets/modes still fail-closed!
  */
@@ -289,11 +337,12 @@ export function loadPrefixedBaseSettingsEnv(
   const svc = pick("SERVICE_NAME");
   if (svc !== undefined) out.service_name = svc;
 
-  const environment = pick("ENVIRONMENT", "ENV");
-  if (environment !== undefined) {
-    out.environment = environment;
-  } else if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
-    out.environment = "production";
+  const hasExplicitEnv =
+    pick("ENVIRONMENT", "ENV") !== undefined ||
+    env[`${p}PROFILE`]?.trim().toLowerCase() === "production" ||
+    (env["NODE_ENV"] ?? "").trim().toLowerCase() === "production";
+  if (hasExplicitEnv) {
+    out.environment = resolveStrictEnvironment(p, env, { fallbackToMeow: fb });
   }
 
   const privacy = pick("TELEMETRY_PRIVACY_MODE");

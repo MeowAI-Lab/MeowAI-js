@@ -3,6 +3,7 @@
  * MeowFlow CLI: info, version, unified REST+MCP HTTP server & pure-stderr MCP Stdio.
  */
 
+import crypto from "node:crypto";
 import { parseArgs } from "node:util";
 
 import {
@@ -44,8 +45,8 @@ function parsePortStrict(raw: string): number {
 }
 
 export function parseServeArgs(args: readonly string[]): {
-  host: string;
-  port: number;
+  host?: string;
+  port?: number;
   sqlitePath: string;
 } {
   let values: {
@@ -83,8 +84,9 @@ export function parseServeArgs(args: readonly string[]): {
     throw new Error(`Unexpected positional arguments: ${positionals.slice(2).join(", ")}`);
   }
 
+  const rawHost = values.host ?? positionals[0];
   const rawPort = values.port ?? positionals[1];
-  const resolvedPort = rawPort !== undefined ? parsePortStrict(rawPort) : 8010;
+  const resolvedPort = rawPort !== undefined ? parsePortStrict(rawPort) : undefined;
   const envSqlite = (process.env["MEOWFLOW_SQLITE_PATH"] ?? "").trim();
   const rawSqlite = values["sqlite-path"];
   const resolvedSqlite =
@@ -93,10 +95,29 @@ export function parseServeArgs(args: readonly string[]): {
       : envSqlite || ".meowflow_state.db";
 
   return {
-    host: values.host ?? positionals[0] ?? "127.0.0.1",
-    port: resolvedPort,
+    ...(rawHost !== undefined ? { host: rawHost } : {}),
+    ...(resolvedPort !== undefined ? { port: resolvedPort } : {}),
     sqlitePath: resolvedSqlite,
   };
+}
+
+export function createMcpStdioService(
+  sqlitePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): MeowFlowService {
+  // Local MCP Stdio never binds an HTTP listener; exempt from requiring an external HTTP HMAC secret.
+  const hasExternalSecret = Boolean(
+    (env["MEOWFLOW_HMAC_SECRET"] ?? env["MEOW_HMAC_SECRET"] ?? "").trim(),
+  );
+  const ephemeralSecret = hasExternalSecret ? undefined : crypto.randomBytes(32).toString("hex");
+  const settings = new FlowSettings(
+    {
+      sqlite_path: sqlitePath,
+      ...(ephemeralSecret !== undefined ? { hmac_secret: ephemeralSecret } : {}),
+    },
+    env,
+  );
+  return new MeowFlowService({ settings, sqlitePath });
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
@@ -128,12 +149,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const logger = configureRuntimeLogging("MeowFlow", { level: "INFO" });
     const parsed = parseServeArgs(argv.slice(1));
     const settings = new FlowSettings({
-      host: parsed.host,
-      port: parsed.port,
+      ...(parsed.host !== undefined ? { host: parsed.host } : {}),
+      ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       sqlite_path: parsed.sqlitePath,
     });
+    // MeowFlowService persists run/session/checkpoint state in SQLite: never let DATABASE_URL bypass the single-worker guard.
     assertSingleWorkerForSqlite({
-      databaseUrl: settings.database_url ?? process.env["DATABASE_URL"] ?? null,
+      databaseUrl: null,
       sqlitePath: parsed.sqlitePath,
     });
     const service = new MeowFlowService({ settings, sqlitePath: parsed.sqlitePath });
@@ -155,8 +177,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   if (cmd === "mcp-stdio") {
     configureRuntimeLogging("MeowFlow", { level: "INFO" });
     const parsed = parseServeArgs(argv.slice(1));
-    const settings = new FlowSettings({ sqlite_path: parsed.sqlitePath });
-    const service = new MeowFlowService({ settings, sqlitePath: parsed.sqlitePath });
+    const service = createMcpStdioService(parsed.sqlitePath);
     const mcp = buildMcpServer(service);
     installShutdownSignals(async () => {
       await mcp.close();

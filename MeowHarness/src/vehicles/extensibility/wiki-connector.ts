@@ -10,14 +10,21 @@
  *                                `thread_polluted=true` or `verifier_passed=false` (anti-ASI06).
  */
 
+import dns from "node:dns";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import zlib from "node:zlib";
 
 import {
   type AsyncIpResolver,
+  type PinnedDialTarget,
   SsrfBlockedError,
+  isForbiddenIp,
+  isPathRelativeTo,
   pinnedFetch,
+  resolveWithExistingRealpath,
+  unwrapEmbeddedIpv4s,
   validateUrlSsrfAsync,
 } from "@meowai/core";
 
@@ -107,6 +114,160 @@ async function readResponseBytesCapped(resp: Response, maxBytes: number): Promis
   return merged;
 }
 
+const DEFAULT_LOCAL_WIKI_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "::1",
+  "localhost",
+  "meowwiki",
+]);
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^\d+$/.test(p) || (p.length > 1 && p.startsWith("0"))) return null;
+    const n = Number.parseInt(p, 10);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isPermittedPrivateWikiIp(ipStr: string): boolean {
+  const cleaned = ipStr.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  // Always reject IPv6 ULA / IMDSv6 (`fd00::/8`, `fc00::/7`), link-local (`fe80::/10`), etc.
+  if (cleaned === "::1" || cleaned === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (cleaned.includes(":")) {
+    // Allow ONLY IPv4-mapped loopback/RFC1918 if not metadata; block fd00::/fe80::/etc. permanently!
+    const embedded = unwrapEmbeddedIpv4s(cleaned);
+    if (
+      cleaned.startsWith("::ffff:") &&
+      embedded.length === 1 &&
+      isPermittedPrivateWikiIp(embedded[0]!)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const octets = parseIpv4Octets(cleaned);
+  if (!octets) return false;
+  const [a, b] = octets;
+  // Explicitly block link-local / cloud metadata (169.254.0.0/16), CGNAT/Alibaba IMDS (100.64.0.0/10), 0.0.0.0/8
+  if (a === 169 && b === 254) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 0) return false;
+  // Allow loopback (127.0.0.0/8) and RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  // Also allow public global unicast IPs
+  return !isForbiddenIp(cleaned)[0];
+}
+
+async function validateWikiUrlSsrf(
+  urlStr: string,
+  options: {
+    allowedHosts?: Iterable<string> | null;
+    allowPrivateAllowedHosts?: boolean;
+    resolver?: AsyncIpResolver | null;
+  },
+): Promise<PinnedDialTarget> {
+  if (!options.allowPrivateAllowedHosts) {
+    return await validateUrlSsrfAsync(urlStr, {
+      allowedHosts: options.allowedHosts,
+      resolver: options.resolver,
+    });
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new SsrfBlockedError(`Invalid URL: ${urlStr}`);
+  }
+  const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    throw new SsrfBlockedError(`Unsupported URL scheme: '${scheme}'`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SsrfBlockedError("Credentials in URL are forbidden.");
+  }
+  const hostname = parsed.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!hostname) {
+    throw new SsrfBlockedError("URL hostname is empty.");
+  }
+
+  const allowedSet =
+    options.allowedHosts != null
+      ? new Set(
+          [...options.allowedHosts].map((h) =>
+            h.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, ""),
+          ),
+        )
+      : null;
+
+  if (allowedSet !== null && !allowedSet.has(hostname)) {
+    throw new SsrfBlockedError(`Hostname '${hostname}' not in SSRF allowlist.`);
+  }
+  const isPrivateHostEligible =
+    (allowedSet !== null && allowedSet.has(hostname)) || DEFAULT_LOCAL_WIKI_HOSTS.has(hostname);
+
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  if (port === 853) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}:${port}`);
+  }
+
+  let resolvedIps: string[];
+  if (net.isIP(hostname) !== 0) {
+    resolvedIps = [hostname];
+  } else if (options.resolver) {
+    try {
+      resolvedIps = await options.resolver(hostname, port);
+    } catch {
+      throw new SsrfBlockedError(`DNS resolution failed for '${hostname}'.`);
+    }
+  } else {
+    try {
+      const records = await dns.promises.lookup(hostname, { all: true });
+      resolvedIps = [...new Set(records.map((r) => r.address))];
+    } catch {
+      throw new SsrfBlockedError(`DNS resolution failed for '${hostname}'.`);
+    }
+  }
+
+  if (resolvedIps.length === 0) {
+    throw new SsrfBlockedError(`No IP addresses resolved for '${hostname}'.`);
+  }
+  for (const ipStr of resolvedIps) {
+    const [bad, reason] = isForbiddenIp(ipStr);
+    if (!bad) continue;
+    // Metadata IPs (169.254.169.254, fd00::, fd00:ec2::254, etc.) are PERMANENTLY blocked even with allowPrivateAllowedHosts!
+    if (!isPrivateHostEligible || !isPermittedPrivateWikiIp(ipStr)) {
+      throw new SsrfBlockedError(
+        `SSRF blocked: '${hostname}' resolves to forbidden IP ${ipStr} (${reason}).`,
+      );
+    }
+  }
+
+  return {
+    scheme,
+    hostname,
+    port,
+    path: parsed.pathname || "/",
+    pinned_ip: resolvedIps[0]!,
+    sni_host: hostname,
+    safe_accept_encoding: "identity, gzip",
+  };
+}
+
 async function wikiSsrfPost(options: {
   url: string;
   headers: Record<string, string>;
@@ -114,13 +275,15 @@ async function wikiSsrfPost(options: {
   timeoutSeconds: number;
   maxResponseBytes: number;
   allowedHosts?: Iterable<string> | null;
+  allowPrivateAllowedHosts?: boolean;
   ssrfResolver?: AsyncIpResolver | null;
   fetchImpl?: WikiHttpFetchFn | null;
 }): Promise<{ status: number; ok: boolean; bytes: Uint8Array }> {
-  let pinned;
+  let pinned: PinnedDialTarget;
   try {
-    pinned = await validateUrlSsrfAsync(options.url, {
+    pinned = await validateWikiUrlSsrf(options.url, {
       allowedHosts: options.allowedHosts,
+      allowPrivateAllowedHosts: options.allowPrivateAllowedHosts,
       resolver: options.ssrfResolver,
     });
   } catch (err) {
@@ -183,8 +346,12 @@ function readZipEntries(
   rawZip: Uint8Array,
   maxUncompressedBytes: number,
   maxEntries = 200,
+  maxExpansionRatio = 50.0,
 ): ExtractedZipEntry[] {
   const buf = Buffer.from(rawZip);
+  const compLen = Math.max(1, buf.length);
+  const maxByRatio = Math.floor(compLen * maxExpansionRatio);
+  const effectiveCap = Math.min(maxUncompressedBytes, Math.max(0, maxByRatio));
   const minEocd = 22;
   if (buf.length < minEocd) {
     throw new Error("Invalid ZIP archive: too short");
@@ -225,6 +392,11 @@ function readZipEntries(
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttr = buf.readUInt32LE(cursor + 38);
     const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    if (cursor + 46 + nameLen + extraLen + commentLen > buf.length) {
+      throw new PolicyDeniedError("Skill ZIP central directory entry exceeds archive bounds.", {
+        ruleId: "SKILL_ZIP_MALFORMED",
+      });
+    }
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     cursor += 46 + nameLen + extraLen + commentLen;
 
@@ -234,39 +406,58 @@ function readZipEntries(
       });
     }
 
+    if (
+      localHeaderOffset + 30 > buf.length ||
+      buf.readUInt32LE(localHeaderOffset) !== 0x04034b50
+    ) {
+      throw new PolicyDeniedError(`Invalid ZIP local file header: '${filename}'.`, {
+        ruleId: "SKILL_ZIP_MALFORMED",
+      });
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart > buf.length) {
+      throw new PolicyDeniedError(`Invalid ZIP local header bounds: '${filename}'.`, {
+        ruleId: "SKILL_ZIP_MALFORMED",
+      });
+    }
+    const localFilename = buf
+      .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + localNameLen)
+      .toString("utf8");
+    if (localFilename !== filename) {
+      throw new PolicyDeniedError(
+        `Skill ZIP LFH/CD filename mismatch: lfh='${localFilename}' vs cd='${filename}'.`,
+        { ruleId: "SKILL_ZIP_LFH_MISMATCH" },
+      );
+    }
+
     const isDir = filename.endsWith("/");
     if (isDir) {
       entries.push({ filename, isDir: true, data: Buffer.alloc(0) });
       continue;
     }
 
-    if (totalBytes + uncompressedSize > maxUncompressedBytes) {
+    if (totalBytes + uncompressedSize > effectiveCap) {
       throw new PolicyDeniedError(
-        "Skill ZIP exceeds uncompressed size cap (Zip-Bomb guard).",
+        "Skill ZIP exceeds uncompressed size or expansion ratio cap (Zip-Bomb guard).",
         { ruleId: "SKILL_ZIP_BOMB" },
       );
     }
 
-    if (
-      localHeaderOffset + 30 > buf.length ||
-      buf.readUInt32LE(localHeaderOffset) !== 0x04034b50
-    ) {
-      throw new Error("Invalid ZIP local file header");
-    }
-    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
     if (dataStart + compressedSize > buf.length) {
-      throw new Error("Invalid ZIP entry data range");
+      throw new PolicyDeniedError(`Invalid ZIP entry data range: '${filename}'.`, {
+        ruleId: "SKILL_ZIP_MALFORMED",
+      });
     }
     const rawSlice = buf.subarray(dataStart, dataStart + compressedSize);
 
-    const remaining = maxUncompressedBytes - totalBytes;
+    const remaining = effectiveCap - totalBytes;
     let data: Buffer;
     if (compressionMethod === 0) {
       if (rawSlice.length > remaining) {
         throw new PolicyDeniedError(
-          "Skill ZIP exceeds uncompressed size cap (Zip-Bomb guard).",
+          "Skill ZIP exceeds uncompressed size or expansion ratio cap (Zip-Bomb guard).",
           { ruleId: "SKILL_ZIP_BOMB" },
         );
       }
@@ -284,7 +475,7 @@ function readZipEntries(
           msg.includes("Cannot create a Buffer")
         ) {
           throw new PolicyDeniedError(
-            "Skill ZIP exceeds uncompressed size cap (Zip-Bomb guard).",
+            "Skill ZIP exceeds uncompressed size or expansion ratio cap (Zip-Bomb guard).",
             { ruleId: "SKILL_ZIP_BOMB" },
           );
         }
@@ -294,9 +485,9 @@ function readZipEntries(
       throw new Error(`Unsupported ZIP compression method ${compressionMethod}`);
     }
     totalBytes += data.length;
-    if (totalBytes > maxUncompressedBytes) {
+    if (totalBytes > maxUncompressedBytes || totalBytes / compLen > maxExpansionRatio) {
       throw new PolicyDeniedError(
-        "Skill ZIP exceeds uncompressed size cap (Zip-Bomb guard).",
+        "Skill ZIP exceeds uncompressed size or expansion ratio cap (Zip-Bomb guard).",
         { ruleId: "SKILL_ZIP_BOMB" },
       );
     }
@@ -316,6 +507,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
   private readonly timeoutSeconds: number;
   private readonly maxResponseBytes: number;
   private readonly allowedHosts: Iterable<string> | null;
+  private readonly allowPrivateAllowedHosts: boolean;
   private readonly ssrfResolver: AsyncIpResolver | null;
   private readonly fetchImpl: WikiHttpFetchFn | null;
   private toolSpec: ToolSpec;
@@ -329,6 +521,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     timeoutSeconds?: number;
     maxResponseBytes?: number;
     allowedHosts?: Iterable<string> | null;
+    allowPrivateAllowedHosts?: boolean;
     ssrfResolver?: AsyncIpResolver | null;
     fetchImpl?: WikiHttpFetchFn | null;
   }) {
@@ -339,6 +532,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
     this.allowedHosts = options.allowedHosts ?? null;
+    this.allowPrivateAllowedHosts = options.allowPrivateAllowedHosts ?? false;
     this.ssrfResolver = options.ssrfResolver ?? null;
     this.fetchImpl = options.fetchImpl ?? null;
     this.toolSpec = new ToolSpec({
@@ -435,6 +629,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
         timeoutSeconds: this.timeoutSeconds,
         maxResponseBytes: this.maxResponseBytes,
         allowedHosts: this.allowedHosts,
+        allowPrivateAllowedHosts: this.allowPrivateAllowedHosts,
         ssrfResolver: this.ssrfResolver,
         fetchImpl: this.fetchImpl,
       });
@@ -471,6 +666,25 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
 /**
  * Safely pulls & verifies `SKILL.md` ZIP packs exported by standalone MeowWiki.
  */
+function assertNoSymlinkSegments(baseDir: string, relPath: string): void {
+  const parts = relPath.split(path.sep).filter((p) => p && p !== ".");
+  let cur = baseDir;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Symlink segment blocked during skill install: '${cur}'.`, {
+          ruleId: "SKILL_SYMLINK_DENY",
+        });
+      }
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) throw err;
+      // Non-existent path segment will be created cleanly
+    }
+  }
+}
+
 export class MeowWikiSkillPuller {
   private readonly skillsRoot: string;
   private readonly fetchZipFn: WikiSkillPackFetchFn | null;
@@ -478,8 +692,10 @@ export class MeowWikiSkillPuller {
   private readonly serviceToken: string | null;
   private readonly maxBytes: number;
   private readonly maxEntries: number;
+  private readonly maxExpansionRatio: number;
   private readonly timeoutSeconds: number;
   private readonly allowedHosts: Iterable<string> | null;
+  private readonly allowPrivateAllowedHosts: boolean;
   private readonly ssrfResolver: AsyncIpResolver | null;
   private readonly fetchImpl: WikiHttpFetchFn | null;
 
@@ -490,8 +706,10 @@ export class MeowWikiSkillPuller {
     serviceToken?: string | null;
     maxUncompressedBytes?: number;
     maxEntries?: number;
+    maxExpansionRatio?: number;
     timeoutSeconds?: number;
     allowedHosts?: Iterable<string> | null;
+    allowPrivateAllowedHosts?: boolean;
     ssrfResolver?: AsyncIpResolver | null;
     fetchImpl?: WikiHttpFetchFn | null;
   }) {
@@ -501,8 +719,10 @@ export class MeowWikiSkillPuller {
     this.serviceToken = options.serviceToken ?? null;
     this.maxBytes = options.maxUncompressedBytes ?? 5 * 1024 * 1024;
     this.maxEntries = options.maxEntries ?? 200;
+    this.maxExpansionRatio = options.maxExpansionRatio ?? 50.0;
     this.timeoutSeconds = options.timeoutSeconds ?? 10.0;
     this.allowedHosts = options.allowedHosts ?? null;
+    this.allowPrivateAllowedHosts = options.allowPrivateAllowedHosts ?? false;
     this.ssrfResolver = options.ssrfResolver ?? null;
     this.fetchImpl = options.fetchImpl ?? null;
   }
@@ -519,15 +739,21 @@ export class MeowWikiSkillPuller {
       );
     }
     const zipBytes = await this.download(options.principal, options.skillName);
-    const safeSkillDir = path.resolve(this.skillsRoot, options.skillName);
-    const rootRel = path.relative(this.skillsRoot, safeSkillDir);
-    if (rootRel.startsWith("..") || path.isAbsolute(rootRel)) {
+    const rootReal = resolveWithExistingRealpath(this.skillsRoot);
+    const safeSkillDir = path.resolve(rootReal, options.skillName);
+    if (!isPathRelativeTo(safeSkillDir, rootReal)) {
       throw new PolicyDeniedError("Skill directory escapes skills_root.", {
         ruleId: "SKILL_PATH_ESCAPE",
       });
     }
+    assertNoSymlinkSegments(rootReal, options.skillName);
 
-    const entries = readZipEntries(zipBytes, this.maxBytes, this.maxEntries);
+    const entries = readZipEntries(
+      zipBytes,
+      this.maxBytes,
+      this.maxEntries,
+      this.maxExpansionRatio,
+    );
     const staged: Array<readonly [string, Buffer]> = [];
     for (const ent of entries) {
       if (ent.isDir) continue;
@@ -549,6 +775,14 @@ export class MeowWikiSkillPuller {
           ruleId: "SKILL_ZIP_SLIP",
         });
       }
+      assertNoSymlinkSegments(safeSkillDir, rel);
+      const targetReal = resolveWithExistingRealpath(target);
+      if (!isPathRelativeTo(targetReal, safeSkillDir)) {
+        throw new PolicyDeniedError(
+          `Symlink target escapes skill directory for entry '${ent.filename}'.`,
+          { ruleId: "SKILL_SYMLINK_DENY" },
+        );
+      }
       if (path.basename(target).toLowerCase() === "skill.md") {
         parseSafeFrontmatter(ent.data.toString("utf8"));
       }
@@ -556,9 +790,44 @@ export class MeowWikiSkillPuller {
     }
 
     fs.mkdirSync(safeSkillDir, { recursive: true });
+    const safeSkillReal = fs.realpathSync(safeSkillDir);
+    if (!isPathRelativeTo(safeSkillReal, rootReal)) {
+      throw new PolicyDeniedError("Skill directory symlink escape detected.", {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    const writeFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_TRUNC |
+      (fs.constants.O_NOFOLLOW ?? 0);
     for (const [dest, data] of staged) {
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, data);
+      const relToSkill = path.relative(safeSkillDir, dest);
+      assertNoSymlinkSegments(safeSkillReal, relToSkill);
+      const parentDir = path.dirname(dest);
+      fs.mkdirSync(parentDir, { recursive: true });
+      const parentReal = fs.realpathSync(parentDir);
+      if (!isPathRelativeTo(parentReal, safeSkillReal)) {
+        throw new PolicyDeniedError("Skill parent directory symlink escape detected.", {
+          ruleId: "SKILL_SYMLINK_DENY",
+        });
+      }
+      let fd: number;
+      try {
+        fd = fs.openSync(dest, writeFlags, 0o600);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ELOOP") {
+          throw new PolicyDeniedError("Symlink write blocked via O_NOFOLLOW.", {
+            ruleId: "SKILL_SYMLINK_DENY",
+          });
+        }
+        throw err;
+      }
+      try {
+        fs.writeSync(fd, data);
+      } finally {
+        fs.closeSync(fd);
+      }
     }
 
     const activeCatalog = options.catalog ?? new SkillCatalog(this.skillsRoot);
@@ -584,6 +853,7 @@ export class MeowWikiSkillPuller {
         timeoutSeconds: this.timeoutSeconds,
         maxResponseBytes: this.maxBytes,
         allowedHosts: this.allowedHosts,
+        allowPrivateAllowedHosts: this.allowPrivateAllowedHosts,
         ssrfResolver: this.ssrfResolver,
         fetchImpl: this.fetchImpl,
       });
@@ -608,6 +878,7 @@ export class MeowWikiPostmortemWriter {
   private readonly timeoutSeconds: number;
   private readonly maxResponseBytes: number;
   private readonly allowedHosts: Iterable<string> | null;
+  private readonly allowPrivateAllowedHosts: boolean;
   private readonly ssrfResolver: AsyncIpResolver | null;
   private readonly fetchImpl: WikiHttpFetchFn | null;
 
@@ -619,6 +890,7 @@ export class MeowWikiPostmortemWriter {
       timeoutSeconds?: number;
       maxResponseBytes?: number;
       allowedHosts?: Iterable<string> | null;
+      allowPrivateAllowedHosts?: boolean;
       ssrfResolver?: AsyncIpResolver | null;
       fetchImpl?: WikiHttpFetchFn | null;
     } = {},
@@ -629,6 +901,7 @@ export class MeowWikiPostmortemWriter {
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
     this.allowedHosts = options.allowedHosts ?? null;
+    this.allowPrivateAllowedHosts = options.allowPrivateAllowedHosts ?? false;
     this.ssrfResolver = options.ssrfResolver ?? null;
     this.fetchImpl = options.fetchImpl ?? null;
   }
@@ -684,6 +957,7 @@ export class MeowWikiPostmortemWriter {
         timeoutSeconds: this.timeoutSeconds,
         maxResponseBytes: this.maxResponseBytes,
         allowedHosts: this.allowedHosts,
+        allowPrivateAllowedHosts: this.allowPrivateAllowedHosts,
         ssrfResolver: this.ssrfResolver,
         fetchImpl: this.fetchImpl,
       });

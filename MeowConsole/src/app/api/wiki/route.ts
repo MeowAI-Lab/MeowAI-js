@@ -22,11 +22,22 @@ function normalizePageType(raw: unknown): WikiPageType {
   return "concept";
 }
 
+function getWikiBaseUrl(): string {
+  return (process.env.MEOWWIKI_URL ?? "").trim() || "http://127.0.0.1:8020";
+}
+
+function stripLineNumberPrefixes(content: string): string {
+  return content
+    .split("\n")
+    .map((line) => line.replace(/^\d+: /, ""))
+    .join("\n");
+}
+
 async function fetchLiveMeowWikiSnapshot(
   principal: SessionPrincipal,
   traceparent: string,
 ): Promise<WikiWorkbenchSnapshot | null> {
-  const rawBaseUrl = (process.env.MEOWWIKI_URL ?? "").trim();
+  const rawBaseUrl = getWikiBaseUrl();
   if (!rawBaseUrl) return null;
 
   let baseUrl: string;
@@ -103,8 +114,8 @@ async function fetchLiveMeowWikiSnapshot(
                 line_count?: number;
               };
               if (typeof detail.content === "string" && detail.content.length > 0) {
-                markdown = detail.content;
-                humanLocked = humanLocked || detail.content.includes("human-locked");
+                markdown = stripLineNumberPrefixes(detail.content);
+                humanLocked = humanLocked || markdown.includes("human-locked");
               }
               if (Array.isArray(detail.outlinks)) outlinks = detail.outlinks.map(String);
               if (Array.isArray(detail.backlinks)) backlinks = detail.backlinks.map(String);
@@ -128,35 +139,82 @@ async function fetchLiveMeowWikiSnapshot(
       }),
     );
 
-    // Map optional docmap graph
+    // Map optional docmap graph (constructing edges from `node.out_links` & `group` from `node.type`)
     let nodes: WikiWorkbenchSnapshot["graph"]["nodes"] = [];
-    let edges: WikiWorkbenchSnapshot["graph"]["edges"] = [];
+    const edges: WikiWorkbenchSnapshot["graph"]["edges"] = [];
+    const edgeKeys = new Set<string>();
+    const outLinksBySlug = new Map<string, string[]>();
+
+    const addEdge = (from: string, to: string, weight: number, signal: string): void => {
+      if (!from || !to) return;
+      const key = `${from}\u0000${to}\u0000${signal}`;
+      if (edgeKeys.has(key)) return;
+      edgeKeys.add(key);
+      edges.push({ from, to, weight, signal });
+    };
+
     if (docmapRes && docmapRes.ok) {
       const dm = (await docmapRes.json().catch(() => null)) as {
-        nodes?: Array<{ id?: string; slug?: string; label?: string; title?: string; group?: string; pagerank?: number }>;
+        nodes?: Array<{
+          id?: string;
+          slug?: string;
+          label?: string;
+          title?: string;
+          group?: string;
+          type?: string;
+          pagerank?: number;
+          out_links?: string[];
+          outlinks?: string[];
+        }>;
         edges?: Array<{ from?: string; source?: string; to?: string; target?: string; weight?: number; signal?: string }>;
       } | null;
-      if (dm && Array.isArray(dm.nodes)) {
-        nodes = dm.nodes.map((n) => ({
-          id: String(n.id ?? n.slug ?? ""),
-          label: String(n.label ?? n.title ?? n.id ?? ""),
-          group: String(n.group ?? "wiki"),
-          pagerank: typeof n.pagerank === "number" ? n.pagerank : 0.1,
-        }));
-      }
       if (dm && Array.isArray(dm.edges)) {
-        edges = dm.edges.map((e) => ({
-          from: String(e.from ?? e.source ?? ""),
-          to: String(e.to ?? e.target ?? ""),
-          weight: typeof e.weight === "number" ? e.weight : 1,
-          signal: String(e.signal ?? "wikilink"),
-        }));
+        for (const e of dm.edges) {
+          addEdge(
+            String(e.from ?? e.source ?? ""),
+            String(e.to ?? e.target ?? ""),
+            typeof e.weight === "number" ? e.weight : 1,
+            String(e.signal ?? "wikilink"),
+          );
+        }
+      }
+      if (dm && Array.isArray(dm.nodes)) {
+        nodes = dm.nodes.map((n) => {
+          const nodeId = String(n.id ?? n.slug ?? "");
+          const rawOutLinks = Array.isArray(n.out_links)
+            ? n.out_links.map(String)
+            : Array.isArray(n.outlinks)
+              ? n.outlinks.map(String)
+              : [];
+          if (nodeId && rawOutLinks.length > 0) {
+            outLinksBySlug.set(nodeId, rawOutLinks);
+            for (const target of rawOutLinks) {
+              addEdge(nodeId, target, 1, "wikilink");
+            }
+          }
+          return {
+            id: nodeId,
+            label: String(n.label ?? n.title ?? nodeId),
+            group: String(n.group ?? n.type ?? "wiki"),
+            pagerank: typeof n.pagerank === "number" ? n.pagerank : 0.1,
+          };
+        });
       }
     }
 
+    const enrichedPages = hydratedPages.map((p) => {
+      if (p.outlinks.length === 0) {
+        const fromDocmap = outLinksBySlug.get(p.slug);
+        if (fromDocmap && fromDocmap.length > 0) {
+          return { ...p, outlinks: fromDocmap };
+        }
+      }
+      return p;
+    });
+
     // Build index tree grouped by top-level slug domain
     const byDomain = new Map<string, string[]>();
-    for (const p of hydratedPages) {
+    for (const p of enrichedPages) {
       const domain = p.slug.includes("/") ? p.slug.split("/", 1)[0]! : p.type;
       const list = byDomain.get(domain) ?? [];
       list.push(p.slug);
@@ -166,16 +224,16 @@ async function fetchLiveMeowWikiSnapshot(
     return {
       lintHealthScore: 100,
       obsidianSyncStatus: `connected (live MeowWiki ${baseUrl})`,
-      pages: hydratedPages,
+      pages: enrichedPages,
       views: {
         mindmap:
-          hydratedPages.length > 0
-            ? `graph TD\n${hydratedPages
+          enrichedPages.length > 0
+            ? `graph TD\n${enrichedPages
                 .map((p, idx) => `  N${idx}["${p.title.replace(/"/g, "'")}"]`)
                 .join("\n")}`
             : "",
         timeline: [],
-        cards: hydratedPages.map((p) => ({
+        cards: enrichedPages.map((p) => ({
           term: p.title,
           definition: p.markdown.slice(0, 160),
           slug: p.slug,

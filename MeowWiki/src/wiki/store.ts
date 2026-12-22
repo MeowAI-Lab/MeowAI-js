@@ -267,6 +267,67 @@ function escapeSqlLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
+function parseSafeStringArray(raw: unknown): string[] {
+  if (typeof raw !== "string") {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string");
+    }
+  } catch {
+    // Malformed legacy JSON falls back safely to empty list
+  }
+  return [];
+}
+
+function parseSafeAclRoles(raw: unknown): string[] | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return null;
+  }
+}
+
+function canCtxAccessRawAcl(ctx: RequestContext, rawAcl: unknown): boolean {
+  const roles = parseSafeAclRoles(rawAcl);
+  if (roles === null) {
+    return false;
+  }
+  return ctx.canAccessRoles(new Set(roles));
+}
+
+function parseSafeJsonObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string") {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Malformed legacy metadata falls back safely to empty object
+  }
+  return {};
+}
+
+function safeJsonAclPredicate(colExpr: string, rolePlaceholders: string): string {
+  return (
+    `(CASE WHEN json_valid(${colExpr}) AND json_type(${colExpr}) = 'array' ` +
+    `THEN (json_array_length(${colExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${colExpr}) AS r WHERE r.value IN (${rolePlaceholders}))) ` +
+    `ELSE 0 END)`
+  );
+}
+
 export class SQLiteWikiStore {
   public readonly db_path: string;
   public readonly schema_info: SchemaVersionInfo;
@@ -343,6 +404,7 @@ export class SQLiteWikiStore {
   }
 
   private static rowToRaw(row: DbRow): RawSource {
+    const roles = parseSafeAclRoles(row["acl_roles"]);
     return createRawSource({
       source_id: String(row["source_id"]),
       tenant_id: String(row["tenant_id"]),
@@ -350,15 +412,16 @@ export class SQLiteWikiStore {
       rel_path: String(row["rel_path"]),
       category: String(row["category"]),
       content: String(row["content"]),
-      acl_roles: JSON.parse(String(row["acl_roles"])) as string[],
+      acl_roles: roles ?? ["__malformed_acl_deny__"],
       content_hash: String(row["content_hash"]),
       taint_level: String(row["taint_level"]) as TaintLevel,
-      metadata: JSON.parse(String(row["metadata"])) as Record<string, unknown>,
+      metadata: parseSafeJsonObject(row["metadata"]),
       created_at: new Date(String(row["created_at"])),
     });
   }
 
   private static rowToPage(row: DbRow, wikilinks?: string[]): WikiPageRecord {
+    const roles = parseSafeAclRoles(row["acl_roles"]);
     const fm = createWikiFrontmatter({
       id: String(row["page_id"]),
       slug: String(row["slug"]),
@@ -370,13 +433,13 @@ export class SQLiteWikiStore {
         | "synthesis"
         | "decision",
       summary: String(row["summary"]),
-      aliases: JSON.parse(String(row["aliases"])) as string[],
-      tags: JSON.parse(String(row["tags"])) as string[],
+      aliases: parseSafeStringArray(row["aliases"]),
+      tags: parseSafeStringArray(row["tags"]),
       status: String(row["status"]) as "draft" | "active" | "contested" | "superseded",
       confidence: String(row["confidence"]) as "high" | "medium" | "low",
-      sources: JSON.parse(String(row["sources"])) as string[],
+      sources: parseSafeStringArray(row["sources"]),
       tenant_id: String(row["tenant_id"]),
-      acl_roles: JSON.parse(String(row["acl_roles"])) as string[],
+      acl_roles: roles ?? ["__malformed_acl_deny__"],
       locked_by_human: Boolean(Number(row["locked_by_human"])),
       valid_from: new Date(String(row["valid_from"])),
       valid_to: row["valid_to"] ? new Date(String(row["valid_to"])) : null,
@@ -392,7 +455,7 @@ export class SQLiteWikiStore {
       body,
       markdown: String(row["markdown"]),
       wikilinks: wikilinks ?? extractWikilinks(body),
-      human_locked_hashes: JSON.parse(String(row["human_locked_hashes"])) as string[],
+      human_locked_hashes: parseSafeStringArray(row["human_locked_hashes"]),
       source_sha256: String(row["source_sha256"]),
       line_count: Number(row["line_count"]),
     });
@@ -429,10 +492,7 @@ export class SQLiteWikiStore {
             .get(source.tenant_id, source.source_id) as DbRow | undefined;
 
           if (existing && callerCtx !== null) {
-            const existingRoles = new Set<string>(
-              JSON.parse(String(existing["acl_roles"])) as string[],
-            );
-            if (!callerCtx.canAccessRoles(existingRoles)) {
+            if (!canCtxAccessRawAcl(callerCtx, existing["acl_roles"])) {
               throw new TenantAccessDeniedError(
                 `Caller lacks ACL permission to overwrite existing raw source '${source.source_id}'.`,
               );
@@ -487,11 +547,10 @@ export class SQLiteWikiStore {
           .prepare("SELECT * FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
           .get(ctx.tenant_id, sourceId) as DbRow | undefined,
     );
-    if (!row) {
+    if (!row || !canCtxAccessRawAcl(ctx, row["acl_roles"])) {
       return null;
     }
-    const src = SQLiteWikiStore.rowToRaw(row);
-    return ctx.canAccessRoles(src.acl_roles) ? src : null;
+    return SQLiteWikiStore.rowToRaw(row);
   }
 
   public async listRawSources(
@@ -510,8 +569,22 @@ export class SQLiteWikiStore {
       () => this.conn.prepare(sql).all(...params) as DbRow[],
     );
     return rows
-      .map((r) => SQLiteWikiStore.rowToRaw(r))
-      .filter((s) => ctx.canAccessRoles(s.acl_roles));
+      .filter((r) => canCtxAccessRawAcl(ctx, r["acl_roles"]))
+      .map((r) => SQLiteWikiStore.rowToRaw(r));
+  }
+
+  public async listContributingSourceIds(
+    ctx: RequestContext,
+    pageSlug: string,
+  ): Promise<string[]> {
+    return this.globalLock.run(() => {
+      const rows = this.conn
+        .prepare(
+          "SELECT source_id FROM wiki_contributions WHERE tenant_id = ? AND page_slug = ? ORDER BY source_id",
+        )
+        .all(ctx.tenant_id, pageSlug) as DbRow[];
+      return rows.map((r) => String(r["source_id"]));
+    });
   }
 
   public async readRawLines(
@@ -582,11 +655,7 @@ export class SQLiteWikiStore {
           const row = this.conn
             .prepare("SELECT acl_roles FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?")
             .get(ctx.tenant_id, sourceId) as DbRow | undefined;
-          if (!row) {
-            return { deleted: false, delete_candidates: [], recompile_candidates: [] };
-          }
-          const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
-          if (!ctx.canAccessRoles(roles)) {
+          if (!row || !canCtxAccessRawAcl(ctx, row["acl_roles"])) {
             return { deleted: false, delete_candidates: [], recompile_candidates: [] };
           }
 
@@ -666,10 +735,7 @@ export class SQLiteWikiStore {
           let nextVersion: number;
           if (existingRow) {
             if (callerCtx !== null) {
-              const existingRoles = new Set<string>(
-                JSON.parse(String(existingRow["acl_roles"])) as string[],
-              );
-              if (!callerCtx.canAccessRoles(existingRoles)) {
+              if (!canCtxAccessRawAcl(callerCtx, existingRow["acl_roles"])) {
                 throw new TenantAccessDeniedError(
                   `Caller lacks ACL permission to overwrite existing wiki page '${fm.slug}'.`,
                 );
@@ -686,12 +752,6 @@ export class SQLiteWikiStore {
                 `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
               );
             }
-            assertHumanLockedBlocksIntact({
-              slug: fm.slug,
-              existingMarkdown: String(existingRow["markdown"]),
-              candidateMarkdown: page.markdown,
-              allowHumanOverride,
-            });
             nextVersion = curVer + 1;
           } else {
             if (expectedVersion !== null && expectedVersion !== 0) {
@@ -705,6 +765,14 @@ export class SQLiteWikiStore {
           const now = new Date();
           const updatedFm = { ...fm, version: nextVersion, updated_at: now };
           const renderedMd = renderWikiMarkdown(updatedFm, page.body);
+          if (existingRow) {
+            assertHumanLockedBlocksIntact({
+              slug: fm.slug,
+              existingMarkdown: String(existingRow["markdown"]),
+              candidateMarkdown: renderedMd,
+              allowHumanOverride,
+            });
+          }
           const finalPage = createWikiPageRecord({
             frontmatter: updatedFm,
             body: page.body,
@@ -865,11 +933,7 @@ export class SQLiteWikiStore {
       const row = this.conn
         .prepare("SELECT * FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
         .get(ctx.tenant_id, slug) as DbRow | undefined;
-      if (!row) {
-        return null;
-      }
-      const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
-      if (!ctx.canAccessRoles(roles)) {
+      if (!row || !canCtxAccessRawAcl(ctx, row["acl_roles"])) {
         return null;
       }
       const linkRows = this.conn
@@ -915,8 +979,7 @@ export class SQLiteWikiStore {
 
     const pages: WikiPageRecord[] = [];
     for (const r of rows) {
-      const roles = new Set<string>(JSON.parse(String(r["acl_roles"])) as string[]);
-      if (!ctx.canAccessRoles(roles)) {
+      if (!canCtxAccessRawAcl(ctx, r["acl_roles"])) {
         continue;
       }
       const page = SQLiteWikiStore.rowToPage(r);
@@ -935,11 +998,7 @@ export class SQLiteWikiStore {
           const row = this.conn
             .prepare("SELECT acl_roles FROM wiki_pages WHERE tenant_id = ? AND slug = ?")
             .get(ctx.tenant_id, slug) as DbRow | undefined;
-          if (!row) {
-            return false;
-          }
-          const roles = new Set<string>(JSON.parse(String(row["acl_roles"])) as string[]);
-          if (!ctx.canAccessRoles(roles)) {
+          if (!row || !canCtxAccessRawAcl(ctx, row["acl_roles"])) {
             return false;
           }
           this.conn
@@ -997,7 +1056,7 @@ export class SQLiteWikiStore {
           .all(ctx.tenant_id, targetSlug) as DbRow[],
     );
     return rows
-      .filter((r) => ctx.canAccessRoles(new Set(JSON.parse(String(r["acl_roles"])) as string[])))
+      .filter((r) => canCtxAccessRawAcl(ctx, r["acl_roles"]))
       .map((r) => String(r["slug"]));
   }
 
@@ -1035,7 +1094,7 @@ export class SQLiteWikiStore {
   public async rollbackPage(
     ctx: RequestContext,
     slug: string,
-    options: { targetVersion: number; authorId?: string | null },
+    options: { targetVersion: number; authorId?: string | null; allowHumanOverride?: boolean },
   ): Promise<WikiPageRecord> {
     const revs = await this.listRevisions(ctx, slug);
     const chosen = revs.find((r) => r.version === options.targetVersion);
@@ -1044,10 +1103,11 @@ export class SQLiteWikiStore {
     }
     const [fm, body] = parseWikiMarkdown(chosen.markdown);
     const restored = createWikiPageRecord({ frontmatter: fm, body });
+    const allowOverride = options.allowHumanOverride === true && ctx.acl_roles.has("admin");
     return this.savePage(restored, {
       reason: `rollback_to_v${options.targetVersion}`,
       authorId: options.authorId ?? ctx.user_id,
-      allowHumanOverride: true,
+      allowHumanOverride: allowOverride,
       callerCtx: ctx,
     });
   }
@@ -1071,7 +1131,7 @@ export class SQLiteWikiStore {
     const sqlClauses = [
       "f.tenant_id = ?",
       "wiki_pages_fts MATCH ?",
-      `(json_array_length(p.acl_roles) = 0 OR EXISTS (SELECT 1 FROM json_each(p.acl_roles) AS r WHERE r.value IN (${rolePlaceholders})))`,
+      safeJsonAclPredicate("p.acl_roles", rolePlaceholders),
     ];
     const sqlParams: SQLInputValue[] = [ctx.tenant_id, matchExpr, ...allowedRoles];
     if (options.pageType != null) {
@@ -1079,7 +1139,9 @@ export class SQLiteWikiStore {
       sqlParams.push(options.pageType);
     }
     if (options.tag != null) {
-      sqlClauses.push("EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value = ?)");
+      sqlClauses.push(
+        "(CASE WHEN json_valid(p.tags) AND json_type(p.tags) = 'array' THEN EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value = ?) ELSE 0 END)",
+      );
       sqlParams.push(options.tag);
     }
     sqlParams.push(Math.max(topK * 4, 30));
@@ -1102,8 +1164,7 @@ export class SQLiteWikiStore {
 
     const candidates: Array<[WikiPageRecord, number]> = [];
     for (const r of rows) {
-      const roles = new Set<string>(JSON.parse(String(r["acl_roles"])) as string[]);
-      if (!ctx.canAccessRoles(roles)) {
+      if (!canCtxAccessRawAcl(ctx, r["acl_roles"])) {
         continue;
       }
       const page = SQLiteWikiStore.rowToPage(r);
@@ -1246,10 +1307,7 @@ export class SQLiteWikiStore {
             `
             SELECT * FROM wiki_log_entries
             WHERE tenant_id = ?
-              AND (
-                json_array_length(acl_roles) = 0
-                OR EXISTS (SELECT 1 FROM json_each(acl_roles) AS r WHERE r.value IN (${rolePlaceholders}))
-              )
+              AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders)}
             ORDER BY created_at DESC LIMIT ?
             `,
           )
@@ -1257,8 +1315,8 @@ export class SQLiteWikiStore {
     );
     const out: WikiLogEntry[] = [];
     for (const r of rows) {
-      const roles = r["acl_roles"] ? (JSON.parse(String(r["acl_roles"])) as string[]) : ["public"];
-      if (!ctx.canAccessRoles(new Set(roles))) {
+      const roles = parseSafeAclRoles(r["acl_roles"]);
+      if (roles === null || !ctx.canAccessRoles(new Set(roles))) {
         continue;
       }
       out.push(
@@ -1267,7 +1325,7 @@ export class SQLiteWikiStore {
           tenant_id: String(r["tenant_id"]),
           operation: String(r["operation"]) as WikiLogEntry["operation"],
           summary: String(r["summary"]),
-          affected_slugs: JSON.parse(String(r["affected_slugs"])) as string[],
+          affected_slugs: parseSafeStringArray(r["affected_slugs"]),
           acl_roles: roles,
           created_at: new Date(String(r["created_at"])),
         }),
@@ -1332,7 +1390,7 @@ export class SQLiteWikiStore {
     const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
     let sql =
       `SELECT * FROM wiki_review_queue WHERE tenant_id = ? ` +
-      `AND (json_array_length(acl_roles) = 0 OR EXISTS (SELECT 1 FROM json_each(acl_roles) AS r WHERE r.value IN (${rolePlaceholders})))`;
+      `AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders)}`;
     const params: SQLInputValue[] = [ctx.tenant_id, ...allowedRoles];
     const status = options.status === undefined ? "open" : options.status;
     if (status !== null) {
@@ -1345,8 +1403,8 @@ export class SQLiteWikiStore {
     );
     const out: WikiReviewItem[] = [];
     for (const r of rows) {
-      const roles = r["acl_roles"] ? (JSON.parse(String(r["acl_roles"])) as string[]) : ["public"];
-      if (!ctx.canAccessRoles(new Set(roles))) {
+      const roles = parseSafeAclRoles(r["acl_roles"]);
+      if (roles === null || !ctx.canAccessRoles(new Set(roles))) {
         continue;
       }
       out.push(
@@ -1381,13 +1439,7 @@ export class SQLiteWikiStore {
           const row = this.conn
             .prepare("SELECT acl_roles FROM wiki_review_queue WHERE tenant_id = ? AND review_id = ?")
             .get(ctx.tenant_id, reviewId) as DbRow | undefined;
-          if (!row) {
-            return false;
-          }
-          const roles = row["acl_roles"]
-            ? (JSON.parse(String(row["acl_roles"])) as string[])
-            : ["public"];
-          if (!ctx.canAccessRoles(new Set(roles))) {
+          if (!row || !canCtxAccessRawAcl(ctx, row["acl_roles"])) {
             return false;
           }
           const res = this.conn

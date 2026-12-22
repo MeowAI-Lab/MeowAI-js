@@ -81,7 +81,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const ticket = runtimeSvc.approvals.createTicket({
     runId: runId ?? `run_mcpapp_${randomUUID().slice(0, 8)}`,
     sessionId,
-    backend: "meowharness",
+    backend: "mcp_app",
+    localOnly: true,
     tenantId: principal.tenantId,
     requesterId: principal.userId,
     actionType: "mcp_app_reverse_tool",

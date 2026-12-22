@@ -7,6 +7,7 @@ import {
   type MeowBaseSettingsInput,
   loadPrefixedBaseSettingsEnv,
   parseEnvIntStrict,
+  resolveStrictEnvironment,
 } from "@meowai/core";
 
 export interface HarnessSettingsInput extends MeowBaseSettingsInput {
@@ -24,10 +25,14 @@ export class HarnessSettings extends MeowBaseSettings {
 
   public constructor(init: HarnessSettingsInput = {}, env: NodeJS.ProcessEnv = process.env) {
     const envBase = loadPrefixedBaseSettingsEnv("MEOWHARNESS_", env, { fallbackToMeow: true });
+    const strictEnvironment = resolveStrictEnvironment("MEOWHARNESS", env, {
+      explicitEnvironment: init.environment ?? null,
+      fallbackToMeow: true,
+    });
     super({
       ...envBase,
       service_name: init.service_name ?? envBase.service_name ?? "meowharness",
-      ...(init.environment !== undefined ? { environment: init.environment } : {}),
+      environment: strictEnvironment,
       ...(init.telemetry_privacy_mode !== undefined
         ? { telemetry_privacy_mode: init.telemetry_privacy_mode }
         : {}),

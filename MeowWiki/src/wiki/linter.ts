@@ -14,11 +14,14 @@ import type { SQLiteWikiStore } from "./store.js";
 
 const WARRANTY_CLAIM_RE = /([A-Z]{2,5}-[A-Z0-9-]+)[^\n。]*?(\d+)\s*年[^\n。]*?质保/g;
 const IGNORED_INDEX_SLUGS: ReadonlySet<string> = new Set(["index", "overview", "log"]);
+const MANUAL_STALE_REVIEW_RE =
+  /\[retract_manual_recompile[^\]]*\]|\[retract_rebuilt\]|retract(?:ed|ion)|manual\s+recompil|human[_-]locked/i;
 
 export interface WikiLintIssue {
   readonly code: string;
   readonly severity: string;
   readonly slug: string;
+  readonly affected_slugs: readonly string[];
   readonly violation: string;
   readonly fix: string;
   readonly doc_ref: string;
@@ -30,15 +33,21 @@ export function createWikiLintIssue(input: {
   code: string;
   severity: string;
   slug: string;
+  affected_slugs?: readonly string[];
   violation: string;
   fix: string;
   doc_ref: string;
   target?: string | null;
 }): WikiLintIssue {
+  const affected =
+    input.affected_slugs && input.affected_slugs.length > 0
+      ? [...new Set(input.affected_slugs)]
+      : [input.slug];
   return Object.freeze({
     code: input.code,
     severity: input.severity,
     slug: input.slug,
+    affected_slugs: Object.freeze(affected),
     violation: input.violation,
     fix: input.fix,
     doc_ref: input.doc_ref,
@@ -220,6 +229,7 @@ export class WikiLinter {
             code: "CROSS_PAGE_CONTRADICTION",
             severity: "HIGH",
             slug: affected[0]!,
+            affected_slugs: affected,
             target: sku,
             violation: `Entity '${sku}' has conflicting warranty years ${JSON.stringify(distinctYears)} across pages ${JSON.stringify(affected)}.`,
             fix:
@@ -332,8 +342,11 @@ export class WikiLinter {
     for (const issue of report.issues) {
       if (issue.code === "BROKEN_WIKILINK") addActive("broken_link", issue.slug);
       else if (issue.code === "ORPHAN_PAGE") addActive("orphan", issue.slug);
-      else if (issue.code === "CROSS_PAGE_CONTRADICTION") addActive("contradiction", issue.slug);
-      else if (issue.code === "STALE_PAGE") addActive("stale", issue.slug);
+      else if (issue.code === "CROSS_PAGE_CONTRADICTION") {
+        for (const s of issue.affected_slugs) {
+          addActive("contradiction", s);
+        }
+      } else if (issue.code === "STALE_PAGE") addActive("stale", issue.slug);
     }
 
     const authorizedPages = await this.store.listPages(ctx);
@@ -342,6 +355,9 @@ export class WikiLinter {
     let resolvedCount = 0;
     for (const item of openReviews) {
       if (!authorizedSlugs.has(item.slug)) {
+        continue;
+      }
+      if (item.kind === "stale" && MANUAL_STALE_REVIEW_RE.test(item.summary)) {
         continue;
       }
       if (

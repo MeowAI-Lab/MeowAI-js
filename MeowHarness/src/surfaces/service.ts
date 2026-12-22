@@ -21,6 +21,7 @@ import { HarnessSettings } from "../config.js";
 import { PureHarnessLoop } from "../core/loop.js";
 import {
   PolicyDeniedError,
+  RunConflictError,
   ToolResultEnvelope,
   type ToolResultEnvelopeInput,
 } from "../domain/errors.js";
@@ -59,6 +60,10 @@ import {
   type KillSwitchLevel,
   RuntimeControlPlane,
 } from "../vehicles/governance/policy-and-receipts.js";
+import {
+  ModelPricingRegistry,
+  PerRunBudgetController,
+} from "../vehicles/resilience/budget-and-gateway.js";
 
 export interface SessionView {
   readonly session_id: string;
@@ -70,12 +75,13 @@ export interface SessionView {
   messages: Message[];
 }
 
-export type RunStatus = "running" | "requires_action" | "completed" | "aborted";
+export type RunStatus = "running" | "requires_action" | "completed" | "aborted" | "failed";
 
 export interface RunView {
   readonly run_id: string;
   readonly session_id: string;
   readonly tenant_id: string;
+  readonly initiator_user_id?: string | null;
   status: RunStatus;
   answer: string;
   steers: string[];
@@ -85,10 +91,16 @@ export interface RunView {
   pending_action_digest?: string | null;
 }
 
+export interface ResumeRunView extends RunView {
+  readonly final_output: string;
+  readonly ticket_id: string;
+}
+
 interface PendingApprovalTicket {
   readonly ticket_id: string;
   readonly run_id: string;
   readonly tenant_id: string;
+  readonly initiator_user_id: string;
   readonly action_digest: string;
   resolved: boolean;
 }
@@ -231,6 +243,7 @@ function cloneRun(r: RunView): RunView {
     run_id: r.run_id,
     session_id: r.session_id,
     tenant_id: r.tenant_id,
+    initiator_user_id: r.initiator_user_id ?? null,
     status: r.status,
     answer: r.answer,
     steers: [...r.steers],
@@ -270,6 +283,25 @@ export interface OpenAICompatibleAdapterLike {
   aclose?: () => Promise<void>;
 }
 
+const SYNTHETIC_MODEL_ALIASES: ReadonlySet<string> = new Set([
+  "plan-reasoner",
+  "act-coder",
+  "frontier-default",
+  "fallback-frontier",
+  "small-default",
+  "system1-jev",
+]);
+
+const RESERVED_OPENAI_BODY_KEYS: ReadonlySet<string> = new Set([
+  "model",
+  "messages",
+  "tools",
+  "tool_choice",
+  "stream",
+  "temperature",
+  "max_tokens",
+]);
+
 /**
  * Real OpenAI-compatible LLMProviderProtocol adapter backed by @meowai/core.
  */
@@ -294,6 +326,10 @@ export class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
       this.cfg = configOrOptions?.config ?? OpenAICompatibleConfig.fromEnv();
       this.adapter = configOrOptions?.adapter ?? new OpenAICompatibleChatAdapter(this.cfg);
     }
+  }
+
+  public get configured_model(): string {
+    return this.cfg.model;
   }
 
   public async aclose(): Promise<void> {
@@ -353,15 +389,39 @@ export class OpenAICompatibleHarnessLLM implements LLMProviderProtocol {
         name: t.name,
         description: t.description,
         parameters: t.input_schema,
+        strict: t.strict,
       },
     }));
 
+    const rawModel = (options.model ?? "").trim();
+    const resolvedModel =
+      !rawModel || SYNTHETIC_MODEL_ALIASES.has(rawModel) ? this.cfg.model : rawModel;
+
+    let extraBody: Record<string, unknown> | null = null;
+    const rawProviderOptions = options.metadata?.["provider_options"];
+    if (
+      rawProviderOptions &&
+      typeof rawProviderOptions === "object" &&
+      !Array.isArray(rawProviderOptions)
+    ) {
+      const safeExtra: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawProviderOptions as Record<string, unknown>)) {
+        if (!RESERVED_OPENAI_BODY_KEYS.has(k) && v !== undefined) {
+          safeExtra[k] = v;
+        }
+      }
+      if (Object.keys(safeExtra).length > 0) {
+        extraBody = safeExtra;
+      }
+    }
+
     const res = await this.adapter.complete(wireMsgs, {
-      model: options.model || this.cfg.model,
+      model: resolvedModel,
       tools: wireTools.length > 0 ? wireTools : null,
       toolChoice: wireTools.length > 0 ? (options.toolChoice ?? "auto") : null,
       temperature: options.temperature ?? 0.0,
       maxTokens: options.maxTokens ?? 1024,
+      ...(extraBody !== null ? { extraBody } : {}),
     });
 
     const tcs = res.tool_calls.map((tc) =>
@@ -623,8 +683,8 @@ export class MeowHarnessService {
     this.maxEventsPerRun = Math.max(32, options.maxEventsPerRun ?? 2_000);
     this.llm =
       options.llm ??
-      (resolveLlmProviderMode() === "openai_compat"
-        ? new OpenAICompatibleHarnessLLM()
+      (resolveLlmProviderMode("MEOW_LLM_PROVIDER", envVars) === "openai_compat"
+        ? new OpenAICompatibleHarnessLLM(OpenAICompatibleConfig.fromEnv({ env: envVars }))
         : new DeterministicLocalHarnessLLM());
     this.tools = options.tools ? [...options.tools] : [new WorkspaceProbeTool()];
 
@@ -654,20 +714,42 @@ export class MeowHarnessService {
           scopes: ["read"],
           aud: "https://wrong.example",
         };
+        const envDevTok = (envVars["MEOWHARNESS_DEV_TOKEN"] ?? "").trim();
+        if (envDevTok && !Object.hasOwn(staticTokens, envDevTok)) {
+          staticTokens[envDevTok] = {
+            tenant_id: "tenant_default",
+            user_id: "eng_dev",
+            roles: ["engineer"],
+            scopes: ["read", "write"],
+            aud: "https://meowharness.local/mcp",
+          };
+        }
       }
-      const envAdminTok = (envVars["MEOWHARNESS_ADMIN_BEARER_TOKEN"] ?? "").trim();
-      if (envAdminTok) {
-        staticTokens[envAdminTok] = {
-          tenant_id: "tenant_default",
-          user_id: "admin_env",
-          roles: ["admin"],
-          scopes: ["read", "write", "admin"],
-          aud: "https://meowharness.local/mcp",
-        };
+      for (const adminVar of ["MEOWHARNESS_ADMIN_BEARER_TOKEN", "MEOWHARNESS_ADMIN_TOKEN"] as const) {
+        const envAdminTok = (envVars[adminVar] ?? "").trim();
+        if (envAdminTok) {
+          staticTokens[envAdminTok] = {
+            tenant_id: "tenant_default",
+            user_id: "admin_env",
+            roles: ["admin"],
+            scopes: ["read", "write", "admin"],
+            aud: "https://meowharness.local/mcp",
+          };
+        }
       }
+      const explicitEnvHmac =
+        (options.envVars?.["MEOWHARNESS_HMAC_SECRET"] ?? "").trim() ||
+        (options.envVars?.["MEOW_HMAC_SECRET"] ?? "").trim();
+      const resolvedHmacSecret =
+        explicitEnvHmac ||
+        (options.settings
+          ? this.settings.hmac_secret
+          : (envVars["MEOWHARNESS_HMAC_SECRET"] ?? "").trim() ||
+            (envVars["MEOW_HMAC_SECRET"] ?? "").trim() ||
+            this.settings.hmac_secret);
       this.oauth = new OAuthConfig({
         tokens: staticTokens,
-        hmacSecret: this.settings.hmac_secret,
+        hmacSecret: resolvedHmacSecret,
       });
     }
 
@@ -677,6 +759,10 @@ export class MeowHarnessService {
     if (resolvedDb !== null) {
       this.initSqlite(resolvedDb);
     }
+  }
+
+  public get kill_switch(): RuntimeControlPlane {
+    return this.control_plane;
   }
 
   public async aclose(): Promise<void> {
@@ -743,6 +829,7 @@ export class MeowHarnessService {
             ticket_id: rv.pending_ticket_id,
             run_id: rv.run_id,
             tenant_id: rv.tenant_id,
+            initiator_user_id: rv.initiator_user_id ?? "",
             action_digest: rv.pending_action_digest ?? "",
             resolved: false,
           },
@@ -825,9 +912,12 @@ export class MeowHarnessService {
   }): Promise<RunView> {
     this.control_plane.assertModelAllowed();
     const mode = options.mode ?? PermissionMode.PLAN;
+    const configuredModel =
+      this.llm instanceof OpenAICompatibleHarnessLLM ? this.llm.configured_model : null;
     const planCtrl = new PlanModeController({
       mode,
       inIsolatedSandbox: this.in_isolated_sandbox,
+      ...(configuredModel ? { planModel: configuredModel, actModel: configuredModel } : {}),
     });
     const sid = options.sessionId ?? this.nextUniqueId("sess", this.sessions);
     let sess = this.sessions.get(sid);
@@ -848,10 +938,14 @@ export class MeowHarnessService {
       });
     }
 
+    const pricing = ModelPricingRegistry.default({
+      extraModels: configuredModel ? [configuredModel] : [],
+    });
     const loop = new PureHarnessLoop({
       llm: this.llm,
       tools: this.tools,
       planMode: planCtrl,
+      budget: new PerRunBudgetController({ pricing }),
       policy: new GovernancePolicyEngine({ controlPlane: this.control_plane }),
       env: this.env,
     });
@@ -902,6 +996,7 @@ export class MeowHarnessService {
       run_id: rid,
       session_id: sid,
       tenant_id: options.principal.tenant_id,
+      initiator_user_id: options.principal.user_id,
       status,
       answer: ans,
       steers: [],
@@ -919,6 +1014,7 @@ export class MeowHarnessService {
           ticket_id: pendingTicketId,
           run_id: rid,
           tenant_id: options.principal.tenant_id,
+          initiator_user_id: options.principal.user_id,
           action_digest: pendingActionDigest ?? "",
           resolved: false,
         },
@@ -1009,9 +1105,16 @@ export class MeowHarnessService {
       throw new Error(`Run '${options.runId}' not found`);
     }
     rv.status = "aborted";
+    rv.pending_ticket_id = null;
+    rv.pending_action_digest = null;
+    this.pendingTickets.delete(options.runId);
     this.saveRun(rv);
     this.emit(options.runId, "aborted", { by: options.principal.user_id });
     return cloneRun(rv);
+  }
+
+  public abortRun(options: { principal: Principal; runId: string }): RunView {
+    return this.abort(options);
   }
 
   /**
@@ -1025,10 +1128,16 @@ export class MeowHarnessService {
     reason?: string;
     responseText?: string | null;
     actionDigest?: string | null;
-  }): RunView {
+  }): ResumeRunView {
     const rv = this.runs.get(options.runId);
     if (!rv || rv.tenant_id !== options.principal.tenant_id) {
       throw new Error(`Run '${options.runId}' not found`);
+    }
+    if (rv.status === "aborted" || rv.status === "completed" || rv.status === "failed") {
+      throw new RunConflictError(
+        `Run '${options.runId}' is already in terminal status '${rv.status}' and cannot be resumed.`,
+        { errorCode: "RUN_ALREADY_TERMINAL" },
+      );
     }
     if (!SAFE_TICKET_ID_RE.test(options.ticketId)) {
       throw new PolicyDeniedError("Invalid approval ticket_id format.", {
@@ -1042,8 +1151,8 @@ export class MeowHarnessService {
       });
     }
     if (pending.resolved) {
-      throw new PolicyDeniedError("Approval ticket has already been consumed.", {
-        ruleId: "TICKET_ALREADY_CONSUMED",
+      throw new RunConflictError("Approval ticket has already been consumed.", {
+        errorCode: "TICKET_ALREADY_CONSUMED",
       });
     }
     if (pending.tenant_id !== options.principal.tenant_id) {
@@ -1056,15 +1165,20 @@ export class MeowHarnessService {
         ruleId: "TICKET_MISMATCH",
       });
     }
-    if (
-      options.actionDigest !== undefined &&
-      options.actionDigest !== null &&
-      pending.action_digest &&
-      !timingSafeEqualStr(pending.action_digest, options.actionDigest)
-    ) {
-      throw new PolicyDeniedError("Approval action_digest mismatch.", {
-        ruleId: "TICKET_DIGEST_MISMATCH",
-      });
+    if (pending.action_digest) {
+      const providedDigest =
+        typeof options.actionDigest === "string" ? options.actionDigest.trim() : "";
+      if (!providedDigest) {
+        throw new PolicyDeniedError(
+          "Approval action_digest is required for this pending ticket.",
+          { ruleId: "TICKET_DIGEST_REQUIRED" },
+        );
+      }
+      if (!timingSafeEqualStr(pending.action_digest, providedDigest)) {
+        throw new PolicyDeniedError("Approval action_digest mismatch.", {
+          ruleId: "TICKET_DIGEST_MISMATCH",
+        });
+      }
     }
 
     const reason = options.reason ?? "";
@@ -1076,6 +1190,7 @@ export class MeowHarnessService {
         });
       }
       pending.resolved = true;
+      this.pendingTickets.delete(options.runId);
       rv.pending_ticket_id = null;
       rv.pending_action_digest = null;
       rv.status = "completed";
@@ -1089,10 +1204,15 @@ export class MeowHarnessService {
       });
       this.emit(options.runId, "token_delta", { delta: reply });
       this.emit(options.runId, "completed", { answer: reply, decision: "respond" });
-      return cloneRun(rv);
+      return {
+        ...cloneRun(rv),
+        final_output: rv.answer,
+        ticket_id: options.ticketId,
+      };
     }
     if (options.decision === "reject" || options.decision === "rejected") {
       pending.resolved = true;
+      this.pendingTickets.delete(options.runId);
       rv.pending_ticket_id = null;
       rv.pending_action_digest = null;
       rv.status = "aborted";
@@ -1104,27 +1224,50 @@ export class MeowHarnessService {
         tool_executed: false,
         by: options.principal.user_id,
       });
-      return cloneRun(rv);
+      return {
+        ...cloneRun(rv),
+        final_output: rv.answer,
+        ticket_id: options.ticketId,
+      };
     }
-    if (
-      !options.principal.roles.includes("admin") &&
-      !options.principal.roles.includes("approver")
-    ) {
+    const isAdmin = options.principal.roles.includes("admin");
+    if (!isAdmin && !options.principal.roles.includes("approver")) {
       throw new PolicyDeniedError("Approver or admin role required to approve execution ticket.", {
         ruleId: "APPROVER_ROLE_REQUIRED",
       });
     }
+    if (
+      !isAdmin &&
+      pending.initiator_user_id &&
+      pending.initiator_user_id === options.principal.user_id
+    ) {
+      throw new PolicyDeniedError(
+        "Separation of Duties violation: run initiator cannot self-approve execution ticket.",
+        { ruleId: "SOD_SELF_APPROVAL_DENIED" },
+      );
+    }
     pending.resolved = true;
+    this.pendingTickets.delete(options.runId);
     rv.pending_ticket_id = null;
     rv.pending_action_digest = null;
     rv.status = "completed";
+    if (!rv.answer.trim()) {
+      rv.answer = reason.trim()
+        ? `Approved by ${options.principal.user_id}: ${reason.trim()}`
+        : `Approved by ${options.principal.user_id}.`;
+    }
     this.saveRun(rv);
     this.emit(options.runId, "approval_resolved", {
       ticket_id: options.ticketId,
       decision: "approved",
       by: options.principal.user_id,
     });
-    return cloneRun(rv);
+    this.emit(options.runId, "completed", { answer: rv.answer, decision: "approved" });
+    return {
+      ...cloneRun(rv),
+      final_output: rv.answer,
+      ticket_id: options.ticketId,
+    };
   }
 
   public setKillSwitch(options: {

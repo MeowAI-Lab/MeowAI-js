@@ -19,6 +19,25 @@ import {
 } from "../security.js";
 import { HybridDocumentParser } from "./hybrid-parser.js";
 
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 204, 205, 304]);
+
+export async function materializePinnedResponse(response: Response): Promise<Response> {
+  if (NULL_BODY_STATUSES.has(response.status)) {
+    await response.body?.cancel().catch(() => undefined);
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  const text = await response.text();
+  return new Response(text, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 function sanitizeMultipartFilename(filename: string): string {
   return filename.replace(/[\r\n"\\]/g, "_").slice(0, 256) || "upload.bin";
 }
@@ -119,12 +138,7 @@ async function dispatchParserPost(params: {
       pinnedTarget: pinned,
     });
     try {
-      const text = await response.text();
-      return new Response(text, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
+      return await materializePinnedResponse(response);
     } finally {
       await close();
     }

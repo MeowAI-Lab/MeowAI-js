@@ -347,7 +347,7 @@ export class IngestionWorker {
 
       await this.docStore.upsertDocument(doc, embeddedChunks, { callerCtx: job.caller_ctx });
       if ((this.vectorIndex as unknown) !== (this.docStore as unknown)) {
-        await this.vectorIndex.upsertChunks(embeddedChunks);
+        await this.vectorIndex.upsertChunks(embeddedChunks, { callerCtx: job.caller_ctx });
       }
       this.appliedFencing.set(docKey, job.fencing_token);
       this.queue.ack(job.job_id);

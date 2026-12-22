@@ -235,6 +235,7 @@ export class ZeroCredentialBroker {
     aws_region?: string | null;
     aws_service?: string | null;
     aws_access_key_id?: string | null;
+    placeholder?: string | null;
   }): ScopedCredentialBinding {
     if (this._bindings.size >= this.max_bindings && !this._bindings.has(input.binding_id)) {
       this.purgeRevokedBindings();
@@ -245,7 +246,26 @@ export class ZeroCredentialBroker {
     if (Buffer.byteLength(input.real_secret, "utf8") > 64 * 1024) {
       throw new CredentialBrokerError("SECRET_EXCEEDS_64KIB_LIMIT");
     }
-    const placeholder = generateCredentialPlaceholder();
+    const isSigv4Binding = Boolean(
+      input.aws_region || input.aws_service || input.aws_access_key_id,
+    );
+    if (isSigv4Binding && input.allow_body_substitution) {
+      throw new CredentialBrokerError(
+        `AWS_SIGV4_BODY_SUBSTITUTION_FORBIDDEN:binding=${input.binding_id}`,
+      );
+    }
+    let placeholder: string;
+    if (input.placeholder !== undefined && input.placeholder !== null) {
+      const cleanedPh = input.placeholder.trim();
+      if (!cleanedPh.startsWith("meowhc_") || cleanedPh.length < 24) {
+        throw new CredentialBrokerError(
+          `INVALID_CREDENTIAL_PLACEHOLDER:binding=${input.binding_id}`,
+        );
+      }
+      placeholder = cleanedPh;
+    } else {
+      placeholder = generateCredentialPlaceholder();
+    }
     const rawMethods = input.allowed_methods
       ? Array.from(input.allowed_methods, (m) => m.toUpperCase()).filter(Boolean)
       : [];
@@ -261,7 +281,7 @@ export class ZeroCredentialBroker {
       allowed_host: input.allowed_host.toLowerCase().replace(/\.+$/, ""),
       allowed_path_prefix: input.allowed_path_prefix || "/",
       allowed_methods: methods,
-      allow_body_substitution: input.allow_body_substitution ?? false,
+      allow_body_substitution: isSigv4Binding ? false : (input.allow_body_substitution ?? false),
       aws_region: input.aws_region ?? null,
       aws_service: input.aws_service ?? null,
       aws_access_key_id: input.aws_access_key_id ?? null,
@@ -360,6 +380,11 @@ export class ZeroCredentialBroker {
       );
 
       if (inBody) {
+        if (isSigv4Binding) {
+          throw new CredentialBrokerError(
+            `AWS_SIGV4_BODY_SUBSTITUTION_FORBIDDEN:binding=${binding.binding_id}`,
+          );
+        }
         if (!binding.allow_body_substitution) {
           throw new CredentialBrokerError(
             `BODY_SUBSTITUTION_NOT_ALLOWED:binding=${binding.binding_id}`,
@@ -403,6 +428,14 @@ export class ZeroCredentialBroker {
         normalizedHeaders.delete("x-amz-date");
         normalizedHeaders.delete("x-amz-content-sha256");
 
+        // Forward remaining caller `x-amz-*` headers so AWS SigV4 signs every x-amz-* header.
+        const callerAmzHeaders: Record<string, string> = {};
+        for (const [lk, entry] of normalizedHeaders.entries()) {
+          if (lk.startsWith("x-amz-")) {
+            callerAmzHeaders[lk] = entry.value;
+          }
+        }
+
         const sigv4Headers = ZeroCredentialBroker.computeAwsSigv4Headers({
           method: normMethod,
           host: normHost,
@@ -413,6 +446,7 @@ export class ZeroCredentialBroker {
           secret_key: binding.real_secret,
           region: binding.aws_region!,
           service: binding.aws_service!,
+          extra_headers: callerAmzHeaders,
         });
         for (const [hk, hv] of Object.entries(sigv4Headers)) {
           normalizedHeaders.set(hk.toLowerCase(), { name: hk, value: hv });
@@ -538,6 +572,7 @@ export class ZeroCredentialBroker {
     secret_key: string;
     region: string;
     service: string;
+    extra_headers?: Record<string, string>;
   }): Record<string, string> {
     const [pathOnly, rawQuery] = splitPathAndQuery(input.path, input.query);
     const canonicalPath = canonicalizeSigv4Path(pathOnly);
@@ -547,8 +582,33 @@ export class ZeroCredentialBroker {
     const amzDate = iso;
     const dateStamp = iso.slice(0, 8);
     const payloadHash = crypto.createHash("sha256").update(input.body).digest("hex");
-    const canonicalHeaders = `host:${input.host}\nx-amz-date:${amzDate}\n`;
-    const signedHeaders = "host;x-amz-date";
+
+    // Per AWS SigV4 spec, always sign `host`, `x-amz-content-sha256`, `x-amz-date`,
+    // plus any sorted caller `x-amz-*` headers with collapsed internal whitespace.
+    const headersToSign: Record<string, string> = {
+      host: input.host.trim(),
+      "x-amz-content-sha256": payloadHash,
+      "x-amz-date": amzDate,
+    };
+    if (input.extra_headers) {
+      for (const [rawKey, rawVal] of Object.entries(input.extra_headers)) {
+        const lowerKey = rawKey.trim().toLowerCase();
+        if (
+          !lowerKey.startsWith("x-amz-") ||
+          lowerKey === "x-amz-date" ||
+          lowerKey === "x-amz-content-sha256"
+        ) {
+          continue;
+        }
+        headersToSign[lowerKey] = rawVal.trim().replace(/\s+/g, " ");
+      }
+    }
+
+    const sortedNames = Object.keys(headersToSign).sort();
+    const canonicalHeaders = sortedNames
+      .map((name) => `${name}:${headersToSign[name]!}\n`)
+      .join("");
+    const signedHeaders = sortedNames.join(";");
     const canonicalRequest = `${input.method}\n${canonicalPath}\n${canonicalQuery}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
     const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
     const stringToSign =

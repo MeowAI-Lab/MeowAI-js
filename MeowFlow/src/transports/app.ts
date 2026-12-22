@@ -38,7 +38,7 @@ export interface CreateAppOptions {
 
 function extractHostHeaderHostname(rawHost: string): string {
   const trimmed = rawHost.trim();
-  if (!trimmed || /[\s/\\@?]/.test(trimmed)) {
+  if (!trimmed || /[\s/\\@?#]/.test(trimmed)) {
     return "";
   }
   try {
@@ -46,7 +46,7 @@ function extractHostHeaderHostname(rawHost: string): string {
     if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
       return "";
     }
-    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   } catch {
     return "";
   }
@@ -115,11 +115,19 @@ export function createApp(
   installStandardHttpGovernance(app, {
     serviceName: "MeowFlow",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
+    environment: svc.environment,
     killSwitchProvider: () => svc.control_plane.level,
   });
 
   // DNS Rebinding Guard: fail-closed on missing, empty, malformed, or untrusted Host headers.
+  // Exempts GET /healthz & GET /readyz for Kubernetes kubelet Pod-IP probes.
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const reqPath = request.url.split("?")[0] ?? "/";
+    const isKubeProbe =
+      request.method.toUpperCase() === "GET" && (reqPath === "/healthz" || reqPath === "/readyz");
+    if (isKubeProbe) {
+      return undefined;
+    }
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : "";
     const hostName = extractHostHeaderHostname(rawHost);
     if (!hostName || !effectiveHosts.has(hostName)) {

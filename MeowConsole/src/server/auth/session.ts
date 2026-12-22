@@ -70,25 +70,83 @@ const DEFAULT_SESSION_SECRET = "meowconsole-dev-session-secret-change-in-prod-32
 const DEFAULT_HMAC_SECRET = "meowconsole-dev-approval-hmac-secret-change-in-prod-32b";
 const DEFAULT_MEOWRAG_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 const DEFAULT_MEOWWIKI_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
+const DEFAULT_MEOWFLOW_DEV_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
+const DEFAULT_MEOWHARNESS_DEV_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
 const DEFAULT_MEOWGATE_DEV_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!";
-const DEFAULT_MEOWHUB_DEV_HMAC_SECRET = "meowconsole-dev-hmac-secret-change-in-prod";
+const DEFAULT_MEOWVOICE_DEV_HMAC_SECRET = "meowvoice-dev-hitl-hmac-secret-32bytes!!";
+const DEFAULT_MEOWHUB_DEV_HMAC_SECRET = "meowhub-dev-hmac-signing-secret-must-be-32bytes";
+
+export type ConsoleRuntimeMode = "dev" | "local_demo" | "production";
 
 const WEAK_SECRET_PATTERNS = [
   /change[-_ ]?in[-_ ]?prod/i,
   /dev[-_ ]?only/i,
   /^dev[-_]/i,
   /-dev-(?:admin-)?token$/i,
+  /-dev-(?:hitl-)?hmac-/i,
   /^changeme$/i,
   /^secret$/i,
 ];
 
-function isProductionRuntime(): boolean {
-  return process.env.NODE_ENV === "production";
+let localDemoBannerLogged = false;
+
+/**
+ * Resolve MeowConsole runtime mode:
+ * - `NODE_ENV !== "production"` -> `"dev"` (dev defaults + auto-bootstrap)
+ * - `NODE_ENV === "production"` AND `MEOWCONSOLE_RUNTIME_MODE === "local_demo"` -> `"local_demo"`
+ *   (explicit local Docker Compose demo opt-in; logs a clear warning banner once)
+ * - `NODE_ENV === "production"` AND anything else (default) -> `"production"` (100% fail-closed!)
+ */
+export function getConsoleRuntimeMode(): ConsoleRuntimeMode {
+  if (process.env.NODE_ENV !== "production") {
+    return "dev";
+  }
+  const explicit = (process.env.MEOWCONSOLE_RUNTIME_MODE ?? "").trim().toLowerCase();
+  if (explicit === "local_demo") {
+    if (!localDemoBannerLogged) {
+      localDemoBannerLogged = true;
+      console.warn(
+        "[MeowConsole] WARNING: MEOWCONSOLE_RUNTIME_MODE=local_demo is active under NODE_ENV=production. Local Compose dev secrets, engineer auto-bootstrap, and persona switching are enabled for local demos ONLY. Never enable local_demo in production deployments.",
+      );
+    }
+    return "local_demo";
+  }
+  return "production";
+}
+
+export function isStrictProductionMode(): boolean {
+  return getConsoleRuntimeMode() === "production";
+}
+
+export function isDevPersonaSwitchEnabled(): boolean {
+  const mode = getConsoleRuntimeMode();
+  if (mode === "production") {
+    return false;
+  }
+  if (mode === "local_demo") {
+    return process.env.MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH !== "false";
+  }
+  return process.env.MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH === "true";
+}
+
+export function isWeakProductionSecret(
+  value: string,
+  minLength = 32,
+  knownWeakValues?: readonly string[],
+): boolean {
+  const trimmed = value.trim();
+  return (
+    !trimmed ||
+    trimmed.length < minLength ||
+    (knownWeakValues?.includes(trimmed) ?? false) ||
+    WEAK_SECRET_PATTERNS.some((re) => re.test(trimmed))
+  );
 }
 
 /**
- * Runtime secret resolver: returns dev default locally, fails CLOSED in production
- * whenever a secret is missing, matches a dev default, is too short, or uses weak placeholders.
+ * Runtime secret resolver: returns dev default locally or in explicit `local_demo` opt-in,
+ * fails CLOSED in strict production whenever a secret is missing, matches a dev default,
+ * is too short, or uses weak placeholders.
  */
 export function requireRuntimeSecret(
   envValue: string | undefined,
@@ -100,16 +158,13 @@ export function requireRuntimeSecret(
   },
 ): string {
   const trimmed = (envValue ?? "").trim();
-  if (!isProductionRuntime()) {
+  if (!isStrictProductionMode()) {
     return trimmed || opts.devDefault;
   }
   const minLength = opts.minLength ?? 32;
   const isWeak =
-    !trimmed ||
     trimmed === opts.devDefault ||
-    trimmed.length < minLength ||
-    (opts.knownWeakValues?.includes(trimmed) ?? false) ||
-    WEAK_SECRET_PATTERNS.some((re) => re.test(trimmed));
+    isWeakProductionSecret(trimmed, minLength, opts.knownWeakValues);
   if (isWeak) {
     throw new Error(
       `PRODUCTION_SECRET_REQUIRED: ${opts.name} must be configured with a strong non-default value (>= ${minLength} chars) in production.`,
@@ -207,7 +262,7 @@ export function attachSessionCookies(
   token: string,
   csrfToken: string,
 ): NextResponse {
-  const secure = isProductionRuntime();
+  const secure = isStrictProductionMode();
   res.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
@@ -221,6 +276,25 @@ export function attachSessionCookies(
     secure,
     path: "/",
     maxAge: SESSION_TTL_SECONDS,
+  });
+  return res;
+}
+
+export function clearSessionCookies(res: NextResponse): NextResponse {
+  const secure = isStrictProductionMode();
+  res.cookies.set(SESSION_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure,
+    path: "/",
+    maxAge: 0,
+  });
+  res.cookies.set(CSRF_COOKIE_NAME, "", {
+    httpOnly: false,
+    sameSite: "lax",
+    secure,
+    path: "/",
+    maxAge: 0,
   });
   return res;
 }
@@ -239,7 +313,7 @@ function getAllowedMutationOrigins(): Set<string> {
       }
     }
   }
-  if (!isProductionRuntime()) {
+  if (!isStrictProductionMode()) {
     allowed.add("http://127.0.0.1:3000");
     allowed.add("http://localhost:3000");
   }
@@ -247,12 +321,11 @@ function getAllowedMutationOrigins(): Set<string> {
 }
 
 /**
- * Verify strict Origin (or `Sec-Fetch-Site: same-origin`) against explicit allowlist
- * AND mandatory `x-csrf-token` double-submit header (`timingSafeEqual`) on all mutating routes.
+ * Verify strict Origin (or `Sec-Fetch-Site: same-origin` + allowlisted Host) against explicit allowlist.
+ * Used both for pre-auth `POST /api/auth/login` and all authenticated mutating routes.
  */
-export function verifyMutationSecurity(
+export function verifyOriginHeader(
   req: NextRequest,
-  principal: SessionPrincipal,
 ): { readonly ok: true } | { readonly ok: false; readonly status: number; readonly error: string } {
   const allowedOrigins = getAllowedMutationOrigins();
   const origin = req.headers.get("origin")?.trim() ?? "";
@@ -279,7 +352,10 @@ export function verifyMutationSecurity(
         error: `ORIGIN_BLOCKED: cross-site Sec-Fetch-Site '${secFetchSite}' rejected.`,
       };
     }
-  } else if (secFetchSite === "same-origin") {
+    return { ok: true };
+  }
+
+  if (secFetchSite === "same-origin") {
     const hostHeader = req.headers.get("host")?.trim().toLowerCase() ?? "";
     if (allowedOrigins.size === 0) {
       return {
@@ -300,12 +376,27 @@ export function verifyMutationSecurity(
         };
       }
     }
-  } else {
-    return {
-      ok: false,
-      status: 403,
-      error: "ORIGIN_REQUIRED: Missing Origin or Sec-Fetch-Site: same-origin header.",
-    };
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    error: "ORIGIN_REQUIRED: Missing Origin or Sec-Fetch-Site: same-origin header.",
+  };
+}
+
+/**
+ * Verify strict Origin (or `Sec-Fetch-Site: same-origin`) against explicit allowlist
+ * AND mandatory `x-csrf-token` double-submit header (`timingSafeEqual`) on all mutating routes.
+ */
+export function verifyMutationSecurity(
+  req: NextRequest,
+  principal: SessionPrincipal,
+): { readonly ok: true } | { readonly ok: false; readonly status: number; readonly error: string } {
+  const originCheck = verifyOriginHeader(req);
+  if (!originCheck.ok) {
+    return originCheck;
   }
 
   const csrfHeader = req.headers.get("x-csrf-token")?.trim() ?? "";
@@ -320,8 +411,10 @@ export function verifyMutationSecurity(
 
 /**
  * Resolve caller principal from verified HttpOnly cookie.
- * - Production: NEVER auto-provisions an engineer session (returns 401 fail-closed).
- * - Local dev/test: auto-bootstraps an isolated signed HttpOnly session for the engineer persona.
+ * - Strict Production (`NODE_ENV=production` without `MEOWCONSOLE_RUNTIME_MODE=local_demo`):
+ *   NEVER auto-provisions an engineer session (returns 401 fail-closed).
+ * - Local dev/test or explicit `MEOWCONSOLE_RUNTIME_MODE=local_demo`:
+ *   auto-bootstraps an isolated signed HttpOnly session for the engineer persona.
  */
 export function resolvePrincipalFromRequest(req: NextRequest): PrincipalResolution {
   const rawCookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
@@ -330,7 +423,7 @@ export function resolvePrincipalFromRequest(req: NextRequest): PrincipalResoluti
     if (verified) {
       return { ok: true, principal: verified };
     }
-    if (isProductionRuntime()) {
+    if (isStrictProductionMode()) {
       return {
         ok: false,
         status: 401,
@@ -338,7 +431,7 @@ export function resolvePrincipalFromRequest(req: NextRequest): PrincipalResoluti
         message: "Invalid or expired session cookie.",
       };
     }
-  } else if (isProductionRuntime()) {
+  } else if (isStrictProductionMode()) {
     return {
       ok: false,
       status: 401,
@@ -347,7 +440,7 @@ export function resolvePrincipalFromRequest(req: NextRequest): PrincipalResoluti
     };
   }
 
-  // Non-production dev/test mode: auto-bootstrap an isolated signed HttpOnly session for engineer persona
+  // Dev/test or explicit local_demo mode: auto-bootstrap an isolated signed HttpOnly session for engineer persona
   const issued = createSignedSessionToken("engineer");
   return { ok: true, principal: issued.principal, newlyIssuedCookie: issued.token };
 }
@@ -406,6 +499,7 @@ export function mintSignedCoreBearerToken(params: {
 
 /**
  * Zero Token Passthrough: mint isolated per-backend headers bound to the specific target service `aud`.
+ * Strictly reserves static admin bearer tokens for `principal.roles.includes("admin")` ONLY!
  */
 export function buildBackendAuthHeaders(
   backend: BackendKind,
@@ -418,6 +512,9 @@ export function buildBackendAuthHeaders(
   if (traceparent) {
     headers["traceparent"] = traceparent;
   }
+
+  const isAdmin = principal.roles.includes("admin");
+  const scopes = isAdmin ? ["read", "write", "admin"] : ["read", "write"];
 
   switch (backend) {
     case "meowrag": {
@@ -449,35 +546,53 @@ export function buildBackendAuthHeaders(
       break;
     }
     case "meowflow": {
-      const isAdmin = principal.roles.includes("admin");
-      const token = isAdmin
-        ? requireRuntimeSecret(process.env.MEOWFLOW_ADMIN_TOKEN, {
-            name: "MEOWFLOW_ADMIN_TOKEN",
-            devDefault: "dev-admin-token",
-            minLength: 16,
-          })
-        : requireRuntimeSecret(process.env.MEOWFLOW_DEV_TOKEN, {
-            name: "MEOWFLOW_DEV_TOKEN",
-            devDefault: "dev-sales-token",
-            minLength: 16,
-          });
+      const secret = requireRuntimeSecret(
+        process.env.MEOWFLOW_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET,
+        {
+          name: "MEOWFLOW_HMAC_SECRET",
+          devDefault: DEFAULT_MEOWFLOW_DEV_HMAC_SECRET,
+          minLength: 32,
+        },
+      );
+      const token = mintSignedCoreBearerToken({
+        secret,
+        audience: "https://meowflow.local/mcp",
+        principal,
+        scopes,
+      });
       headers["Authorization"] = `Bearer ${token}`;
       break;
     }
     case "meowharness": {
-      const isAdmin = principal.roles.includes("admin");
-      const token = isAdmin
-        ? requireRuntimeSecret(process.env.MEOWHARNESS_ADMIN_TOKEN, {
-            name: "MEOWHARNESS_ADMIN_TOKEN",
-            devDefault: "dev-admin-token",
-            minLength: 16,
-          })
-        : requireRuntimeSecret(process.env.MEOWHARNESS_DEV_TOKEN, {
-            name: "MEOWHARNESS_DEV_TOKEN",
-            devDefault: "dev-eng-token",
-            minLength: 16,
-          });
-      headers["Authorization"] = `Bearer ${token}`;
+      const hasHmacEnv = Boolean(
+        (process.env.MEOWHARNESS_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET ?? "").trim(),
+      );
+      const adminStaticEnv =
+        process.env.MEOWHARNESS_ADMIN_BEARER_TOKEN ?? process.env.MEOWHARNESS_ADMIN_TOKEN;
+      if (!hasHmacEnv && isAdmin && (adminStaticEnv ?? "").trim().length > 0) {
+        const staticAdminToken = requireRuntimeSecret(adminStaticEnv, {
+          name: "MEOWHARNESS_ADMIN_BEARER_TOKEN",
+          devDefault: "dev-admin-token",
+          minLength: 16,
+        });
+        headers["Authorization"] = `Bearer ${staticAdminToken}`;
+      } else {
+        const secret = requireRuntimeSecret(
+          process.env.MEOWHARNESS_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET,
+          {
+            name: "MEOWHARNESS_HMAC_SECRET",
+            devDefault: DEFAULT_MEOWHARNESS_DEV_HMAC_SECRET,
+            minLength: 32,
+          },
+        );
+        const token = mintSignedCoreBearerToken({
+          secret,
+          audience: "https://meowharness.local/mcp",
+          principal,
+          scopes,
+        });
+        headers["Authorization"] = `Bearer ${token}`;
+      }
       break;
     }
     case "meowgate": {
@@ -490,6 +605,7 @@ export function buildBackendAuthHeaders(
         secret,
         audience: "meowgate",
         principal,
+        scopes,
       });
       headers["X-Audience"] = "meowgate";
       headers["Authorization"] = `Bearer ${token}`;
@@ -497,30 +613,52 @@ export function buildBackendAuthHeaders(
     }
     case "meowvoice": {
       headers["X-Audience"] = "meowvoice";
-      const isPrivileged =
-        principal.roles.includes("admin") || principal.roles.includes("approver");
-      const token = isPrivileged
-        ? requireRuntimeSecret(process.env.MEOWVOICE_ADMIN_BEARER_TOKEN, {
-            name: "MEOWVOICE_ADMIN_BEARER_TOKEN",
-            devDefault: "meowvoice-dev-admin-token",
+      if (isAdmin) {
+        const token = requireRuntimeSecret(process.env.MEOWVOICE_ADMIN_BEARER_TOKEN, {
+          name: "MEOWVOICE_ADMIN_BEARER_TOKEN",
+          devDefault: "meowvoice-dev-admin-token",
+          minLength: 16,
+        });
+        headers["Authorization"] = `Bearer ${token}`;
+      } else {
+        const voiceHmacEnv =
+          process.env.MEOWVOICE_HMAC_SECRET ??
+          process.env.MEOW_HMAC_SECRET ??
+          process.env.MEOWVOICE_HITL_HMAC_SECRET;
+        const voiceStaticEnv =
+          process.env.MEOWVOICE_AUTH_BEARER_TOKEN ?? process.env.MEOWVOICE_BEARER_TOKEN;
+        if (
+          isStrictProductionMode() &&
+          !principal.roles.includes("approver") &&
+          !(voiceHmacEnv ?? "").trim() &&
+          (voiceStaticEnv ?? "").trim()
+        ) {
+          const staticToken = requireRuntimeSecret(voiceStaticEnv, {
+            name: "MEOWVOICE_AUTH_BEARER_TOKEN",
+            devDefault: "meowvoice-dev-token",
             minLength: 16,
-          })
-        : requireRuntimeSecret(
-            process.env.MEOWVOICE_BEARER_TOKEN ?? process.env.MEOWVOICE_AUTH_BEARER_TOKEN,
-            {
-              name: "MEOWVOICE_BEARER_TOKEN",
-              devDefault: "meowvoice-dev-token",
-              minLength: 16,
-            },
-          );
-      headers["Authorization"] = `Bearer ${token}`;
+          });
+          headers["Authorization"] = `Bearer ${staticToken}`;
+        } else {
+          const hmacSecret = requireRuntimeSecret(voiceHmacEnv, {
+            name: "MEOWVOICE_HMAC_SECRET",
+            devDefault: DEFAULT_MEOWVOICE_DEV_HMAC_SECRET,
+            minLength: 32,
+          });
+          const scopedToken = mintSignedCoreBearerToken({
+            secret: hmacSecret,
+            audience: "meowvoice",
+            principal,
+            scopes,
+          });
+          headers["Authorization"] = `Bearer ${scopedToken}`;
+        }
+      }
       break;
     }
     case "meowhub": {
       headers["X-Audience"] = "meowhub";
-      const isPrivileged =
-        principal.roles.includes("admin") || principal.roles.includes("approver");
-      if (isPrivileged) {
+      if (isAdmin) {
         const token = requireRuntimeSecret(
           process.env.MEOWHUB_ADMIN_BEARER_TOKEN ?? process.env.MEOWHUB_ADMIN_TOKEN,
           {
@@ -540,6 +678,7 @@ export function buildBackendAuthHeaders(
           secret: hmacSecret,
           audience: "meowhub",
           principal,
+          scopes,
         });
         headers["Authorization"] = `Bearer ${scopedToken}`;
       }

@@ -33,6 +33,7 @@ import {
   BearerAuthVerifier,
   DEFAULT_RESOURCE_AUD,
   registerDnsRebindingGuard,
+  resolveRuntimeEnvironment,
 } from "./auth.js";
 import type { ServiceContainer } from "./container.js";
 import { buildMcpServer } from "./mcp/server.js";
@@ -69,6 +70,8 @@ export interface CreateAppOptions {
   requireMcpAuth?: boolean;
   statelessMcpHttp?: boolean;
   rateLimitRpm?: number | null;
+  environment?: string | null;
+  metricsBearerToken?: string | null;
 }
 
 export interface MeowRAGApp extends FastifyInstance {
@@ -127,8 +130,15 @@ export function createApp(
   options: CreateAppOptions = {},
 ): MeowRAGApp {
   const resourceUrl = options.resourceUrl ?? DEFAULT_RESOURCE_AUD;
+  const resolvedEnv = resolveRuntimeEnvironment(process.env, {
+    explicitEnvironment: options.environment ?? null,
+  });
   const verifier =
-    options.authVerifier ?? new BearerAuthVerifier({ expectedAudience: resourceUrl });
+    options.authVerifier ??
+    new BearerAuthVerifier({
+      expectedAudience: resourceUrl,
+      environment: resolvedEnv,
+    });
   const requireMcpAuth = options.requireMcpAuth ?? true;
 
   const baseApp = Fastify({ logger: false });
@@ -137,25 +147,28 @@ export function createApp(
   baseApp.decorate("mcpServer", mcpServer);
   const app = baseApp as unknown as MeowRAGApp;
 
-  // 1. DNS-Rebinding & Origin guard (first onRequest hook)
+  // 1. DNS-Rebinding & Origin guard (first onRequest hook; exempts GET /healthz & /readyz Host for K8s probes)
   registerDnsRebindingGuard(app, {
     allowedHosts: options.allowedHosts,
     allowedOrigins: options.allowedOrigins,
   });
 
-  // 2. Authenticate `/mcp` onRequest (BEFORE body parsing) using @meowai/core hook
+  // 2. Standard HTTP governance (rate-limiting + Prometheus /metrics) MUST run BEFORE `/mcp` auth
+  //    so unauthenticated `/mcp` floods hit 429 instead of bypassing rate limits with 401.
+  installStandardHttpGovernance(app, {
+    serviceName: "MeowRAG",
+    maxRequestsPerMinute: options.rateLimitRpm,
+    killSwitchProvider: () => container.control_plane.kill_switch_level,
+    environment: resolvedEnv,
+    metricsBearerToken: options.metricsBearerToken,
+  });
+
+  // 3. Authenticate `/mcp` onRequest (AFTER rate limiting and BEFORE body parsing) using @meowai/core hook
   registerMcpBearerAuthHook(app, {
     requireAuth: requireMcpAuth,
     mcpPrefix: "/mcp",
     resourceMetadataPath: "/.well-known/oauth-protected-resource",
     verifier: (authHeader) => verifier.verifyAuthorizationHeader(authHeader),
-  });
-
-  // 3. Standard HTTP governance (rate-limiting + Prometheus /metrics)
-  installStandardHttpGovernance(app, {
-    serviceName: "MeowRAG",
-    maxRequestsPerMinute: options.rateLimitRpm,
-    killSwitchProvider: () => container.control_plane.kill_switch_level,
   });
 
   // 4. Global sanitized domain & validation error handler

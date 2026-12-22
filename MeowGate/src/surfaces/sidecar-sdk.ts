@@ -56,7 +56,12 @@ import {
   DeterministicInvoiceTableParser,
   stripEgressFileMetadata,
 } from "../engines/extraction/document-and-vision.js";
-import { ResilientSystem1Gateway } from "../engines/gateway/budget-and-resilience.js";
+import {
+  DEFAULT_PRICE_CARDS,
+  FiveWindowFractionBudget,
+  ModelPriceCard,
+  ResilientSystem1Gateway,
+} from "../engines/gateway/budget-and-resilience.js";
 import {
   Fts5StrongSignalIndex,
   type RuleRouteSpec,
@@ -528,6 +533,15 @@ export class MeowGateSidecar {
   }
 }
 
+const SYNTHETIC_LOGICAL_MODELS: ReadonlySet<string> = new Set([
+  "system1-fast",
+  "fast-mini",
+  "flagship-pro",
+  "backup-safe",
+  "balanced-sonnet",
+  "frontier-strong",
+]);
+
 function isReasoningModelId(model: string): boolean {
   const low = model.trim().toLowerCase();
   return /(?:^|[-/])o[134](?:$|-)/.test(low) || low.includes("gpt-5");
@@ -580,15 +594,37 @@ function extractFirstTokenLogprobs(rawResponse: Record<string, unknown>): Record
 export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
   private readonly config: OpenAICompatibleConfig;
   private readonly adapter: OpenAICompatibleChatAdapter;
+  private readonly modelAliases: Readonly<Record<string, string>>;
 
   public constructor(
     config?: OpenAICompatibleConfig | null,
-    options: { transport?: HttpTransportHandler | null } = {},
+    options: {
+      transport?: HttpTransportHandler | null;
+      modelAliases?: Readonly<Record<string, string>> | null;
+    } = {},
   ) {
     this.config = config ?? OpenAICompatibleConfig.fromEnv();
     this.adapter = new OpenAICompatibleChatAdapter(this.config, {
       transport: options.transport ?? null,
     });
+    this.modelAliases = { ...(options.modelAliases ?? {}) };
+  }
+
+  public resolveTargetModel(logicalModel: string): string {
+    const trimmed = logicalModel.trim();
+    if (!trimmed) {
+      return this.config.model;
+    }
+    if (Object.hasOwn(this.modelAliases, trimmed)) {
+      const mapped = this.modelAliases[trimmed]?.trim();
+      if (mapped) {
+        return mapped;
+      }
+    }
+    if (SYNTHETIC_LOGICAL_MODELS.has(trimmed)) {
+      return this.config.model;
+    }
+    return trimmed;
   }
 
   public async aclose(): Promise<void> {
@@ -601,12 +637,12 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
 
   public async invoke(params: ModelGatewayInvokeParams): Promise<RawModelResponse> {
     if (params.signal?.aborted) {
-      throw new TransientInfraError("Request aborted before model invocation.", {
-        statusCode: 408,
-        errorCode: "REQUEST_ABORTED",
-      });
+      throw params.signal.reason instanceof Error
+        ? params.signal.reason
+        : new DOMException("Request aborted by caller before model invocation.", "AbortError");
     }
-    const targetModel = params.model || this.config.model;
+    const targetModel = this.resolveTargetModel(params.model);
+    const isReasoning = isReasoningModelId(targetModel);
     let responseFormat: Record<string, unknown> | null = null;
     if (params.jsonSchema != null) {
       responseFormat = {
@@ -619,12 +655,8 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
       };
     }
     const extraBody: Record<string, unknown> = {};
-    const omitTemp = params.temperature === null || isReasoningModelId(targetModel);
-    if (omitTemp) {
-      // Setting temperature to undefined causes JSON.stringify to omit the key for reasoning models
-      extraBody["temperature"] = undefined;
-    }
-    if (params.requestLogprobs) {
+    const omitTemp = params.temperature === null || isReasoning;
+    if (params.requestLogprobs && !isReasoning) {
       extraBody["logprobs"] = true;
       extraBody["top_logprobs"] = 5;
     }
@@ -638,15 +670,17 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
         {
           model: targetModel,
           responseFormat,
-          temperature: omitTemp ? undefined : (params.temperature ?? 0.0),
-          maxTokens: params.maxTokens ?? 512,
+          temperature: omitTemp ? null : (params.temperature ?? 0.0),
+          ...(isReasoning
+            ? { maxCompletionTokens: params.maxTokens ?? 512 }
+            : { maxTokens: params.maxTokens ?? 512 }),
           extraBody: Object.keys(extraBody).length > 0 ? extraBody : null,
+          signal: params.signal ?? null,
         },
       );
       const stopReason = mapNormalizedStopReason(res.stop_reason, res.refusal !== null);
-      const firstTokenLogprobs = params.requestLogprobs
-        ? extractFirstTokenLogprobs(res.raw_response)
-        : {};
+      const firstTokenLogprobs =
+        params.requestLogprobs && !isReasoning ? extractFirstTokenLogprobs(res.raw_response) : {};
       return createRawModelResponse({
         response_id: `openai_${res.model}`,
         provider: params.provider,
@@ -675,7 +709,22 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
           errorCode: sc ? `OPENAI_HTTP_${sc}` : "OPENAI_ADAPTER_ERROR",
         });
       }
-      throw err;
+      if (params.signal?.aborted) {
+        // Caller-initiated abort: do NOT convert to TransientInfraError so circuit breakers stay clean.
+        throw err instanceof Error
+          ? err
+          : new DOMException("Request aborted by caller.", "AbortError");
+      }
+      const errName = err instanceof Error ? err.name : "";
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isTimeout =
+        errName === "TimeoutError" ||
+        errName === "AbortError" ||
+        /timeout|timed out/i.test(errMsg);
+      throw new TransientInfraError(`OpenAI-compatible transport error: ${errMsg}`, {
+        statusCode: isTimeout ? 408 : 503,
+        errorCode: isTimeout ? "OPENAI_TIMEOUT" : "OPENAI_NETWORK_ERROR",
+      });
     }
   }
 }
@@ -831,7 +880,26 @@ export function buildDefaultSidecar(
   if (options.gateway) {
     gw = options.gateway;
   } else if (resolveLlmProviderMode() === "openai_compat") {
-    gw = new ResilientSystem1Gateway({ transport: new OpenAICompatibleGateTransport() });
+    const oaiCfg = OpenAICompatibleConfig.fromEnv();
+    const budget = new FiveWindowFractionBudget();
+    try {
+      budget.priceCard(oaiCfg.model);
+    } catch {
+      const refCard = DEFAULT_PRICE_CARDS["fast-mini"]!;
+      budget.registerPriceCard(
+        new ModelPriceCard({
+          modelId: oaiCfg.model,
+          inputPer1mUsd: refCard.input_per_1m_usd,
+          cacheReadPer1mUsd: refCard.cache_read_per_1m_usd,
+          cacheWritePer1mUsd: refCard.cache_write_per_1m_usd,
+          outputPer1mUsd: refCard.output_per_1m_usd,
+        }),
+      );
+    }
+    gw = new ResilientSystem1Gateway({
+      transport: new OpenAICompatibleGateTransport(oaiCfg),
+      budget,
+    });
   } else {
     gw = new ResilientSystem1Gateway({
       transport: new ScriptedGateway([], { dynamicHandler: deterministicLocalGatewayHandler }),

@@ -369,24 +369,39 @@ export class TemporalLiveRuntimeBridge {
   private client: TemporalClientLike | null = null;
   private clientConnection: TemporalConnectionLike | null = null;
   private nativeConnection: TemporalConnectionLike | null = null;
+  private readonly loadClientMod: () => Promise<Record<string, unknown>>;
+  private readonly loadWorkerMod: () => Promise<Record<string, unknown>>;
 
-  public constructor(config?: TemporalWorkerConfig | null) {
+  public constructor(
+    config?: TemporalWorkerConfig | null,
+    options: {
+      clientLoader?: () => Promise<Record<string, unknown>>;
+      workerLoader?: () => Promise<Record<string, unknown>>;
+    } = {},
+  ) {
     this.config = config ?? createTemporalWorkerConfig();
+    this.loadClientMod = options.clientLoader ?? TemporalLiveRuntimeBridge.importTemporalClient;
+    this.loadWorkerMod = options.workerLoader ?? TemporalLiveRuntimeBridge.importTemporalWorker;
   }
 
-  private static async importTemporalSdk(): Promise<{
-    clientMod: Record<string, unknown>;
-    workerMod: Record<string, unknown>;
-  }> {
+  public static async importTemporalClient(): Promise<Record<string, unknown>> {
     try {
       const clientPkg = "@temporalio/client";
-      const workerPkg = "@temporalio/worker";
-      const clientMod = (await import(clientPkg)) as Record<string, unknown>;
-      const workerMod = (await import(workerPkg)) as Record<string, unknown>;
-      return { clientMod, workerMod };
+      return (await import(clientPkg)) as Record<string, unknown>;
     } catch {
       throw new Error(
-        "@temporalio/client and @temporalio/worker are required for TemporalLiveRuntimeBridge. Install Temporal SDK packages in MeowFlow.",
+        "@temporalio/client is required for TemporalLiveRuntimeBridge client operations. Install `@temporalio/client` in MeowFlow.",
+      );
+    }
+  }
+
+  public static async importTemporalWorker(): Promise<Record<string, unknown>> {
+    try {
+      const workerPkg = "@temporalio/worker";
+      return (await import(workerPkg)) as Record<string, unknown>;
+    } catch {
+      throw new Error(
+        "@temporalio/worker is required for TemporalLiveRuntimeBridge worker operations. Install `@temporalio/worker` in MeowFlow.",
       );
     }
   }
@@ -407,15 +422,21 @@ export class TemporalLiveRuntimeBridge {
     if (this.client !== null) {
       return this.client;
     }
-    const { clientMod } = await TemporalLiveRuntimeBridge.importTemporalSdk();
+    const clientMod = await this.loadClientMod();
     const Connection = clientMod["Connection"] as {
       connect(opts: Record<string, unknown>): Promise<TemporalConnectionLike>;
     };
     const Client = clientMod["Client"] as new (opts: Record<string, unknown>) => TemporalClientLike;
     const connection = await Connection.connect({ address: this.config.target_host });
-    this.clientConnection = connection;
-    this.client = new Client({ connection, namespace: this.config.namespace });
-    return this.client;
+    try {
+      const client = new Client({ connection, namespace: this.config.namespace });
+      this.clientConnection = connection;
+      this.client = client;
+      return client;
+    } catch (err) {
+      await connection.close().catch(() => {});
+      throw err;
+    }
   }
 
   public async buildWorker(options: {
@@ -426,7 +447,7 @@ export class TemporalLiveRuntimeBridge {
     if (!options.workflowsPath || !options.workflowsPath.trim()) {
       throw new Error("Temporal worker requires a non-empty workflowsPath string.");
     }
-    const { workerMod } = await TemporalLiveRuntimeBridge.importTemporalSdk();
+    const workerMod = await this.loadWorkerMod();
     const NativeConnection = workerMod["NativeConnection"] as {
       connect(opts: Record<string, unknown>): Promise<TemporalConnectionLike>;
     };
@@ -434,17 +455,29 @@ export class TemporalLiveRuntimeBridge {
       create(opts: Record<string, unknown>): Promise<unknown>;
     };
     let conn = options.nativeConnection ?? this.nativeConnection;
+    let openedFreshConnection = false;
     if (conn === null) {
       conn = await NativeConnection.connect({ address: this.config.target_host });
-      this.nativeConnection = conn;
+      openedFreshConnection = true;
     }
-    return Worker.create({
-      connection: conn,
-      namespace: this.config.namespace,
-      taskQueue: this.config.task_queue,
-      workflowsPath: options.workflowsPath,
-      activities: options.activities ?? {},
-    });
+    try {
+      const worker = await Worker.create({
+        connection: conn,
+        namespace: this.config.namespace,
+        taskQueue: this.config.task_queue,
+        workflowsPath: options.workflowsPath,
+        activities: options.activities ?? {},
+      });
+      if (openedFreshConnection) {
+        this.nativeConnection = conn;
+      }
+      return worker;
+    } catch (err) {
+      if (openedFreshConnection) {
+        await conn.close().catch(() => {});
+      }
+      throw err;
+    }
   }
 
   public async startWorkflow(

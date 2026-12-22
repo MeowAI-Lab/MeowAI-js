@@ -11,6 +11,7 @@ import {
 } from "@/client/store/stream-reducer";
 import { consumeGaplessSseStream } from "@/client/transport/gapless-sse";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { MCPAppHost } from "@/components/mcp-apps/MCPAppHost";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
 import { ToolCallCard } from "@/components/stream/ThinkingAndToolCards";
@@ -579,5 +580,75 @@ describe("Wave R3 P1 Streaming, EventLog, Reducer, UI & Sandbox Regression Suite
       />,
     );
     expect(screen.queryByText(/攻防自测/)).toBeNull();
+  });
+
+  it("P0-1 & P2 UI: SignInGate authenticates via POST /api/auth/login and MCPAppHost handles non-OK HTML fetch", async () => {
+    // 1. SignInGate surfaces 401 error and calls onAuthenticated on 200
+    const onAuthenticated = vi.fn();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "INVALID_CREDENTIALS", message: "Wrong passcode" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            principal: {
+              tenantId: "tenant_default",
+              userId: "ops_admin",
+              displayName: "ops_admin",
+              roles: ["engineer", "support", "sales"],
+            },
+            csrfToken: "csrf_prod_123",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const { unmount } = render(<SignInGate onAuthenticated={onAuthenticated} />);
+    expect(screen.getByTestId("production-signin-card")).toBeInTheDocument();
+    const passInput = screen.getByLabelText(/登录口令/);
+    fireEvent.change(passInput, { target: { value: "bad-passcode-1234" } });
+    fireEvent.click(screen.getByRole("button", { name: /使用口令登录/ }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("signin-error")).toHaveTextContent("INVALID_CREDENTIALS");
+    });
+    expect(onAuthenticated).not.toHaveBeenCalled();
+
+    fireEvent.change(passInput, { target: { value: "valid-prod-passcode-9999" } });
+    fireEvent.click(screen.getByRole("button", { name: /使用口令登录/ }));
+    await waitFor(() => {
+      expect(onAuthenticated).toHaveBeenCalledWith(
+        expect.objectContaining({ csrfToken: "csrf_prod_123" }),
+      );
+    });
+    unmount();
+
+    // 2. MCPAppHost surfaces HTTP 404 from /api/mcp-apps as failure log instead of silently succeeding
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "UNKNOWN_MCP_APP_URI" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const { unmount: unmountHost } = render(
+      <MCPAppHost
+        resourceUri="ui://missing/app"
+        title="Missing App"
+        expectedSha256={"c".repeat(64)}
+        allowedTools={[]}
+        sessionId="s1"
+        theme="dark"
+        csrfToken="csrf1"
+        sandboxOriginOverride="https://sandbox.isolated.example"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-app-bridge-log")).toHaveTextContent("拉取 MCP App HTML 失败");
+    });
+    unmountHost();
   });
 });

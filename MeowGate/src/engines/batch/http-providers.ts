@@ -8,7 +8,7 @@
  * - Explicit env selector (`MEOWGATE_BATCH_PROVIDER_MODE=scripted|http`, default `scripted`).
  */
 
-import { TerminalBusinessError, TransientInfraError } from "../../domain/errors.js";
+import { MeowGateError, TerminalBusinessError, TransientInfraError } from "../../domain/errors.js";
 import {
   type BatchItemRequest,
   type BatchItemResult,
@@ -97,6 +97,24 @@ async function raiseForHttpError(provider: string, resp: Response): Promise<void
   });
 }
 
+function wrapBatchFetchError(
+  provider: string,
+  err: unknown,
+  timedOut: boolean,
+): TransientInfraError {
+  const errName = err instanceof Error ? err.name : "";
+  const errMsg = err instanceof Error ? err.message : String(err);
+  const isTimeout =
+    timedOut || errName === "AbortError" || errName === "TimeoutError" || /timeout/i.test(errMsg);
+  return new TransientInfraError(
+    `${provider} batch ${isTimeout ? "timeout" : "network error"}: ${errMsg}`,
+    {
+      statusCode: isTimeout ? 408 : 503,
+      errorCode: `${provider.toUpperCase()}_BATCH_${isTimeout ? "TIMEOUT" : "NETWORK_ERROR"}`,
+    },
+  );
+}
+
 async function fetchJsonNoRedirect(
   fetchImpl: BatchFetchLike,
   provider: string,
@@ -114,6 +132,11 @@ async function fetchJsonNoRedirect(
     });
     await raiseForHttpError(provider, resp);
     return (await resp.json()) as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof MeowGateError) {
+      throw err;
+    }
+    throw wrapBatchFetchError(provider, err, controller.signal.aborted);
   } finally {
     clearTimeout(timer);
   }
@@ -136,6 +159,11 @@ async function fetchTextNoRedirect(
     });
     await raiseForHttpError(provider, resp);
     return await resp.text();
+  } catch (err) {
+    if (err instanceof MeowGateError) {
+      throw err;
+    }
+    throw wrapBatchFetchError(provider, err, controller.signal.aborted);
   } finally {
     clearTimeout(timer);
   }
@@ -158,6 +186,11 @@ async function fetchVoidNoRedirect(
     });
     await raiseForHttpError(provider, resp);
     await resp.body?.cancel().catch(() => undefined);
+  } catch (err) {
+    if (err instanceof MeowGateError) {
+      throw err;
+    }
+    throw wrapBatchFetchError(provider, err, controller.signal.aborted);
   } finally {
     clearTimeout(timer);
   }
@@ -310,28 +343,25 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     });
   }
 
-  public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
-    const status = await this.getBatchStatus(batchId);
-    const outputFileId = status.metadata["output_file_id"];
-    if (typeof outputFileId !== "string" || !outputFileId) {
-      return [];
+  public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
+    const trimmed = remoteId.trim();
+    if (trimmed && !this.remoteIds.has(batchId)) {
+      this.remoteIds.set(batchId, trimmed);
     }
-    const rawText = await fetchTextNoRedirect(
-      this.fetchImpl,
-      "openai",
-      `${this.baseUrl}/files/${encodeURIComponent(outputFileId)}/content`,
-      { method: "GET", headers: this.authHeaders() },
-      this.timeoutSeconds,
-    );
+  }
 
-    const results: BatchItemResult[] = [];
+  private static parseOpenAiBatchJsonl(
+    rawText: string,
+    options: { forceError?: boolean } = {},
+  ): BatchItemResult[] {
+    const parsedResults: BatchItemResult[] = [];
     for (const line of rawText.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const row = JSON.parse(line) as Record<string, unknown>;
       const itemId = String(row["custom_id"] ?? "");
       const err = row["error"] as Record<string, unknown> | null | undefined;
       if (err && Object.keys(err).length > 0) {
-        results.push(
+        parsedResults.push(
           createBatchItemResult({
             item_id: itemId,
             ok: false,
@@ -343,11 +373,11 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
         continue;
       }
       const respObj = (row["response"] as Record<string, unknown> | undefined) ?? {};
-      const itemStatusCode = Number(respObj["status_code"] ?? 200);
-      if (Number.isFinite(itemStatusCode) && itemStatusCode >= 400) {
+      const itemStatusCode = Number(respObj["status_code"] ?? (options.forceError ? 500 : 200));
+      if (options.forceError || (Number.isFinite(itemStatusCode) && itemStatusCode >= 400)) {
         const errBody = (respObj["body"] as Record<string, unknown> | undefined) ?? {};
         const innerErr = (errBody["error"] as Record<string, unknown> | undefined) ?? {};
-        results.push(
+        parsedResults.push(
           createBatchItemResult({
             item_id: itemId,
             ok: false,
@@ -376,8 +406,60 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       } catch {
         parsed = { text: content };
       }
-      results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
+      parsedResults.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
     }
+    return parsedResults;
+  }
+
+  public async getBatchResults(batchId: string): Promise<BatchItemResult[]> {
+    const status = await this.getBatchStatus(batchId);
+    const outputFileId =
+      typeof status.metadata["output_file_id"] === "string"
+        ? status.metadata["output_file_id"].trim()
+        : "";
+    const errorFileId =
+      typeof status.metadata["error_file_id"] === "string"
+        ? status.metadata["error_file_id"].trim()
+        : "";
+    if (!outputFileId && !errorFileId) {
+      return [];
+    }
+
+    const results: BatchItemResult[] = [];
+    const seenIds = new Set<string>();
+
+    if (outputFileId) {
+      const rawText = await fetchTextNoRedirect(
+        this.fetchImpl,
+        "openai",
+        `${this.baseUrl}/files/${encodeURIComponent(outputFileId)}/content`,
+        { method: "GET", headers: this.authHeaders() },
+        this.timeoutSeconds,
+      );
+      for (const item of OpenAIBatchHttpAdapter.parseOpenAiBatchJsonl(rawText)) {
+        results.push(item);
+        if (item.item_id) seenIds.add(item.item_id);
+      }
+    }
+
+    if (errorFileId && errorFileId !== outputFileId) {
+      const rawErrText = await fetchTextNoRedirect(
+        this.fetchImpl,
+        "openai",
+        `${this.baseUrl}/files/${encodeURIComponent(errorFileId)}/content`,
+        { method: "GET", headers: this.authHeaders() },
+        this.timeoutSeconds,
+      );
+      for (const item of OpenAIBatchHttpAdapter.parseOpenAiBatchJsonl(rawErrText, {
+        forceError: true,
+      })) {
+        if (!item.item_id || !seenIds.has(item.item_id)) {
+          results.push(item);
+          if (item.item_id) seenIds.add(item.item_id);
+        }
+      }
+    }
+
     return results;
   }
 
@@ -495,6 +577,13 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
       estimated_discount_pct: 50,
       metadata: { remote_batch_id: remoteId, results_url: data["results_url"] ?? null },
     });
+  }
+
+  public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
+    const trimmed = remoteId.trim();
+    if (trimmed && !this.remoteIds.has(batchId)) {
+      this.remoteIds.set(batchId, trimmed);
+    }
   }
 
   public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {
@@ -690,6 +779,13 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
       estimated_discount_pct: 50,
       metadata: { remote_batch_name: remoteName },
     });
+  }
+
+  public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
+    const trimmed = remoteId.trim();
+    if (trimmed && !this.remoteNames.has(batchId)) {
+      this.remoteNames.set(batchId, trimmed);
+    }
   }
 
   public async getBatchStatus(batchId: string): Promise<BatchJobRecord> {

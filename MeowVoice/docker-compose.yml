@@ -40,7 +40,10 @@ services:
       dockerfile: MeowVoice/Dockerfile
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8030:8030"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWVOICE_PROFILE: ${MEOWVOICE_PROFILE:-local_zero_docker}

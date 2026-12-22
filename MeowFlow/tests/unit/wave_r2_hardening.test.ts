@@ -544,7 +544,10 @@ describe("Wave R2 Hardening Regressions (MeowFlow)", () => {
         `CREATE POLICY ${tbl}_tenant_isolation ON ${tbl}`,
       );
     }
-    expect(DBOS_PG16_SCHEMA_SQL).toContain("WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true))");
+    expect(DBOS_PG16_SCHEMA_SQL).toContain(
+      "WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))",
+    );
+    expect(DBOS_PG16_SCHEMA_SQL).toContain("CHECK (tenant_id <> '')");
     expect(DBOS_PG16_SCHEMA_SQL).toContain("UNIQUE(tenant_id, thread_id, checkpoint_id)");
     expect(DBOS_PG16_SCHEMA_SQL).toContain("PRIMARY KEY(tenant_id, idempotency_key)");
 
@@ -1117,10 +1120,10 @@ describe("Wave R2 Hardening Regressions (MeowFlow)", () => {
       const twoGateSvc = new MeowFlowService({ workflowGraph: tg.compile() });
       const app = createApp(twoGateSvc, { bodyLimit: 1024 });
       try {
-        // Malformed / whitespace Host header rejected fail-closed (403)
+        // Malformed / whitespace Host header rejected fail-closed (403) on non-probe routes
         const badHost = await app.inject({
           method: "GET",
-          url: "/healthz",
+          url: "/health",
           headers: { host: "   " },
         });
         expect(badHost.statusCode).toBe(403);

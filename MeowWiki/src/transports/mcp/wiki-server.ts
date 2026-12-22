@@ -23,6 +23,7 @@ import { MEOWWIKI_VERSION } from "../../version.js";
 import { createRawSource } from "../../wiki/models.js";
 import { safeUtf8Filename } from "../../wiki/raw-store.js";
 import type { WikiService } from "../../wiki/service.js";
+import { requireWikiWriter } from "../auth.js";
 import { READONLY_ANNOTATIONS, truncateUtf8Bytes } from "./server.js";
 
 export const WIKI_MCP_CORE_INSTRUCTIONS =
@@ -409,6 +410,7 @@ export function registerWikiMcp(
         try {
           wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
           const ctx = activeCtx();
+          requireWikiWriter(ctx);
           const fname = safeUtf8Filename(source_id, { suffix: ".md" });
           const raw = createRawSource({
             source_id,
@@ -449,6 +451,7 @@ export function registerWikiMcp(
         try {
           wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
           const ctx = activeCtx();
+          requireWikiWriter(ctx);
           const res = await wikiService.proposeEdit(ctx, {
             slug,
             expectedVersion: expected_version,
@@ -486,6 +489,7 @@ export function registerWikiMcp(
         try {
           wikiService.control_plane.assertWriteAllowed("wiki_file_back");
           const ctx = activeCtx();
+          requireWikiWriter(ctx);
           const res = await wikiService.query_engine.fileBack(ctx, {
             title,
             question,

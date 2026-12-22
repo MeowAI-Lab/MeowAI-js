@@ -25,6 +25,7 @@ import {
   type ModelRequest,
   type ResolvedRunOptions,
   RunContext,
+  RunScope,
   type ToolExecutionRequest,
   createModelRequest,
   createResolvedRunOptions,
@@ -254,13 +255,13 @@ export class BoundedAgentLoop {
       }
 
       for (const steerText of ctx.scope.drainSteers()) {
-        messages.push(
-          createMessage({
-            message_id: ctx.env.id_gen.nextId("steer"),
-            role: "user",
-            content: `<steer_instruction>${steerText}</steer_instruction>`,
-          }),
-        );
+        const rawSteerMsg = createMessage({
+          message_id: ctx.env.id_gen.nextId("steer"),
+          role: "user",
+          content: `<steer_instruction>${steerText}</steer_instruction>`,
+        });
+        const guardedSteers = await this._bus.runInput(ctx, [rawSteerMsg]);
+        messages.push(...guardedSteers);
         ctx.emitEvent("steer_injected", { text: steerText });
       }
 
@@ -313,6 +314,21 @@ export class BoundedAgentLoop {
           total_usage: totalUsage,
           events: [...ctx.scope.events],
           metadata: { ...ctx.metadata, pause_turn_cap_reached: true },
+          last_response: response,
+        };
+      }
+
+      if (ctx.scope.isAborted()) {
+        return {
+          run_id: ctx.run_id,
+          thread_id: ctx.thread_id,
+          stop_reason: StopReason.ABORTED,
+          steps_used: stepsUsed,
+          final_message: response.message,
+          messages,
+          total_usage: totalUsage,
+          events: [...ctx.scope.events],
+          metadata: { ...ctx.metadata },
           last_response: response,
         };
       }
@@ -375,6 +391,21 @@ export class BoundedAgentLoop {
       };
     }
 
+    if (ctx.scope.isAborted()) {
+      return {
+        run_id: ctx.run_id,
+        thread_id: ctx.thread_id,
+        stop_reason: StopReason.ABORTED,
+        steps_used: stepsUsed,
+        final_message: lastResponse ? lastResponse.message : null,
+        messages,
+        total_usage: totalUsage,
+        events: [...ctx.scope.events],
+        metadata: { ...ctx.metadata },
+        last_response: lastResponse,
+      };
+    }
+
     if (ctx.options.wrap_up_on_limit) {
       messages.push(
         createMessage({
@@ -426,6 +457,22 @@ export class BoundedAgentLoop {
     const inputKey = options.inputKey ?? "query";
     const outputKey = options.outputKey ?? "agent_answer";
     return async (state: Record<string, unknown>, nodeCtx: NodeContext) => {
+      const scope = new RunScope();
+      if (nodeCtx.signal?.aborted) {
+        scope.requestAbort();
+      }
+      const onAbort = (): void => {
+        scope.requestAbort();
+      };
+      nodeCtx.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const origDrainSteers = scope.drainSteers.bind(scope);
+      scope.drainSteers = (): string[] => {
+        const fromNode = nodeCtx.drainSteers();
+        const fromScope = origDrainSteers();
+        return [...fromScope, ...fromNode];
+      };
+
       const runCtx = new RunContext({
         runId: nodeCtx.run_id,
         threadId: nodeCtx.thread_id,
@@ -433,16 +480,24 @@ export class BoundedAgentLoop {
         deps: options.deps ?? null,
         options: options.options ?? createResolvedRunOptions(),
         env: nodeCtx.env instanceof DeterministicEnv ? nodeCtx.env : new DeterministicEnv(),
+        scope,
       });
-      const outcome = await this.arun({
-        userInput: String(state[inputKey] ?? ""),
-        ctx: runCtx,
-      });
-      return {
-        [outputKey]: outcome.final_message ? outcome.final_message.content : "",
-        agent_stop_reason: outcome.stop_reason,
-        agent_steps_used: outcome.steps_used,
-      };
+      try {
+        const outcome = await this.arun({
+          userInput: String(state[inputKey] ?? ""),
+          ctx: runCtx,
+        });
+        return {
+          [outputKey]: outcome.final_message ? outcome.final_message.content : "",
+          agent_stop_reason: outcome.stop_reason,
+          agent_steps_used: outcome.steps_used,
+        };
+      } finally {
+        nodeCtx.signal?.removeEventListener("abort", onAbort);
+        for (const ev of scope.events) {
+          nodeCtx.emitEvent(ev.event_type, ev.payload);
+        }
+      }
     };
   }
 }

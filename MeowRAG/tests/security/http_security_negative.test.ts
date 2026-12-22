@@ -21,13 +21,27 @@ describe("HTTP Security Negative Suite", () => {
     });
 
     try {
-      // 1. Untrusted Host header -> 403 DNS Rebinding Guard
+      // 1. Untrusted Host header -> 403 DNS Rebinding Guard on API routes; K8s Pod-IP probes succeed on /healthz & /readyz
       const evilHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/oauth-protected-resource",
         headers: { host: "evil.attacker.example" },
       });
       expect(evilHost.statusCode).toBe(403);
+
+      const k8sHealth = await app.inject({
+        method: "GET",
+        url: "/healthz",
+        headers: { host: "10.244.0.12:8000" },
+      });
+      expect(k8sHealth.statusCode).toBe(200);
+
+      const k8sReady = await app.inject({
+        method: "GET",
+        url: "/readyz",
+        headers: { host: "10.244.0.12:8000" },
+      });
+      expect(k8sReady.statusCode).toBe(200);
 
       // 2. Anonymous protected query -> 401
       const anonQ = await app.inject({

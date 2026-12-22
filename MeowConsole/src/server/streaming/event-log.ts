@@ -12,7 +12,9 @@
  * - 100ms/4KB text delta coalescer flushing strictly before non-text events
  */
 
+import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname } from "node:path";
 import type { CanonicalEventType, CanonicalStreamEvent } from "@/shared/protocol";
 import { escapeSseDataString } from "@/shared/security-guards";
 
@@ -54,12 +56,16 @@ interface CachedSqliteHandles {
   readonly db: SqliteLikeDb;
   readonly insertEvent: SqliteLikeStatement;
   readonly replayAfter: SqliteLikeStatement;
+  readonly selectLatestPerRun: SqliteLikeStatement;
   readonly upsertMeta: SqliteLikeStatement;
   readonly selectMeta: SqliteLikeStatement;
 }
 
 function tryOpenNodeSqlite(dbPath: string): CachedSqliteHandles | null {
   try {
+    if (dbPath && dbPath !== ":memory:") {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
     const req = createRequire(import.meta.url);
     const sqliteModuleId = ["node", "sqlite"].join(":");
     const mod = req(sqliteModuleId) as {
@@ -90,6 +96,15 @@ function tryOpenNodeSqlite(dbPath: string): CachedSqliteHandles | null {
       replayAfter: db.prepare(
         "SELECT event_json FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
       ),
+      selectLatestPerRun: db.prepare(`
+        SELECT e.run_id, e.seq, e.event_json
+        FROM run_events e
+        INNER JOIN (
+          SELECT run_id, MAX(seq) AS max_seq
+          FROM run_events
+          GROUP BY run_id
+        ) m ON e.run_id = m.run_id AND e.seq = m.max_seq
+      `),
       upsertMeta: db.prepare(`
         INSERT INTO run_meta(run_id, tenant_id, owner_id, session_id, backend, remote_run_id)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -123,6 +138,41 @@ export class DurableEventLog {
   constructor(sqlitePath = ":memory:", maxCompletedRuns = 500) {
     this.sqlite = tryOpenNodeSqlite(sqlitePath);
     this.maxCompletedRuns = Math.max(10, maxCompletedRuns);
+    this.hydrateFromSqlite();
+  }
+
+  private hydrateFromSqlite(): void {
+    if (!this.sqlite) return;
+    try {
+      const rows = this.sqlite.selectLatestPerRun.all() as Array<{
+        run_id: string;
+        seq: number;
+        event_json: string;
+      }>;
+      for (const row of rows) {
+        if (typeof row.run_id !== "string" || typeof row.seq !== "number") continue;
+        this.seqCounters.set(row.run_id, row.seq);
+        try {
+          const ev = JSON.parse(row.event_json) as Partial<CanonicalStreamEvent>;
+          if (typeof ev.textBytes === "number" && Number.isFinite(ev.textBytes)) {
+            this.textByteCounters.set(row.run_id, ev.textBytes);
+          }
+          if (
+            ev.type === "run_completed" ||
+            ev.type === "run_aborted" ||
+            ev.type === "run_error"
+          ) {
+            this.terminalRuns.add(row.run_id);
+            this.completedRunOrder.push(row.run_id);
+          }
+        } catch {
+          // Ignore malformed persisted event JSON while preserving max_seq
+        }
+      }
+      this.evictCompletedRunsIfNeeded();
+    } catch {
+      // Ignore hydration errors on empty/uninitialized stores
+    }
   }
 
   registerRunMetadata(meta: RunOwnershipMetadata): void {

@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   attachSessionCookies,
   createSignedSessionToken,
+  getConsoleRuntimeMode,
+  isDevPersonaSwitchEnabled,
   resolvePrincipalFromRequest,
 } from "@/server/auth/session";
 
@@ -23,6 +25,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       roles: principal.roles,
     },
     csrfToken: principal.csrfToken,
+    runtimeMode: getConsoleRuntimeMode(),
+    devPersonaSwitchEnabled: isDevPersonaSwitchEnabled(),
   });
   if (newlyIssuedCookie) {
     attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
@@ -33,13 +37,6 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 const SwitchSchema = z.object({
   persona: z.enum(["engineer", "approver", "admin"]),
 });
-
-function isDevPersonaSwitchEnabled(): boolean {
-  return (
-    process.env.NODE_ENV !== "production" &&
-    process.env.MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH === "true"
-  );
-}
 
 function isSameOriginRequest(req: NextRequest): boolean {
   const origin = req.headers.get("origin");
@@ -54,13 +51,13 @@ function isSameOriginRequest(req: NextRequest): boolean {
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  // W0-04: Fail-closed — NEVER allow unauthenticated persona/admin privilege escalation by default or in production!
+  // W0-04: Fail-closed — NEVER allow persona/admin switching in strict production or by default in dev!
   if (!isDevPersonaSwitchEnabled()) {
     return NextResponse.json(
       {
         error: "DEV_PERSONA_SWITCH_DISABLED",
         message:
-          "Persona switching is disabled. Set MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH=true in local dev only.",
+          "Persona switching is disabled. Enable MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH=true in local dev or MEOWCONSOLE_RUNTIME_MODE=local_demo for local Compose demos.",
       },
       { status: 403 },
     );
@@ -82,6 +79,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       roles: principal.roles,
     },
     csrfToken: principal.csrfToken,
+    runtimeMode: getConsoleRuntimeMode(),
+    devPersonaSwitchEnabled: isDevPersonaSwitchEnabled(),
   });
   return attachSessionCookies(res, token, principal.csrfToken);
 }

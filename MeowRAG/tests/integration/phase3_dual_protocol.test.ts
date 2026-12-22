@@ -69,10 +69,10 @@ describe("Phase 3 Dual-Protocol Integration (REST+SSE & MCP)", () => {
       expect(metaResp.statusCode).toBe(200);
       expect("authorization_servers" in metaResp.json<Record<string, unknown>>()).toBe(true);
 
-      // 2. DNS-Rebinding Guard blocks bad Host & bad Origin
+      // 2. DNS-Rebinding Guard blocks bad Host on API/discovery routes & bad Origin everywhere
       const badHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/.well-known/oauth-protected-resource",
         headers: { host: "evil.attacker.example" },
       });
       expect(badHost.statusCode).toBe(403);

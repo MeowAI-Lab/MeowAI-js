@@ -8,9 +8,9 @@
 
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 签名 Bearer 鉴权（拒绝伪造头）、Kill Switch 鉴权与 Fail-Closed 枚举、出站文件元数据剥离 | `Production-Ready` | 全量覆盖 HTTP 安全负向测试。 |
-| OpenAI-Compatible 路由/裁判传输层 + OpenAI / Anthropic / Gemini 真实 50% 折扣异步 Batch HTTP 适配器 | `Production-Ready` | 默认确定性零 500 本地模式；配置 `MEOWGATE_BATCH_PROVIDER_MODE=http` 与厂商 Key 秒切云端 50% Batch。 |
-| 磁盘 `node:sqlite` WAL 离线批处理持久化、`WorkflowJournal`/DLQ 与 0-LLM 合规引擎 | `Local-Reference` | 通过 `MEOWGATE_SQLITE_PATH` / `--sqlite-path` 支持重启后读取批处理状态与结果。 |
+| 签名 Bearer 鉴权（拒绝伪造头）、Kill Switch 鉴权与 Fail-Closed 枚举、出站文件元数据剥离 | `Production-Ready` | 全量覆盖 HTTP 安全负向测试、K8s `/healthz`/`/readyz` 探针豁免与 `/metrics` 生产鉴权。 |
+| OpenAI-Compatible 路由/裁判传输层 + OpenAI / Anthropic / Gemini 真实 50% 折扣异步 Batch HTTP 适配器 | `Production-Ready` | 默认确定性零 500 本地模式；配置 `MEOW_LLM_PROVIDER=openai_compat`（自动映射逻辑别名与推理模型参数）及 `MEOWGATE_BATCH_PROVIDER_MODE=http` 可直接对接云端模型与 50% Batch。 |
+| 磁盘 `node:sqlite` WAL 离线批处理持久化、`WorkflowJournal`/DLQ 与 0-LLM 合规引擎 | `Local-Reference` | 通过 `MEOWGATE_SQLITE_PATH` / `--sqlite-path` 持久化并自动回填 `remote_batch_id`、状态与结果（含 `error_file_id` 合并）。 |
 
 ## 六大无循环核心引擎（`src/engines/`）
 

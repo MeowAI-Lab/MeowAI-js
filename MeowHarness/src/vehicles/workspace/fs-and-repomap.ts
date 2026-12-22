@@ -5,6 +5,7 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -172,6 +173,8 @@ export class ModelAwareEditRouter {
   }
 }
 
+const SKIP_WALK_DIRS: ReadonlySet<string> = new Set(["node_modules", ".git"]);
+
 function walkFilesSync(dir: string, out: string[] = []): string[] {
   if (!fs.existsSync(dir)) return out;
   const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
@@ -181,12 +184,115 @@ function walkFilesSync(dir: string, out: string[] = []): string[] {
     const full = path.join(dir, ent.name);
     if (ent.isSymbolicLink()) continue;
     if (ent.isDirectory()) {
+      if (SKIP_WALK_DIRS.has(ent.name)) continue;
       walkFilesSync(full, out);
     } else if (ent.isFile()) {
       out.push(full);
     }
   }
   return out;
+}
+
+async function walkFilesAsync(dir: string, out: string[] = []): Promise<string[]> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name);
+    if (ent.isSymbolicLink()) continue;
+    if (ent.isDirectory()) {
+      if (SKIP_WALK_DIRS.has(ent.name)) continue;
+      await walkFilesAsync(full, out);
+    } else if (ent.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+async function resolveWithExistingRealpathAsync(
+  targetPath: string,
+  maxSymlinkHops = 32,
+): Promise<string> {
+  let current = path.resolve(targetPath);
+  for (let hop = 0; hop < maxSymlinkHops; hop += 1) {
+    const partsToReattach: string[] = [];
+    let cursor = current;
+    let resolvedViaLink = false;
+
+    while (true) {
+      let lstat: fs.Stats | null = null;
+      try {
+        lstat = await fsp.lstat(cursor);
+      } catch {
+        lstat = null;
+      }
+
+      if (lstat !== null) {
+        if (lstat.isSymbolicLink()) {
+          const linkTarget = await fsp.readlink(cursor);
+          const resolvedLink = path.isAbsolute(linkTarget)
+            ? linkTarget
+            : path.resolve(path.dirname(cursor), linkTarget);
+          current =
+            partsToReattach.length > 0
+              ? path.join(resolvedLink, ...partsToReattach)
+              : resolvedLink;
+          resolvedViaLink = true;
+          break;
+        }
+        let realBase: string;
+        try {
+          realBase = await fsp.realpath(cursor);
+        } catch {
+          realBase = cursor;
+        }
+        return partsToReattach.length > 0 ? path.join(realBase, ...partsToReattach) : realBase;
+      }
+
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return partsToReattach.length > 0 ? path.join(cursor, ...partsToReattach) : cursor;
+      }
+      partsToReattach.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+
+    if (!resolvedViaLink) {
+      return current;
+    }
+  }
+  throw new SandboxSecurityError(`SYMLINK_LOOP_EXCEEDED:${targetPath}`);
+}
+
+async function assertPathContainedAsync(root: string, candidate: string): Promise<string> {
+  let rootResolved: string;
+  let resolved: string;
+  try {
+    rootResolved = await resolveWithExistingRealpathAsync(root);
+    const rawTarget = path.isAbsolute(candidate)
+      ? path.resolve(candidate)
+      : path.resolve(rootResolved, candidate);
+    resolved = await resolveWithExistingRealpathAsync(rawTarget);
+  } catch (err) {
+    if (err instanceof SandboxSecurityError) {
+      throw new PolicyDeniedError(`Symlink loop blocked: '${candidate}'.`, {
+        ruleId: "SYMLINK_DENY",
+      });
+    }
+    throw err;
+  }
+  const rel = path.relative(rootResolved, resolved);
+  if (!isRelativeContained(rel)) {
+    throw new PolicyDeniedError(`Path traversal blocked: '${candidate}' escapes workspace root.`, {
+      ruleId: "PATH_ESCAPE_DENY",
+    });
+  }
+  return resolved;
 }
 
 /**
@@ -217,7 +323,10 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     return this.rootDir;
   }
 
-  private walkComponentsNoSymlink(parts: readonly string[], originalPath: string): void {
+  private async walkComponentsNoSymlinkAsync(
+    parts: readonly string[],
+    originalPath: string,
+  ): Promise<void> {
     let walk = this.rootDir;
     for (const part of parts) {
       if (part === "" || part === ".") continue;
@@ -228,7 +337,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
       }
       walk = path.join(walk, part);
       try {
-        const lst = fs.lstatSync(walk);
+        const lst = await fsp.lstat(walk);
         if (lst.isSymbolicLink()) {
           throw new PolicyDeniedError(`Symlink component blocked in '${originalPath}'.`, {
             ruleId: "SYMLINK_DENY",
@@ -241,7 +350,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     }
   }
 
-  private safeResolveSync(relPath: string): readonly [string, string] {
+  private async safeResolveAsync(relPath: string): Promise<readonly [string, string]> {
     if (isProtectedPath(relPath)) {
       throw new PolicyDeniedError(`Protected path '${relPath}' blocked.`, {
         ruleId: "PROTECTED_PATH",
@@ -249,18 +358,18 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     }
     if (!path.isAbsolute(relPath)) {
       const parts = relPath.replace(/\\/g, "/").split("/");
-      this.walkComponentsNoSymlink(parts, relPath);
+      await this.walkComponentsNoSymlinkAsync(parts, relPath);
     } else {
       const normalizedAbs = path.resolve(relPath);
       const relFromReal = path.relative(this.rootDir, normalizedAbs);
       const relFromRaw = path.relative(this.rawRootDir, normalizedAbs);
       if (isRelativeContained(relFromReal)) {
-        this.walkComponentsNoSymlink(relFromReal.split(path.sep), relPath);
+        await this.walkComponentsNoSymlinkAsync(relFromReal.split(path.sep), relPath);
       } else if (isRelativeContained(relFromRaw)) {
-        this.walkComponentsNoSymlink(relFromRaw.split(path.sep), relPath);
+        await this.walkComponentsNoSymlinkAsync(relFromRaw.split(path.sep), relPath);
       } else {
         try {
-          const lst = fs.lstatSync(normalizedAbs);
+          const lst = await fsp.lstat(normalizedAbs);
           if (lst.isSymbolicLink()) {
             throw new PolicyDeniedError(`Symlink component blocked in '${relPath}'.`, {
               ruleId: "SYMLINK_DENY",
@@ -271,9 +380,9 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
         }
       }
     }
-    const resolved = assertPathContained(this.rootDir, relPath);
+    const resolved = await assertPathContainedAsync(this.rootDir, relPath);
     const rel = path.relative(this.rootDir, resolved).split(path.sep).join("/");
-    this.walkComponentsNoSymlink(rel.split("/"), relPath);
+    await this.walkComponentsNoSymlinkAsync(rel.split("/"), relPath);
     if (isProtectedPath(rel)) {
       throw new PolicyDeniedError(`Protected path '${rel}' blocked.`, {
         ruleId: "PROTECTED_PATH",
@@ -282,11 +391,11 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     return [resolved, rel];
   }
 
-  private readNofollowSync(target: string): readonly [Buffer, number] {
+  private async readNofollowAsync(target: string): Promise<readonly [Buffer, number]> {
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-    const fd = fs.openSync(target, flags);
+    const fh = await fsp.open(target, flags);
     try {
-      const st = fs.fstatSync(fd);
+      const st = await fh.stat();
       if (!st.isFile()) {
         throw new TerminalBusinessError("Target path is not a regular file", {
           errorCode: "NOT_A_REGULAR_FILE",
@@ -301,23 +410,31 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
       const buf = Buffer.allocUnsafe(st.size);
       let bytesRead = 0;
       while (bytesRead < st.size) {
-        const n = fs.readSync(fd, buf, bytesRead, st.size - bytesRead, bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
+        const res = await fh.read(buf, bytesRead, st.size - bytesRead, bytesRead);
+        if (res.bytesRead <= 0) break;
+        bytesRead += res.bytesRead;
       }
       return [buf.subarray(0, bytesRead), Math.floor(st.mtimeMs)];
     } finally {
-      fs.closeSync(fd);
+      await fh.close();
     }
   }
 
   public async ls(targetPath = "."): Promise<string[]> {
     const base =
-      targetPath === "" || targetPath === "." ? this.rootDir : this.safeResolveSync(targetPath)[0];
-    if (!fs.existsSync(base) || !fs.statSync(base).isDirectory()) {
+      targetPath === "" || targetPath === "."
+        ? this.rootDir
+        : (await this.safeResolveAsync(targetPath))[0];
+    let st: fs.Stats;
+    try {
+      st = await fsp.stat(base);
+    } catch {
       return [];
     }
-    const entries = fs.readdirSync(base, { withFileTypes: true }).sort((a, b) =>
+    if (!st.isDirectory()) {
+      return [];
+    }
+    const entries = (await fsp.readdir(base, { withFileTypes: true })).sort((a, b) =>
       a.name.localeCompare(b.name),
     );
     const items: string[] = [];
@@ -334,8 +451,8 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     targetPath: string,
     options: { offsetLine?: number; limitLines?: number } = {},
   ): Promise<string> {
-    const [target, rel] = this.safeResolveSync(targetPath);
-    const [raw, mtimeMs] = this.readNofollowSync(target);
+    const [target, rel] = await this.safeResolveAsync(targetPath);
+    const [raw, mtimeMs] = await this.readNofollowAsync(target);
     this.read_tracker.markRead(rel, mtimeMs);
     const text = raw.toString("utf8");
     const lines = splitLines(text);
@@ -351,36 +468,42 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     return [header, ...body].join("\n");
   }
 
-  private writeFileSyncInternal(
+  private async writeFileAsyncInternal(
     targetPath: string,
     content: string,
     expectedMtimeMs?: number | null,
-  ): Record<string, unknown> {
-    const [target, rel] = this.safeResolveSync(targetPath);
-    if (fs.existsSync(target)) {
-      const curMtime = Math.floor(fs.statSync(target).mtimeMs);
+  ): Promise<Record<string, unknown>> {
+    const [target, rel] = await this.safeResolveAsync(targetPath);
+    let existingStat: fs.Stats | null = null;
+    try {
+      existingStat = await fsp.stat(target);
+    } catch {
+      existingStat = null;
+    }
+    if (existingStat !== null) {
+      const curMtime = Math.floor(existingStat.mtimeMs);
       this.read_tracker.assertReadAndFresh(rel, {
         currentMtimeMs: curMtime,
         expectedMtimeMs,
       });
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
+    await fsp.mkdir(path.dirname(target), { recursive: true });
     const tmp = path.join(
       path.dirname(target),
       `.${path.basename(target)}.tmp.${process.pid}.${crypto.randomBytes(8).toString("hex")}`,
     );
     try {
-      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-      fs.renameSync(tmp, target);
+      await fsp.writeFile(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      await fsp.rename(tmp, target);
     } catch (err) {
       try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        await fsp.unlink(tmp);
       } catch {
         // ignore temp cleanup failure
       }
       throw err;
     }
-    const newMtime = Math.floor(fs.statSync(target).mtimeMs);
+    const newMtime = Math.floor((await fsp.stat(target)).mtimeMs);
     this.read_tracker.markRead(rel, newMtime);
     return { path: rel, sha256: sha256Hex(content), mtime_ms: newMtime };
   }
@@ -390,7 +513,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     content: string,
     options: { expectedMtimeMs?: number | null } = {},
   ): Promise<Record<string, unknown>> {
-    return this.writeFileSyncInternal(targetPath, content, options.expectedMtimeMs);
+    return await this.writeFileAsyncInternal(targetPath, content, options.expectedMtimeMs);
   }
 
   public async editFile(
@@ -399,8 +522,8 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     newText: string,
     options: { expectedMtimeMs?: number | null } = {},
   ): Promise<Record<string, unknown>> {
-    const [target, rel] = this.safeResolveSync(targetPath);
-    const [raw, curMtime] = this.readNofollowSync(target);
+    const [target, rel] = await this.safeResolveAsync(targetPath);
+    const [raw, curMtime] = await this.readNofollowAsync(target);
     this.read_tracker.assertReadAndFresh(rel, {
       currentMtimeMs: curMtime,
       expectedMtimeMs: options.expectedMtimeMs,
@@ -410,7 +533,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     if (literalCount === 1) {
       const idx = text.indexOf(oldText);
       const updated = `${text.slice(0, idx)}${newText}${text.slice(idx + oldText.length)}`;
-      return this.writeFileSyncInternal(rel, updated, curMtime);
+      return await this.writeFileAsyncInternal(rel, updated, curMtime);
     }
 
     // Tier-2 Aider-style uniform trailing-whitespace normalized fallback
@@ -441,7 +564,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
         ...origLines.slice(start + normOld.length),
       ];
       const suffix = endsWithNewline ? "\n" : "";
-      return this.writeFileSyncInternal(rel, `${replaced.join("\n")}${suffix}`, curMtime);
+      return await this.writeFileAsyncInternal(rel, `${replaced.join("\n")}${suffix}`, curMtime);
     }
 
     throw new TerminalBusinessError(
@@ -454,13 +577,19 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
   }
 
   public async delete(targetPath: string): Promise<boolean> {
-    const [target, rel] = this.safeResolveSync(targetPath);
-    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    const [target, rel] = await this.safeResolveAsync(targetPath);
+    let st: fs.Stats;
+    try {
+      st = await fsp.stat(target);
+    } catch {
       return false;
     }
-    const curMtime = Math.floor(fs.statSync(target).mtimeMs);
+    if (!st.isFile()) {
+      return false;
+    }
+    const curMtime = Math.floor(st.mtimeMs);
     this.read_tracker.assertReadAndFresh(rel, { currentMtimeMs: curMtime });
-    fs.unlinkSync(target);
+    await fsp.unlink(target);
     delete this.read_tracker.read_mtimes_ms[rel];
     return true;
   }
@@ -470,7 +599,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
       throw new PolicyDeniedError("Traversal forbidden in glob", { ruleId: "GLOB_TRAVERSAL" });
     }
     const re = globToRegExp(pattern);
-    const files = walkFilesSync(this.rootDir);
+    const files = await walkFilesAsync(this.rootDir);
     const out: string[] = [];
     for (const f of files) {
       const rel = path.relative(this.rootDir, f).split(path.sep).join("/");
@@ -501,16 +630,23 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     const targetPath = options.path ?? ".";
     const maxHits = options.maxHits ?? 50;
     const base =
-      targetPath === "" || targetPath === "." ? this.rootDir : this.safeResolveSync(targetPath)[0];
-    const files =
-      fs.existsSync(base) && fs.statSync(base).isFile() ? [base] : walkFilesSync(base);
+      targetPath === "" || targetPath === "."
+        ? this.rootDir
+        : (await this.safeResolveAsync(targetPath))[0];
+    let baseStat: fs.Stats | null = null;
+    try {
+      baseStat = await fsp.stat(base);
+    } catch {
+      baseStat = null;
+    }
+    const files = baseStat?.isFile() ? [base] : await walkFilesAsync(base);
     const hits: Array<Record<string, unknown>> = [];
     for (const f of files) {
       const rel = path.relative(this.rootDir, f).split(path.sep).join("/");
       if (isProtectedPath(rel)) continue;
       let raw: Buffer;
       try {
-        [raw] = this.readNofollowSync(f);
+        [raw] = await this.readNofollowAsync(f);
       } catch {
         continue;
       }

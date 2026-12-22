@@ -11,6 +11,7 @@
 import { performance } from "node:perf_hooks";
 
 import type { RequestContext } from "../domain/context.js";
+import { TenantAccessDeniedError } from "../domain/errors.js";
 import {
   createChunk,
   createRetrievedEvidence,
@@ -42,6 +43,8 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
   private readonly serviceToken: string | null;
   private readonly wikiJwtSecret: string | null;
   private readonly wikiAudience: string;
+  private readonly allowStaticSingleTenantToken: boolean;
+  private readonly pinnedTenantId: string | null;
   private readonly searchFn: RemoteWikiSearchFn | null;
   private readonly proposeFn: RemoteWikiProposeFn | null;
   private readonly boost: number;
@@ -58,6 +61,8 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
       serviceToken?: string | null;
       wikiJwtSecret?: string | null;
       wikiAudience?: string;
+      allowStaticSingleTenantToken?: boolean;
+      pinnedTenantId?: string | null;
       searchFn?: RemoteWikiSearchFn | null;
       proposeFn?: RemoteWikiProposeFn | null;
       engineName?: string;
@@ -70,8 +75,13 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
   ) {
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
-    this.wikiJwtSecret = options.wikiJwtSecret ?? null;
+    this.wikiJwtSecret =
+      options.wikiJwtSecret !== undefined
+        ? options.wikiJwtSecret?.trim() || null
+        : process.env["MEOWWIKI_JWT_SECRET"]?.trim() || null;
     this.wikiAudience = options.wikiAudience ?? "https://meowwiki.local/api";
+    this.allowStaticSingleTenantToken = options.allowStaticSingleTenantToken ?? false;
+    this.pinnedTenantId = options.pinnedTenantId?.trim() || null;
     this.searchFn = options.searchFn ?? null;
     this.proposeFn = options.proposeFn ?? null;
     this.engine_name = options.engineName ?? "remote_meowwiki_hot_brain";
@@ -88,17 +98,30 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
 
   public buildAuthHeaders(ctx: RequestContext): Record<string, string> {
     const headers: Record<string, string> = { Accept: "application/json" };
-    if (this.serviceToken) {
-      headers["Authorization"] = `Bearer ${this.serviceToken}`;
-    } else if (this.wikiJwtSecret) {
+    if (this.wikiJwtSecret) {
       const tok = issueDevJwt({
         tenantId: ctx.tenant_id,
         userId: ctx.user_id,
         aclRoles: [...ctx.acl_roles].sort(),
         audience: this.wikiAudience,
         secret: this.wikiJwtSecret,
+        ttlSeconds: 60,
       });
       headers["Authorization"] = `Bearer ${tok}`;
+      return headers;
+    }
+    if (this.serviceToken) {
+      if (!this.allowStaticSingleTenantToken) {
+        throw new TenantAccessDeniedError(
+          "MULTI_TENANT_STATIC_SERVICE_TOKEN_FORBIDDEN: Configure wikiJwtSecret (MEOWWIKI_JWT_SECRET) for per-request tenant/ACL JWT minting, or explicitly opt into allowStaticSingleTenantToken for single-tenant deployments.",
+        );
+      }
+      if (this.pinnedTenantId && ctx.tenant_id !== this.pinnedTenantId) {
+        throw new TenantAccessDeniedError(
+          `Static single-tenant MeowWiki token is pinned to '${this.pinnedTenantId}', rejecting tenant '${ctx.tenant_id}'.`,
+        );
+      }
+      headers["Authorization"] = `Bearer ${this.serviceToken}`;
     }
     return headers;
   }

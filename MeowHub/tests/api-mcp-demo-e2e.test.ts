@@ -135,7 +135,7 @@ describe("Dual-Port Control Plane (:8040), Egress Proxy (:8041), MCP & Benchmark
       ).toBe(403);
 
       const expectedHmac = signApprovalHmacArray({
-        hmacSecret: settings.hmac_signing_secret,
+        hmacSecret: settings.hitl_hmac_secret,
         approvalId: String(ticket["ticket_id"]),
         toolCallId: String(ticket["tool_call_id"]),
         toolName: String(ticket["tool_name"]),

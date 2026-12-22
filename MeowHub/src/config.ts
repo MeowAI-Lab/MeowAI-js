@@ -15,6 +15,7 @@ import {
   type MeowBaseSettingsInput,
   parseEnvBool,
   parseEnvIntStrict,
+  resolveStrictEnvironment,
   validateProductionSecret,
 } from "@meowai/core";
 
@@ -56,6 +57,7 @@ export interface HubSettingsInput extends MeowBaseSettingsInput {
   egress_proxy_port?: number;
   replica_id?: string;
   hmac_signing_secret?: string;
+  hitl_hmac_secret?: string;
   vault_master_key_hex?: string;
   admin_bearer_token?: string;
   scim_bearer_token?: string;
@@ -105,6 +107,7 @@ export class HubSettings extends MeowBaseSettings {
   public readonly replica_id: string;
 
   public readonly hmac_signing_secret: string;
+  public readonly hitl_hmac_secret: string;
   public readonly vault_master_key_hex: string;
   public readonly admin_bearer_token: string;
   public readonly scim_bearer_token: string;
@@ -149,16 +152,32 @@ export class HubSettings extends MeowBaseSettings {
     }
     const profile = rawProfile as RuntimeProfile;
 
-    const envName = init.environment ?? baseEnv.environment ?? "dev";
-    const effectiveEnv = profile === RuntimeProfile.PRODUCTION ? "production" : envName;
+    const strictEnv = resolveStrictEnvironment("MEOWHUB", env, {
+      explicitEnvironment: init.environment ?? null,
+      fallbackToMeow: true,
+    });
+    const effectiveEnv =
+      profile === RuntimeProfile.PRODUCTION && isDevEnvironment(strictEnv)
+        ? "production"
+        : strictEnv;
 
     const hmacSecret =
       init.hmac_signing_secret ??
       env["MEOWHUB_HMAC_SIGNING_SECRET"] ??
-      "meowconsole-dev-hmac-secret-change-in-prod";
+      "meowhub-dev-hmac-signing-secret-must-be-32bytes";
     if (hmacSecret.trim().length < 24) {
       throw new Error(
         "SECURITY REDLINE: hmac_signing_secret must be >= 24 chars (no empty/weak keys)",
+      );
+    }
+
+    const hitlHmacSecret =
+      init.hitl_hmac_secret ??
+      env["MEOWHUB_HITL_HMAC_SECRET"] ??
+      "meowhub-dev-hitl-hmac-secret-must-be-32bytes!";
+    if (hitlHmacSecret.trim().length < 24) {
+      throw new Error(
+        "SECURITY REDLINE: hitl_hmac_secret must be >= 24 chars (no empty/weak keys)",
       );
     }
 
@@ -226,6 +245,16 @@ export class HubSettings extends MeowBaseSettings {
       environment: effectiveEnv,
       minLength: 32,
     });
+    validateProductionSecret(hitlHmacSecret, {
+      fieldName: "hitl_hmac_secret",
+      environment: effectiveEnv,
+      minLength: 32,
+    });
+    if (!isDevEnvironment(effectiveEnv) && hitlHmacSecret === hmacSecret) {
+      throw new Error(
+        "SECURITY REDLINE: hitl_hmac_secret MUST NOT equal hmac_signing_secret in production",
+      );
+    }
     validateProductionSecret(vaultKeyHex, {
       fieldName: "vault_master_key_hex",
       environment: effectiveEnv,
@@ -268,7 +297,7 @@ export class HubSettings extends MeowBaseSettings {
 
     super({
       service_name: serviceName,
-      environment: envName,
+      environment: effectiveEnv,
       telemetry_privacy_mode: telemetryPrivacy,
       inner_llm_max_retries: innerRetries,
       cors_allowed_origins: corsOrigins,
@@ -295,6 +324,7 @@ export class HubSettings extends MeowBaseSettings {
     this.replica_id = init.replica_id ?? env["MEOWHUB_REPLICA_ID"] ?? "meowhub-local-1";
 
     this.hmac_signing_secret = hmacSecret;
+    this.hitl_hmac_secret = hitlHmacSecret;
     this.vault_master_key_hex = vaultKeyHex;
     this.admin_bearer_token = adminToken;
     this.scim_bearer_token = scimToken;

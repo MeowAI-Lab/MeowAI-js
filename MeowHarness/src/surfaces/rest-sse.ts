@@ -6,7 +6,7 @@ import { StandardKillSwitchLevel, normalizeKillSwitchLevel } from "@meowai/core"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { PolicyDeniedError } from "../domain/errors.js";
+import { PolicyDeniedError, RunConflictError } from "../domain/errors.js";
 import { PermissionMode, type Principal } from "../domain/models.js";
 import { KillSwitchLevel } from "../vehicles/governance/policy-and-receipts.js";
 import type { MeowHarnessService, ResumeDecision } from "./service.js";
@@ -84,12 +84,19 @@ export function registerHarnessRestRoutes(
   app.get("/healthz", healthHandler);
   app.get("/health", healthHandler);
 
-  app.get("/readyz", async () => ({
-    status: "ready",
-    ready: true,
-    service: "MeowHarness",
-    kill_switch: service.control_plane.level,
-  }));
+  app.get("/readyz", async (_request, reply) => {
+    const isKilled = service.control_plane.level === KillSwitchLevel.GLOBAL_KILL;
+    const payload = {
+      status: isKilled ? "not_ready" : "ready",
+      ready: !isKilled,
+      service: "MeowHarness",
+      kill_switch: service.control_plane.level,
+    };
+    if (isKilled) {
+      return reply.code(503).send(payload);
+    }
+    return payload;
+  });
 
   app.get("/.well-known/oauth-protected-resource", async () => service.oauth.metadata());
 
@@ -201,8 +208,11 @@ export function registerHarnessRestRoutes(
         actionDigest: parsed.data.action_digest ?? null,
       });
     } catch (err) {
+      if (err instanceof RunConflictError) {
+        return reply.code(409).send({ detail: err.message, code: err.error_code });
+      }
       if (err instanceof PolicyDeniedError) {
-        return reply.code(403).send({ detail: err.message });
+        return reply.code(403).send({ detail: err.message, code: err.error_code });
       }
       const msg = err instanceof Error ? err.message : String(err);
       return reply.code(404).send({ detail: msg });

@@ -1,9 +1,17 @@
+# MeowWiki Kubernetes Manifest
+# Required Kubernetes Secret `meowwiki-secrets` keys:
+#   MEOWWIKI_JWT_SECRET (>=32B), MEOW_HMAC_SECRET (>=32B), MEOW_METRICS_BEARER_TOKEN
+#   Optional: MEOWRAG_JWT_SECRET (if MeowRAG fallback enabled)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: meowwiki
+  labels:
+    app: meowwiki
 spec:
-  replicas: 2
+  # Single replica when backed by local SQLite WAL (`/data/meowwiki.db`).
+  # Attach a ReadWriteOnce PVC for durability; do not scale >1 on ephemeral emptyDir SQLite.
+  replicas: 1
   selector:
     matchLabels:
       app: meowwiki
@@ -16,13 +24,19 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
         fsGroup: 10001
       containers:
         - name: meowwiki
           image: meowai/meowwiki:0.1.0
           ports:
             - containerPort: 8020
+          envFrom:
+            - secretRef:
+                name: meowwiki-secrets
           env:
+            - name: MEOWWIKI_ENVIRONMENT
+              value: "production"
             - name: MEOWWIKI_SQLITE_PATH
               value: /data/meowwiki.db
           securityContext:
@@ -39,12 +53,18 @@ spec:
             httpGet:
               path: /readyz
               port: 8020
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8020
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:

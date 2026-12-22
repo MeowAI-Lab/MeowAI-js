@@ -17,7 +17,11 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 
 import { type Principal, createPrincipal } from "../domain/models.js";
 import { createStatelessMcpServer } from "./mcp-server.js";
-import { DEFAULT_DEV_GATE_HMAC_SECRET, registerGateRestRoutes } from "./rest-and-a2a.js";
+import {
+  registerGateRestRoutes,
+  resolveGateEnvironment,
+  resolveGateHmacSecret,
+} from "./rest-and-a2a.js";
 import { type MeowGateSidecar, buildDefaultSidecar } from "./sidecar-sdk.js";
 
 export interface CreateAppOptions {
@@ -36,12 +40,28 @@ export interface MeowGateApp extends FastifyInstance {
 }
 
 function extractHostHeaderHostname(rawHost: string | string[] | undefined): string | null {
-  const headerVal = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (Array.isArray(rawHost) || typeof rawHost !== "string") {
+    return null;
+  }
+  const headerVal = rawHost.trim();
   if (!headerVal) {
+    return null;
+  }
+  // Reject userinfo, path, query, fragment, backslash, or whitespace in Host header
+  if (/[@/?#\\\s]/.test(headerVal)) {
     return null;
   }
   try {
     const parsed = new URL(`http://${headerVal}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return null;
+    }
     const hostname = parsed.hostname
       .toLowerCase()
       .replace(/^\[|\]$/g, "")
@@ -84,10 +104,14 @@ export function createApp(
   options: CreateAppOptions = {},
 ): MeowGateApp {
   const sc = sidecar ?? buildDefaultSidecar();
-  const effectiveHosts =
+  const rawHosts =
     options.allowedHosts !== undefined && options.allowedHosts !== null
       ? options.allowedHosts
       : resolveAllowedHosts("meowgate");
+  const effectiveHosts = new Set<string>(
+    [...rawHosts].map((h) => h.trim().toLowerCase()).filter(Boolean),
+  );
+  const resolvedEnv = resolveGateEnvironment(options.environment);
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
   const mcpServer = createStatelessMcpServer(sc);
 
@@ -99,11 +123,15 @@ export function createApp(
   app.decorate("sidecar", sc);
   app.decorate("mcpServer", mcpServer);
 
-  // Pre-body Content-Length OOM DoS guard + DNS-Rebinding host check (IPv6-aware, empty Host fail-closed)
+  // Pre-body Content-Length OOM DoS guard + DNS-Rebinding host check (fail-closed on empty allowlist;
+  // exempts GET /healthz & GET /readyz for Kubernetes kubelet Pod-IP probes).
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    if (effectiveHosts.size > 0) {
+    const reqPath = request.url.split("?")[0] ?? "/";
+    const isKubeProbe =
+      request.method.toUpperCase() === "GET" && (reqPath === "/healthz" || reqPath === "/readyz");
+    if (!isKubeProbe) {
       const hostHdr = extractHostHeaderHostname(request.headers["host"]);
-      if (!hostHdr || !effectiveHosts.has(hostHdr)) {
+      if (effectiveHosts.size === 0 || !hostHdr || !effectiveHosts.has(hostHdr)) {
         return reply
           .code(403)
           .send({ detail: `Host '${hostHdr ?? "<empty>"}' blocked (DNS rebinding guard).` });
@@ -137,11 +165,11 @@ export function createApp(
     serviceName: "MeowGate",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     metricsBearerToken: options.metricsBearerToken,
+    environment: resolvedEnv,
     killSwitchProvider: () => sc.kill_switch.level,
   });
 
-  const resolvedMcpSecret =
-    options.authHmacSecret ?? process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
+  const resolvedMcpSecret = resolveGateHmacSecret(options.authHmacSecret);
 
   registerMcpBearerAuthHook(app, {
     verifier: (auth) => {
@@ -164,7 +192,7 @@ export function createApp(
     authHmacSecret: options.authHmacSecret,
     adminBearerToken: options.adminBearerToken,
     metricsBearerToken: options.metricsBearerToken,
-    environment: options.environment,
+    environment: resolvedEnv,
   });
 
   const mcpHandler = async (request: FastifyRequest, reply: FastifyReply) =>

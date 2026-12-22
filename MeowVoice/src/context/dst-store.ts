@@ -63,7 +63,7 @@ export class ExternalDstStore {
 
   public async getOrCreate(
     sessionId: string,
-    options: { tenantId?: string } = {},
+    options: { tenantId?: string; initialRevision?: number } = {},
   ): Promise<DialogStateTracker> {
     return await this.mutex.runExclusive(() => {
       let existing = this.states.get(sessionId);
@@ -71,6 +71,10 @@ export class ExternalDstStore {
         existing = createDialogStateTracker({
           session_id: sessionId,
           tenant_id: options.tenantId ?? "tenant_default",
+          revision:
+            typeof options.initialRevision === "number" && Number.isFinite(options.initialRevision)
+              ? Math.max(0, Math.trunc(options.initialRevision))
+              : 0,
         });
         this.states.set(sessionId, existing);
         this.sessionStartedAt.set(sessionId, performance.now() / 1000);

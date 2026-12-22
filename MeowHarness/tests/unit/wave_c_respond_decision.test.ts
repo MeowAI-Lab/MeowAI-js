@@ -109,8 +109,23 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
       expect(body1["status"]).toBe("requires_action");
       const runId1 = String(body1["run_id"]);
       const ticketId1 = String(body1["pending_ticket_id"]);
+      const actionDigest1 = String(body1["pending_action_digest"]);
       expect(ticketId1).toBe("apv_deploy_release");
+      expect(actionDigest1).toMatch(/^[0-9a-f]{64}$/);
       expect(riskyTool.side_effect_calls).toBe(0);
+
+      // Missing action_digest MUST be rejected fail-closed (403)
+      const missingDigest = await app.inject({
+        method: "POST",
+        url: `/v1/runs/${runId1}/resume`,
+        payload: {
+          ticket_id: ticketId1,
+          decision: "respond",
+          response_text: "Missing digest",
+        },
+        headers: auth,
+      });
+      expect(missingDigest.statusCode).toBe(403);
 
       // Wrong ticket_id MUST be rejected fail-closed (403)
       const wrongTicket = await app.inject({
@@ -120,6 +135,7 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
           ticket_id: "forged_ticket",
           decision: "respond",
           response_text: "Forged reply",
+          action_digest: actionDigest1,
         },
         headers: auth,
       });
@@ -129,7 +145,12 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
       const bad = await app.inject({
         method: "POST",
         url: `/v1/runs/${runId1}/resume`,
-        payload: { ticket_id: ticketId1, decision: "respond", response_text: "" },
+        payload: {
+          ticket_id: ticketId1,
+          decision: "respond",
+          response_text: "",
+          action_digest: actionDigest1,
+        },
         headers: auth,
       });
       expect(bad.statusCode).toBe(403);
@@ -143,6 +164,7 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
           decision: "respond",
           response_text: "",
           reason: "Operator answered directly via reason fallback.",
+          action_digest: actionDigest1,
         },
         headers: auth,
       });
@@ -150,8 +172,12 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
       expect(fallbackReason.json()["answer"]).toBe(
         "Operator answered directly via reason fallback.",
       );
+      expect(fallbackReason.json()["final_output"]).toBe(
+        "Operator answered directly via reason fallback.",
+      );
+      expect(fallbackReason.json()["ticket_id"]).toBe(ticketId1);
 
-      // Replaying the already-consumed ticket MUST be rejected (403)
+      // Replaying the already-completed run MUST be rejected with 409 Conflict
       const replay = await app.inject({
         method: "POST",
         url: `/v1/runs/${runId1}/resume`,
@@ -159,10 +185,11 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
           ticket_id: ticketId1,
           decision: "respond",
           response_text: "Second replay attempt",
+          action_digest: actionDigest1,
         },
         headers: auth,
       });
-      expect(replay.statusCode).toBe(403);
+      expect(replay.statusCode).toBe(409);
 
       // Second paused run resolved directly with response_text
       const start2 = await app.inject({
@@ -175,6 +202,7 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
       const body2 = start2.json() as Record<string, unknown>;
       const runId2 = String(body2["run_id"]);
       const ticketId2 = String(body2["pending_ticket_id"]);
+      const actionDigest2 = String(body2["pending_action_digest"]);
 
       const ok = await app.inject({
         method: "POST",
@@ -183,11 +211,13 @@ describe("Wave C (C-06) 4th HITL decision respond skipping tool execution", () =
           ticket_id: ticketId2,
           decision: "respond",
           response_text: "Direct human response bypassing high-risk tool.",
+          action_digest: actionDigest2,
         },
         headers: auth,
       });
       expect(ok.statusCode).toBe(200);
       expect(ok.json()["answer"]).toBe("Direct human response bypassing high-risk tool.");
+      expect(ok.json()["final_output"]).toBe("Direct human response bypassing high-risk tool.");
       expect(riskyTool.side_effect_calls).toBe(0);
     } finally {
       await app.close();

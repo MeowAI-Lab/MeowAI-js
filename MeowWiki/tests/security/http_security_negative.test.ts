@@ -28,13 +28,27 @@ describe("MeowWiki HTTP security negative tests", () => {
     });
 
     try {
-      // 1. Untrusted Host -> 403
+      // 1. Untrusted Host -> 403 on API routes, while K8s Pod-IP probes on GET /healthz & /readyz succeed (200)
       const evilHost = await app.inject({
         method: "GET",
-        url: "/healthz",
+        url: "/v1/wiki/index",
         headers: { host: "evil.attacker.example" },
       });
       expect(evilHost.statusCode).toBe(403);
+
+      const k8sHealthz = await app.inject({
+        method: "GET",
+        url: "/healthz",
+        headers: { host: "10.244.1.15:8020" },
+      });
+      expect(k8sHealthz.statusCode).toBe(200);
+
+      const k8sReadyz = await app.inject({
+        method: "GET",
+        url: "/readyz",
+        headers: { host: "10.244.1.15:8020" },
+      });
+      expect(k8sReadyz.statusCode).toBe(200);
 
       // 2. Anonymous source upload & kill-switch -> 401
       const anonSrc = await app.inject({

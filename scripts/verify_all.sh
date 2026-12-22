@@ -50,7 +50,7 @@ case "${SUITE}" in
     INCLUDE_CONSOLE=1
     ;;
   voice)
-    TS_REPOS=("MeowCore" "MeowVoice" "MeowRAG" "MeowWiki" "MeowFlow")
+    TS_REPOS=("MeowCore" "MeowVoice" "MeowGate" "MeowRAG" "MeowWiki" "MeowFlow")
     INCLUDE_CONSOLE=1
     ;;
   hub)

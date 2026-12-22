@@ -623,8 +623,16 @@ export function createPinnedUndiciAgent(
     connect: {
       timeout: options.connectTimeoutMs ?? 10_000,
       servername: net.isIP(pinned.sni_host) === 0 ? pinned.sni_host : undefined,
-      lookup: (_hostname, _opts, callback) => {
-        callback(null, [{ address: pinned.pinned_ip, family }]);
+      lookup: (_hostname, opts, callback) => {
+        if (opts && typeof opts === "object" && opts.all) {
+          callback(null, [{ address: pinned.pinned_ip, family }]);
+        } else {
+          (callback as unknown as (err: null, address: string, family: number) => void)(
+            null,
+            pinned.pinned_ip,
+            family,
+          );
+        }
       },
     },
   });
@@ -860,30 +868,59 @@ export function scrubUrlsForLogs(text: string): string {
 
 const SENSITIVE_TELEMETRY_KEYS: ReadonlySet<string> = new Set([
   "byok",
-  "api_key",
   "apikey",
+  "xapikey",
+  "xgoogapikey",
+  "xauthtoken",
   "authorization",
-  "refresh_token",
-  "access_token",
-  "client_secret",
+  "proxyauthorization",
+  "refreshtoken",
+  "accesstoken",
+  "idtoken",
+  "sessiontoken",
+  "clientsecret",
   "password",
   "passwd",
   "secret",
   "token",
   "cookie",
-  "set-cookie",
-  "private_key",
-  "hmac_secret",
+  "setcookie",
+  "privatekey",
+  "hmacsecret",
+  "sessionsecret",
+  "masterkey",
+  "credential",
+  "credentials",
   "prompt",
   "completion",
   "messages",
-  "gen_ai.prompt",
-  "gen_ai.completion",
-  "input_messages",
-  "output_messages",
+  "genaiprompt",
+  "genaicompletion",
+  "inputmessages",
+  "outputmessages",
 ]);
 
+const SENSITIVE_KEY_SUFFIX_RE =
+  /(?:secret|token|apikey|password|passwd|privatekey|credential|authorization)$/;
+
+const INLINE_TELEMETRY_SECRET_RE =
+  /(?:AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]{16,}|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*)/g;
+
+function isSensitiveTelemetryKey(key: string): boolean {
+  const norm = key.trim().toLowerCase().replace(/[-_.\s]/g, "");
+  return SENSITIVE_TELEMETRY_KEYS.has(norm) || SENSITIVE_KEY_SUFFIX_RE.test(norm);
+}
+
+function scrubInlineTelemetryString(text: string): string {
+  return text
+    .replace(GENERIC_SECRET_RE, "[redacted]")
+    .replace(INLINE_TELEMETRY_SECRET_RE, "[redacted]");
+}
+
 function redactTelemetryValue(value: unknown, activeStack: WeakSet<object>): unknown {
+  if (typeof value === "string") {
+    return scrubInlineTelemetryString(value);
+  }
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -897,7 +934,7 @@ function redactTelemetryValue(value: unknown, activeStack: WeakSet<object>): unk
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_TELEMETRY_KEYS.has(k.trim().toLowerCase())) {
+      if (isSensitiveTelemetryKey(k)) {
         out[k] = "[redacted]";
       } else {
         out[k] = redactTelemetryValue(v, activeStack);
@@ -1021,32 +1058,49 @@ export class EightEncodingStreamRedactor {
   }
 
   public feedChunk(chunk: string): string {
-    const combined = stripInvisibleUnicode(this.tail + chunk);
-    const minHoldback = Math.max(this.maxVariantLen, 64);
-    if (combined.length <= minHoldback) {
+    let combined = stripInvisibleUnicode(this.tail + chunk);
+    // 1. Redact ALL complete registered secret variants across the full sliding buffer BEFORE slicing
+    // so registered secrets spanning the holdback cut (regardless of punctuation/encoding/length) never leak.
+    for (const variant of this.variants) {
+      if (combined.includes(variant)) {
+        combined = combined.split(variant).join("[REDACTED_SECRET]");
+      }
+    }
+    // 2. Redact GENERIC_SECRET_RE matches that are already terminated before the right edge of `combined`.
+    // Matches touching `combined.length` may still be growing in the next chunk, so keep them intact in `tail`.
+    let activeGenericStart: number | null = null;
+    combined = combined.replace(GENERIC_SECRET_RE, (match, offset: number, full: string) => {
+      if (offset + match.length >= full.length) {
+        activeGenericStart = offset;
+        return match;
+      }
+      return "[REDACTED_KEY]";
+    });
+
+    const holdback = Math.max(this.maxVariantLen - 1, 64);
+    if (combined.length <= holdback) {
       this.tail = combined;
       return "";
     }
-    let cut = combined.length - minHoldback;
-    // Never cut inside a token/key (walk back up to 256 chars to a non-token boundary)
-    let walked = 0;
-    while (cut > 0 && walked < 256 && /[A-Za-z0-9_+/-]/.test(combined[cut - 1]!)) {
-      cut -= 1;
-      walked += 1;
+    let cut = combined.length - holdback;
+    if (
+      activeGenericStart !== null &&
+      activeGenericStart < cut &&
+      combined.length - activeGenericStart <= 4096
+    ) {
+      cut = activeGenericStart;
     }
-    if (cut <= 0) {
-      // Single unbroken token longer than minHoldback + 256: fall back to minHoldback boundary
-      if (combined.length > minHoldback + 256) {
-        cut = combined.length - minHoldback;
-      } else {
-        this.tail = combined;
-        return "";
+    // Avoid splitting an emitted redaction marker across chunks (only widens tail, never weakens holdback)
+    for (const marker of ["[REDACTED_SECRET]", "[REDACTED_KEY]"]) {
+      const searchStart = Math.max(0, cut - marker.length + 1);
+      const idx = combined.indexOf(marker, searchStart);
+      if (idx !== -1 && idx < cut && idx + marker.length > cut) {
+        cut = idx;
       }
     }
     const prefix = combined.slice(0, cut);
     this.tail = combined.slice(cut);
-    const [redacted] = this.redactText(prefix);
-    return redacted;
+    return prefix;
   }
 
   public flush(): string {
@@ -1380,7 +1434,7 @@ function prepareSafeBareGitDir(
   const safeGitDir = path.join(tmpDir, "bare.git");
   fs.mkdirSync(safeGitDir, { recursive: true });
   const copyBudget = { remainingBytes: SAFE_GIT_COPY_MAX_BYTES };
-  for (const sub of ["HEAD", "index", "refs", "objects"]) {
+  for (const sub of ["HEAD", "index", "packed-refs", "refs", "objects"]) {
     const src = path.join(gitDir, sub);
     const dst = path.join(safeGitDir, sub);
     let exists = false;
@@ -1417,10 +1471,12 @@ function prepareSafeBareGitDir(
     GIT_TERMINAL_PROMPT: "0",
   };
   const gitArgs = [
-    `--git-dir=${safeGitDir}`,
-    `--work-tree=${repo}`,
+    "-c",
+    "safe.directory=*",
     "-c",
     "core.hooksPath=/dev/null",
+    `--git-dir=${safeGitDir}`,
+    `--work-tree=${repo}`,
     "status",
     "--porcelain",
   ];

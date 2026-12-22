@@ -122,8 +122,9 @@ export interface HmacChallengePayload {
   readonly nonce: string;
 }
 
-export const DEFAULT_MEOWVOICE_HITL_HMAC_SECRET = "meowconsole-dev-hmac-secret-change-in-prod";
-export const DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET = "meowconsole-dev-hmac-secret-change-in-prod";
+export const DEFAULT_MEOWVOICE_HITL_HMAC_SECRET = "meowvoice-dev-hitl-hmac-secret-32bytes!!";
+export const DEFAULT_MEOWHUB_HITL_HMAC_SECRET = "meowhub-dev-hitl-hmac-secret-must-be-32bytes!";
+export const DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET = "meowhub-dev-hmac-signing-secret-must-be-32bytes";
 export const DEFAULT_MEOWHUB_APPROVAL_DOMAIN_TAG = "meowhub-tool-approval-v2";
 
 export function getMeowVoiceHitlHmacSecret(): string {
@@ -134,12 +135,31 @@ export function getMeowVoiceHitlHmacSecret(): string {
   });
 }
 
+export function getMeowHubHitlHmacSecret(): string {
+  return requireRuntimeSecret(process.env.MEOWHUB_HITL_HMAC_SECRET, {
+    name: "MEOWHUB_HITL_HMAC_SECRET",
+    devDefault: DEFAULT_MEOWHUB_HITL_HMAC_SECRET,
+    minLength: 32,
+  });
+}
+
 export function getMeowHubHmacSigningSecret(): string {
   return requireRuntimeSecret(process.env.MEOWHUB_HMAC_SIGNING_SECRET, {
     name: "MEOWHUB_HMAC_SIGNING_SECRET",
     devDefault: DEFAULT_MEOWHUB_HMAC_SIGNING_SECRET,
     minLength: 32,
   });
+}
+
+/**
+ * Compute MeowVoice / MeowHub canonical action digest: `sha256CanonicalHex({ tool_name, args })`.
+ * Distinct from Console's internal `{ tool_name, target, arguments }` digest.
+ */
+export function computeVoiceActionDigest(
+  toolName: string,
+  args?: Record<string, unknown>,
+): string {
+  return sha256CanonicalHex({ tool_name: toolName, args: args ?? {} });
 }
 
 export interface ApprovalHmacArrayParams {
@@ -187,8 +207,7 @@ export function mintMeowVoiceApprovalChallenge(params: {
 }): string {
   const secret = params.hmacSecret ?? getMeowVoiceHitlHmacSecret();
   const actionDigest =
-    params.actionDigest ??
-    sha256CanonicalHex({ tool_name: params.toolName, args: params.args ?? {} });
+    params.actionDigest ?? computeVoiceActionDigest(params.toolName, params.args);
   const expiresAt = params.expiresAt ?? new Date(Date.now() + 900 * 1000).toISOString();
   const nonce = params.nonce ?? randomBytes(8).toString("hex");
   return issueHmacUiChallenge(
@@ -221,12 +240,12 @@ export function mintMeowHubApprovalSignature(params: {
   readonly assignmentVersion?: number;
   readonly hmacSecret?: string;
 }): string {
-  const secret = params.hmacSecret ?? getMeowHubHmacSigningSecret();
+  const secret = params.hmacSecret ?? getMeowHubHitlHmacSecret();
   const args = params.args ?? {};
   const toolCallId = params.toolCallId ?? params.ticketId;
   const inputDigest = params.inputDigest ?? sha256CanonicalHex(args);
   const actionDigest =
-    params.actionDigest ?? sha256CanonicalHex({ tool_name: params.toolName, args });
+    params.actionDigest ?? computeVoiceActionDigest(params.toolName, args);
   const planHash =
     params.planHash ??
     sha256CanonicalHex({
@@ -414,9 +433,16 @@ export function verifyDualAuthorityChain(
   return { ok: true };
 }
 
-/** Map canonical receipt to MeowRAG/MeowWiki approval wire payload. */
-export function toMeowRagWikiReceiptWire(rcpt: DualAuthorityReceipt): Record<string, unknown> {
-  return {
+/**
+ * Map canonical receipt to MeowRAG/MeowWiki approval wire payload.
+ * When `registry` is supplied, signs the canonical JCS snake_case payload with the pinned Ed25519 key
+ * and encodes `signature_b64` in standard base64 matching `MeowWiki` / `MeowRAG` `verifyReceipt`.
+ */
+export function toMeowRagWikiReceiptWire(
+  rcpt: DualAuthorityReceipt,
+  registry?: PinnedKeyRegistry,
+): Record<string, unknown> {
+  const unsigned = {
     schema_version: rcpt.receiptType,
     key_id: rcpt.keyId,
     ticket_id: rcpt.ticketId,
@@ -426,7 +452,24 @@ export function toMeowRagWikiReceiptWire(rcpt: DualAuthorityReceipt): Record<str
     payload_sha256: rcpt.actionDigest,
     issued_at: rcpt.issuedAtUtc,
     expires_at: rcpt.expiresAtUtc,
-    signature_b64: rcpt.signatureB64Url,
+  };
+  let signatureB64: string;
+  if (registry) {
+    const role: KeyRole =
+      rcpt.receiptType === "human.approval.v1" ? "human_approver" : "agent_executor";
+    const signingEntry = registry.getSigningEntry(rcpt.keyId, role);
+    const sigBuf = cryptoSign(
+      null,
+      Buffer.from(canonicalizeJcs(unsigned), "utf8"),
+      signingEntry.privateKey!,
+    );
+    signatureB64 = sigBuf.toString("base64");
+  } else {
+    signatureB64 = fromBase64UrlUnpadded(rcpt.signatureB64Url).toString("base64");
+  }
+  return {
+    ...unsigned,
+    signature_b64: signatureB64,
   };
 }
 
@@ -451,6 +494,7 @@ export interface InternalApprovalTicket extends ApprovalTicketView {
   readonly rawProposedArgs: Record<string, unknown>;
   readonly currentResourceVersion: number;
   readonly simulateIndeterminateCommit?: boolean;
+  readonly localOnly?: boolean;
   readonly remoteHmacChallenge?: string;
   readonly remoteHmacSignature?: string;
   readonly remoteToolCallId?: string;
@@ -476,6 +520,7 @@ export interface UpstreamApprovalDispatchContext {
   readonly assignmentVersion: number;
   readonly expiresAt: string;
   readonly planHash?: string;
+  readonly localOnly?: boolean;
   readonly remoteHmacChallenge?: string;
   readonly remoteHmacSignature?: string;
   readonly remoteToolCallId?: string;
@@ -557,6 +602,7 @@ export class ApprovalControlPlane {
     readonly ttlSeconds?: number;
     readonly slaTier?: ApprovalTicketView["slaTier"];
     readonly simulateIndeterminateCommit?: boolean;
+    readonly localOnly?: boolean;
     readonly remoteHmacChallenge?: string;
     readonly remoteHmacSignature?: string;
     readonly remoteToolCallId?: string;
@@ -631,6 +677,7 @@ export class ApprovalControlPlane {
       slaTier: input.slaTier ?? "sync",
       rawProposedArgs: input.rawProposedArgs,
       simulateIndeterminateCommit: input.simulateIndeterminateCommit,
+      localOnly: input.localOnly,
       remoteHmacChallenge: input.remoteHmacChallenge,
       remoteHmacSignature: input.remoteHmacSignature,
       remoteToolCallId: input.remoteToolCallId,
@@ -799,6 +846,7 @@ export class ApprovalControlPlane {
       assignmentVersion: t.assignmentVersion,
       expiresAt: t.expiresAt,
       planHash: t.planHash,
+      localOnly: t.localOnly,
       remoteHmacChallenge: t.remoteHmacChallenge,
       remoteHmacSignature: t.remoteHmacSignature,
       remoteToolCallId: t.remoteToolCallId,
@@ -825,6 +873,10 @@ export class ApprovalControlPlane {
     readonly ops: OpsControlSnapshot;
     readonly nowMs?: number;
     readonly commitMode?: "atomic" | "provisional";
+    readonly remoteReconciliation?: {
+      readonly confirmedStatus: "executed" | "rejected" | "responded" | "pending" | "unknown";
+      readonly detail?: string;
+    };
   }): ResumeApprovalResult {
     const nowMs = params.nowMs ?? Date.now();
     const commitMode = params.commitMode ?? "atomic";
@@ -891,16 +943,33 @@ export class ApprovalControlPlane {
       };
     }
 
-    // Check 4: EMILIA Indeterminate State Reconciliation Guard (NEVER blindly retry!)
+    // Check 4: EMILIA Indeterminate State Reconciliation Guard (NEVER blindly retry or fabricate receipts!)
     if (ticket.status === "INDETERMINATE_RECONCILE_REQUIRED") {
       if (request.reconcileAction === "verify_remote_status") {
-        // NEVER turn a failed `reject` or `respond` into `EXECUTED`!
-        if (ticket.lastAttemptedDecision === "reject") {
+        const remoteStatus = params.remoteReconciliation?.confirmedStatus;
+        const remoteDetail = params.remoteReconciliation?.detail;
+
+        // Fail closed whenever remote verification cannot confirm execution/rejection/response!
+        if (remoteStatus === "unknown" || remoteStatus === "pending") {
+          return {
+            ok: false,
+            status: 409,
+            code: "RECONCILIATION_UNCONFIRMED",
+            message:
+              remoteDetail ||
+              "Remote backend could not confirm approval execution or rejection; refusing to fabricate EXECUTED receipts.",
+            ticket: this.toPublicView(ticket),
+          };
+        }
+
+        // Explicit remote rejection OR failed reject reconciliation settles cleanly as REJECTED (NEVER EXECUTED!)
+        if (remoteStatus === "rejected" || (remoteStatus === undefined && ticket.lastAttemptedDecision === "reject")) {
           const reconciledReject: InternalApprovalTicket = {
             ...ticket,
             status: "REJECTED",
             assignmentVersion: ticket.assignmentVersion + 1,
             emiliaReconcileHint:
+              remoteDetail ||
               "Reconciled against remote ledger: rejected decision confirmed (never executed).",
             provisionalHumanReceipt: undefined,
             provisionalAgentReceipt: undefined,
@@ -917,12 +986,17 @@ export class ApprovalControlPlane {
             executionOutcome: { reconciled: true, status: "confirmed_rejected", toolExecuted: false },
           };
         }
-        if (ticket.lastAttemptedDecision === "respond") {
+
+        if (
+          remoteStatus === "responded" ||
+          (remoteStatus === undefined && ticket.lastAttemptedDecision === "respond" && ticket.simulateIndeterminateCommit)
+        ) {
           const reconciledRespond: InternalApprovalTicket = {
             ...ticket,
             status: "RESPONDED_BY_HUMAN",
             assignmentVersion: ticket.assignmentVersion + 1,
             emiliaReconcileHint:
+              remoteDetail ||
               "Reconciled against remote ledger: direct human response confirmed (tool skipped).",
             provisionalHumanReceipt: undefined,
             provisionalAgentReceipt: undefined,
@@ -937,6 +1011,24 @@ export class ApprovalControlPlane {
             message: "EMILIA indeterminate human response reconciled cleanly as RESPONDED_BY_HUMAN.",
             ticket: this.toPublicView(reconciledRespond),
             executionOutcome: { reconciled: true, status: "confirmed_responded", toolExecuted: false },
+          };
+        }
+
+        // ONLY commit EXECUTED Ed25519 receipts when remote backend explicitly confirmed execution
+        // (or in explicit local simulateIndeterminateCommit unit-test mode) AND the attempted decision was approve/edit_and_approve!
+        const executionConfirmed =
+          (remoteStatus === "executed" || (remoteStatus === undefined && ticket.simulateIndeterminateCommit === true)) &&
+          ticket.lastAttemptedDecision !== "reject" &&
+          ticket.lastAttemptedDecision !== "respond";
+        if (!executionConfirmed) {
+          return {
+            ok: false,
+            status: 409,
+            code: "RECONCILIATION_UNCONFIRMED",
+            message:
+              remoteDetail ||
+              "Remote execution not confirmed; refusing to fabricate EXECUTED Ed25519 receipts (EMILIA fail-closed).",
+            ticket: this.toPublicView(ticket),
           };
         }
 
@@ -957,7 +1049,8 @@ export class ApprovalControlPlane {
           rawProposedArgs: nextArgs,
           currentResourceVersion: ticket.expectedVersion + 1,
           status: "EXECUTED",
-          emiliaReconcileHint: "Reconciled against remote ledger: commit confirmed exactly-once.",
+          emiliaReconcileHint:
+            remoteDetail || "Reconciled against remote ledger: commit confirmed exactly-once.",
           provisionalHumanReceipt: undefined,
           provisionalAgentReceipt: undefined,
           provisionalEffectiveArgs: undefined,
@@ -979,7 +1072,8 @@ export class ApprovalControlPlane {
           ...ticket,
           status: "REJECTED",
           assignmentVersion: ticket.assignmentVersion + 1,
-          emiliaReconcileHint: "Compensating LIFO Saga rollback executed with idempotency key.",
+          emiliaReconcileHint:
+            "Compensating LIFO Saga rollback recorded without fabricating EXECUTED receipts.",
           provisionalHumanReceipt: undefined,
           provisionalAgentReceipt: undefined,
           provisionalEffectiveArgs: undefined,
@@ -992,7 +1086,7 @@ export class ApprovalControlPlane {
           status: 200,
           message: "EMILIA compensating rollback completed cleanly.",
           ticket: this.toPublicView(rolledBack),
-          executionOutcome: { compensated: true, rollback: true },
+          executionOutcome: { compensated: true, rollback: true, toolExecuted: false },
         };
       }
       return {
@@ -1299,7 +1393,7 @@ export class ApprovalControlPlane {
               committed: false,
               provisional: true,
               actionDigest: effectiveDigest,
-              meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt),
+              meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt, this.keyRegistry),
               meowFlowHarnessWire: toMeowFlowHarnessReceiptWire(agentReceipt),
             },
           };
@@ -1332,7 +1426,7 @@ export class ApprovalControlPlane {
             committed: true,
             newVersion: committed.currentResourceVersion,
             actionDigest: effectiveDigest,
-            meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt),
+            meowRagWikiWire: toMeowRagWikiReceiptWire(humanReceipt, this.keyRegistry),
             meowFlowHarnessWire: toMeowFlowHarnessReceiptWire(agentReceipt),
           },
         };
@@ -1356,6 +1450,7 @@ export class ApprovalControlPlane {
       rawProposedArgs: _raw,
       currentResourceVersion: _ver,
       simulateIndeterminateCommit: _sim,
+      localOnly: _localOnly,
       remoteHmacChallenge: _remoteChal,
       remoteHmacSignature: _remoteSig,
       remoteToolCallId: _remoteTcId,

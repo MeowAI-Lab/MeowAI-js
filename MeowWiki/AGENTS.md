@@ -2,7 +2,7 @@
 
 ## 核心定位
 `MeowWiki`（`@meowai/wiki`）是**独立企业级复利型 LLM Wiki 与知识编译服务模板**（默认端口 `:8020`）：
-- **零 RAG 强耦合**：自带 `node:sqlite` WAL + FTS5（本地零 Docker）/ PG16 + Redis 8（生产）+ Obsidian 双向 Markdown Vault 同步；
+- **零 RAG 强耦合**：完整独立 `WikiService` 运行时默认使用 `node:sqlite` WAL + FTS5（单 Worker WAL 模式，本地零 Docker）+ Obsidian 双向 Markdown Vault 同步；另提供 `PostgresWikiStore`（`Adapter / Experimental`，含 PG16 `FORCE RLS` Schema 与 upsert/search 适配器）；
 - **零共享数据库 / 零 Token Passthrough**：通过标准 REST+SSE、Stateless MCP（HTTP `/mcp` & Stdio）、A2A Card 与轻量 `MeowWikiClient` SDK 对外提供统一知识底座。
 
 ## 核心红线

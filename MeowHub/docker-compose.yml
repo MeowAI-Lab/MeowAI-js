@@ -42,6 +42,7 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8040:8040"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
@@ -50,8 +51,10 @@ services:
       MEOWHUB_EGRESS_PROXY_HOST: meowhub-proxy
       MEOWHUB_EGRESS_PROXY_PORT: "8041"
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-admin-token}
       MEOWHUB_SCIM_BEARER_TOKEN: ${MEOWHUB_SCIM_BEARER_TOKEN:-meowhub-dev-scim-token}
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
+      MEOWHUB_HITL_HMAC_SECRET: ${MEOWHUB_HITL_HMAC_SECRET:-meowhub-dev-hitl-hmac-secret-must-be-32bytes!}
       MEOWHUB_VAULT_MASTER_KEY_HEX: ${MEOWHUB_VAULT_MASTER_KEY_HEX:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     depends_on:
       postgres:
@@ -69,11 +72,13 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8041:8041"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
       MEOWHUB_HEALTH_PORT: "8041"
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-admin-token}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub-proxy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8041/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]

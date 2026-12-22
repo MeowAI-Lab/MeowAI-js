@@ -1,6 +1,7 @@
 # Gitleaks configuration for MeowAI-js
 # Extends built-in secret detection rules while explicitly allowlisting
-# documented local-dev default examples and synthetic DLP/security unit-test fixtures.
+# documented local-dev default examples, synthetic DLP/security unit-test fixtures,
+# and archived synthetic test strings from initial baseline commit 6475f91.
 
 title = "MeowAI-js Secret Hygiene Policy"
 
@@ -8,7 +9,10 @@ title = "MeowAI-js Secret Hygiene Policy"
 useDefault = true
 
 [allowlist]
-description = "Allow synthetic DLP/security test fixtures and documented local-dev example placeholders"
+description = "Allow synthetic DLP/security test fixtures, documented local-dev placeholders, and initial baseline synthetic strings"
+commits = [
+  "6475f91",
+]
 paths = [
   '''^\.env\.example$''',
   '''^Meow[^/]+/\.env\.example$''',
@@ -20,6 +24,10 @@ paths = [
 ]
 regexes = [
   '''meow[a-z]*-dev-[a-z0-9_-]*''',
+  '''(?:twilio|plivo)-dev-auth-token''',
+  '''replace-with-32-byte-random-[a-z-]+-in-prod!!''',
+  '''ghp_RealEnterpriseScopedToken_''',
+  '''sk-ant-RealEnterpriseUpstreamKey_''',
   '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
   '''AKIAIOSFODNN7EXAMPLE''',
 ]

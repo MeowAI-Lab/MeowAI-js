@@ -7,35 +7,42 @@ import crypto from "node:crypto";
 import {
   isDevEnvironment,
   resolveAllowedHosts,
+  resolveStrictEnvironment,
   validateProductionSecret,
 } from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { RequestContext } from "../domain/context.js";
-import { AuthContextError } from "../domain/errors.js";
+import { AuthContextError, WikiWriteForbiddenError } from "../domain/errors.js";
 
 export const DEFAULT_DEV_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowwiki.local/api";
 
-export function resolveRuntimeEnvironment(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit =
-    env["MEOWWIKI_ENVIRONMENT"]?.trim() ||
-    env["MEOWWIKI_ENV"]?.trim() ||
-    env["MEOW_ENVIRONMENT"]?.trim() ||
-    env["MEOW_ENV"]?.trim();
-  if (explicit) {
-    return explicit;
+export const WIKI_WRITE_ROLES: ReadonlySet<string> = new Set([
+  "admin",
+  "editor",
+  "engineer",
+  "writer",
+  "maintainer",
+]);
+
+export function requireWikiWriter(ctx: RequestContext): void {
+  for (const role of ctx.acl_roles) {
+    if (WIKI_WRITE_ROLES.has(role)) {
+      return;
+    }
   }
-  const nodeEnv = env["NODE_ENV"]?.trim().toLowerCase();
-  if (
-    nodeEnv === "production" ||
-    nodeEnv === "prod" ||
-    nodeEnv === "staging" ||
-    nodeEnv === "stage"
-  ) {
-    return nodeEnv;
-  }
-  return "dev";
+  throw new WikiWriteForbiddenError();
+}
+
+export function resolveRuntimeEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { explicitEnvironment?: string | null } = {},
+): string {
+  return resolveStrictEnvironment("MEOWWIKI", env, {
+    explicitEnvironment: options.explicitEnvironment ?? null,
+    fallbackToMeow: true,
+  });
 }
 
 export function resolveJwtSecret(
@@ -296,14 +303,20 @@ export function registerDnsRebindingGuard(
         ],
   );
 
+  const k8sProbePaths = new Set(["/healthz", "/readyz"]);
+
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : null;
-    const hostHeader = extractHostnameFromHostHeader(rawHost);
-    if (!hostHeader || !allowedHosts.has(hostHeader)) {
-      return reply.status(403).send({
-        error: "DNS_REBINDING_BLOCKED",
-        message: "Disallowed Host header.",
-      });
+    const reqPath = (request.url.split("?")[0] ?? "").trim();
+    const isK8sProbe = request.method.toUpperCase() === "GET" && k8sProbePaths.has(reqPath);
+    if (!isK8sProbe) {
+      const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : null;
+      const hostHeader = extractHostnameFromHostHeader(rawHost);
+      if (!hostHeader || !allowedHosts.has(hostHeader)) {
+        return reply.status(403).send({
+          error: "DNS_REBINDING_BLOCKED",
+          message: "Disallowed Host header.",
+        });
+      }
     }
 
     const originHeader = String(request.headers["origin"] ?? "").trim().toLowerCase();

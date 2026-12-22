@@ -732,9 +732,10 @@ describe("H5 & H6 OTel invariants, Daemon, REST/SSE/ACP/MCP, Browser, Eval Flywh
       expect(fs.readFileSync(path.join(REPO_ROOT, "deploy", "nginx.conf"), "utf8")).toContain(
         "proxy_buffering off;",
       );
-      expect(fs.readFileSync(path.join(REPO_ROOT, "deploy", "k8s.yaml"), "utf8")).toContain(
-        "meowharness_inflight_sessions",
-      );
+      const k8sYaml = fs.readFileSync(path.join(REPO_ROOT, "deploy", "k8s.yaml"), "utf8");
+      expect(k8sYaml).toContain("meowharness-secrets");
+      expect(k8sYaml).toContain("readOnlyRootFilesystem: true");
+      expect(k8sYaml).toContain("NetworkPolicy");
       const ci = fs.readFileSync(
         path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
         "utf8",

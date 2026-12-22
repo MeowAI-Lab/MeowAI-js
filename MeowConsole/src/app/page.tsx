@@ -25,6 +25,7 @@ import {
   type StreamingRunState,
 } from "@/client/store/stream-reducer";
 import { consumeGaplessSseStream } from "@/client/transport/gapless-sse";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
 import { CitationDrawer } from "@/components/provenance/CitationDrawer";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
@@ -51,6 +52,7 @@ export default function WorkspacePage() {
   const router = useRouter();
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [backend, setBackend] = useState<BackendKind>("meowrag");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -80,10 +82,17 @@ export default function WorkspacePage() {
 
   const refreshMetadata = useCallback(async () => {
     const authRes = await fetch("/api/auth/persona");
+    if (authRes.status === 401) {
+      setPrincipal(null);
+      setCsrfToken("");
+      setAuthRequired(true);
+      return;
+    }
     if (authRes.ok) {
       const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setAuthRequired(false);
     }
     const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
       fetch("/api/sessions"),
@@ -128,11 +137,20 @@ export default function WorkspacePage() {
     const run = async () => {
       const authRes = await fetch("/api/auth/persona");
       if (!active) return;
+      if (authRes.status === 401) {
+        if (active) {
+          setPrincipal(null);
+          setCsrfToken("");
+          setAuthRequired(true);
+        }
+        return;
+      }
       if (authRes.ok) {
         const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setAuthRequired(false);
         }
       }
       const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
@@ -190,7 +208,25 @@ export default function WorkspacePage() {
       const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(d.principal);
       setCsrfToken(d.csrfToken);
+      setAuthRequired(false);
+      setActiveSessionId("");
+      setMessages([]);
+      await refreshMetadata();
     }
+  }
+
+  async function handleLogout() {
+    abortCtrlRef.current?.abort();
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken },
+    });
+    setPrincipal(null);
+    setCsrfToken("");
+    setSessions([]);
+    setMessages([]);
+    setActiveSessionId("");
+    setAuthRequired(true);
   }
 
   async function handleStartRun(promptText: string) {
@@ -384,6 +420,7 @@ export default function WorkspacePage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
         totalCostMicroUsd={totalCostMicroUsd}
@@ -392,6 +429,16 @@ export default function WorkspacePage() {
         killSwitchLevel={killSwitchLevel}
       />
 
+      {authRequired ? (
+        <SignInGate
+          onAuthenticated={async ({ principal: p, csrfToken: c }) => {
+            setPrincipal(p);
+            setCsrfToken(c);
+            setAuthRequired(false);
+            await refreshMetadata();
+          }}
+        />
+      ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar: Session Browser (5 primitives + Lossless Fork) */}
         <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-950/90 p-3 md:flex">
@@ -718,6 +765,7 @@ export default function WorkspacePage() {
           onRefreshProvenance={() => void refreshMetadata()}
         />
       </div>
+      )}
     </div>
   );
 }

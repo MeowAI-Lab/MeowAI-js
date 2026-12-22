@@ -9,9 +9,9 @@
 
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 租户/ACL 预过滤、JWT/RBAC、SQL 隔离、3 级 Kill Switch、Dial-Time DNS Pinning SSRF 防护 | `Production-Ready` | 通过 HTTP 负向安全门禁、SQL 视图/静态守卫与零域泄漏校验；非 dev 环境强制要求高熵 JWT/HMAC 密钥。 |
-| OpenAI-Compat 多轮 Tool Calling / 引用解析 / 不可变维度 Embedding / Rerank 适配、PDF/DOCX/Docling/远端 MinerU 解析插件 (`MEOWRAG_PARSER_MODE`)、`MeowRAG ↔ MeowWiki` 独立受众 JWT 桥、GraphRAG 社区摘要与 PageIndex 嵌套树束搜索 | `Production-Ready` | 可选依赖按需安装（`pg`、`ioredis`、`pdf-parse`、`mammoth`）；缺解析库与私有地址访问均严格 Fail-Closed。 |
-| PG16 (`pgvector` 可配维度 + FTS + `FORCE ROW LEVEL SECURITY`) + Redis 8 Streams (`pipeline` + `MAXLEN`) 生产装配 (`ServiceContainer.createFromSettings`) & `node:sqlite` WAL 本地持久化 | `Production-Ready` / `Local-Reference` | 配置 `DATABASE_URL`/`REDIS_URL` 自动切 PG16+Redis8；零配置默认本地 `node:sqlite` WAL/Memory。 |
+| 租户/ACL 预过滤、JWT/RBAC、SQL 字符串字面量安全隔离、3 级 Kill Switch、`/mcp` 前置限流与 Dial-Time DNS Pinning SSRF 防护 | `Production-Ready` | 通过 HTTP 负向安全门禁、SQL 视图/静态守卫与零域泄漏校验；非 dev 环境（生产优先不可被 `MEOW_ENV=dev` 降级）强制高熵 JWT/HMAC 密钥；`/healthz` & `/readyz` 豁免 K8s Pod-IP 探针并在 `GLOBAL_KILL` 返回 503。 |
+| OpenAI-Compat 多轮 Tool Calling / `stop_reason`·`refusal`·畸形工具 JSON Fail-Closed / 引用格式指令与解析 / 不可变维度 Embedding / Rerank 适配、PDF（兼容 `pdf-parse` v1/v2 与保长 `xref` 去敏）/DOCX/Docling/远端 MinerU 解析插件、`MeowRAG ↔ MeowWiki` 逐请求租户 JWT 桥、GraphRAG 社区摘要与 PageIndex 嵌套树束搜索 | `Production-Ready` | 可选依赖按需安装（`pg`、`ioredis`、`pdf-parse` v1/v2、`mammoth`）；缺解析库与私有地址访问均严格 Fail-Closed；流式 `/v1/query/stream` 返回 `X-Meow-Run-Id` 响应头与早期 `run_started` SSE 事件。 |
+| PG16 (`pgvector` 可配维度 + FTS + `FORCE ROW LEVEL SECURITY` + `NULLIF`) + Redis 8 Streams (`pipeline` + `MAXLEN`) 生产装配 (`ServiceContainer.createFromSettings`) & `node:sqlite` WAL 本地持久化 | `Production-Ready` / `Local-Reference` | 配置 `DATABASE_URL`/`REDIS_URL` 自动切 PG16 文档/向量存储与 Redis Streams（会话/短期记忆及 Track 0 SQL 沙盒仍为单实例内建存储）；零配置默认本地 `node:sqlite` WAL/Memory。 |
 
 ## 核心特性
 

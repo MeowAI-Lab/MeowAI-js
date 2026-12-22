@@ -10,6 +10,7 @@ import {
   issueSignedBearerToken,
   makeBearerAdminPreHandler,
   normalizeKillSwitchLevel,
+  resolveStrictEnvironment,
   timingSafeEqualStr,
   validateProductionSecret,
   verifySignedBearerToken,
@@ -17,6 +18,7 @@ import {
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ZodError, z } from "zod";
 
+import { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET } from "../constants.js";
 import { MeowGateError } from "../domain/errors.js";
 import {
   FailMode,
@@ -29,8 +31,7 @@ import {
 import { MEOWGATE_VERSION } from "../version.js";
 import type { MeowGateSidecar } from "./sidecar-sdk.js";
 
-export const DEFAULT_DEV_GATE_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!";
-export const DEFAULT_DEV_GATE_ADMIN_TOKEN = "meowgate-dev-admin-token";
+export { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET };
 
 const RouteApiRequestSchema = z
   .object({
@@ -165,11 +166,27 @@ export function buildBearerVerifier(
   };
 }
 
+export function resolveGateHmacSecret(
+  explicitSecret?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (explicitSecret !== undefined && explicitSecret !== null) {
+    return explicitSecret;
+  }
+  if (env["MEOWGATE_HMAC_SECRET"] !== undefined) {
+    return env["MEOWGATE_HMAC_SECRET"];
+  }
+  if (env["MEOW_HMAC_SECRET"] !== undefined) {
+    return env["MEOW_HMAC_SECRET"];
+  }
+  return DEFAULT_DEV_GATE_HMAC_SECRET;
+}
+
 export function verifyBearerPrincipal(
   authorization: string | null | undefined,
   xAudience?: string | null,
 ): Principal {
-  const secret = process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
+  const secret = resolveGateHmacSecret();
   return buildBearerVerifier({ hmacSecret: secret })(authorization, xAudience);
 }
 
@@ -187,21 +204,10 @@ export function resolveGateEnvironment(
   explicitEnv?: string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  if (explicitEnv !== undefined && explicitEnv !== null && explicitEnv.trim()) {
-    return explicitEnv.trim();
-  }
-  const fromPrefixed =
-    env["MEOWGATE_ENVIRONMENT"] ??
-    env["MEOWGATE_ENV"] ??
-    env["MEOW_ENVIRONMENT"] ??
-    env["MEOW_ENV"];
-  if (fromPrefixed !== undefined && fromPrefixed.trim()) {
-    return fromPrefixed.trim();
-  }
-  if ((env["NODE_ENV"] ?? "").trim().toLowerCase() === "production") {
-    return "production";
-  }
-  return "dev";
+  return resolveStrictEnvironment("MEOWGATE", env, {
+    explicitEnvironment: explicitEnv ?? null,
+    fallbackToMeow: true,
+  });
 }
 
 export function registerGateRestRoutes(
@@ -217,8 +223,7 @@ export function registerGateRestRoutes(
 ): void {
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
   const resolvedEnv = resolveGateEnvironment(options.environment);
-  const resolvedSecret =
-    options.authHmacSecret ?? process.env["MEOWGATE_HMAC_SECRET"] ?? DEFAULT_DEV_GATE_HMAC_SECRET;
+  const resolvedSecret = resolveGateHmacSecret(options.authHmacSecret);
   const resolvedAdminToken =
     options.adminBearerToken ??
     process.env["MEOWGATE_ADMIN_TOKEN"] ??
@@ -283,12 +288,14 @@ export function registerGateRestRoutes(
 
   app.get("/readyz", async (_request: FastifyRequest, reply: FastifyReply) => {
     const ksLevel = sidecar.kill_switch.level;
-    const ready = !sidecar.kill_switch.global_kill;
+    const budgetGlobalBlocked = sidecar.gateway.budget.isGlobalBlocked();
+    const ready = !sidecar.kill_switch.global_kill && !budgetGlobalBlocked;
     const payload = {
       status: ready ? "ready" : "draining",
       ready,
       service: "MeowGate",
       kill_switch: ksLevel,
+      budget_global_blocked: budgetGlobalBlocked,
     };
     if (!ready) {
       return reply.code(503).send(payload);

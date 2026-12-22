@@ -74,7 +74,9 @@ describe("Wave C Postgres advisory lock, optimistic lock & schema version", () =
     expect(sqls[1]).toContain("set_config('app.acl_roles'");
     expect(sqls[2]).toContain("pg_advisory_xact_lock");
     expect(sqls[3]).toContain("FOR UPDATE");
-    expect(sqls[4]).toContain("INSERT INTO wiki_pages");
+    expect(sqls[4]).toContain("set_config('app.tenant_id'");
+    expect(sqls[5]).toContain("set_config('app.acl_roles'");
+    expect(sqls[6]).toContain("INSERT INTO wiki_pages");
 
     const conflictHarness = makeFakePool([{ version: 3 }]);
     const storeConflict = new PostgresWikiStore("postgresql://fake", {

@@ -237,20 +237,59 @@ export class OpenAICompatibleRAGModel implements ModelProvider {
       maxTokens: request.max_output_tokens,
     });
 
-    const calls: ToolCall[] = res.tool_calls.map((tc) => ({
-      call_id: tc.call_id,
-      name: tc.name,
-      arguments: tc.arguments,
-    }));
+    const hasMalformedToolCall = res.tool_calls.some((tc) => tc.malformed_json);
+    const validCalls: ToolCall[] = res.tool_calls
+      .filter((tc) => !tc.malformed_json)
+      .map((tc) => ({
+        call_id: tc.call_id,
+        name: tc.name,
+        arguments: tc.arguments,
+      }));
+
+    const rawFinishLower = (res.finish_reason ?? "").trim().toLowerCase();
+    const isRefusal = Boolean(res.refusal) || res.stop_reason === "refusal";
+    const isIncomplete =
+      hasMalformedToolCall ||
+      res.stop_reason === "max_tokens" ||
+      res.stop_reason === "content_filter" ||
+      rawFinishLower === "incomplete" ||
+      rawFinishLower === "length" ||
+      rawFinishLower === "max_tokens";
+
+    let status: "completed" | "incomplete" | "refusal" | "error" = "completed";
+    let stopReason: string;
+    if (isRefusal) {
+      status = "refusal";
+      stopReason = "refusal";
+    } else if (isIncomplete) {
+      status = "incomplete";
+      stopReason = hasMalformedToolCall
+        ? "malformed_tool_call"
+        : res.stop_reason === "content_filter"
+          ? "content_filter"
+          : rawFinishLower === "incomplete"
+            ? "incomplete"
+            : "max_tokens";
+    } else if (validCalls.length > 0) {
+      status = "completed";
+      stopReason = "tool_use";
+    } else {
+      status = "completed";
+      stopReason = res.stop_reason === "stop" ? "end_turn" : res.stop_reason;
+    }
+
+    // Never execute partial or malformed tool calls when status is non-completed
+    const effectiveCalls = status === "completed" ? validCalls : [];
+    const effectiveContent = isRefusal ? (res.refusal ?? res.content) : res.content;
 
     const parsed =
-      calls.length > 0
-        ? { answer: res.content, citations: [] }
-        : extractCitationsFromCompletion(res.content, res.raw_response);
+      effectiveCalls.length > 0 || isRefusal
+        ? { answer: effectiveContent, citations: [] }
+        : extractCitationsFromCompletion(effectiveContent, res.raw_response);
 
     return new LLMResponse({
       content: parsed.answer,
-      tool_calls: calls,
+      tool_calls: effectiveCalls,
       citations: parsed.citations,
       thinking_blocks: res.reasoning_blocks.map((rb) => ({
         provider: rb.provider,
@@ -258,7 +297,9 @@ export class OpenAICompatibleRAGModel implements ModelProvider {
         text: rb.text,
         signature: rb.signature,
       })),
-      stop_reason: calls.length > 0 ? "tool_use" : "end_turn",
+      stop_reason: stopReason,
+      status,
+      model_id: res.model || request.model_id || this.model_id,
       usage: new TokenUsage({
         input_tokens: Math.max(0, res.prompt_tokens - res.cached_tokens),
         cache_read_input_tokens: res.cached_tokens,

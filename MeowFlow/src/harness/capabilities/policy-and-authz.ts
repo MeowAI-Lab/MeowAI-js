@@ -199,6 +199,249 @@ const READONLY_VERBS = new Set([
 ]);
 
 const FILE_READING_VERBS = new Set(["ls", "cat", "head", "tail", "wc", "rg", "grep"]);
+
+interface VerbFlagSpec {
+  readonly shortBool: ReadonlySet<string>;
+  readonly shortValue: ReadonlySet<string>;
+  readonly shortPathValue?: ReadonlySet<string>;
+  readonly shortNumericValue?: ReadonlySet<string>;
+  readonly longBool: ReadonlySet<string>;
+  readonly longValue: ReadonlySet<string>;
+  readonly longPathValue?: ReadonlySet<string>;
+  readonly longNumericValue?: ReadonlySet<string>;
+  readonly firstPositionalIsPattern?: boolean;
+}
+
+const VERB_FLAG_SPECS: Readonly<Record<string, VerbFlagSpec>> = {
+  cat: {
+    shortBool: new Set(["n", "b", "E", "T", "s", "v", "e", "t", "A", "u"]),
+    shortValue: new Set(),
+    longBool: new Set([
+      "--number",
+      "--number-nonblank",
+      "--show-ends",
+      "--show-tabs",
+      "--squeeze-blank",
+      "--show-nonprinting",
+      "--show-all",
+    ]),
+    longValue: new Set(),
+  },
+  ls: {
+    shortBool: new Set([
+      "a",
+      "A",
+      "l",
+      "1",
+      "h",
+      "r",
+      "t",
+      "S",
+      "R",
+      "d",
+      "F",
+      "p",
+      "c",
+      "u",
+      "n",
+      "i",
+      "s",
+      "k",
+      "m",
+      "x",
+      "C",
+      "G",
+    ]),
+    shortValue: new Set(),
+    longBool: new Set([
+      "--all",
+      "--almost-all",
+      "--human-readable",
+      "--reverse",
+      "--recursive",
+      "--directory",
+      "--classify",
+      "--no-group",
+    ]),
+    longValue: new Set(["--sort", "--time", "--color"]),
+  },
+  wc: {
+    shortBool: new Set(["l", "w", "c", "m", "L"]),
+    shortValue: new Set(),
+    longBool: new Set(["--lines", "--words", "--bytes", "--chars", "--max-line-length"]),
+    longValue: new Set(),
+  },
+  head: {
+    shortBool: new Set(["q", "v", "z"]),
+    shortValue: new Set(["n", "c"]),
+    shortNumericValue: new Set(["n", "c"]),
+    longBool: new Set(["--quiet", "--silent", "--verbose", "--zero-terminated"]),
+    longValue: new Set(["--lines", "--bytes"]),
+    longNumericValue: new Set(["--lines", "--bytes"]),
+  },
+  tail: {
+    shortBool: new Set(["q", "v", "z"]),
+    shortValue: new Set(["n", "c"]),
+    shortNumericValue: new Set(["n", "c"]),
+    longBool: new Set(["--quiet", "--silent", "--verbose", "--zero-terminated"]),
+    longValue: new Set(["--lines", "--bytes"]),
+    longNumericValue: new Set(["--lines", "--bytes"]),
+  },
+  grep: {
+    shortBool: new Set([
+      "i",
+      "v",
+      "n",
+      "c",
+      "l",
+      "L",
+      "H",
+      "h",
+      "o",
+      "q",
+      "s",
+      "w",
+      "x",
+      "F",
+      "E",
+      "P",
+      "r",
+      "R",
+      "a",
+      "I",
+      "Z",
+      "z",
+      "b",
+    ]),
+    shortValue: new Set(["e", "m", "A", "B", "C", "f"]),
+    shortPathValue: new Set(["f"]),
+    shortNumericValue: new Set(["m", "A", "B", "C"]),
+    longBool: new Set([
+      "--ignore-case",
+      "--invert-match",
+      "--line-number",
+      "--count",
+      "--files-with-matches",
+      "--files-without-match",
+      "--with-filename",
+      "--no-filename",
+      "--only-matching",
+      "--quiet",
+      "--silent",
+      "--word-regexp",
+      "--line-regexp",
+      "--fixed-strings",
+      "--extended-regexp",
+      "--recursive",
+      "--no-messages",
+    ]),
+    longValue: new Set([
+      "--regexp",
+      "--max-count",
+      "--after-context",
+      "--before-context",
+      "--context",
+      "--include",
+      "--exclude",
+      "--exclude-dir",
+      "--color",
+      "--file",
+    ]),
+    longPathValue: new Set(["--file"]),
+    longNumericValue: new Set(["--max-count", "--after-context", "--before-context", "--context"]),
+    firstPositionalIsPattern: true,
+  },
+  rg: {
+    shortBool: new Set([
+      "i",
+      "s",
+      "S",
+      "v",
+      "n",
+      "N",
+      "c",
+      "l",
+      "H",
+      "I",
+      "o",
+      "q",
+      "w",
+      "F",
+      "P",
+      "u",
+      "a",
+      "L",
+      "z",
+      "0",
+    ]),
+    shortValue: new Set(["e", "m", "A", "B", "C", "g", "t", "T", "d", "j", "f"]),
+    shortPathValue: new Set(["f"]),
+    shortNumericValue: new Set(["m", "A", "B", "C", "d", "j"]),
+    longBool: new Set([
+      "--ignore-case",
+      "--case-sensitive",
+      "--smart-case",
+      "--invert-match",
+      "--line-number",
+      "--no-line-number",
+      "--count",
+      "--files-with-matches",
+      "--files",
+      "--with-filename",
+      "--no-filename",
+      "--only-matching",
+      "--quiet",
+      "--word-regexp",
+      "--fixed-strings",
+      "--hidden",
+      "--no-ignore",
+      "--json",
+      "--vimgrep",
+      "--heading",
+      "--no-heading",
+    ]),
+    longValue: new Set([
+      "--regexp",
+      "--max-count",
+      "--after-context",
+      "--before-context",
+      "--context",
+      "--glob",
+      "--iglob",
+      "--type",
+      "--type-not",
+      "--max-depth",
+      "--color",
+      "--sort",
+      "--file",
+      "--ignore-file",
+    ]),
+    longPathValue: new Set(["--file", "--ignore-file"]),
+    longNumericValue: new Set([
+      "--max-count",
+      "--after-context",
+      "--before-context",
+      "--context",
+      "--max-depth",
+    ]),
+    firstPositionalIsPattern: true,
+  },
+};
+
+const RG_DANGEROUS_LONG_FLAGS = new Set(["--pre", "--pre-glob", "--hostname-bin"]);
+const FIND_DANGEROUS_FLAGS = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fls",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+]);
+const NUMERIC_FLAG_VAL_RE = /^[+-]?\d+[bkmKMGTPEZY]?$/;
+
 const DANGEROUS_ENV_EXACT = new Set([
   "NODE_OPTIONS",
   "NODE_PATH",
@@ -249,13 +492,14 @@ export function isProtectedPath(
     .trim()
     .replace(/^["']+|["']+$/g, "")
     .replace(/\\/g, "/");
-  const basename = path.posix.basename(normalized);
+  const lowerNorm = normalized.toLowerCase();
+  const lowerBase = path.posix.basename(lowerNorm);
+  if (`/${lowerNorm}/`.includes("/.git/")) {
+    return true;
+  }
   for (const glob of [...PROTECTED_GLOBS, ...extraGlobs]) {
-    if (
-      fnmatch(normalized, glob) ||
-      fnmatch(basename, glob) ||
-      `/${normalized}/`.includes("/.git/")
-    ) {
+    const lowerGlob = glob.toLowerCase();
+    if (fnmatch(lowerNorm, lowerGlob) || fnmatch(lowerBase, lowerGlob)) {
       return true;
     }
   }
@@ -333,12 +577,20 @@ function detectUnquotedShellDanger(command: string): {
   subshell: boolean;
   processSubstitution: boolean;
   redirect: boolean;
+  subshellParens: boolean;
+  variableExpansion: boolean;
+  globMeta: boolean;
+  ansiCQuote: boolean;
 } {
   let inSingle = false;
   let inDouble = false;
   let subshell = false;
   let processSubstitution = false;
   let redirect = false;
+  let subshellParens = false;
+  let variableExpansion = false;
+  let globMeta = false;
+  let ansiCQuote = false;
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]!;
@@ -357,10 +609,22 @@ function detectUnquotedShellDanger(command: string): {
       }
       if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
         subshell = true;
+      } else if (
+        ch === "$" &&
+        i + 1 < command.length &&
+        /[A-Za-z_{?*@#0-9!-]/.test(command[i + 1]!)
+      ) {
+        variableExpansion = true;
       }
       continue;
     }
     if (ch === "\\" && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "'") {
+      ansiCQuote = true;
+      inSingle = true;
       i += 1;
       continue;
     }
@@ -382,9 +646,29 @@ function detectUnquotedShellDanger(command: string): {
     }
     if (ch === ">" || ch === "<") {
       redirect = true;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      subshellParens = true;
+      continue;
+    }
+    if (ch === "$" && i + 1 < command.length && /[A-Za-z_{?*@#0-9!-]/.test(command[i + 1]!)) {
+      variableExpansion = true;
+      continue;
+    }
+    if (ch === "*" || ch === "?" || ch === "[") {
+      globMeta = true;
     }
   }
-  return { subshell, processSubstitution, redirect };
+  return {
+    subshell,
+    processSubstitution,
+    redirect,
+    subshellParens,
+    variableExpansion,
+    globMeta,
+    ansiCQuote,
+  };
 }
 
 export class ShellAstGuard {
@@ -455,7 +739,7 @@ export class ShellAstGuard {
         i += 2;
         continue;
       }
-      if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
+      if (ch === ";" || ch === "|" || ch === "&" || ch === "\n" || ch === "(" || ch === ")") {
         const seg = buf.trim();
         if (seg) segments.push(seg);
         buf = "";
@@ -516,6 +800,49 @@ export class ShellAstGuard {
       });
     }
 
+    const checkPathCandidate = (candidate: string): PolicyDecision | null => {
+      if (isProtectedPath(candidate, effectiveGlobs)) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "PROTECTED_PATH_IN_SHELL",
+          reason: `Shell command references protected path '${candidate}'.`,
+          bypass_immune: true,
+        });
+      }
+      const looksLikeExternalPath =
+        candidate.startsWith("/") ||
+        candidate.startsWith("~") ||
+        candidate.split(/[\\/]/).includes("..");
+      if (effectiveWorkspaceRoot !== null) {
+        if (candidate.startsWith("~")) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "SHELL_PATH_ESCAPE_DENY",
+            reason: `Shell read command path '${candidate}' escapes workspace root.`,
+            bypass_immune: true,
+          });
+        }
+        try {
+          assertPathContained(effectiveWorkspaceRoot, candidate);
+        } catch {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "SHELL_PATH_ESCAPE_DENY",
+            reason: `Shell read command path '${candidate}' escapes workspace root.`,
+            bypass_immune: true,
+          });
+        }
+      } else if (looksLikeExternalPath) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "SHELL_PATH_ESCAPE_DENY",
+          reason: `Shell read command path '${candidate}' references external/traversal path.`,
+          bypass_immune: true,
+        });
+      }
+      return null;
+    };
+
     const verdicts: PolicyDecision[] = [];
     for (const seg of segments) {
       let tokens: string[];
@@ -530,22 +857,130 @@ export class ShellAstGuard {
         });
       }
       if (tokens.length === 0) continue;
+
       let idx = 0;
-      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(tokens[idx]!)) {
-        const envToken = tokens[idx]!;
-        const eqPos = envToken.indexOf("=");
-        const envName = envToken.slice(0, eqPos);
-        if (isDangerousEnvVarName(envName)) {
-          return createPolicyDecision({
-            action: PolicyAction.DENY,
-            rule_id: "DANGEROUS_ENV_PREFIX_DENY",
-            reason: `Dangerous environment variable override '${envName}' is forbidden in shell commands.`,
-            bypass_immune: true,
-          });
+      let sawAssignment = false;
+      const consumeEnvAssignments = (): PolicyDecision | null => {
+        while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(tokens[idx]!)) {
+          sawAssignment = true;
+          const envToken = tokens[idx]!;
+          const eqPos = envToken.indexOf("=");
+          const envName = envToken.slice(0, eqPos);
+          const envVal = envToken.slice(eqPos + 1);
+          if (isDangerousEnvVarName(envName)) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "DANGEROUS_ENV_PREFIX_DENY",
+              reason: `Dangerous environment variable override '${envName}' is forbidden in shell commands.`,
+              bypass_immune: true,
+            });
+          }
+          if (envVal && isProtectedPath(envVal, effectiveGlobs)) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "PROTECTED_PATH_IN_SHELL",
+              reason: `Shell assignment references protected path '${envVal}'.`,
+              bypass_immune: true,
+            });
+          }
+          idx += 1;
         }
-        idx += 1;
+        return null;
+      };
+
+      const envErr = consumeEnvAssignments();
+      if (envErr !== null) return envErr;
+      if (idx >= tokens.length) {
+        // Pure variable assignment segment (e.g. `F=/etc/passwd`) MUST NOT allow fast-path!
+        verdicts.push(
+          createPolicyDecision({
+            action: PolicyAction.ASK,
+            rule_id: "SHELL_ASSIGNMENT_ASK",
+            reason: "Standalone shell variable assignment requires approval.",
+          }),
+        );
+        continue;
       }
-      if (idx >= tokens.length) continue;
+
+      // Unwrap `env` / `command` wrappers so `env rm -rf /` never downgrades bypass-immune DENY to ASK!
+      let wrapperAskReason: string | null = null;
+      for (let hops = 0; hops < 8 && idx < tokens.length; hops += 1) {
+        const candidateVerb = path.posix
+          .basename(tokens[idx]!.replace(/\\/g, "/"))
+          .toLowerCase();
+        if (candidateVerb === "env") {
+          idx += 1;
+          while (idx < tokens.length) {
+            const t = tokens[idx]!;
+            if (t === "--") {
+              idx += 1;
+              break;
+            }
+            if (t === "-S" || t === "--split-string" || t.startsWith("--split-string=")) {
+              return createPolicyDecision({
+                action: PolicyAction.DENY,
+                rule_id: "ENV_SPLIT_STRING_DENY",
+                reason: "'env -S/--split-string' is forbidden.",
+                bypass_immune: true,
+              });
+            }
+            if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir") {
+              if (idx + 1 >= tokens.length) {
+                wrapperAskReason = `Incomplete env option '${t}'.`;
+                break;
+              }
+              if ((t === "-C" || t === "--chdir") && tokens[idx + 1]) {
+                const dirCheck = checkPathCandidate(tokens[idx + 1]!);
+                if (dirCheck !== null) return dirCheck;
+              }
+              idx += 2;
+              continue;
+            }
+            if (t.startsWith("--chdir=")) {
+              const dirCheck = checkPathCandidate(t.slice("--chdir=".length));
+              if (dirCheck !== null) return dirCheck;
+              idx += 1;
+              continue;
+            }
+            if (t.startsWith("-") && t.length > 1) {
+              idx += 1;
+              continue;
+            }
+            if (/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(t)) {
+              const innerEnvErr = consumeEnvAssignments();
+              if (innerEnvErr !== null) return innerEnvErr;
+              continue;
+            }
+            break;
+          }
+          if (idx >= tokens.length) {
+            wrapperAskReason = "Bare 'env' can leak environment secrets and requires approval.";
+            break;
+          }
+          continue;
+        }
+        if (candidateVerb === "command") {
+          idx += 1;
+          while (idx < tokens.length && (tokens[idx] === "-p" || tokens[idx] === "--")) {
+            const stop = tokens[idx] === "--";
+            idx += 1;
+            if (stop) break;
+          }
+          continue;
+        }
+        break;
+      }
+
+      if (wrapperAskReason !== null || idx >= tokens.length) {
+        verdicts.push(
+          createPolicyDecision({
+            action: PolicyAction.ASK,
+            rule_id: "SHELL_ENV_WRAPPER_ASK",
+            reason: wrapperAskReason ?? "Wrapper invocation without target command requires approval.",
+          }),
+        );
+        continue;
+      }
 
       const verb = path.posix.basename(tokens[idx]!.replace(/\\/g, "/")).toLowerCase();
       const args = tokens.slice(idx + 1);
@@ -556,8 +991,12 @@ export class ShellAstGuard {
         if (eqPos > 0 && arg.startsWith("-")) {
           candidates.push(arg.slice(eqPos + 1));
         }
+        // Also inspect attached short file-flag values like `-f.env` or `-f/etc/passwd`
+        if (/^-[A-Za-z].+/.test(arg) && !arg.startsWith("--") && eqPos < 0) {
+          candidates.push(arg.slice(2));
+        }
         for (const cand of candidates) {
-          if (isProtectedPath(cand, effectiveGlobs)) {
+          if (cand && isProtectedPath(cand, effectiveGlobs)) {
             return createPolicyDecision({
               action: PolicyAction.DENY,
               rule_id: "PROTECTED_PATH_IN_SHELL",
@@ -592,85 +1031,147 @@ export class ShellAstGuard {
           bypass_immune: true,
         });
       }
+      if (verb === "find" && args.some((a) => FIND_DANGEROUS_FLAGS.has(a))) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "FIND_EXEC_DENY",
+          reason: "Dangerous 'find' action flag (-exec/-execdir/-ok/-delete) is forbidden.",
+          bypass_immune: true,
+        });
+      }
+      if (
+        verb === "rg" &&
+        args.some((a) => {
+          const flagName = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+          return RG_DANGEROUS_LONG_FLAGS.has(flagName);
+        })
+      ) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "RG_DANGEROUS_FLAG_DENY",
+          reason: "Dangerous ripgrep preprocessor/exec flag (--pre/--pre-glob/--hostname-bin) is forbidden.",
+          bypass_immune: true,
+        });
+      }
 
-      // Enforce workspace containment on path arguments for read-only file-inspecting verbs
+      // Strict per-verb flag allowlist + path containment check for read-only file-inspecting verbs
+      let unknownOrSuspiciousFlag: string | null = null;
       if (FILE_READING_VERBS.has(verb)) {
-        const isPatternSearchVerb = verb === "grep" || verb === "rg";
+        const spec = VERB_FLAG_SPECS[verb]!;
+        let afterDoubleDash = false;
+        let expectValueFor: { isPath: boolean; isNumeric: boolean; flag: string } | null = null;
+        let hasExplicitPattern = false;
         let positionalIdx = 0;
-        let expectFlagValue = false;
+
         for (const arg of args) {
-          if (expectFlagValue) {
-            expectFlagValue = false;
-            continue;
-          }
-          if (arg === "--") continue;
-          if (arg.startsWith("-")) {
-            const eqPos = arg.indexOf("=");
-            if (eqPos > 0) {
-              const flagName = arg.slice(0, eqPos);
-              const flagVal = arg.slice(eqPos + 1);
-              if (
-                (flagName === "--file" || flagName === "-f") &&
-                flagVal &&
-                effectiveWorkspaceRoot !== null
-              ) {
-                try {
-                  assertPathContained(effectiveWorkspaceRoot, flagVal);
-                } catch {
-                  return createPolicyDecision({
-                    action: PolicyAction.DENY,
-                    rule_id: "SHELL_PATH_ESCAPE_DENY",
-                    reason: `Shell read command path '${flagVal}' escapes workspace root.`,
-                    bypass_immune: true,
-                  });
-                }
-              }
-            } else if (
-              arg === "-n" ||
-              arg === "-c" ||
-              arg === "-m" ||
-              arg === "-A" ||
-              arg === "-B" ||
-              arg === "-C" ||
-              arg === "-e"
-            ) {
-              expectFlagValue = true;
+          if (expectValueFor !== null) {
+            const pending = expectValueFor;
+            expectValueFor = null;
+            if (pending.isPath) {
+              const pathErr = checkPathCandidate(arg);
+              if (pathErr !== null) return pathErr;
+            } else if (pending.isNumeric && !NUMERIC_FLAG_VAL_RE.test(arg)) {
+              const pathErr = checkPathCandidate(arg);
+              if (pathErr !== null) return pathErr;
+              unknownOrSuspiciousFlag = `${pending.flag} ${arg}`;
             }
             continue;
           }
+
+          if (!afterDoubleDash && arg === "--") {
+            afterDoubleDash = true;
+            continue;
+          }
+
+          if (!afterDoubleDash && arg.startsWith("--") && arg.length > 2) {
+            const eqPos = arg.indexOf("=");
+            const flagName = eqPos > 0 ? arg.slice(0, eqPos) : arg;
+            const flagVal = eqPos > 0 ? arg.slice(eqPos + 1) : null;
+            if (flagName === "--regexp" || flagName === "--file" || flagName === "--files") {
+              hasExplicitPattern = true;
+            }
+            if (spec.longBool.has(flagName)) {
+              if (flagVal !== null) {
+                unknownOrSuspiciousFlag = arg;
+              }
+              continue;
+            }
+            if (spec.longValue.has(flagName)) {
+              const isPath = Boolean(spec.longPathValue?.has(flagName));
+              const isNumeric = Boolean(spec.longNumericValue?.has(flagName));
+              if (flagVal !== null) {
+                if (isPath) {
+                  const pathErr = checkPathCandidate(flagVal);
+                  if (pathErr !== null) return pathErr;
+                } else if (isNumeric && !NUMERIC_FLAG_VAL_RE.test(flagVal)) {
+                  const pathErr = checkPathCandidate(flagVal);
+                  if (pathErr !== null) return pathErr;
+                  unknownOrSuspiciousFlag = arg;
+                }
+              } else {
+                expectValueFor = { isPath, isNumeric, flag: flagName };
+              }
+              continue;
+            }
+            unknownOrSuspiciousFlag = arg;
+            continue;
+          }
+
+          if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+            // Parse bundled or attached short flags strictly per-verb (e.g. `-la`, `-n5`, `-f/etc/passwd`)
+            const chars = arg.slice(1);
+            let k = 0;
+            while (k < chars.length) {
+              const flagCh = chars[k]!;
+              if (flagCh === "e" || flagCh === "f") {
+                if (verb === "grep" || verb === "rg") hasExplicitPattern = true;
+              }
+              if (spec.shortBool.has(flagCh)) {
+                k += 1;
+                continue;
+              }
+              if (spec.shortValue.has(flagCh)) {
+                const isPath = Boolean(spec.shortPathValue?.has(flagCh));
+                const isNumeric = Boolean(spec.shortNumericValue?.has(flagCh));
+                const attached = chars.slice(k + 1);
+                if (attached.length > 0) {
+                  const cleanVal = attached.startsWith("=") ? attached.slice(1) : attached;
+                  if (isPath) {
+                    const pathErr = checkPathCandidate(cleanVal);
+                    if (pathErr !== null) return pathErr;
+                  } else if (isNumeric && !NUMERIC_FLAG_VAL_RE.test(cleanVal)) {
+                    const pathErr = checkPathCandidate(cleanVal);
+                    if (pathErr !== null) return pathErr;
+                    unknownOrSuspiciousFlag = arg;
+                  }
+                } else {
+                  expectValueFor = { isPath, isNumeric, flag: `-${flagCh}` };
+                }
+                break;
+              }
+              unknownOrSuspiciousFlag = arg;
+              break;
+            }
+            continue;
+          }
+
+          // Positional argument
           positionalIdx += 1;
           const looksLikeExternalPath =
             arg.startsWith("/") || arg.startsWith("~") || arg.split(/[\\/]/).includes("..");
-          if (isPatternSearchVerb && positionalIdx === 1 && !looksLikeExternalPath) {
+          if (
+            spec.firstPositionalIsPattern &&
+            !hasExplicitPattern &&
+            positionalIdx === 1 &&
+            !looksLikeExternalPath
+          ) {
             continue;
           }
-          if (effectiveWorkspaceRoot !== null) {
-            if (arg.startsWith("~")) {
-              return createPolicyDecision({
-                action: PolicyAction.DENY,
-                rule_id: "SHELL_PATH_ESCAPE_DENY",
-                reason: `Shell read command path '${arg}' escapes workspace root.`,
-                bypass_immune: true,
-              });
-            }
-            try {
-              assertPathContained(effectiveWorkspaceRoot, arg);
-            } catch {
-              return createPolicyDecision({
-                action: PolicyAction.DENY,
-                rule_id: "SHELL_PATH_ESCAPE_DENY",
-                reason: `Shell read command path '${arg}' escapes workspace root.`,
-                bypass_immune: true,
-              });
-            }
-          } else if (looksLikeExternalPath) {
-            return createPolicyDecision({
-              action: PolicyAction.DENY,
-              rule_id: "SHELL_PATH_ESCAPE_DENY",
-              reason: `Shell read command path '${arg}' references external/traversal path.`,
-              bypass_immune: true,
-            });
-          }
+          const pathErr = checkPathCandidate(arg);
+          if (pathErr !== null) return pathErr;
+        }
+        if (expectValueFor !== null) {
+          unknownOrSuspiciousFlag = expectValueFor.flag;
         }
       }
 
@@ -682,9 +1183,18 @@ export class ShellAstGuard {
             reason: `Potentially mutating verb '${verb}' requires explicit approval.`,
           }),
         );
+      } else if (unknownOrSuspiciousFlag !== null) {
+        verdicts.push(
+          createPolicyDecision({
+            action: PolicyAction.ASK,
+            rule_id: "SHELL_UNKNOWN_FLAG_ASK",
+            reason: `Unallowlisted or suspicious flag '${unknownOrSuspiciousFlag}' on '${verb}' requires approval.`,
+          }),
+        );
       } else if (
-        READONLY_VERBS.has(verb) ||
-        this.allowed_prefixes.some((pref) => seg === pref || seg.startsWith(`${pref} `))
+        !sawAssignment &&
+        (READONLY_VERBS.has(verb) ||
+          this.allowed_prefixes.some((pref) => seg === pref || seg.startsWith(`${pref} `)))
       ) {
         verdicts.push(
           createPolicyDecision({
@@ -697,8 +1207,10 @@ export class ShellAstGuard {
         verdicts.push(
           createPolicyDecision({
             action: PolicyAction.ASK,
-            rule_id: "SHELL_UNKNOWN_VERB_ASK",
-            reason: `Unclassified shell verb '${verb}' defaults to ASK (fail-closed).`,
+            rule_id: sawAssignment ? "SHELL_ASSIGNMENT_ASK" : "SHELL_UNKNOWN_VERB_ASK",
+            reason: sawAssignment
+              ? `Command '${verb}' with variable assignment requires approval.`
+              : `Unclassified shell verb '${verb}' defaults to ASK (fail-closed).`,
           }),
         );
       }
@@ -707,8 +1219,24 @@ export class ShellAstGuard {
     for (const v of verdicts) {
       if (v.action === PolicyAction.DENY) return v;
     }
+    if (danger.subshellParens) {
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: "SHELL_SUBSHELL_PARENS_DENY",
+        reason: "Unquoted subshell parentheses '(...)' are forbidden.",
+        bypass_immune: true,
+      });
+    }
     for (const v of verdicts) {
       if (v.action === PolicyAction.ASK) return v;
+    }
+    if (danger.ansiCQuote || danger.variableExpansion || danger.globMeta) {
+      return createPolicyDecision({
+        action: PolicyAction.ASK,
+        rule_id: "SHELL_DYNAMIC_EXPANSION_ASK",
+        reason:
+          "Unexpanded shell variables ($VAR/${VAR}), glob metacharacters (*, ?, [), or ANSI-C $'...' quoting require approval.",
+      });
     }
     return createPolicyDecision({
       action: PolicyAction.ALLOW,
@@ -866,6 +1394,7 @@ export class LocalRulePolicyEngine {
         action: PolicyAction.DENY,
         rule_id: "CONSECA_INTENT_DENY",
         reason: `Tool '${name}' is outside ConSecA per-turn least-privilege policy.`,
+        bypass_immune: true,
       });
     }
 
@@ -895,7 +1424,7 @@ export class LocalRulePolicyEngine {
               action: PolicyAction.DENY,
               rule_id: "NON_INTERACTIVE_AUTO_DENY",
               reason: `Non-interactive run auto-denied ASK: ${cmdRule.reason}`,
-              bypass_immune: cmdRule.bypass_immune,
+              bypass_immune: true,
             });
           }
           return createPolicyDecision({
@@ -916,6 +1445,7 @@ export class LocalRulePolicyEngine {
             action: PolicyAction.DENY,
             rule_id: "NON_INTERACTIVE_AUTO_DENY",
             reason: `Non-interactive run auto-denied ASK: ${shellDecision.reason}`,
+            bypass_immune: true,
           });
         }
         return shellDecision;
@@ -928,6 +1458,7 @@ export class LocalRulePolicyEngine {
           action: PolicyAction.DENY,
           rule_id: "NON_INTERACTIVE_L2_DENY",
           reason: `Non-interactive run cannot approve L2 tool '${name}' without pre-signed receipt.`,
+          bypass_immune: true,
         });
       }
       return createPolicyDecision({
@@ -1053,7 +1584,17 @@ export class OpaHttpPolicyAdapter {
   }): Promise<PolicyDecision> {
     let opaDecision: PolicyDecision;
     if (this.evaluator !== null) {
-      opaDecision = await this.evaluator(options.opaInput);
+      try {
+        opaDecision = await this.evaluator(options.opaInput);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opaDecision = createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "OPA_EVALUATOR_FAIL_CLOSED",
+          reason: `OPA evaluator failed (fail-closed): ${msg}`,
+          bypass_immune: true,
+        });
+      }
     } else if (this.opa_url.trim().length > 0) {
       try {
         opaDecision = await this.evaluateViaHttp(options.opaInput);
@@ -1063,8 +1604,16 @@ export class OpaHttpPolicyAdapter {
           action: PolicyAction.DENY,
           rule_id: "OPA_HTTP_FAIL_CLOSED",
           reason: `OPA HTTP evaluation failed (fail-closed): ${msg}`,
+          bypass_immune: true,
         });
       }
+    } else if (this.mode === "enforce") {
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: "OPA_URL_MISSING_FAIL_CLOSED",
+        reason: "OPA enforce mode requires a configured opaUrl or evaluator; failing closed.",
+        bypass_immune: true,
+      });
     } else {
       return options.localDecision;
     }

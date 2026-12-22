@@ -257,6 +257,29 @@ interface ScheduledTask {
   readonly send_payload: Record<string, unknown> | null;
 }
 
+function extractInterruptToolMeta(
+  nodeName: string,
+  payload: Record<string, unknown>,
+): { tool_name: string; args: Record<string, unknown> } {
+  const rawTool = payload["tool_name"] ?? payload["action"] ?? nodeName;
+  const toolName =
+    typeof rawTool === "string" && rawTool.trim().length > 0 ? rawTool.trim() : nodeName;
+  const rawArgs = payload["args"];
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return {
+      tool_name: toolName,
+      args: structuredClone(rawArgs as Record<string, unknown>),
+    };
+  }
+  const fallbackArgs: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (k !== "tool_name" && k !== "action") {
+      fallbackArgs[k] = structuredClone(v);
+    }
+  }
+  return { tool_name: toolName, args: fallbackArgs };
+}
+
 export class StateGraph {
   private readonly schema: StateSchema;
   private readonly nodes = new Map<string, NodeFn>();
@@ -932,10 +955,27 @@ export class CompiledGraph {
           : `step${latest.step}:${gateNode}`;
 
       const scheduledFromCp = CompiledGraph.deserializeTasks(latest);
-      const startTasks: ScheduledTask[] =
-        scheduledFromCp.length > 0
-          ? scheduledFromCp
-          : [{ task_id: matchedTaskId, node_name: gateNode, send_payload: null }];
+      const matchedTask: ScheduledTask =
+        scheduledFromCp.find((t) => t.task_id === matchedTaskId) ?? {
+          task_id: matchedTaskId,
+          node_name: gateNode,
+          send_payload: null,
+        };
+      const otherPendingInterrupts = parallelList
+        .filter((item) => item["ticket_id"] !== resumeCommand.ticket_id)
+        .map((item) => structuredClone(item));
+      const deferredTasks: ScheduledTask[] = otherPendingInterrupts.map((item) => {
+        const entryNode = String(item["node_name"]);
+        const entryTaskId =
+          typeof item["task_id"] === "string" ? item["task_id"] : `step${latest.step}:${entryNode}`;
+        return (
+          scheduledFromCp.find((t) => t.task_id === entryTaskId) ?? {
+            task_id: entryTaskId,
+            node_name: entryNode,
+            send_payload: null,
+          }
+        );
+      });
 
       const rawSiblings = latest.pending_interrupt["sibling_completed_nodes"];
       const siblingCompleted = Array.isArray(rawSiblings) ? rawSiblings.map(String) : [];
@@ -947,7 +987,7 @@ export class CompiledGraph {
         threadId: options.threadId,
         ownerId,
         state,
-        tasks: startTasks,
+        tasks: [matchedTask],
         startStep: latest.step,
         parentCheckpointId: latest.checkpoint_id,
         recursionLimit,
@@ -956,6 +996,8 @@ export class CompiledGraph {
         recoverCheckpointId: null,
         carriedCompletedNodes: siblingCompleted,
         carriedGotos: siblingGotos,
+        carriedPendingInterrupts: otherPendingInterrupts,
+        carriedDeferredTasks: deferredTasks,
         initialBaseSnapshots: this.extractBaseSnapshots(latest),
         signal: options.signal ?? null,
         steerQueue: options.steerQueue,
@@ -1051,6 +1093,8 @@ export class CompiledGraph {
     preReservedActive?: ActiveThreadRun | null;
     carriedCompletedNodes?: readonly string[] | null;
     carriedGotos?: readonly (string | Send)[] | null;
+    carriedPendingInterrupts?: readonly Record<string, unknown>[] | null;
+    carriedDeferredTasks?: readonly ScheduledTask[] | null;
     initialBaseSnapshots?: Map<string, [number, unknown[]]>;
     signal?: AbortSignal | null;
     steerQueue?: string[];
@@ -1087,10 +1131,26 @@ export class CompiledGraph {
     let recoverCpId = options.recoverCheckpointId;
     let pendingCarriedNodes = [...(options.carriedCompletedNodes ?? [])];
     let pendingCarriedGotos = [...(options.carriedGotos ?? [])];
+    let pendingCarriedInterrupts = (options.carriedPendingInterrupts ?? []).map((item) =>
+      structuredClone(item),
+    );
+    let pendingCarriedDeferredTasks = [...(options.carriedDeferredTasks ?? [])];
     let stepsExecuted = 0;
 
     try {
       if (options.parentCheckpointId === null) {
+        if (active.cancel_event.isSet() || options.signal?.aborted) {
+          return {
+            thread_id: options.threadId,
+            run_id: runId,
+            status: "aborted",
+            step,
+            checkpoint_id: currentCpId,
+            state: structuredClone(state),
+            pending_interrupt: null,
+            events,
+          };
+        }
         await this.persistCheckpoint({
           threadId: options.threadId,
           checkpointId: currentCpId,
@@ -1208,6 +1268,14 @@ export class CompiledGraph {
           if (gotos.length > 0) {
             persistedWrites["__meowflow_gotos__"] = CompiledGraph.serializeGotos(gotos);
           }
+          if (active.cancel_event.isSet() || options.signal?.aborted) {
+            return [task, writes, gotos];
+          }
+          this.generationFence.renew({
+            threadId: options.threadId,
+            ownerId: options.ownerId,
+            generation,
+          });
           await this.runtime.putWrites(
             createPendingWriteRecord({
               thread_id: options.threadId,
@@ -1262,9 +1330,63 @@ export class CompiledGraph {
           throw firstError;
         }
 
-        if (interruptHits.length > 0) {
-          // FLOW-01 + P1: Preserve completed sibling writes AND all parallel interrupts!
-          const [primaryTask, primarySig] = interruptHits[0]!;
+        if (active.cancel_event.isSet() || options.signal?.aborted) {
+          const abortedState =
+            Object.keys(writesByChannel).length > 0
+              ? this.schema.applyWrites(state, writesByChannel)
+              : state;
+          return {
+            thread_id: options.threadId,
+            run_id: runId,
+            status: "aborted",
+            step,
+            checkpoint_id: currentCpId,
+            state: structuredClone(abortedState),
+            pending_interrupt: null,
+            events,
+          };
+        }
+
+        const newParallelEntries = interruptHits.map(([task, sig]) => {
+          const meta = extractInterruptToolMeta(task.node_name, sig.payload);
+          return {
+            ticket_id: sig.ticket_id,
+            action_digest: sig.action_digest,
+            node_name: task.node_name,
+            task_id: task.task_id,
+            tool_name: meta.tool_name,
+            args: meta.args,
+            payload: sig.payload,
+          };
+        });
+        const allParallelEntries: Array<Record<string, unknown>> = [
+          ...newParallelEntries,
+          ...pendingCarriedInterrupts,
+        ];
+        const allRemainingTasks: ScheduledTask[] = [
+          ...interruptHits.map(([task]) => task),
+          ...pendingCarriedDeferredTasks,
+        ];
+
+        if (allParallelEntries.length > 0) {
+          // FLOW-01 + P1: Preserve completed sibling writes AND unrelated parallel interrupts
+          // without re-executing unrelated interrupted nodes or overwriting peer tickets!
+          this.generationFence.renew({
+            threadId: options.threadId,
+            ownerId: options.ownerId,
+            generation,
+          });
+          const primaryEntry = allParallelEntries[0]!;
+          const primaryPayload =
+            primaryEntry["payload"] &&
+            typeof primaryEntry["payload"] === "object" &&
+            !Array.isArray(primaryEntry["payload"])
+              ? (primaryEntry["payload"] as Record<string, unknown>)
+              : {};
+          const primaryMeta = extractInterruptToolMeta(
+            String(primaryEntry["node_name"] ?? ""),
+            primaryPayload,
+          );
           const interruptedState =
             Object.keys(writesByChannel).length > 0
               ? this.schema.applyWrites(state, writesByChannel)
@@ -1272,36 +1394,32 @@ export class CompiledGraph {
           const interruptCp = this.env.id_gen.nextId("cp");
           const mergedSiblings = [...pendingCarriedNodes, ...completedNodes];
           const mergedSiblingGotos = [...pendingCarriedGotos, ...explicitGotos];
-          const parallelEntries = interruptHits.map(([task, sig]) => ({
-            ticket_id: sig.ticket_id,
-            action_digest: sig.action_digest,
-            node_name: task.node_name,
-            task_id: task.task_id,
-            payload: sig.payload,
-          }));
           const pendingInt: Record<string, unknown> = {
-            ticket_id: primarySig.ticket_id,
-            action_digest: primarySig.action_digest,
-            node_name: primaryTask.node_name,
-            task_id: primaryTask.task_id,
-            payload: primarySig.payload,
-            parallel_interrupts: parallelEntries,
+            ticket_id: primaryEntry["ticket_id"],
+            action_digest: primaryEntry["action_digest"],
+            node_name: primaryEntry["node_name"],
+            task_id: primaryEntry["task_id"],
+            tool_name: primaryEntry["tool_name"] ?? primaryMeta.tool_name,
+            args: primaryEntry["args"] ?? primaryMeta.args,
+            payload: primaryPayload,
+            parallel_interrupts: allParallelEntries,
             sibling_completed_nodes: mergedSiblings,
             sibling_gotos: CompiledGraph.serializeGotos(mergedSiblingGotos),
           };
-          const remainingTasks = interruptHits.map(([task]) => task);
+          pendingCarriedInterrupts = [];
+          pendingCarriedDeferredTasks = [];
           await this.persistCheckpoint({
             threadId: options.threadId,
             checkpointId: interruptCp,
             parentCheckpointId: currentCpId,
             step,
             state: interruptedState,
-            nextNodes: remainingTasks.map((t) => t.node_name),
+            nextNodes: allRemainingTasks.map((t) => t.node_name),
             pendingInterrupt: pendingInt,
             generation,
             deltaWrites,
             baseSnapshots,
-            scheduledTasks: remainingTasks,
+            scheduledTasks: allRemainingTasks,
           });
           return {
             thread_id: options.threadId,

@@ -7,10 +7,11 @@ import {
   type MeowBaseSettingsInput,
   loadPrefixedBaseSettingsEnv,
   parseEnvIntStrict,
+  resolveStrictEnvironment,
   validateProductionSecret,
 } from "@meowai/core";
 
-import { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET } from "./surfaces/rest-and-a2a.js";
+import { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET } from "./constants.js";
 
 export interface GateSettingsInput extends MeowBaseSettingsInput {
   host?: string;
@@ -29,10 +30,14 @@ export class GateSettings extends MeowBaseSettings {
     const envBase = loadPrefixedBaseSettingsEnv("MEOWGATE_", env, {
       fallbackToMeow: true,
     });
+    const resolvedEnv = resolveStrictEnvironment("MEOWGATE", env, {
+      explicitEnvironment: init.environment ?? null,
+      fallbackToMeow: true,
+    });
     super({
       ...envBase,
       service_name: init.service_name ?? envBase.service_name ?? "meowgate",
-      ...(init.environment !== undefined ? { environment: init.environment } : {}),
+      environment: resolvedEnv,
       ...(init.telemetry_privacy_mode !== undefined
         ? { telemetry_privacy_mode: init.telemetry_privacy_mode }
         : {}),

@@ -346,7 +346,7 @@ describe("Transport & Security Boundaries", () => {
           }),
       ).toThrow();
 
-      // profile === PRODUCTION must not overwrite environment from 'dev' to 'production'
+      // profile === PRODUCTION promotes environment to 'production' so /metrics & governance stay fail-closed
       const prodProfileCfg = new VoiceSettings({
         profile: RuntimeProfile.PRODUCTION,
         hitl_hmac_secret: "K9$mP2vQ8xR4nT7wL3jF6bY1cZ5hN0qD",
@@ -356,7 +356,7 @@ describe("Transport & Security Boundaries", () => {
         plivo_auth_token: "P5#qX8nL3yS6wM4rK",
       });
       expect(prodProfileCfg.profile).toBe(RuntimeProfile.PRODUCTION);
-      expect(prodProfileCfg.environment).toBe("dev");
+      expect(prodProfileCfg.environment).toBe("production");
     });
 
     it("CLI parseFlagValue handles --flag=value and empty string/Buffer fallbacks work", async () => {

@@ -353,6 +353,11 @@ function isBatchNotFoundError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith("Unknown batch_id");
 }
 
+function extractRemoteBatchId(record: BatchJobRecord): string {
+  const raw = record.metadata["remote_batch_id"] ?? record.metadata["remote_batch_name"];
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 export class DualTrackBatchEngine {
   private readonly journalRoot: string;
   private readonly offline: Map<ProviderName, ProviderBatchProtocol>;
@@ -397,32 +402,155 @@ export class DualTrackBatchEngine {
           tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
           provider TEXT NOT NULL,
           batch_id TEXT NOT NULL,
+          remote_batch_id TEXT NOT NULL DEFAULT '',
           record_json TEXT NOT NULL,
           results_json TEXT NOT NULL,
           PRIMARY KEY (tenant_id, provider, batch_id)
         );
       `);
-      // Migrate legacy schema without tenant_id column if present
+      // Inspect columns and PRIMARY KEY composition; migrate atomically inside BEGIN IMMEDIATE ... COMMIT.
       const cols = conn.prepare("PRAGMA table_info(offline_batch_jobs)").all() as Array<
         Record<string, unknown>
       >;
-      if (!cols.some((c) => c["name"] === "tenant_id")) {
-        conn.exec(`
-          CREATE TABLE offline_batch_jobs_v2 (
-            tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
-            provider TEXT NOT NULL,
-            batch_id TEXT NOT NULL,
-            record_json TEXT NOT NULL,
-            results_json TEXT NOT NULL,
-            PRIMARY KEY (tenant_id, provider, batch_id)
+      const hasTenantId = cols.some((c) => c["name"] === "tenant_id");
+      const hasRemoteBatchId = cols.some((c) => c["name"] === "remote_batch_id");
+      const pkCols = cols
+        .filter((c) => Number(c["pk"] ?? 0) > 0)
+        .sort((a, b) => Number(a["pk"]) - Number(b["pk"]))
+        .map((c) => String(c["name"]));
+      const pkMatches =
+        pkCols.length === 3 &&
+        pkCols[0] === "tenant_id" &&
+        pkCols[1] === "provider" &&
+        pkCols[2] === "batch_id";
+
+      if (!hasTenantId || !pkMatches) {
+        const tenantExpr = hasTenantId ? "tenant_id" : "'tenant_default'";
+        const remoteExpr = hasRemoteBatchId ? "remote_batch_id" : "''";
+        conn.exec("BEGIN IMMEDIATE;");
+        try {
+          conn.exec(`
+            DROP TABLE IF EXISTS offline_batch_jobs_v2;
+            CREATE TABLE offline_batch_jobs_v2 (
+              tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
+              provider TEXT NOT NULL,
+              batch_id TEXT NOT NULL,
+              remote_batch_id TEXT NOT NULL DEFAULT '',
+              record_json TEXT NOT NULL,
+              results_json TEXT NOT NULL,
+              PRIMARY KEY (tenant_id, provider, batch_id)
+            );
+            INSERT INTO offline_batch_jobs_v2(tenant_id, provider, batch_id, remote_batch_id, record_json, results_json)
+            SELECT ${tenantExpr}, provider, batch_id, ${remoteExpr}, record_json, results_json FROM offline_batch_jobs;
+            DROP TABLE offline_batch_jobs;
+            ALTER TABLE offline_batch_jobs_v2 RENAME TO offline_batch_jobs;
+          `);
+          conn.exec("COMMIT;");
+        } catch (err) {
+          try {
+            conn.exec("ROLLBACK;");
+          } catch {
+            // ignore rollback error
+          }
+          throw err;
+        }
+      } else if (!hasRemoteBatchId) {
+        conn.exec("BEGIN IMMEDIATE;");
+        try {
+          conn.exec(
+            "ALTER TABLE offline_batch_jobs ADD COLUMN remote_batch_id TEXT NOT NULL DEFAULT '';",
           );
-          INSERT INTO offline_batch_jobs_v2(tenant_id, provider, batch_id, record_json, results_json)
-          SELECT 'tenant_default', provider, batch_id, record_json, results_json FROM offline_batch_jobs;
-          DROP TABLE offline_batch_jobs;
-          ALTER TABLE offline_batch_jobs_v2 RENAME TO offline_batch_jobs;
-        `);
+          conn.exec("COMMIT;");
+        } catch (err) {
+          try {
+            conn.exec("ROLLBACK;");
+          } catch {
+            // ignore rollback error
+          }
+          throw err;
+        }
       }
       this.db = conn;
+      this.rehydratePersistedBatches();
+    }
+  }
+
+  private rehydratePersistedBatches(): void {
+    if (this.db === null) {
+      return;
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT tenant_id, provider, batch_id, remote_batch_id, record_json FROM offline_batch_jobs",
+      )
+      .all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const tenantId = String(row["tenant_id"] ?? "tenant_default");
+      const provider = String(row["provider"] ?? "") as ProviderName;
+      const batchId = String(row["batch_id"] ?? "");
+      if (!provider || !batchId) continue;
+
+      const ownerKey = `${provider}\0${batchId}`;
+      let owners = this.offlineOwners.get(ownerKey);
+      if (!owners) {
+        owners = new Set();
+        this.offlineOwners.set(ownerKey, owners);
+      }
+      owners.add(tenantId);
+
+      let remoteId = String(row["remote_batch_id"] ?? "").trim();
+      if (!remoteId) {
+        try {
+          const parsedRec = JSON.parse(String(row["record_json"] ?? "{}")) as BatchJobRecord;
+          if (parsedRec && typeof parsedRec === "object" && parsedRec.metadata) {
+            remoteId = extractRemoteBatchId(parsedRec);
+            if (remoteId) {
+              this.db
+                .prepare(
+                  "UPDATE offline_batch_jobs SET remote_batch_id = ? WHERE tenant_id = ? AND provider = ? AND batch_id = ?",
+                )
+                .run(remoteId, tenantId, provider, batchId);
+            }
+          }
+        } catch {
+          // ignore malformed legacy JSON during rehydration
+        }
+      }
+      if (remoteId) {
+        const adapter = this.offline.get(provider);
+        adapter?.rehydrateRemoteBatchId?.(this.scopedAdapterBatchId(tenantId, batchId), remoteId);
+      }
+    }
+  }
+
+  private ensureRemoteIdRehydrated(
+    tenantId: string,
+    provider: ProviderName,
+    batchId: string,
+    adapter: ProviderBatchProtocol,
+  ): void {
+    if (this.db === null || typeof adapter.rehydrateRemoteBatchId !== "function") {
+      return;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT remote_batch_id, record_json FROM offline_batch_jobs WHERE tenant_id = ? AND provider = ? AND batch_id = ?",
+      )
+      .get(tenantId, provider, batchId) as Record<string, unknown> | undefined;
+    if (!row) return;
+    let remoteId = String(row["remote_batch_id"] ?? "").trim();
+    if (!remoteId) {
+      try {
+        const parsedRec = JSON.parse(String(row["record_json"] ?? "{}")) as BatchJobRecord;
+        if (parsedRec && typeof parsedRec === "object" && parsedRec.metadata) {
+          remoteId = extractRemoteBatchId(parsedRec);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (remoteId) {
+      adapter.rehydrateRemoteBatchId(this.scopedAdapterBatchId(tenantId, batchId), remoteId);
     }
   }
 
@@ -476,17 +604,74 @@ export class DualTrackBatchEngine {
     if (this.db === null) {
       return;
     }
+    const remoteId = extractRemoteBatchId(record);
     this.db
       .prepare(
         `
-        INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, record_json, results_json)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, remote_batch_id, record_json, results_json)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(tenant_id, provider, batch_id) DO UPDATE SET
+          remote_batch_id = CASE
+            WHEN excluded.remote_batch_id <> '' THEN excluded.remote_batch_id
+            ELSE offline_batch_jobs.remote_batch_id
+          END,
           record_json = excluded.record_json,
           results_json = excluded.results_json
         `,
       )
-      .run(tenantId, provider, record.batch_id, JSON.stringify(record), JSON.stringify(results));
+      .run(
+        tenantId,
+        provider,
+        record.batch_id,
+        remoteId,
+        JSON.stringify(record),
+        JSON.stringify(results),
+      );
+  }
+
+  private updateOfflineBatchRecord(
+    tenantId: string,
+    provider: ProviderName,
+    record: BatchJobRecord,
+  ): void {
+    if (this.db === null) {
+      return;
+    }
+    const remoteId = extractRemoteBatchId(record);
+    this.db
+      .prepare(
+        `
+        INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, remote_batch_id, record_json, results_json)
+        VALUES (?, ?, ?, ?, ?, '[]')
+        ON CONFLICT(tenant_id, provider, batch_id) DO UPDATE SET
+          remote_batch_id = CASE
+            WHEN excluded.remote_batch_id <> '' THEN excluded.remote_batch_id
+            ELSE offline_batch_jobs.remote_batch_id
+          END,
+          record_json = excluded.record_json
+        `,
+      )
+      .run(tenantId, provider, record.batch_id, remoteId, JSON.stringify(record));
+  }
+
+  private updateOfflineBatchResults(
+    tenantId: string,
+    provider: ProviderName,
+    batchId: string,
+    results: readonly BatchItemResult[],
+  ): void {
+    if (this.db === null) {
+      return;
+    }
+    this.db
+      .prepare(
+        `
+        UPDATE offline_batch_jobs
+        SET results_json = ?
+        WHERE tenant_id = ? AND provider = ? AND batch_id = ?
+        `,
+      )
+      .run(JSON.stringify(results), tenantId, provider, batchId);
   }
 
   private loadOfflineBatchRow(
@@ -789,13 +974,20 @@ export class DualTrackBatchEngine {
     }
     const tenantId = options.tenantId ?? "tenant_default";
     this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    this.ensureRemoteIdRehydrated(tenantId, options.provider, options.batchId, adapter);
     const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
     try {
-      const rec = await adapter.getBatchStatus(adapterBatchId);
-      return Object.freeze({
-        ...rec,
+      const rawRec = await adapter.getBatchStatus(adapterBatchId);
+      const rec: BatchJobRecord = Object.freeze({
+        ...rawRec,
         batch_id: options.batchId,
+        metadata: {
+          ...rawRec.metadata,
+          tenant_id: tenantId,
+        },
       });
+      this.updateOfflineBatchRecord(tenantId, options.provider, rec);
+      return rec;
     } catch (err) {
       if (isBatchNotFoundError(err) && this.db !== null) {
         const rawRec = this.loadOfflineBatchRow(
@@ -826,9 +1018,12 @@ export class DualTrackBatchEngine {
     }
     const tenantId = options.tenantId ?? "tenant_default";
     this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    this.ensureRemoteIdRehydrated(tenantId, options.provider, options.batchId, adapter);
     const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
     try {
-      return await adapter.getBatchResults(adapterBatchId);
+      const results = await adapter.getBatchResults(adapterBatchId);
+      this.updateOfflineBatchResults(tenantId, options.provider, options.batchId, results);
+      return results;
     } catch (err) {
       if (isBatchNotFoundError(err) && this.db !== null) {
         const rawRes = this.loadOfflineBatchRow(
@@ -860,6 +1055,7 @@ export class DualTrackBatchEngine {
     }
     const tenantId = options.tenantId ?? "tenant_default";
     this.assertTenantBatchAccess(tenantId, options.provider, options.batchId);
+    this.ensureRemoteIdRehydrated(tenantId, options.provider, options.batchId, adapter);
     const adapterBatchId = this.scopedAdapterBatchId(tenantId, options.batchId);
     const rawRec = await adapter.cancelBatch(adapterBatchId);
     const rec: BatchJobRecord = Object.freeze({
@@ -871,7 +1067,7 @@ export class DualTrackBatchEngine {
       },
     });
     if (this.db !== null) {
-      this.saveOfflineBatch(tenantId, options.provider, rec, []);
+      this.updateOfflineBatchRecord(tenantId, options.provider, rec);
     }
     return rec;
   }

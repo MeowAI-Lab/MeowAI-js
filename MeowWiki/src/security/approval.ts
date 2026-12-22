@@ -131,8 +131,11 @@ export class PinnedKeyRegistry {
       );
     }
     const refNow = options.now ?? new Date();
-    if (rec.expires_at !== null && refNow.getTime() > rec.expires_at.getTime()) {
-      throw new ReceiptVerificationError(`Pinned key ${JSON.stringify(keyId)} has expired.`);
+    if (rec.expires_at !== null) {
+      const keyExpMs = rec.expires_at.getTime();
+      if (Number.isNaN(keyExpMs) || refNow.getTime() > keyExpMs) {
+        throw new ReceiptVerificationError(`Pinned key ${JSON.stringify(keyId)} has expired.`);
+      }
     }
     return rec.public_key;
   }
@@ -350,7 +353,11 @@ export class ApprovalManager {
     },
   ): Promise<ApprovalTicket> {
     return this.withLock(async () => {
-      const idemKey = `${ctx.tenant_id}\0${options.idempotencyKey}`;
+      const payloadSha = crypto
+        .createHash("sha256")
+        .update(canonicalizeJcs(options.payload))
+        .digest("hex");
+      const idemKey = `${ctx.tenant_id}\0${ctx.user_id}\0${options.targetResourceId}\0${payloadSha}\0${options.idempotencyKey}`;
       const existing = this.byIdempotency.get(idemKey);
       if (existing) {
         return existing;
@@ -362,6 +369,7 @@ export class ApprovalManager {
         expected_version: options.expectedVersion,
         action_type: options.actionType,
         payload: options.payload,
+        payload_sha256: payloadSha,
         expires_at: new Date(Date.now() + (options.ttlSeconds ?? 900) * 1000),
       });
       this.tickets.set(`${ctx.tenant_id}\0${ticket.ticket_id}`, ticket);
@@ -413,7 +421,8 @@ export class ApprovalManager {
         return { ...ticket.execution_result, deduplicated: true };
       }
 
-      if (refNow.getTime() > ticket.expires_at.getTime()) {
+      const expMs = ticket.expires_at.getTime();
+      if (Number.isNaN(expMs) || refNow.getTime() > expMs) {
         ticket.status = "EXPIRED";
         throw new ReceiptVerificationError(
           `Approval ticket ${JSON.stringify(options.ticketId)} has expired.`,

@@ -16,7 +16,8 @@ const SOFT_BLOCK_PATTERNS: readonly RegExp[] = [
   /\b403\s+forbidden\b/i,
 ];
 
-const PDF_META_KEY_RE = /\/(Author|Creator|Producer|Subject|Keywords|Title)\s*\([^)]*\)/g;
+const PDF_META_KEY_RE =
+  /\/(Author|Creator|Producer|Subject|Keywords|Title)\s*\((?:\\.|[^\\)])*\)/g;
 const PDF_ANNOT_RE = /\/Annots\s*\[[^\]]*\]/g;
 
 export function isRealSuccess(text: string): [boolean, string] {
@@ -259,12 +260,51 @@ export function stripJpegExifAndComments(raw: Buffer): [Buffer, number] {
     idx += 1;
     if (marker === 0xd9) {
       chunks.push(Buffer.from([0xff, 0xd9]));
+      // Strip any hidden metadata/trailer bytes appended after EOI (0xFFD9)
+      if (idx < n) {
+        stripped += 1;
+      }
       break;
     }
     if (marker === 0xda) {
+      // Start of Scan (SOS): copy header + entropy-coded data and resume scanning so
+      // multi-scan / progressive JPEG metadata segments & post-EOI trailers are stripped.
       chunks.push(Buffer.from([0xff, 0xda]));
-      chunks.push(raw.subarray(idx));
-      break;
+      if (idx + 2 <= n) {
+        const sosLen = raw.readUInt16BE(idx);
+        if (sosLen >= 2 && idx + sosLen <= n) {
+          chunks.push(raw.subarray(idx, idx + sosLen));
+          idx += sosLen;
+        }
+      }
+      const scanStart = idx;
+      let nextMarkerPos = n;
+      while (idx < n) {
+        if (raw[idx] !== 0xff) {
+          idx += 1;
+          continue;
+        }
+        const ffPos = idx;
+        while (idx < n && raw[idx] === 0xff) {
+          idx += 1;
+        }
+        if (idx >= n) {
+          break;
+        }
+        const b = raw[idx]!;
+        // Byte-stuffed 0xFF00 and restart markers 0xFFD0..0xFFD7 belong to the entropy stream
+        if (b === 0x00 || (b >= 0xd0 && b <= 0xd7)) {
+          idx += 1;
+          continue;
+        }
+        nextMarkerPos = ffPos;
+        idx = ffPos;
+        break;
+      }
+      if (nextMarkerPos > scanStart) {
+        chunks.push(raw.subarray(scanStart, nextMarkerPos));
+      }
+      continue;
     }
     if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
       chunks.push(Buffer.from([0xff, marker]));
@@ -289,19 +329,27 @@ export function stripJpegExifAndComments(raw: Buffer): [Buffer, number] {
   return [Buffer.concat(chunks), stripped];
 }
 
+function padReplacementToByteLength(replacement: string, targetLength: number): string {
+  if (replacement.length >= targetLength) {
+    return replacement.slice(0, targetLength);
+  }
+  return replacement + " ".repeat(targetLength - replacement.length);
+}
+
 export function stripPdfMetadataAnnotations(raw: Buffer): [Buffer, number] {
   if (raw.length < 4 || raw.subarray(0, 4).toString("latin1") !== "%PDF") {
     return [raw, 0];
   }
   const latin = raw.toString("latin1");
   let count = 0;
-  const cleaned1 = latin.replace(PDF_META_KEY_RE, (_match, key: string) => {
+  // Preserve exact byte lengths via space-padding so PDF xref table offsets stay valid.
+  const cleaned1 = latin.replace(PDF_META_KEY_RE, (match: string, key: string) => {
     count += 1;
-    return `/${key}()`;
+    return padReplacementToByteLength(`/${key}()`, match.length);
   });
-  const cleaned2 = cleaned1.replace(PDF_ANNOT_RE, () => {
+  const cleaned2 = cleaned1.replace(PDF_ANNOT_RE, (match: string) => {
     count += 1;
-    return "/Annots []";
+    return padReplacementToByteLength("/Annots[]", match.length);
   });
   return [Buffer.from(cleaned2, "latin1"), count];
 }

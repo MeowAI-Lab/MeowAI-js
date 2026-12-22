@@ -310,16 +310,17 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
     expect(() => new HubSettings()).toThrow(/SECURITY REDLINE/);
     delete process.env["MEOWHUB_PROXY_ALLOW_REDIRECTS"];
 
-    // profile=PRODUCTION validates secrets strictly without mutating environment from "dev"
+    // profile=PRODUCTION promotes environment to "production" and validates distinct HITL/JWT secrets strictly
     const prodProfileCfg = new HubSettings({
       profile: RuntimeProfile.PRODUCTION,
       hmac_signing_secret: "K9x!mP2qR7vT4wZ8bN5cF1jL6hD3yQ0sA",
+      hitl_hmac_secret: "H7p@nR4sV9xB2dK6mQ1tW8zC3fG5jL0yP",
       vault_master_key_hex: "f4a19c8e7b2d50361a94e8c7b3f52019d6e4a8c2f1b73590e2c4a6d8b0f12345",
       admin_bearer_token: "Adm!9xQ2pL7vR4wZ8bN5cF1jM",
       scim_bearer_token: "Scm!8yW3qK6uS5xA9cP2dG4hN",
     });
     expect(prodProfileCfg.profile).toBe(RuntimeProfile.PRODUCTION);
-    expect(prodProfileCfg.environment).toBe("dev");
+    expect(prodProfileCfg.environment).toBe("production");
   });
 
   it("6. summarizeSession includes RESERVED USD, unknown principal throws AuthzDeniedError & subprocess handles signal/UTF-8/fallback", async () => {

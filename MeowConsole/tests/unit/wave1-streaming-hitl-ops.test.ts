@@ -6,6 +6,14 @@ import { POST as steerRunPost } from "@/app/api/runs/[runId]/steer/route";
 import { POST as resumeApprovalPost } from "@/app/api/approvals/[ticketId]/resume/route";
 import { POST as opsControlPost } from "@/app/api/ops/control/route";
 import { createSignedSessionToken, SESSION_COOKIE_NAME } from "@/server/auth/session";
+import {
+  computeVoiceActionDigest,
+  DEFAULT_MEOWHUB_HITL_HMAC_SECRET,
+  DEFAULT_MEOWVOICE_HITL_HMAC_SECRET,
+  signApprovalHmacArray,
+  verifyHmacUiChallenge,
+} from "@/server/crypto/receipts";
+import { sha256CanonicalHex } from "@/server/crypto/jcs";
 import { getConsoleRuntime } from "@/server/runtime";
 
 function sseStreamFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
@@ -366,11 +374,23 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
     ]);
   });
 
-  it("N1-4: captures upstream MeowVoice hmac_challenge & MeowHub hmac_signature from SSE and forwards them on resume", async () => {
-    const capturedVoiceChal = "eyJ0aWNrZXRJZCI6InRrdF92b2ljZV9uMTQifQ." + "c".repeat(64);
-    const capturedVoicePlanHash = "d".repeat(64);
-    const capturedHubSig = "e".repeat(64);
-    const capturedHubPlanHash = "f".repeat(64);
+  it("N1-4: mints cryptographically verifiable MeowVoice hmac_challenge & MeowHub hmac_signature when SSE omits raw secrets", async () => {
+    const voiceArgs = { utterance: "approve action", tenant_id: "tenant_default" };
+    const voiceActionDigest = computeVoiceActionDigest("submit_l2_action", voiceArgs);
+    const voicePlanHash = sha256CanonicalHex({
+      session_id: "vs_n14_1",
+      tool_call_id: "tc_voice_n14",
+      action_digest: voiceActionDigest,
+    });
+    const hubArgs = { release: "v1.0.0" };
+    const hubInputDigest = sha256CanonicalHex(hubArgs);
+    const hubActionDigest = computeVoiceActionDigest("deploy_prod_release", hubArgs);
+    const hubPlanHash = sha256CanonicalHex({
+      session_id: "mhs_n14_1",
+      tool_call_id: "tc_hub_n14",
+      action_digest: hubActionDigest,
+      assignment_version: 1,
+    });
 
     const approveCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -384,6 +404,7 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
         );
       }
       if (url.endsWith(":8030/v1/sessions/vs_n14_1/stream?once=true") && method === "GET") {
+        // Realistic MeowVoice SSE: does NOT leak `hmac_challenge` over SSE!
         const sse = sseStreamFromChunks([
           `event: approval_required\ndata: ${JSON.stringify({
             seq: 1,
@@ -392,9 +413,9 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
             payload: {
               ticket_id: "tkt_voice_n14",
               tool_name: "submit_l2_action",
-              plan_hash: capturedVoicePlanHash,
-              hmac_challenge: capturedVoiceChal,
-              args: { utterance: "approve action", tenant_id: "org-default" },
+              plan_hash: voicePlanHash,
+              action_digest: voiceActionDigest,
+              args: voiceArgs,
             },
           })}\n\n`,
         ]);
@@ -410,6 +431,7 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
         );
       }
       if (url.endsWith(":8040/v1/sessions/mhs_n14_1/stream") && method === "GET") {
+        // Realistic MeowHub SSE: does NOT leak `hmac_signature` over SSE!
         const sse = sseStreamFromChunks([
           `event: approval_required\ndata: ${JSON.stringify({
             seq: 1,
@@ -417,10 +439,12 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
             event_type: "approval_required",
             payload: {
               ticket_id: "tkt_hub_n14",
+              tool_call_id: "tc_hub_n14",
               tool_name: "deploy_prod_release",
-              plan_hash: capturedHubPlanHash,
-              hmac_signature: capturedHubSig,
-              args: { release: "v1.0.0" },
+              input_digest: hubInputDigest,
+              action_digest: hubActionDigest,
+              plan_hash: hubPlanHash,
+              args: hubArgs,
             },
           })}\n\n`,
         ]);
@@ -434,7 +458,7 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
           url,
           body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
         });
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, status: "approved" }), { status: 200 });
       }
       return new Response("unexpected", { status: 404 });
     });
@@ -501,24 +525,39 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
     );
     expect(hubResumeRes.status).toBe(200);
 
-    expect(approveCalls).toEqual([
+    expect(approveCalls).toHaveLength(2);
+    // Verify MeowVoice challenge validates against real MeowVoice digest & aligned HITL secret (NO 403 CONFUSED_DEPUTY_DIGEST_MISMATCH!)
+    const voiceCall = approveCalls[0]!;
+    expect(voiceCall.url).toBe("http://127.0.0.1:8030/v1/sessions/vs_n14_1/approve");
+    expect(voiceCall.body.ticket_id).toBe("tkt_voice_n14");
+    expect(voiceCall.body.decision).toBe("approved");
+    expect(voiceCall.body.expected_plan_hash).toBe(voicePlanHash);
+    const voiceVerify = verifyHmacUiChallenge(
+      String(voiceCall.body.hmac_challenge ?? ""),
+      DEFAULT_MEOWVOICE_HITL_HMAC_SECRET,
       {
-        url: "http://127.0.0.1:8030/v1/sessions/vs_n14_1/approve",
-        body: {
-          ticket_id: "tkt_voice_n14",
-          decision: "approved",
-          hmac_challenge: capturedVoiceChal,
-          expected_plan_hash: capturedVoicePlanHash,
-        },
+        ticketId: "tkt_voice_n14",
+        tenantId: "tenant_default",
+        actionDigest: voiceActionDigest,
+        expectedVersion: 1,
+        policyVersion: "v1",
       },
-      {
-        url: "http://127.0.0.1:8040/v1/sessions/mhs_n14_1/approve",
-        body: {
-          ticket_id: "tkt_hub_n14",
-          decision: "approved",
-          hmac_signature: capturedHubSig,
-        },
-      },
-    ]);
+    );
+    expect(voiceVerify.ok).toBe(true);
+
+    // Verify MeowHub signature matches real MeowHub injective JSON-array HMAC with dedicated MEOWHUB_HITL_HMAC_SECRET!
+    const hubCall = approveCalls[1]!;
+    expect(hubCall.url).toBe("http://127.0.0.1:8040/v1/sessions/mhs_n14_1/approve");
+    expect(hubCall.body.ticket_id).toBe("tkt_hub_n14");
+    expect(hubCall.body.decision).toBe("approved");
+    const expectedHubSig = signApprovalHmacArray({
+      hmacSecret: DEFAULT_MEOWHUB_HITL_HMAC_SECRET,
+      approvalId: "tkt_hub_n14",
+      toolCallId: "tc_hub_n14",
+      toolName: "deploy_prod_release",
+      inputDigest: hubInputDigest,
+      planHash: hubPlanHash,
+    });
+    expect(hubCall.body.hmac_signature).toBe(expectedHubSig);
   });
 });

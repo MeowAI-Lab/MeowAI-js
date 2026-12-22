@@ -25,6 +25,12 @@ export async function POST(
 
   const { runId } = await context.params;
   const runtimeSvc = getConsoleRuntime();
+  if (!runtimeSvc.canAccessRun(principal, runId)) {
+    return NextResponse.json(
+      { error: "RUN_NOT_FOUND", message: "Run not found in caller scope." },
+      { status: 404 },
+    );
+  }
   const activeRun = runtimeSvc.getActiveRun(runId, principal.tenantId);
   const aborted = runtimeSvc.abortRun(runId, principal.tenantId);
 

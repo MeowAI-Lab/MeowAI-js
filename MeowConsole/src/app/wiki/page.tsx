@@ -10,7 +10,8 @@
  * - Obsidian bidirectional sync status & 1-click `SKILL.md` Export Download
  */
 
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   BookMarked,
   CheckCircle2,
@@ -19,36 +20,67 @@ import {
   Network,
 } from "lucide-react";
 import type { WikiWorkbenchSnapshot } from "@/shared/protocol";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
 import { useTheme } from "@/components/ThemeProvider";
 
 type ViewTab = "page" | "graph" | "mindmap" | "timeline" | "cards" | "claims" | "tree";
 
-export default function WikiWorkbenchPage() {
+function WikiWorkbenchContent({ initialSlug }: { readonly initialSlug: string }) {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [data, setData] = useState<WikiWorkbenchSnapshot | null>(null);
-  const [activeSlug, setActiveSlug] = useState("");
+  const [activeSlug, setActiveSlug] = useState(initialSlug);
   const [viewTab, setViewTab] = useState<ViewTab>("page");
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    const authRes = await fetch("/api/auth/persona");
+    if (authRes.status === 401) {
+      setPrincipal(null);
+      setCsrfToken("");
+      setAuthRequired(true);
+      return;
+    }
+    if (authRes.ok) {
+      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+      setPrincipal(a.principal);
+      setCsrfToken(a.csrfToken);
+      setAuthRequired(false);
+    }
+    const wikiRes = await fetch("/api/wiki");
+    if (wikiRes.ok) {
+      const w = (await wikiRes.json()) as WikiWorkbenchSnapshot;
+      setData(w);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
     const run = async () => {
-      const [authRes, wikiRes] = await Promise.all([
-        fetch("/api/auth/persona"),
-        fetch("/api/wiki"),
-      ]);
+      const authRes = await fetch("/api/auth/persona");
       if (!active) return;
+      if (authRes.status === 401) {
+        if (active) {
+          setPrincipal(null);
+          setCsrfToken("");
+          setAuthRequired(true);
+        }
+        return;
+      }
       if (authRes.ok) {
         const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setAuthRequired(false);
         }
       }
+      const wikiRes = await fetch("/api/wiki");
+      if (!active) return;
       if (wikiRes.ok) {
         const w = (await wikiRes.json()) as WikiWorkbenchSnapshot;
         if (active) {
@@ -72,7 +104,20 @@ export default function WikiWorkbenchPage() {
       const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
       setPrincipal(d.principal);
       setCsrfToken(d.csrfToken);
+      setAuthRequired(false);
+      await loadAll();
     }
+  }
+
+  async function handleLogout() {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken },
+    });
+    setPrincipal(null);
+    setCsrfToken("");
+    setData(null);
+    setAuthRequired(true);
   }
 
   async function handleExportSkill() {
@@ -93,10 +138,21 @@ export default function WikiWorkbenchPage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
 
+      {authRequired ? (
+        <SignInGate
+          onAuthenticated={async ({ principal: p, csrfToken: c }) => {
+            setPrincipal(p);
+            setCsrfToken(c);
+            setAuthRequired(false);
+            await loadAll();
+          }}
+        />
+      ) : (
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -356,6 +412,27 @@ export default function WikiWorkbenchPage() {
           </div>
         )}
       </main>
+      )}
     </div>
+  );
+}
+
+function WikiWorkbenchQueryBridge() {
+  const searchParams = useSearchParams();
+  const slugFromQuery = searchParams.get("slug")?.trim() ?? "";
+  return <WikiWorkbenchContent key={slugFromQuery || "__default__"} initialSlug={slugFromQuery} />;
+}
+
+export default function WikiWorkbenchPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
+          正在加载 MeowWiki 工作台…
+        </div>
+      }
+    >
+      <WikiWorkbenchQueryBridge />
+    </Suspense>
   );
 }

@@ -222,7 +222,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
       }),
     ).toBe(false);
     expect(recordedCalls[0]).toEqual([
-      "meowflow:webhook:dedup:turn_async:call_async",
+      "meowflow:webhook:dedup:10:turn_async:10:call_async",
       "1",
       "EX",
       600,

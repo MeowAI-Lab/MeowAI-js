@@ -337,12 +337,21 @@ describe("Wave R3 P0 Security Hardening Regression Suite", () => {
     const forgedSig = createHmac("sha256", getSessionSecret()).update(forgedPayload).digest("hex");
     expect(verifySignedSessionToken(`${forgedPayload}.${forgedSig}`)).toBeNull();
 
-    // 5. Scoped meowhub auth: admin & approver get admin bearer; engineer gets signed `v1.*` bearer with aud="meowhub"!
+    // 5. Scoped meowhub auth: ONLY admin gets admin bearer; approver & engineer get signed `v1.*` bearer with aud="meowhub"!
     const hubAdmin = buildBackendAuthHeaders("meowhub", adminP);
     const hubApprover = buildBackendAuthHeaders("meowhub", approverP);
     const hubEng = buildBackendAuthHeaders("meowhub", engP);
     expect(hubAdmin.Authorization).toBe("Bearer meowhub-dev-admin-token");
-    expect(hubApprover.Authorization).toBe("Bearer meowhub-dev-admin-token");
+    expect(hubApprover.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    const [, approverPayloadB64] = hubApprover.Authorization!.slice(7).split(".") as [string, string, string];
+    const hubApproverClaims = JSON.parse(fromBase64UrlUnpadded(approverPayloadB64).toString("utf8")) as {
+      audience: string;
+      roles: string[];
+      tenant_id: string;
+    };
+    expect(hubApproverClaims.audience).toBe("meowhub");
+    expect(hubApproverClaims.roles).toEqual(approverP.roles);
+    expect(hubApproverClaims.roles).not.toContain("admin");
     expect(hubEng.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
     const [, engPayloadB64] = hubEng.Authorization!.slice(7).split(".") as [string, string, string];
     const hubClaims = JSON.parse(fromBase64UrlUnpadded(engPayloadB64).toString("utf8")) as {

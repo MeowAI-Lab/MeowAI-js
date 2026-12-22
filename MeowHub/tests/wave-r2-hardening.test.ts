@@ -100,12 +100,30 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
     });
 
     try {
-      // Untrusted Host & empty/whitespace Host -> 403 fail-closed
+      // K8s kubelet probes (/healthz, /readyz) are exempt from Host guard; API routes stay 403 fail-closed
       expect(
         (
           await proxy.inject({
             method: "GET",
             url: "/healthz",
+            headers: { host: "10.244.0.15:8041" },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await proxy.inject({
+            method: "GET",
+            url: "/readyz",
+            headers: { host: "10.244.0.15:8041" },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await proxy.inject({
+            method: "GET",
+            url: "/proxy/audit",
             headers: { host: "evil.attacker.tld:8041" },
           })
         ).statusCode,
@@ -114,7 +132,7 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
         (
           await proxy.inject({
             method: "GET",
-            url: "/healthz",
+            url: "/proxy/audit",
             headers: { host: "   " },
           })
         ).statusCode,
@@ -123,7 +141,7 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
         (
           await proxy.inject({
             method: "GET",
-            url: "/healthz",
+            url: "/proxy/audit",
             headers: { host: ":8041" },
           })
         ).statusCode,
@@ -393,7 +411,7 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
       }
 
       const validHmac = signApprovalHmacArray({
-        hmacSecret: settings.hmac_signing_secret,
+        hmacSecret: settings.hitl_hmac_secret,
         approvalId: String(ticket["ticket_id"]),
         toolCallId: String(ticket["tool_call_id"]),
         toolName: String(ticket["tool_name"]),
@@ -487,12 +505,21 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
       // Unused startup mcpServer property removed
       expect("mcpServer" in app).toBe(false);
 
-      // :8040 Host allowlist blocks untrusted & empty/whitespace Host headers
+      // :8040 Host allowlist exempts /healthz & /readyz for K8s probes, and blocks untrusted Host on API routes
       expect(
         (
           await app.inject({
             method: "GET",
             url: "/healthz",
+            headers: { host: "10.244.1.20:8040" },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/v1/sessions",
             headers: { host: "attacker.example:8040" },
           })
         ).statusCode,
@@ -501,7 +528,7 @@ describe("MeowHub Wave R2 Hardening Regressions (P0-1..P0-7 & P1)", () => {
         (
           await app.inject({
             method: "GET",
-            url: "/healthz",
+            url: "/v1/sessions",
             headers: { host: "   " },
           })
         ).statusCode,

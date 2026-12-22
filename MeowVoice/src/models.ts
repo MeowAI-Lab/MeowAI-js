@@ -328,7 +328,7 @@ export interface PendingApprovalRequest {
   readonly hmac_challenge: string;
   readonly expires_at: string;
   readonly voice_prompt: string;
-  status: "pending" | "approved" | "rejected" | "expired";
+  status: "pending" | "approved" | "rejected" | "expired" | "indeterminate";
 }
 
 export interface CallSessionSummary {

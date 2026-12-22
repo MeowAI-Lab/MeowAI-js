@@ -13,6 +13,7 @@ import { HubSettings } from "./config.js";
 import { CrossHarnessBenchmarkRunner } from "./evaluation/benchmark.js";
 import { HarnessKind, SandboxBackendKind } from "./models.js";
 import { createEgressProxyApp } from "./proxy/egress-app.js";
+import { MeowHubRuntime } from "./runtime.js";
 import { VERSION } from "./version.js";
 
 const USAGE_TEXT =
@@ -134,15 +135,22 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     const logger = configureRuntimeLogging("MeowHub");
     const host = parsed.host ?? settings.control_host;
-    const app = createControlApp();
+    const rt = new MeowHubRuntime(settings, { sync_external_proxy: true });
+    const app = createControlApp(rt);
     let shuttingDown = false;
     const shutdown = (signal: NodeJS.Signals) => {
       if (shuttingDown) return;
       shuttingDown = true;
       logger.info(`Received ${signal}; shutting down MeowHub control plane cleanly`);
-      void app.close().finally(() => {
-        process.exit(0);
-      });
+      void app
+        .close()
+        .finally(() => {
+          rt.close();
+          return rt.flushPendingProxyRevocations();
+        })
+        .finally(() => {
+          process.exit(0);
+        });
     };
     process.once("SIGINT", () => shutdown("SIGINT"));
     process.once("SIGTERM", () => shutdown("SIGTERM"));
@@ -161,8 +169,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     const logger = configureRuntimeLogging("MeowHubProxy");
     const host = parsed.host ?? settings.egress_proxy_host;
+    const proxyControlToken =
+      process.env["MEOWHUB_PROXY_CONTROL_TOKEN"]?.trim() || settings.admin_bearer_token;
     const app = createEgressProxyApp({
-      control_token: settings.admin_bearer_token,
+      control_token: proxyControlToken,
     });
     let shuttingDown = false;
     const shutdown = (signal: NodeJS.Signals) => {

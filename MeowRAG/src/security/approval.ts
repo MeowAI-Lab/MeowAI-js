@@ -354,7 +354,11 @@ export class ApprovalManager {
     },
   ): Promise<ApprovalTicket> {
     return this.withLock(() => {
-      const idemKey = `${ctx.tenant_id}\0${params.idempotencyKey}`;
+      const payloadSha = crypto
+        .createHash("sha256")
+        .update(canonicalizeJcsBytes(params.payload))
+        .digest("hex");
+      const idemKey = `${ctx.tenant_id}\0${ctx.user_id}\0${params.targetResourceId}\0${payloadSha}\0${params.idempotencyKey}`;
       const existing = this.byIdempotency.get(idemKey);
       if (existing) return existing;
       const ticket = createApprovalTicket({

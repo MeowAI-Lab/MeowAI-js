@@ -17,7 +17,7 @@ import {
 export const DBOS_PG16_SCHEMA_SQL = `
 -- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with full tenant RLS + Advisory Locks)
 CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
     parent_checkpoint_id TEXT,
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     channel_name TEXT NOT NULL,
     step INTEGER NOT NULL,
@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS idx_meowflow_delta_logs_tenant_thread
     ON meowflow_delta_logs (tenant_id, thread_id, channel_name, step);
 
 CREATE TABLE IF NOT EXISTS meowflow_outbox_idempotency (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     idempotency_key TEXT NOT NULL,
     action_digest TEXT NOT NULL,
     result_json JSONB NOT NULL,
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS meowflow_outbox_idempotency (
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_thread_blocks (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     reason TEXT NOT NULL,
     blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS meowflow_thread_blocks (
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_patched_markers (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     change_id TEXT NOT NULL,
     PRIMARY KEY(tenant_id, thread_id, change_id)
@@ -82,47 +82,49 @@ ALTER TABLE meowflow_checkpoints ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_checkpoints FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints;
 CREATE POLICY meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
 ALTER TABLE meowflow_checkpoint_writes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_checkpoint_writes FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes;
 CREATE POLICY meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
 ALTER TABLE meowflow_delta_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_delta_logs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs;
 CREATE POLICY meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
 ALTER TABLE meowflow_outbox_idempotency ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_outbox_idempotency FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency;
 CREATE POLICY meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
 ALTER TABLE meowflow_thread_blocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_thread_blocks FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks;
 CREATE POLICY meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
 ALTER TABLE meowflow_patched_markers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meowflow_patched_markers FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers;
 CREATE POLICY meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers
-    USING (tenant_id = current_setting('app.current_tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 `;
 
-export function pgAdvisoryLockKey(threadId: string): bigint {
-  const digest = crypto.createHash("sha256").update(threadId, "utf8").digest();
+export function pgAdvisoryLockKey(threadId: string, tenantId?: string): bigint {
+  const input =
+    tenantId !== undefined && tenantId.length > 0 ? `${tenantId}\0${threadId}` : threadId;
+  const digest = crypto.createHash("sha256").update(input, "utf8").digest();
   return digest.readBigInt64BE(0);
 }
 
@@ -130,6 +132,7 @@ export class DBOSPostgresRuntime implements DurableExecutionBackend {
   public readonly backend_name = "dbos_postgres";
   public readonly schema_sql = DBOS_PG16_SCHEMA_SQL;
   public readonly dsn: string | null;
+  public readonly tenant_id: string;
   private readonly clock: ClockPort;
   private readonly checkpoints = new Map<string, CheckpointRecord[]>();
   private readonly writes = new Map<string, Map<string, PendingWriteRecord>>();
@@ -138,13 +141,16 @@ export class DBOSPostgresRuntime implements DurableExecutionBackend {
   private readonly patches = new Map<string, Set<string>>();
   public readonly advisory_locks_acquired: bigint[] = [];
 
-  public constructor(options: { dsn?: string | null; clock?: ClockPort | null } = {}) {
+  public constructor(
+    options: { dsn?: string | null; tenantId?: string; clock?: ClockPort | null } = {},
+  ) {
     this.dsn = options.dsn ?? null;
+    this.tenant_id = options.tenantId ?? "tenant_default";
     this.clock = options.clock ?? new SystemClock();
   }
 
   private recordLock(threadId: string): bigint {
-    const key = pgAdvisoryLockKey(threadId);
+    const key = pgAdvisoryLockKey(`${this.tenant_id}\0${threadId}`);
     this.advisory_locks_acquired.push(key);
     return key;
   }
@@ -376,9 +382,21 @@ export class PostgresDbosStore {
     } = {},
   ) {
     this.dsn = dsn;
-    this.tenantId = options.tenantId ?? "tenant_default";
+    const resolvedTenant = (options.tenantId ?? "tenant_default").trim();
+    if (!resolvedTenant) {
+      throw new WorkflowBlockedError("PostgresDbosStore requires a non-empty tenantId.");
+    }
+    this.tenantId = resolvedTenant;
     this.poolMaxSize = options.poolMaxSize ?? 10;
     this.pool = options.pool ?? null;
+  }
+
+  private resolveTenantId(override?: string | null): string {
+    const tid = (override !== undefined && override !== null ? override : this.tenantId).trim();
+    if (!tid) {
+      throw new WorkflowBlockedError("PostgresDbosStore operation requires a non-empty tenantId.");
+    }
+    return tid;
   }
 
   public async open(): Promise<void> {
@@ -451,8 +469,8 @@ export class PostgresDbosStore {
     record: CheckpointRecord,
     options: { tenantId?: string | null } = {},
   ): Promise<void> {
-    const tid = options.tenantId ?? this.tenantId;
-    const lockKey = pgAdvisoryLockKey(record.thread_id).toString();
+    const tid = this.resolveTenantId(options.tenantId);
+    const lockKey = pgAdvisoryLockKey(`${tid}\0${record.thread_id}`).toString();
     await this.withTransaction(async (client) => {
       await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
       await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockKey]);
@@ -490,7 +508,7 @@ export class PostgresDbosStore {
     threadId: string;
     tenantId?: string | null;
   }): Promise<CheckpointRecord | null> {
-    const tid = options.tenantId ?? this.tenantId;
+    const tid = this.resolveTenantId(options.tenantId);
     return this.withTransaction(async (client) => {
       await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
       const res = await client.query(
@@ -548,7 +566,7 @@ export class PostgresDbosStore {
     result: Record<string, unknown>;
     tenantId?: string | null;
   }): Promise<boolean> {
-    const tid = options.tenantId ?? this.tenantId;
+    const tid = this.resolveTenantId(options.tenantId);
     return this.withTransaction(async (client) => {
       await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
       const res = await client.query(

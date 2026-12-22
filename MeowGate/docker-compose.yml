@@ -6,6 +6,7 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8095:8095"
     environment:
+      NODE_ENV: ${NODE_ENV:-development}
       MEOW_ENV: ${MEOW_ENV:-dev}
       MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
       MEOWGATE_SQLITE_PATH: /data/meowgate.db

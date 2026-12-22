@@ -768,13 +768,22 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
       plivo_auth_token: "P5#qX8nL3yS6wM4rK",
     });
 
-    // Missing sibling secrets in production -> fail-closed!
+    // Standalone production container boots cleanly without all 4 optional siblings,
+    // while failing closed eagerly when MEOWVOICE_REQUIRE_ALL_SIBLINGS=true OR lazily on live calls.
     delete process.env["MEOWWIKI_JWT_SECRET"];
     delete process.env["MEOWRAG_JWT_SECRET"];
     delete process.env["MEOWGATE_HMAC_SECRET"];
+    delete process.env["MEOWFLOW_HMAC_SECRET"];
+    delete process.env["MEOW_HMAC_SECRET"];
     delete process.env["MEOWFLOW_BEARER_TOKEN"];
     delete process.env["MEOWFLOW_DEV_TOKEN"];
-    expect(() => new SixSiblingClientHub(prodSettings)).toThrow(/FAIL_CLOSED_SECRET_VIOLATION/);
+    const standaloneHub = new SixSiblingClientHub(prodSettings);
+    await expect(standaloneHub.queryMeowwikiHotBrain("runbook")).rejects.toThrow(
+      /FAIL_CLOSED_SECRET_VIOLATION/,
+    );
+    expect(
+      () => new SixSiblingClientHub(prodSettings, { require_all_siblings: true }),
+    ).toThrow(/FAIL_CLOSED_SECRET_VIOLATION/);
 
     // Configure strong production sibling secrets
     process.env["MEOWWIKI_JWT_SECRET"] = "W7$kP9mR2xQ4nT8vL3jF6cZ1yH5bN0dE";

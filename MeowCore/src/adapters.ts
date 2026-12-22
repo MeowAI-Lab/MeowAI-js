@@ -298,7 +298,7 @@ class PooledHttpAdapter {
   protected async postJson(
     routePath: string,
     payload: Record<string, unknown>,
-    options: { applyTotalTimeout?: boolean } = {},
+    options: { applyTotalTimeout?: boolean; signal?: AbortSignal | null } = {},
   ): Promise<Response> {
     const client = this.getClient();
     const url = `${this.baseUrl()}${routePath}`;
@@ -320,10 +320,16 @@ class PooledHttpAdapter {
       body,
       dispatcher: client.dispatcher ?? undefined,
     };
-    if (options.applyTotalTimeout ?? true) {
-      fetchInit.signal = AbortSignal.timeout(
-        Math.max(100, Math.round(this.config.timeoutSeconds * 1000)),
-      );
+    const timeoutSignal =
+      options.applyTotalTimeout ?? true
+        ? AbortSignal.timeout(Math.max(100, Math.round(this.config.timeoutSeconds * 1000)))
+        : null;
+    if (options.signal && timeoutSignal) {
+      fetchInit.signal = AbortSignal.any([options.signal, timeoutSignal]);
+    } else if (options.signal) {
+      fetchInit.signal = options.signal;
+    } else if (timeoutSignal) {
+      fetchInit.signal = timeoutSignal;
     }
     const resp = await undiciFetch(url, fetchInit);
     return resp as unknown as Response;
@@ -353,25 +359,36 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
       tools?: ReadonlyArray<Record<string, unknown>> | null;
       toolChoice?: string | Record<string, unknown> | null;
       responseFormat?: Record<string, unknown> | null;
-      temperature?: number;
+      temperature?: number | null;
       maxTokens?: number | null;
+      maxCompletionTokens?: number | null;
       extraBody?: Record<string, unknown> | null;
+      signal?: AbortSignal | null;
     } = {},
   ): Promise<ChatCompletionResult> {
     const payload: Record<string, unknown> = {
       model: options.model ?? this.config.model,
       messages: [...messages],
-      temperature: options.temperature ?? 0.0,
       stream: false,
     };
+    if (options.temperature !== null) {
+      payload["temperature"] = options.temperature ?? 0.0;
+    }
     if (options.tools && options.tools.length > 0) payload["tools"] = [...options.tools];
     if (options.toolChoice != null) payload["tool_choice"] = options.toolChoice;
     if (options.responseFormat != null) payload["response_format"] = options.responseFormat;
-    if (options.maxTokens != null) payload["max_tokens"] = options.maxTokens;
+    if (options.maxCompletionTokens != null) {
+      payload["max_completion_tokens"] = options.maxCompletionTokens;
+    } else if (options.maxTokens != null) {
+      payload["max_tokens"] = options.maxTokens;
+    }
     if (options.extraBody) Object.assign(payload, options.extraBody);
 
-    // Non-streaming completion enforces wall-clock timeout via AbortSignal.timeout
-    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: true });
+    // Non-streaming completion enforces wall-clock timeout via AbortSignal.timeout (combined with caller signal)
+    const resp = await this.postJson("/chat/completions", payload, {
+      applyTotalTimeout: true,
+      signal: options.signal ?? null,
+    });
     if (resp.status >= 400) {
       const txt = await resp.text();
       throw new ModelAdapterError(`Chat completion HTTP ${resp.status}: ${txt.slice(0, 300)}`, {
@@ -503,21 +520,27 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
     messages: ReadonlyArray<Record<string, unknown>>,
     options: {
       model?: string | null;
-      temperature?: number;
+      temperature?: number | null;
       maxTokens?: number | null;
+      signal?: AbortSignal | null;
     } = {},
   ): AsyncGenerator<Record<string, unknown>, void, void> {
     const payload: Record<string, unknown> = {
       model: options.model ?? this.config.model,
       messages: [...messages],
-      temperature: options.temperature ?? 0.0,
       stream: true,
       stream_options: { include_usage: true },
     };
+    if (options.temperature !== null) {
+      payload["temperature"] = options.temperature ?? 0.0;
+    }
     if (options.maxTokens != null) payload["max_tokens"] = options.maxTokens;
 
-    // Non-streaming completion enforces wall-clock timeout via AbortSignal.timeout
-    const resp = await this.postJson("/chat/completions", payload, { applyTotalTimeout: true });
+    // Streaming relies on undici per-chunk headersTimeout/bodyTimeout instead of a hard wall-clock cutoff
+    const resp = await this.postJson("/chat/completions", payload, {
+      applyTotalTimeout: false,
+      signal: options.signal ?? null,
+    });
     if (resp.status >= 400) {
       const txt = await resp.text();
       throw new ModelAdapterError(`Streaming chat HTTP ${resp.status}: ${txt.slice(0, 300)}`, {

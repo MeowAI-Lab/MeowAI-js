@@ -5,9 +5,10 @@
 import crypto from "node:crypto";
 
 import type { RequestContext } from "../domain/context.js";
-import { TenantAccessDeniedError } from "../domain/errors.js";
+import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
 import { WikiShrinkViolationError, antiShrinkMerge } from "./compiler.js";
 import {
+  HumanLockedBlockViolationError,
   type RawSource,
   type WikiPageRecord,
   type WikiPageStatus,
@@ -101,6 +102,29 @@ export function intersectAclRoleSets(aclSets: ReadonlyArray<ReadonlySet<string>>
   return [...restrictedIntersection].sort();
 }
 
+export function buildAclSlugSuffix(aclRoles: ReadonlySet<string>): string {
+  if (aclRoles.has("public")) {
+    return "";
+  }
+  const sortedRoles = [...aclRoles].sort();
+  if (sortedRoles.length === 0) {
+    return "";
+  }
+  const prefix = sortedRoles
+    .slice(0, 2)
+    .map((r) => slugifySegment(r))
+    .join("_");
+  if (sortedRoles.length <= 2) {
+    return `--${prefix}`;
+  }
+  const digest = crypto
+    .createHash("sha256")
+    .update(JSON.stringify(sortedRoles), "utf8")
+    .digest("hex")
+    .slice(0, 6);
+  return `--${prefix}-${digest}`;
+}
+
 export class WikiIngestEngine {
   private readonly store: SQLiteWikiStore;
   private readonly maxLines: number;
@@ -154,12 +178,8 @@ export class WikiIngestEngine {
     let conflictsDetected = 0;
     const sourceSlug = `sources/${slugifySegment(savedRaw.source_id)}`;
 
-    const isRestrictedSource = !savedRaw.acl_roles.has("public");
     const sortedRoles = [...savedRaw.acl_roles].sort();
-    const aclSuffix =
-      isRestrictedSource && sortedRoles.length > 0
-        ? `--${sortedRoles.slice(0, 2).join("_")}`
-        : "";
+    const aclSuffix = buildAclSlugSuffix(savedRaw.acl_roles);
 
     // Step 2: Compile 1:1 `sources/<id>` summary page
     const entityLinks = entityTargets.map((e) => `entities/${slugifySegment(e)}${aclSuffix}`);
@@ -459,76 +479,115 @@ export class WikiIngestEngine {
 
     const recompilePages = [...res.recompile_candidates];
     const rebuiltPages: string[] = [];
-    const survivingSources = await this.store.listRawSources(ctx);
+    const manualRecompilePages: string[] = [];
 
     for (const slug of recompilePages) {
       const existingPage = await this.store.getPage(ctx, slug);
       let reviewAcl = existingPage ? [...existingPage.frontmatter.acl_roles] : retractedAcl;
+      let manualReason: string | null = null;
+
       if (existingPage !== null) {
-        const entityTokens = [
-          existingPage.frontmatter.title,
-          ...existingPage.frontmatter.aliases,
-        ];
-        const primaryToken =
-          existingPage.frontmatter.aliases[0] ?? slug.split("/").pop() ?? slug;
-        const rebuiltSections: string[] = [];
-        const survivingRels: string[] = [];
-        const survivingTags = new Set<string>();
-        const survivingAclSets: ReadonlySet<string>[] = [];
-
-        for (const src of survivingSources) {
-          const matching = src.content
-            .split(/\r?\n/)
-            .filter((ln) => ln.trim().length > 0 && entityTokens.some((tok) => tok && ln.includes(tok)))
-            .map((ln) => `- [src] ${ln.trim()} (来源: \`${src.rel_path}\`)`);
-          if (matching.length > 0) {
-            const srcSlug = `sources/${slugifySegment(src.source_id)}`;
-            rebuiltSections.push(
-              `### 来自 [[${srcSlug}|${src.title}]] 的已核验事实\n${matching.join("\n")}`,
-            );
-            survivingRels.push(src.rel_path);
-            survivingTags.add(src.category);
-            survivingAclSets.push(src.acl_roles);
+        const contribSourceIds = await this.store.listContributingSourceIds(ctx, slug);
+        const survivingForSlug: RawSource[] = [];
+        let hasUnauthorizedContributor = false;
+        for (const sid of contribSourceIds) {
+          const src = await this.store.getRawSource(ctx, sid);
+          if (src === null) {
+            hasUnauthorizedContributor = true;
+            break;
           }
+          survivingForSlug.push(src);
         }
 
-        if (rebuiltSections.length > 0) {
-          const computedAcl = intersectAclRoleSets(survivingAclSets);
-          reviewAcl = computedAcl;
-          const rebuiltBody =
-            `# ${primaryToken}\n\n` +
-            "## 已核验原文事实 ([src])\n\n" +
-            rebuiltSections.join("\n\n");
-          const rebuiltFm = {
-            ...existingPage.frontmatter,
-            sources: [...new Set(survivingRels)].sort(),
-            tags:
-              survivingTags.size > 0
-                ? [...survivingTags].sort()
-                : existingPage.frontmatter.tags,
-            acl_roles: computedAcl,
-            status: "active" as const,
-            last_verified: new Date(),
-          };
-          try {
-            await this.store.savePage(
-              createWikiPageRecord({
-                frontmatter: rebuiltFm,
-                body: normalizeMermaidBlocks(rebuiltBody),
-              }),
-              {
-                expectedVersion: existingPage.frontmatter.version,
-                reason: `retract_rebuild:${sourceId}`,
-                authorId: ctx.user_id,
-                allowHumanOverride: false,
-                callerCtx: ctx,
-              },
-            );
-            rebuiltPages.push(slug);
-          } catch {
-            // Preserve human-locked or conflicted page for manual recompilation
+        if (hasUnauthorizedContributor) {
+          manualReason = "surviving_contributor_requires_higher_acl";
+        } else if (survivingForSlug.length > 0) {
+          const entityTokens = [
+            existingPage.frontmatter.title,
+            ...existingPage.frontmatter.aliases,
+          ];
+          const primaryToken =
+            existingPage.frontmatter.aliases[0] ?? slug.split("/").pop() ?? slug;
+          const rebuiltSections: string[] = [];
+          const survivingRels: string[] = [];
+          const survivingTags = new Set<string>();
+          const survivingAclSets: ReadonlySet<string>[] = [];
+
+          for (const src of survivingForSlug) {
+            const matching = src.content
+              .split(/\r?\n/)
+              .filter(
+                (ln) => ln.trim().length > 0 && entityTokens.some((tok) => tok && ln.includes(tok)),
+              )
+              .map((ln) => `- [src] ${ln.trim()} (来源: \`${src.rel_path}\`)`);
+            if (matching.length > 0) {
+              const srcSlug = `sources/${slugifySegment(src.source_id)}`;
+              rebuiltSections.push(
+                `### 来自 [[${srcSlug}|${src.title}]] 的已核验事实\n${matching.join("\n")}`,
+              );
+              survivingRels.push(src.rel_path);
+              survivingTags.add(src.category);
+              survivingAclSets.push(src.acl_roles);
+            }
+          }
+
+          if (rebuiltSections.length > 0) {
+            const computedAcl = intersectAclRoleSets(survivingAclSets);
+            reviewAcl = computedAcl;
+            const rebuiltBody =
+              `# ${primaryToken}\n\n` +
+              "## 已核验原文事实 ([src])\n\n" +
+              rebuiltSections.join("\n\n");
+            const rebuiltFm = {
+              ...existingPage.frontmatter,
+              sources: [...new Set(survivingRels)].sort(),
+              tags:
+                survivingTags.size > 0
+                  ? [...survivingTags].sort()
+                  : existingPage.frontmatter.tags,
+              acl_roles: computedAcl,
+              status: "active" as const,
+              last_verified: new Date(),
+            };
+            try {
+              await this.store.savePage(
+                createWikiPageRecord({
+                  frontmatter: rebuiltFm,
+                  body: normalizeMermaidBlocks(rebuiltBody),
+                }),
+                {
+                  expectedVersion: existingPage.frontmatter.version,
+                  reason: `retract_rebuild:${sourceId}`,
+                  authorId: ctx.user_id,
+                  allowHumanOverride: false,
+                  callerCtx: ctx,
+                },
+              );
+              rebuiltPages.push(slug);
+            } catch (err) {
+              if (err instanceof TenantAccessDeniedError) {
+                throw err;
+              }
+              if (
+                err instanceof OptimisticLockConflictError ||
+                err instanceof HumanLockedBlockViolationError
+              ) {
+                manualReason = "human_locked";
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            manualReason = "no_matching_surviving_lines";
           }
         }
+      } else {
+        manualReason = "page_not_accessible_to_caller";
+      }
+
+      const wasRebuilt = rebuiltPages.includes(slug);
+      if (!wasRebuilt) {
+        manualRecompilePages.push(slug);
       }
 
       await this.store.createReview(
@@ -536,10 +595,10 @@ export class WikiIngestEngine {
           tenant_id: ctx.tenant_id,
           kind: "stale",
           slug,
-          severity: rebuiltPages.includes(slug) ? "LOW" : "MEDIUM",
-          summary: rebuiltPages.includes(slug)
-            ? `Source '${sourceId}' was retracted; page '${slug}' was automatically rebuilt from surviving sources.`
-            : `Source '${sourceId}' was retracted; page '${slug}' requires manual recompilation.`,
+          severity: wasRebuilt ? "LOW" : "MEDIUM",
+          summary: wasRebuilt
+            ? `[retract_rebuilt] Source '${sourceId}' was retracted; page '${slug}' was automatically rebuilt from surviving sources.`
+            : `[retract_manual_recompile:${manualReason ?? "manual"}] Source '${sourceId}' was retracted; page '${slug}' requires manual recompilation.`,
           acl_roles: reviewAcl,
         }),
       );
@@ -549,7 +608,7 @@ export class WikiIngestEngine {
       createWikiLogEntry({
         tenant_id: ctx.tenant_id,
         operation: "retract",
-        summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${recompilePages.length}, rebuilt=${rebuiltPages.length})`,
+        summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${recompilePages.length}, rebuilt=${rebuiltPages.length}, manual=${manualRecompilePages.length})`,
         affected_slugs: [...deletedPages, ...recompilePages],
         acl_roles: retractedAcl,
       }),
@@ -561,6 +620,7 @@ export class WikiIngestEngine {
       deleted_pages: deletedPages,
       recompile_pages: recompilePages,
       rebuilt_pages: rebuiltPages,
+      manual_recompile_pages: manualRecompilePages,
     };
   }
 }

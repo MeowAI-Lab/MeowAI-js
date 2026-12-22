@@ -1,9 +1,17 @@
+# MeowGate Kubernetes Manifest
+# Required Kubernetes Secret `meowgate-secrets` keys:
+#   MEOWGATE_HMAC_SECRET (>=32B), MEOWGATE_ADMIN_TOKEN (>=24B), MEOW_METRICS_BEARER_TOKEN
+#   Optional: REDIS_URL, OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: meowgate
+  labels:
+    app: meowgate
 spec:
-  replicas: 2
+  # Single replica when backed by local SQLite batch journal (`/data/meowgate.db`).
+  # Scale >1 only with external shared batch/rate-limit persistence (Redis + shared DB).
+  replicas: 1
   selector:
     matchLabels:
       app: meowgate
@@ -16,13 +24,19 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
         fsGroup: 10001
       containers:
         - name: meowgate
           image: meowai/meowgate:0.1.0
           ports:
             - containerPort: 8095
+          envFrom:
+            - secretRef:
+                name: meowgate-secrets
           env:
+            - name: MEOWGATE_ENVIRONMENT
+              value: "production"
             - name: MEOWGATE_SQLITE_PATH
               value: /data/meowgate.db
           securityContext:
@@ -39,12 +53,18 @@ spec:
             httpGet:
               path: /readyz
               port: 8095
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8095
+              httpHeaders:
+                - name: Host
+                  value: localhost
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:
@@ -59,24 +79,3 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
----
-# Scale on in-flight concurrency / queue depth / P95 latency — NEVER CPU HPA for I/O-bound LLM workers!
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: meowgate-concurrency-hpa
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: meowgate
-  minReplicas: 2
-  maxReplicas: 20
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: meowgate_inflight_requests
-        target:
-          type: AverageValue
-          averageValue: "12"

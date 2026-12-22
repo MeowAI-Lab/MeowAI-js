@@ -11,6 +11,7 @@ import {
   parseEnvIntStrict,
   parseEnvStringList,
   Rational,
+  resolveStrictEnvironment,
   validateProductionSecret,
 } from "@meowai/core";
 
@@ -264,9 +265,14 @@ export class VoiceSettings extends MeowBaseSettings {
       throw new Error(`INVALID_ENV_PORT:MEOWVOICE_PORT=${String(port)}`);
     }
 
-    const envName = init.environment ?? baseEnv.environment ?? "dev";
-    const secretValidationEnv =
-      profile === RuntimeProfile.PRODUCTION ? "production" : envName;
+    const strictEnv = resolveStrictEnvironment("MEOWVOICE", env, {
+      explicitEnvironment: init.environment ?? null,
+      fallbackToMeow: true,
+    });
+    const effectiveEnv =
+      profile === RuntimeProfile.PRODUCTION && isDevEnvironment(strictEnv)
+        ? "production"
+        : strictEnv;
     const telemetryPrivacy =
       init.telemetry_privacy_mode ?? baseEnv.telemetry_privacy_mode ?? "metadata_only";
     const llmMaxRetries =
@@ -284,19 +290,19 @@ export class VoiceSettings extends MeowBaseSettings {
     const hitlSecret =
       init.hitl_hmac_secret ??
       env["MEOWVOICE_HITL_HMAC_SECRET"] ??
-      "meowconsole-dev-hmac-secret-change-in-prod";
+      "meowvoice-dev-hitl-hmac-secret-32bytes!!";
     const explicitHmacSecret = init.hmac_secret ?? baseEnv.hmac_secret;
     const superHmacSecret =
       explicitHmacSecret !== undefined
         ? explicitHmacSecret
-        : isDevEnvironment(envName) && hitlSecret.length < 32
+        : isDevEnvironment(effectiveEnv) && hitlSecret.length < 32
           ? undefined
           : hitlSecret;
 
     super({
       ...baseEnv,
       service_name: init.service_name ?? baseEnv.service_name ?? "meowvoice",
-      environment: envName,
+      environment: effectiveEnv,
       telemetry_privacy_mode: telemetryPrivacy,
       inner_llm_max_retries: init.inner_llm_max_retries ?? baseEnv.inner_llm_max_retries ?? 0,
       cors_allowed_origins: init.cors_allowed_origins ?? baseEnv.cors_allowed_origins,
@@ -451,6 +457,7 @@ export class VoiceSettings extends MeowBaseSettings {
     this.auth_bearer_token =
       init.auth_bearer_token ??
       env["MEOWVOICE_AUTH_BEARER_TOKEN"] ??
+      env["MEOWVOICE_BEARER_TOKEN"] ??
       "meowvoice-dev-token";
     this.admin_bearer_token =
       init.admin_bearer_token ??
@@ -480,27 +487,27 @@ export class VoiceSettings extends MeowBaseSettings {
 
     validateProductionSecret(this.hitl_hmac_secret, {
       fieldName: "hitl_hmac_secret",
-      environment: secretValidationEnv,
+      environment: effectiveEnv,
       minLength: 32,
     });
     validateProductionSecret(this.auth_bearer_token, {
       fieldName: "auth_bearer_token",
-      environment: secretValidationEnv,
+      environment: effectiveEnv,
       minLength: 24,
     });
     validateProductionSecret(this.admin_bearer_token, {
       fieldName: "admin_bearer_token",
-      environment: secretValidationEnv,
+      environment: effectiveEnv,
       minLength: 24,
     });
     validateProductionSecret(this.twilio_auth_token, {
       fieldName: "twilio_auth_token",
-      environment: secretValidationEnv,
+      environment: effectiveEnv,
       minLength: 16,
     });
     validateProductionSecret(this.plivo_auth_token, {
       fieldName: "plivo_auth_token",
-      environment: secretValidationEnv,
+      environment: effectiveEnv,
       minLength: 16,
     });
 
