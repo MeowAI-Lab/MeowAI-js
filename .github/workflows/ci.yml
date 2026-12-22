@@ -17,7 +17,7 @@ jobs:
     name: Strict Zero-Example & Single-Repo Isolation Purity Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -28,7 +28,7 @@ jobs:
     name: Supply-Chain Audit & Secret Hygiene Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install and run open-source Gitleaks CLI (no org license required)
@@ -55,7 +55,7 @@ jobs:
     name: Domain-Agnostic Golden Eval-Gate (pass@1 & pass^k)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -90,7 +90,7 @@ jobs:
             peers: "ioredis@^5.6.0"
             verify_imports: "ioredis"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -138,7 +138,7 @@ jobs:
           - MeowHub
           - MeowConsole
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
