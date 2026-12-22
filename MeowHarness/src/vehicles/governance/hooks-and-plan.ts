@@ -56,8 +56,8 @@ export type HookHandlerFn = (
 export function escapeHookContext(rawText: string): string {
   return rawText
     .replace(/&/g, "&amp;")
-    .replace(/<hook_context>/g, "&lt;hook_context&gt;")
-    .replace(/<\/hook_context>/g, "&lt;/hook_context&gt;");
+    .replace(/<hook_context>/gi, "&lt;hook_context&gt;")
+    .replace(/<\/hook_context>/gi, "&lt;/hook_context&gt;");
 }
 
 interface RegisteredHook {
@@ -113,6 +113,10 @@ export class HookEngine {
       (options.sqlitePath ? new SqliteTombstoneRecordStore(options.sqlitePath) : null);
   }
 
+  public resetRunState(): void {
+    this.stop_blocks_count = 0;
+  }
+
   public close(): void {
     if (this.ownsStore && this.store !== null) {
       this.store.close();
@@ -152,17 +156,13 @@ export class HookEngine {
       if (this.postToolTombstones.has(dedupCallId)) {
         return [];
       }
-      if (this.store !== null) {
-        const newlyMarked = this.store.markDedupOnce({
-          namespace: "post_tool_use",
-          markerId: dedupCallId,
-        });
-        if (!newlyMarked) {
-          this.postToolTombstones.add(dedupCallId);
-          return [];
-        }
+      if (
+        this.store !== null &&
+        this.store.hasDedupMarker({ namespace: "post_tool_use", markerId: dedupCallId })
+      ) {
+        this.postToolTombstones.add(dedupCallId);
+        return [];
       }
-      this.postToolTombstones.add(dedupCallId);
     }
 
     const outcomes: HookOutcome[] = [];
@@ -186,6 +186,9 @@ export class HookEngine {
           }
           continue;
         }
+        if (hook.on_failure === "warn") {
+          continue;
+        }
         throw err;
       }
       hook.fired = true;
@@ -196,6 +199,16 @@ export class HookEngine {
         throw new HookBlockedError(hook.hook_id, outcome.stderr);
       }
       outcomes.push(outcome);
+    }
+
+    if (event === HookEvent.POST_TOOL_USE && dedupCallId) {
+      if (this.store !== null) {
+        this.store.markDedupOnce({
+          namespace: "post_tool_use",
+          markerId: dedupCallId,
+        });
+      }
+      this.postToolTombstones.add(dedupCallId);
     }
     return outcomes;
   }

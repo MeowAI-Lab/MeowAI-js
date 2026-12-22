@@ -51,7 +51,33 @@
      */
     function injectInnerCsp(html) {
       const cspMeta = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';" />';
-      const rawTextTags = new Set(["title", "style", "textarea", "script", "xmp"]);
+      const rawTextTags = new Set([
+        "title",
+        "style",
+        "textarea",
+        "script",
+        "xmp",
+        "noscript",
+        "iframe",
+        "noembed",
+        "noframes",
+        "plaintext",
+      ]);
+      const headAllowedTags = new Set([
+        "html",
+        "head",
+        "base",
+        "basefont",
+        "bgsound",
+        "link",
+        "meta",
+        "title",
+        "noscript",
+        "noframes",
+        "style",
+        "script",
+        "template",
+      ]);
       const len = html.length;
       let i = 0;
       let doctypeEnd = -1;
@@ -125,6 +151,11 @@
           }
           if (tagName === "html" && htmlOpenEnd === -1) {
             htmlOpenEnd = tagEnd;
+          }
+          // Stop searching once <body> or any body-opening element is encountered:
+          // browsers ignore CSP <meta> tags placed inside <body>, so fall through to prepend before <body>!
+          if (tagName === "body" || tagName === "plaintext" || !headAllowedTags.has(tagName)) {
+            break;
           }
           if (rawTextTags.has(tagName)) {
             const closeRe = new RegExp("<\\/" + tagName + "(?:\\s[^>]*)?>", "gi");

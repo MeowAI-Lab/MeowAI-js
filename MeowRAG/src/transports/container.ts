@@ -63,6 +63,7 @@ import { RuntimeControlPlane } from "../security/kill-switch.js";
 import { DualEndPIIGateway } from "../security/pii.js";
 import { LightweightGraphRAGRetriever } from "../storage/adapters/graph-rag.js";
 import { PageIndexTreeRetriever } from "../storage/adapters/page-index.js";
+import { LocalFileBlobSpillStore } from "../storage/blob/local-blob.js";
 import {
   InMemoryBlobSpillStore,
   InMemoryEventStore,
@@ -141,9 +142,11 @@ export function createSessionRecord(input: {
 
 export class SessionStore {
   private readonly sessions = new Map<string, SessionRecord>();
+  private readonly maxSessions: number;
   private conn: DatabaseSync | null = null;
 
-  public constructor(options: { sqlitePath?: string | null } = {}) {
+  public constructor(options: { sqlitePath?: string | null; maxSessions?: number } = {}) {
+    this.maxSessions = Math.max(16, Math.trunc(options.maxSessions ?? 2000));
     if (options.sqlitePath) {
       const pathStr = options.sqlitePath;
       if (pathStr !== ":memory:") {
@@ -229,8 +232,17 @@ export class SessionStore {
       title: title.slice(0, 80),
     });
     this.sessions.set(this.key(ctx.tenant_id, rec.session_id), rec);
+    this.evictOldestSessionsIfNeeded();
     this.persist(rec);
     return rec;
+  }
+
+  private evictOldestSessionsIfNeeded(): void {
+    while (this.sessions.size > this.maxSessions) {
+      const oldest = this.sessions.keys().next();
+      if (oldest.done) break;
+      this.sessions.delete(oldest.value);
+    }
   }
 
   public appendTurn(ctx: RequestContext, sessionId: string, turn: SessionTurn): SessionRecord {
@@ -287,6 +299,7 @@ export class SessionStore {
       })),
     });
     this.sessions.set(this.key(ctx.tenant_id, forked.session_id), forked);
+    this.evictOldestSessionsIfNeeded();
     this.persist(forked);
     return forked;
   }
@@ -412,10 +425,14 @@ export class ActiveRunRegistry {
   }
 
   public pushSteer(runId: string, instruction: string): number {
+    const MAX_STEERS_PER_RUN = 16;
     let q = this.steerQueues.get(runId);
     if (!q) {
       q = [];
       this.steerQueues.set(runId, q);
+    }
+    if (q.length >= MAX_STEERS_PER_RUN) {
+      q.shift();
     }
     q.push(instruction);
     return q.length;
@@ -751,73 +768,94 @@ export class ServiceContainer {
 
     if (cfg.database_url) {
       const pg = new PostgresKnowledgeStore(cfg.database_url);
-      await pg.open();
-      if (options.ensurePgSchema) {
-        await pg.ensureSchema();
-      }
+      let eventStore: EventStore | null = null;
+      try {
+        await pg.open();
+        if (options.ensurePgSchema) {
+          await pg.ensureSchema();
+        }
 
-      const eventStore: EventStore = cfg.redis_url
-        ? await RedisEventStore.fromUrl(cfg.redis_url)
-        : new InMemoryEventStore();
+        eventStore = cfg.redis_url
+          ? await RedisEventStore.fromUrl(cfg.redis_url)
+          : new InMemoryEventStore();
 
-      let model: ModelProvider;
-      let embedding: EmbeddingProvider;
-      let reranker: RerankerProvider;
-      if (resolveLlmProviderMode() === "openai_compat") {
-        const llmCfg = OpenAICompatibleConfig.fromEnv();
-        model = new OpenAICompatibleRAGModel(llmCfg);
-        embedding = new OpenAICompatibleRAGEmbedding(llmCfg);
-        reranker = llmCfg.rerankBaseUrl
-          ? new HttpRAGReranker(llmCfg)
-          : new MockRerankerProvider();
-      } else {
-        model = new MockLLMProvider();
-        embedding = new MockEmbeddingProvider();
-        reranker = new MockRerankerProvider();
-      }
+        let model: ModelProvider;
+        let embedding: EmbeddingProvider;
+        let reranker: RerankerProvider;
+        if (resolveLlmProviderMode() === "openai_compat") {
+          const llmCfg = OpenAICompatibleConfig.fromEnv();
+          model = new OpenAICompatibleRAGModel(llmCfg);
+          embedding = new OpenAICompatibleRAGEmbedding(llmCfg);
+          reranker = llmCfg.rerankBaseUrl
+            ? new HttpRAGReranker(llmCfg)
+            : new MockRerankerProvider();
+        } else {
+          model = new MockLLMProvider();
+          embedding = new MockEmbeddingProvider();
+          reranker = new MockRerankerProvider();
+        }
 
-      const control = new RuntimeControlPlane();
-      const sqlTrack = new SafeReadOnlySQLTrack({ seedRows: [] });
-      let aux: GraphOrTreeRetrieverProtocol | null = null;
-      if (effectiveAux === "graph_rag") {
-        aux = new LightweightGraphRAGRetriever();
-      } else if (effectiveAux === "page_index") {
-        aux = new PageIndexTreeRetriever();
-      } else if (effectiveAux === "wiki_hot_brain" && cfg.meowwiki_url) {
-        aux = new RemoteWikiHotBrainClient({
-          wikiBaseUrl: cfg.meowwiki_url,
-          wikiJwtSecret: resolveJwtSecret({
-            envVarName: "MEOWWIKI_JWT_SECRET",
-            devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
-            environment: cfg.environment,
-          }),
+        const control = new RuntimeControlPlane();
+        const sqlTrack = new SafeReadOnlySQLTrack({ seedRows: [] });
+        let aux: GraphOrTreeRetrieverProtocol | null = null;
+        if (effectiveAux === "graph_rag") {
+          aux = new LightweightGraphRAGRetriever();
+        } else if (effectiveAux === "page_index") {
+          aux = new PageIndexTreeRetriever();
+        } else if (effectiveAux === "wiki_hot_brain" && cfg.meowwiki_url) {
+          aux = new RemoteWikiHotBrainClient({
+            wikiBaseUrl: cfg.meowwiki_url,
+            wikiJwtSecret: resolveJwtSecret({
+              envVarName: "MEOWWIKI_JWT_SECRET",
+              devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+              environment: cfg.environment,
+            }),
+          });
+        }
+
+        const plugins = createOptionalPluginRegistry({
+          wiki_compiler: null,
+          graph_or_tree_retriever: aux,
+          heavy_document_parser: buildDocumentParserFromEnv(),
+          sql_track: sqlTrack,
         });
-      }
 
-      const plugins = createOptionalPluginRegistry({
-        wiki_compiler: null,
-        graph_or_tree_retriever: aux,
-        heavy_document_parser: buildDocumentParserFromEnv(),
-        sql_track: sqlTrack,
-      });
+        const durableSqlitePath =
+          cfg.sqlite_path && cfg.sqlite_path !== ":memory:" ? cfg.sqlite_path : null;
+        const spillDir =
+          process.env["MEOWRAG_SPILL_DIR"]?.trim() ||
+          (durableSqlitePath ? path.join(path.dirname(durableSqlitePath), ".meowrag_spills") : null);
+        const spillStore: BlobSpillStore = spillDir
+          ? new LocalFileBlobSpillStore(spillDir)
+          : new InMemoryBlobSpillStore();
+        const memoryStore = new PersistentMemoryStore(durableSqlitePath ?? ":memory:");
+        const sessions = new SessionStore({ sqlitePath: durableSqlitePath });
 
-      return new ServiceContainer({
-        docStore: pg,
-        vectorIndex: pg,
-        spillStore: new InMemoryBlobSpillStore(),
-        eventStore,
-        llm: model,
-        embedding,
-        reranker,
-        memoryStore: new PersistentMemoryStore(":memory:"),
-        controlPlane: control,
-        approvalManager: new ApprovalManager({
-          registry: new RAGPinnedKeyRegistry(),
+        return new ServiceContainer({
+          docStore: pg,
+          vectorIndex: pg,
+          spillStore,
+          eventStore,
+          llm: model,
+          embedding,
+          reranker,
+          memoryStore,
+          sessionStore: sessions,
           controlPlane: control,
-        }),
-        sqlTrack,
-        plugins,
-      });
+          approvalManager: new ApprovalManager({
+            registry: new RAGPinnedKeyRegistry(),
+            controlPlane: control,
+          }),
+          sqlTrack,
+          plugins,
+        });
+      } catch (err) {
+        if (eventStore && "close" in eventStore && typeof eventStore.close === "function") {
+          await (eventStore as { close: () => Promise<void> }).close().catch(() => undefined);
+        }
+        await pg.close().catch(() => undefined);
+        throw err;
+      }
     }
 
     return ServiceContainer.createLocalOffline({
@@ -841,8 +879,13 @@ export class ServiceContainer {
     });
     const route = this.router.route(ctx, req.question, { corpusVersion: this.corpus_version });
 
-    // 0-Token Entity-Guarded Public FAQ Short-Circuit
-    if (route.route === "faq_cache_hit" && route.matched_faq !== null) {
+    // 0-Token Entity-Guarded Public FAQ Short-Circuit (skip when caller supplied category or metadata filters)
+    if (
+      route.route === "faq_cache_hit" &&
+      route.matched_faq !== null &&
+      req.category_filter === null &&
+      req.metadata_filter === null
+    ) {
       await this.event_store.append(ctx.run_id, "plan_updated", { route: "faq_cache_hit" });
       if (emitCompleted) {
         await this.event_store.append(ctx.run_id, "completed", {
@@ -866,7 +909,13 @@ export class ServiceContainer {
       };
     }
 
-    return runWithRequestContext(ctx, () => this.harness.run(req, { emitCompleted, signal }));
+    return runWithRequestContext(ctx, () =>
+      this.harness.run(req, {
+        emitCompleted,
+        signal,
+        drainSteers: () => this.active_runs.drainSteers(ctx.run_id),
+      }),
+    );
   }
 
   public async shutdown(): Promise<void> {

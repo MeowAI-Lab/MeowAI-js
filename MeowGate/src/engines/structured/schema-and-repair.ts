@@ -75,7 +75,7 @@ export function toolFreeSettings(
     const nested = cleaned[nestedKey];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) {
       const rec = nested as Record<string, unknown>;
-      for (const key of ["tools", "tool_choice", "mcp_servers"]) {
+      for (const key of ["tools", "tool_choice", "mcp_servers", "functions", "function_call"]) {
         delete rec[key];
       }
     }

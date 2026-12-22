@@ -30,6 +30,7 @@ export interface ClientPrincipal {
 interface TopNavBarProps {
   readonly principal: ClientPrincipal | null;
   readonly onSwitchPersona: (persona: "engineer" | "approver" | "admin") => Promise<void>;
+  readonly devPersonaSwitchEnabled?: boolean;
   readonly onLogout?: () => Promise<void>;
   readonly theme: "dark" | "light";
   readonly onToggleTheme: () => void;
@@ -42,6 +43,7 @@ interface TopNavBarProps {
 export function TopNavBar({
   principal,
   onSwitchPersona,
+  devPersonaSwitchEnabled = false,
   onLogout,
   theme,
   onToggleTheme,
@@ -124,30 +126,42 @@ export function TopNavBar({
             )}
           </div>
 
-          {/* Dev Persona Role Switcher (real HttpOnly Cookie + SoD testing) */}
-          <label className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200">
-            <UserCheck className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-            <span className="sr-only">切换角色</span>
-            <select
-              aria-label="切换登录角色"
-              data-testid="persona-switcher"
-              value={activePersona}
-              onChange={(e) =>
-                void onSwitchPersona(e.target.value as "engineer" | "approver" | "admin")
-              }
-              className="bg-transparent text-xs text-slate-100 focus:outline-none"
-            >
-              <option value="engineer" className="bg-slate-900">
-                林工 (engineer)
-              </option>
-              <option value="approver" className="bg-slate-900">
-                陈总监 (approver · SoD)
-              </option>
-              <option value="admin" className="bg-slate-900">
-                运维管理员 (admin)
-              </option>
-            </select>
-          </label>
+          {/* Dev Persona Role Switcher (only shown when explicitly enabled by server!) */}
+          {devPersonaSwitchEnabled ? (
+            <label className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200">
+              <UserCheck className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              <span className="sr-only">切换角色</span>
+              <select
+                aria-label="切换登录角色"
+                data-testid="persona-switcher"
+                value={activePersona}
+                onChange={(e) =>
+                  void onSwitchPersona(e.target.value as "engineer" | "approver" | "admin")
+                }
+                className="bg-transparent text-xs text-slate-100 focus:outline-none"
+              >
+                <option value="engineer" className="bg-slate-900">
+                  林工 (engineer)
+                </option>
+                <option value="approver" className="bg-slate-900">
+                  陈总监 (approver · SoD)
+                </option>
+                <option value="admin" className="bg-slate-900">
+                  运维管理员 (admin)
+                </option>
+              </select>
+            </label>
+          ) : (
+            principal && (
+              <span
+                data-testid="active-principal-badge"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300"
+              >
+                <UserCheck className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                <span>{principal.displayName}</span>
+              </span>
+            )
+          )}
 
           {principal && onLogout && (
             <button

@@ -381,31 +381,39 @@ export class ModelContextHandleRegistry {
   private readonly byId = new Map<string, string>();
 
   public register(item: EvidenceItem): string {
-    const existing = this.byId.get(item.evidence_id);
+    const scopedId = `${item.tenant_id}\0${item.evidence_id}`;
+    const existing = this.byId.get(scopedId);
     if (existing !== undefined) {
       return existing;
     }
     const handle = `chunk://${this.byHandle.size + 1}`;
     this.byHandle.set(handle, item);
-    this.byId.set(item.evidence_id, handle);
+    this.byId.set(scopedId, handle);
     return handle;
   }
 
-  public resolve(handle: string): EvidenceItem {
+  public resolve(handle: string, options: { tenantId?: string | null } = {}): EvidenceItem {
     const item = this.byHandle.get(handle);
     if (!item) {
       throw new PolicyDeniedError(`Unknown handle '${handle}'`, { ruleId: "UNKNOWN_HANDLE" });
+    }
+    if (options.tenantId && item.tenant_id !== options.tenantId) {
+      throw new PolicyDeniedError(`Cross-tenant handle '${handle}' denied`, {
+        ruleId: "CROSS_TENANT_HANDLE",
+      });
     }
     return item;
   }
 
   public verifyCitations(
     text: string,
-    options: { requiredQuotes?: readonly string[] } = {},
+    options: { requiredQuotes?: readonly string[]; tenantId?: string | null } = {},
   ): readonly [string, string[]] {
+    const tenantId = options.tenantId ?? null;
     const violations: string[] = [];
     const cleaned = text.replace(CITATION_RE, (full, handle: string) => {
-      if (!this.byHandle.has(handle)) {
+      const item = this.byHandle.get(handle);
+      if (!item || (tenantId !== null && item.tenant_id !== tenantId)) {
         violations.push(`Fabricated citation ${handle}`);
         return "[UNVERIFIED_CITATION_STRIPPED]";
       }
@@ -414,6 +422,7 @@ export class ModelContextHandleRegistry {
     const requiredQuotes = options.requiredQuotes ?? [];
     if (requiredQuotes.length > 0) {
       const corpus = [...this.byHandle.values()]
+        .filter((it) => tenantId === null || it.tenant_id === tenantId)
         .map((it) => it.verbatim_text.normalize("NFKC").toLowerCase())
         .join("\n");
       for (const q of requiredQuotes) {

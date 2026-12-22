@@ -12,7 +12,7 @@ import {
 import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
 import { assertNoDirectInjection } from "../security/injection.js";
 import { DualEndPIIGateway } from "../security/pii.js";
-import { slugifySegment } from "./ingest.js";
+import { deriveConservativeCallerAcl, intersectAclRoleSets, slugifySegment } from "./ingest.js";
 import {
   type WikiPageRecord,
   createWikiFrontmatter,
@@ -253,40 +253,52 @@ export class WikiQueryEngine {
     },
   ): Promise<Record<string, unknown>> {
     const autoPublish = options.autoPublish ?? false;
+    const safeTitle = (await this.pii.redactForLlm(options.title)).redacted_text
+      .replace(/[\r\n]+/g, " ")
+      .trim() || "Untitled Synthesis";
+    const safeQuestion = (await this.pii.redactForLlm(options.question)).redacted_text.trim();
+    const safeQuestionSingleLine = safeQuestion.replace(/[\r\n]+/g, " ").trim();
     const safeAnswer = (await this.pii.redactForLlm(options.answer)).redacted_text;
-    const slugTail = slugifySegment(options.title);
+    const slugTail = slugifySegment(safeTitle);
     const slug = `syntheses/${slugTail.slice(0, 80)}`;
 
     const collectedSources = new Set<string>();
     const validLinks: string[] = [];
+    const sourceAclSets: ReadonlySet<string>[] = [];
     for (const s of options.sourceSlugs) {
       const p = await this.store.getPage(ctx, s);
       if (p !== null) {
         validLinks.push(p.frontmatter.slug);
+        sourceAclSets.push(new Set(p.frontmatter.acl_roles));
         for (const src of p.frontmatter.sources) {
           collectedSources.add(src);
         }
       }
     }
 
+    const derivedAclRoles =
+      sourceAclSets.length > 0
+        ? intersectAclRoleSets(sourceAclSets)
+        : deriveConservativeCallerAcl(ctx);
+
     const linksMd = validLinks.length > 0 ? validLinks.map((s) => `[[${s}]]`).join(", ") : "无";
     const body =
-      `# ${options.title}\n\n` +
-      `## 原始问题\n${options.question.trim()}\n\n` +
+      `# ${safeTitle}\n\n` +
+      `## 原始问题\n${safeQuestion}\n\n` +
       `## 综合结论 ([inferred])\n${safeAnswer.trim()}\n\n` +
       `## 引用 Wiki 页面\n- [inferred] 参考页面：${linksMd}\n`;
 
     const fm = createWikiFrontmatter({
       slug,
-      title: options.title,
+      title: safeTitle,
       type: "synthesis",
-      summary: `问答沉淀：${options.question.slice(0, 40)}`,
+      summary: `问答沉淀：${safeQuestionSingleLine.slice(0, 40)}`,
       tags: ["synthesis", "file-back"],
       status: autoPublish ? "active" : "draft",
       confidence: validLinks.length > 0 ? "high" : "medium",
       sources: [...collectedSources].sort(),
       tenant_id: ctx.tenant_id,
-      acl_roles: [...ctx.acl_roles].sort(),
+      acl_roles: derivedAclRoles,
     });
     const saved = await this.store.savePage(createWikiPageRecord({ frontmatter: fm, body }), {
       reason: "file_back_synthesis",
@@ -302,7 +314,7 @@ export class WikiQueryEngine {
           kind: "edit_proposal",
           slug: saved.frontmatter.slug,
           severity: "LOW",
-          summary: `问答沉淀待审发布：${options.title}`,
+          summary: `问答沉淀待审发布：${safeTitle}`,
           diff_preview: safeAnswer.slice(0, 300),
           acl_roles: fm.acl_roles,
         }),
@@ -314,7 +326,7 @@ export class WikiQueryEngine {
       createWikiLogEntry({
         tenant_id: ctx.tenant_id,
         operation: "file_back",
-        summary: `Filed synthesis '${options.title}' (status=${saved.frontmatter.status})`,
+        summary: `Filed synthesis '${safeTitle}' (status=${saved.frontmatter.status})`,
         affected_slugs: [saved.frontmatter.slug],
         acl_roles: fm.acl_roles,
       }),

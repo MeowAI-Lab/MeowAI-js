@@ -291,10 +291,16 @@ export class IsolatedMediaWorker {
       this.inflightPackets = Math.max(0, this.inflightPackets - 1);
       this.inflightBytes = Math.max(0, this.inflightBytes - payloadLen);
       if (shouldAutoRecycle && !this.closed && this.inflightPackets === 0) {
-        this.recycleIfIdle();
+        const nowMs = Date.now();
+        if (nowMs - this.lastRecycleAtMs >= this.recycleCooldownMs) {
+          this.recycleIfIdle();
+        }
       }
     }
   }
+
+  private lastRecycleAtMs = 0;
+  private readonly recycleCooldownMs = 30_000;
 
   public recycleIfIdle(): boolean {
     if (this.closed || this.inflightPackets > 0) return false;
@@ -304,6 +310,7 @@ export class IsolatedMediaWorker {
       w.unref();
       void w.terminate().catch(() => undefined);
     }
+    this.lastRecycleAtMs = Date.now();
     this.recycledCount += 1;
     return true;
   }

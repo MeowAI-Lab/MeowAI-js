@@ -14,14 +14,14 @@ WORKDIR /workspace/MeowHub
 COPY MeowHub/package.json MeowHub/package-lock.json MeowHub/tsconfig.json MeowHub/README.md ./
 COPY MeowHub/src ./src
 RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
-    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
+    && npm install --save-prod --no-package-lock --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 
 ENV NODE_ENV=production \
     MEOWHUB_CONTROL_HOST=0.0.0.0 \
     MEOWHUB_CONTROL_PORT=8040 \
-    MEOWHUB_EGRESS_PROXY_HOST=0.0.0.0 \
+    MEOWHUB_EGRESS_PROXY_HOST=127.0.0.1 \
     MEOWHUB_EGRESS_PROXY_PORT=8041
 
 RUN groupadd -g 10001 meowhub && useradd -u 10001 -g 10001 -m meowhub \

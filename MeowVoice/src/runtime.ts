@@ -3,9 +3,9 @@
  */
 
 import crypto from "node:crypto";
-import { isDevEnvironment } from "@meowai/core";
+import { isDevEnvironment, Rational } from "@meowai/core";
 
-import { pcm16RmsLevel, synthesizeSinePcm16 } from "./codecs/audio.js";
+import { convertAudioBytes, pcm16RmsLevel, synthesizeSinePcm16 } from "./codecs/audio.js";
 import { VideoFrameSampler } from "./codecs/video.js";
 import { EngineMode, RuntimeProfile, VoiceSettings } from "./config.js";
 import { AntiMuteAudioCompactor } from "./context/compactor.js";
@@ -197,15 +197,23 @@ export class MeowVoiceRuntime {
     });
 
     this._redis_store = options.redis_session_store ?? null;
+    this._redis_disabled = options.redis_session_store === null;
     this._owns_redis_store =
-      options.redis_session_store == null && Boolean(this.settings.redis_url);
+      options.redis_session_store === undefined && Boolean(this.settings.redis_url);
   }
+
+  private readonly _redis_disabled: boolean;
+  private _redis_last_fail_ms = 0;
+  private readonly _redis_retry_cooldown_ms = 10_000;
 
   public get active_session_count(): number {
     return this._sessions.size;
   }
 
   private async resolveRedisStore(): Promise<RedisVoiceSessionStore | null> {
+    if (this._redis_disabled) {
+      return null;
+    }
     if (this._redis_store !== null) {
       return this._redis_store;
     }
@@ -213,12 +221,23 @@ export class MeowVoiceRuntime {
       return null;
     }
     if (!this._redis_store_init) {
+      if (
+        this._redis_last_fail_ms > 0 &&
+        Date.now() - this._redis_last_fail_ms < this._redis_retry_cooldown_ms
+      ) {
+        return null;
+      }
       this._redis_store_init = RedisVoiceSessionStore.fromUrl(this.settings.redis_url)
         .then((store) => {
           this._redis_store = store;
+          this._redis_last_fail_ms = 0;
           return store;
         })
-        .catch(() => null);
+        .catch(() => {
+          this._redis_store_init = null;
+          this._redis_last_fail_ms = Date.now();
+          return null;
+        });
     }
     return this._redis_store_init;
   }
@@ -227,6 +246,10 @@ export class MeowVoiceRuntime {
     const store = await this.resolveRedisStore();
     if (!store) return;
     try {
+      const pendingApprovals = this.approval_bridge.listPending(ctx.session_id).map((t) => ({
+        ...t,
+        args: { ...t.args },
+      }));
       await store.saveSession(ctx.session_id, {
         session_id: ctx.session_id,
         tenant_id: ctx.tenant_id,
@@ -237,6 +260,8 @@ export class MeowVoiceRuntime {
         replica_id: this.settings.replica_id,
         status: ctx.status,
         revision,
+        spent_usd_fraction: ctx.budget.spent_usd.toString(),
+        pending_approvals: pendingApprovals,
         created_at: ctx.created_at,
         updated_at: utcNowIso(),
       });
@@ -374,6 +399,7 @@ export class MeowVoiceRuntime {
       session_id: sid,
       disclosure_enabled: this.settings.ai_voice_disclosure_enabled,
       watermark_enabled: this.settings.watermark_enabled,
+      watermark_label: this.domain_config.watermark_label,
       inference_geo: this.settings.inference_geo,
       zero_data_retention: this.settings.zero_data_retention,
     });
@@ -481,6 +507,25 @@ export class MeowVoiceRuntime {
       status,
       created_at: createdAt,
     });
+    if (typeof snap["spent_usd_fraction"] === "string" && snap["spent_usd_fraction"].trim()) {
+      try {
+        hydrated.budget.spent_usd = Rational.fromString(snap["spent_usd_fraction"].trim());
+      } catch {
+        // Ignore malformed hydrated spend string
+      }
+    }
+    if (Array.isArray(snap["pending_approvals"])) {
+      for (const rawTicket of snap["pending_approvals"]) {
+        if (
+          rawTicket !== null &&
+          typeof rawTicket === "object" &&
+          typeof (rawTicket as Record<string, unknown>)["ticket_id"] === "string" &&
+          typeof (rawTicket as Record<string, unknown>)["session_id"] === "string"
+        ) {
+          this.approval_bridge.hydrateTicket(rawTicket as PendingApprovalRequest);
+        }
+      }
+    }
     this._sessions.set(sessionId, hydrated);
     await this.session_registry.claimSession(sessionId, { replica_id: this.settings.replica_id });
     await this.dst_store.getOrCreate(sessionId, { tenantId, initialRevision: revision });
@@ -508,6 +553,16 @@ export class MeowVoiceRuntime {
         codec: AudioCodec.PCM16,
         sample_rate_hz: ctx.audio_format.sample_rate_hz,
       });
+    // Mute privacy redline: NEVER record or transcode live mic bytes while muted/terminated
+    if (ctx.mute.is_muted || ctx.mute.session_terminated) {
+      return Object.freeze({
+        data: Buffer.alloc(0),
+        rms_level: 0.0,
+        dst_format: dstFmt,
+        worker_rss_mb: 0.0,
+        recycling_recommended: false,
+      });
+    }
     const transcoded = await this.media_worker.transcode(audioBytes, srcFmt, dstFmt);
     ctx.pci_gate.writeRecordingChunk(transcoded.data);
     return transcoded;
@@ -531,6 +586,13 @@ export class MeowVoiceRuntime {
         blocked: true,
         reason: "KILL_SWITCH_GLOBAL_ACTIVE",
         spoken_text: "当前语音服务已进入应急保护模式，正在为您转接人工坐席。",
+      };
+    }
+    if (ctx.direction === "outbound" && !this.kill_switch.state.allowOutboundOrL2Writes()) {
+      return {
+        blocked: true,
+        reason: "KILL_SWITCH_OUTBOUND_PAUSED",
+        spoken_text: "当前外呼服务已暂停，正在为您结束通话。",
       };
     }
 
@@ -557,17 +619,38 @@ export class MeowVoiceRuntime {
     // 3. Persist monotonic revision ONCE BEFORE backend work (Ch13 §13.2)
     const revision = await this.dst_store.persistRevisionBump(sessionId);
     let rawAudio: Buffer;
-    if (input.user_audio && input.user_audio.length > 0) {
+    const isMuted = ctx.mute.is_muted || ctx.mute.session_terminated;
+    if (isMuted) {
+      rawAudio = Buffer.alloc(ctx.audio_format.bytesForMs(320.0));
+    } else if (input.user_audio && input.user_audio.length > 0) {
       const transcoded = await this.media_worker.transcode(
         input.user_audio,
         input.user_audio_format ?? ctx.audio_format,
         ctx.audio_format,
       );
       rawAudio = transcoded.data;
-    } else {
+    } else if (ctx.audio_format.codec === AudioCodec.PCM16) {
       rawAudio = synthesizeSinePcm16(320.0, { sampleRateHz: ctx.audio_format.sample_rate_hz });
+    } else if (
+      ctx.audio_format.codec === AudioCodec.G711_ULAW ||
+      ctx.audio_format.codec === AudioCodec.G711_ALAW
+    ) {
+      const pcm = synthesizeSinePcm16(320.0, { sampleRateHz: ctx.audio_format.sample_rate_hz });
+      rawAudio = convertAudioBytes(
+        pcm,
+        new AudioFormat({
+          codec: AudioCodec.PCM16,
+          sample_rate_hz: ctx.audio_format.sample_rate_hz,
+          channels: ctx.audio_format.channels,
+        }),
+        ctx.audio_format,
+      );
+    } else {
+      rawAudio = Buffer.alloc(ctx.audio_format.bytesForMs(320.0));
     }
-    ctx.pci_gate.writeRecordingChunk(rawAudio);
+    if (!isMuted) {
+      ctx.pci_gate.writeRecordingChunk(rawAudio);
+    }
 
     // 4. Outbound hybrid funnel fast path
     if (ctx.engine_mode === EngineMode.OUTBOUND_HYBRID_FUNNEL) {
@@ -639,6 +722,7 @@ export class MeowVoiceRuntime {
     const citations: Array<Record<string, unknown>> = [];
     let pendingApproval: PendingApprovalRequest | null = null;
     let toolMs = 0.0;
+    let staleDiscarded = false;
 
     if (
       ctx.engine_mode === EngineMode.DUAL_BRAIN_DELEGATION ||
@@ -679,8 +763,9 @@ export class MeowVoiceRuntime {
         requireEchoBrief: requiresL2,
         existingRevision: revision,
       });
+      staleDiscarded = Boolean(deleg.stale_discarded);
 
-      if (deleg.backend_result) {
+      if (!staleDiscarded && deleg.backend_result) {
         toolMs = Number(deleg.backend_result["tool_ms"] ?? 0.0);
         const wikiObj = deleg.backend_result["wiki"] as Record<string, unknown> | undefined;
         const ragObj = deleg.backend_result["rag"] as Record<string, unknown> | undefined;
@@ -697,7 +782,7 @@ export class MeowVoiceRuntime {
       }
 
       // L2 cryptographic approval trigger for high-risk voice actions (NEVER emit hmac_challenge!)
-      if (requiresL2 && this.kill_switch.state.allowOutboundOrL2Writes()) {
+      if (!staleDiscarded && requiresL2 && this.kill_switch.state.allowOutboundOrL2Writes()) {
         pendingApproval = this.approval_bridge.createApprovalTicket({
           session_id: sessionId,
           tenant_id: ctx.tenant_id,
@@ -732,17 +817,20 @@ export class MeowVoiceRuntime {
     }
 
     // 9. Complete prior turn playback item (prevents tracker memory leak) & register new outbound audio
-    if (ctx.playback.active_item_id && ctx.playback.active_item_id !== engineOut.item_id) {
-      ctx.playback.completeItem(ctx.playback.active_item_id);
-    }
     const outAudioBytes = Buffer.concat(engineOut.audio_chunks.map((c) => c.data));
-    const emittedMarks = ctx.playback.registerSentAudio({
-      itemId: engineOut.item_id,
-      contentIndex: engineOut.content_index,
-      audioBytes: outAudioBytes,
-      audioFormat: ctx.audio_format,
-      transcriptDelta: spokenText,
-    });
+    let emittedMarks: string[] = [];
+    if (!staleDiscarded) {
+      if (ctx.playback.active_item_id && ctx.playback.active_item_id !== engineOut.item_id) {
+        ctx.playback.completeItem(ctx.playback.active_item_id);
+      }
+      emittedMarks = ctx.playback.registerSentAudio({
+        itemId: engineOut.item_id,
+        contentIndex: engineOut.content_index,
+        audioBytes: outAudioBytes,
+        audioFormat: ctx.audio_format,
+        transcriptDelta: spokenText,
+      });
+    }
     ctx.audio_budget.append({
       itemId: engineOut.item_id,
       direction: "output",
@@ -1019,18 +1107,29 @@ export class MeowVoiceRuntime {
       };
     }
 
-    const flowRes = await this.siblings.executeMeowflowSop({
-      session_id: sessionId,
-      tenant_id: ctx.tenant_id,
-      action: ticket.tool_name,
-      args: ticket.args,
-      approved: true,
-    });
+    let flowRes;
+    try {
+      flowRes = await this.siblings.executeMeowflowSop({
+        session_id: sessionId,
+        tenant_id: ctx.tenant_id,
+        action: ticket.tool_name,
+        args: ticket.args,
+        approved: true,
+      });
+    } catch (err) {
+      this.approval_bridge.commitTicketStatus(ticket.ticket_id, "indeterminate");
+      ctx.status = "awaiting_approval";
+      const rev = await this.dst_store.currentRevision(sessionId);
+      await this.syncSessionToRedis(ctx, rev);
+      throw err;
+    }
 
     if (!flowRes.ok) {
       // Do NOT commit ticket.status = "approved" when downstream SOP fails; mark indeterminate & resolvable.
       this.approval_bridge.commitTicketStatus(ticket.ticket_id, "indeterminate");
       ctx.status = "awaiting_approval";
+      const rev = await this.dst_store.currentRevision(sessionId);
+      await this.syncSessionToRedis(ctx, rev);
       return {
         ok: false,
         code: "SIBLING_EXECUTION_FAILED",

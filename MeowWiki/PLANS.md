@@ -11,4 +11,4 @@
 - [x] **M3.2**：`SQLiteWikiStore` (`node:sqlite` WAL+FTS5 + CJK + ACL 预过滤)、`PostgresWikiStore` (PG16 FTS+RLS+Advisory Lock)、`ObsidianVaultSync`。
 - [x] **M3.3**：`KnowledgeWikiCompiler`、`WikiIngestEngine`、`WikiSearchEngine`、`WikiQueryEngine`、`WikiLinter`、`WikiDreamingEngine`、`WikiMultiViewCompiler`、`exportWikiSkillZip`、`evaluateWikiFiveKpis`。
 - [x] **M3.4**：`WikiService`、Fastify v5 `/v1/wiki/*` REST、Stateless MCP Server (`/mcp` & `mcp-stdio`)、`MeowWikiClient` SDK、`RemoteRagFallbackClient`、CLI 与生产部署资产。
-- [x] **M3.5**：10 套单元/集成/安全回归测试（20 用例）全量通过与 `verify_all.sh kb` 跨仓门禁验收。
+- [x] **M3.5**：13 套单元/集成/安全回归测试全量通过与 `verify_all.sh kb` 跨仓门禁验收。

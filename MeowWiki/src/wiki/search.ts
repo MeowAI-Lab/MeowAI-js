@@ -225,18 +225,23 @@ export class WikiSearchEngine {
   public async grepPages(
     ctx: RequestContext,
     pattern: string,
-    options: { limit?: number } = {},
+    options: { limit?: number; maxGrepMs?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
-    const limit = options.limit ?? 20;
+    const limit = Math.max(1, Math.min(100, options.limit ?? 20));
+    const maxGrepMs = Math.max(50, options.maxGrepMs ?? 2000);
     validateSafeRegex(pattern);
     const compiled = new RegExp(pattern, "i");
     const pages = await this.store.listPages(ctx);
     const matches: Array<Record<string, unknown>> = [];
     let scanned = 0;
+    const deadline = Date.now() + maxGrepMs;
 
     for (const p of pages) {
       const lines = splitLines(p.markdown);
       for (let i = 0; i < lines.length; i += 1) {
+        if (Date.now() > deadline) {
+          return matches;
+        }
         const line = lines[i] ?? "";
         scanned += Buffer.byteLength(line, "utf8");
         if (scanned > 1_048_576) {

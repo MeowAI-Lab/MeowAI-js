@@ -63,6 +63,12 @@ export class MandatoryVerifierGate implements VerifierProtocol {
     this.require_only_when_mutated = options.requireOnlyWhenMutated ?? true;
   }
 
+  public resetRunState(): void {
+    this.attempts = 0;
+    this.same_failure_streak = 0;
+    this.lastFailureSig = "";
+  }
+
   public async verify(options: {
     workspaceMutated: boolean;
     messages: readonly Message[];

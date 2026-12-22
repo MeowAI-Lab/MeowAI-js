@@ -309,11 +309,21 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
       expect(vClaims.roles).not.toContain("admin");
     }
 
-    // MeowHub: admin receives MEOWHUB_ADMIN_BEARER_TOKEN; approver receives scoped `v1.*` (never admin!)
+    // P0-05: MeowHub ALWAYS receives a signed `v1.*` Bearer token carrying caller's actual tenant_id & roles
+    // (including "admin" for admins, avoiding static admin_bearer_token's hardcoded org-default mismatch!)
     const hubHeaders = buildBackendAuthHeaders("meowhub", adminPrincipal);
-    expect(hubHeaders.Authorization).toBe(
-      `Bearer ${process.env.MEOWHUB_ADMIN_BEARER_TOKEN || process.env.MEOWHUB_ADMIN_TOKEN || "meowhub-dev-admin-token"}`,
-    );
+    expect(hubHeaders.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    const [, hubAdminPayloadB64] = hubHeaders.Authorization!.slice(7).split(".") as [string, string, string];
+    const hubAdminClaims = JSON.parse(fromBase64UrlUnpadded(hubAdminPayloadB64).toString("utf8")) as {
+      audience: string;
+      tenant_id: string;
+      user_id: string;
+      roles: string[];
+    };
+    expect(hubAdminClaims.audience).toBe("meowhub");
+    expect(hubAdminClaims.tenant_id).toBe(adminPrincipal.tenantId);
+    expect(hubAdminClaims.user_id).toBe(adminPrincipal.userId);
+    expect(hubAdminClaims.roles).toContain("admin");
     const hubApproverHeaders = buildBackendAuthHeaders("meowhub", approverPrincipal);
     expect(hubApproverHeaders.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
   });

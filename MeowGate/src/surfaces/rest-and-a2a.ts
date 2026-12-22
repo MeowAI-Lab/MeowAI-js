@@ -19,7 +19,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ZodError, z } from "zod";
 
 import { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET } from "../constants.js";
-import { MeowGateError } from "../domain/errors.js";
+import { MeowGateError, TenantAccessDeniedError } from "../domain/errors.js";
 import {
   FailMode,
   type Principal,
@@ -61,6 +61,7 @@ const GuardActionApiRequestSchema = z
     proposed_args: z.record(z.string(), z.unknown()).optional().default({}),
     risk_tier: z.enum(RiskTier).nullable().optional().default(null),
     fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
+    run_id: z.string().min(1).max(128).optional(),
   })
   .strict();
 
@@ -71,6 +72,7 @@ const JudgeApiRequestSchema = z
     expected_reference: z.string().nullable().optional().default(null),
     trailing_cache_prefix: z.string().nullable().optional().default(null),
     stop_gate: z.boolean().optional().default(false),
+    run_id: z.string().min(1).max(128).optional(),
   })
   .strict();
 
@@ -437,6 +439,7 @@ export function registerGateRestRoutes(
       principal,
       riskTier: body.risk_tier,
       failMode: body.fail_mode,
+      runId: body.run_id,
       traceparent: headerStr(request.headers, "traceparent"),
     });
     reply.header("traceparent", childTp);
@@ -454,6 +457,7 @@ export function registerGateRestRoutes(
       expectedReference: body.expected_reference,
       trailingCachePrefix: body.trailing_cache_prefix,
       stopGate: body.stop_gate,
+      runId: body.run_id,
       traceparent: headerStr(request.headers, "traceparent"),
     });
     reply.header("traceparent", childTp);
@@ -493,7 +497,10 @@ export function registerGateRestRoutes(
           tenantId: principal.tenant_id,
         });
       } catch (err) {
-        if (err instanceof Error && err.message.startsWith("Unknown batch_id")) {
+        if (
+          err instanceof TenantAccessDeniedError ||
+          (err instanceof Error && err.message.startsWith("Unknown batch_id"))
+        ) {
           return reply.code(404).send({ detail: `Batch '${batchId}' not found.` });
         }
         throw err;

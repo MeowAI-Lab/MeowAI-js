@@ -337,11 +337,22 @@ describe("Wave R3 P0 Security Hardening Regression Suite", () => {
     const forgedSig = createHmac("sha256", getSessionSecret()).update(forgedPayload).digest("hex");
     expect(verifySignedSessionToken(`${forgedPayload}.${forgedSig}`)).toBeNull();
 
-    // 5. Scoped meowhub auth: ONLY admin gets admin bearer; approver & engineer get signed `v1.*` bearer with aud="meowhub"!
+    // 5. P0-05 Scoped meowhub auth: ALL roles (including admin!) receive signed `v1.*` bearer with aud="meowhub" and caller's real tenant_id!
     const hubAdmin = buildBackendAuthHeaders("meowhub", adminP);
     const hubApprover = buildBackendAuthHeaders("meowhub", approverP);
     const hubEng = buildBackendAuthHeaders("meowhub", engP);
-    expect(hubAdmin.Authorization).toBe("Bearer meowhub-dev-admin-token");
+    expect(hubAdmin.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    const [, adminPayloadB64] = hubAdmin.Authorization!.slice(7).split(".") as [string, string, string];
+    const hubAdminClaims = JSON.parse(fromBase64UrlUnpadded(adminPayloadB64).toString("utf8")) as {
+      audience: string;
+      roles: string[];
+      tenant_id: string;
+      user_id: string;
+    };
+    expect(hubAdminClaims.audience).toBe("meowhub");
+    expect(hubAdminClaims.roles).toContain("admin");
+    expect(hubAdminClaims.tenant_id).toBe(adminP.tenantId);
+    expect(hubAdminClaims.user_id).toBe(adminP.userId);
     expect(hubApprover.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
     const [, approverPayloadB64] = hubApprover.Authorization!.slice(7).split(".") as [string, string, string];
     const hubApproverClaims = JSON.parse(fromBase64UrlUnpadded(approverPayloadB64).toString("utf8")) as {
@@ -612,11 +623,11 @@ describe("Wave R3 P0 Security Hardening Regression Suite", () => {
     const rt = getConsoleRuntime();
     const { token: approverTok, principal: approverP } = createSignedSessionToken("approver");
 
-    // 1. Unsupported `edit_and_approve` on meowflow fails closed with HTTP 400 BEFORE signing/dispatching!
+    // 1. Unsupported `edit_and_approve` on meowvoice/meowhub fails closed with HTTP 400 BEFORE signing/dispatching!
     const editTicket = rt.approvals.createTicket({
       runId: "run_p05_edit",
       sessionId: "sess_p05_edit",
-      backend: "meowflow",
+      backend: "meowvoice",
       tenantId: "tenant_default",
       requesterId: "eng_lin",
       actionType: "write_order",

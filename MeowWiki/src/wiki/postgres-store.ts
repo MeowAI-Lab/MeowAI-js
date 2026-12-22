@@ -16,7 +16,7 @@ import {
 
 import type { RequestContext } from "../domain/context.js";
 import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
-import type { WikiPageRecord } from "./models.js";
+import { assertHumanLockedBlocksIntact, type WikiPageRecord } from "./models.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 let cachedPgSchemaSql: string | null = null;
@@ -174,10 +174,15 @@ export class PostgresWikiStore {
 
   public async upsertPage(
     page: WikiPageRecord,
-    options: { expectedVersion?: number | null; callerCtx?: RequestContext | null } = {},
+    options: {
+      expectedVersion?: number | null;
+      callerCtx?: RequestContext | null;
+      allowHumanOverride?: boolean;
+    } = {},
   ): Promise<void> {
     const expectedVersion = options.expectedVersion ?? null;
     const callerCtx = options.callerCtx ?? null;
+    const allowHumanOverride = options.allowHumanOverride ?? false;
     const fm = page.frontmatter;
     if (callerCtx !== null) {
       if (fm.tenant_id !== callerCtx.tenant_id || !callerCtx.canAccessRoles(new Set(fm.acl_roles))) {
@@ -193,24 +198,20 @@ export class PostgresWikiStore {
     const rlsRoles = callerCtx ? callerCtx.acl_roles : fm.acl_roles;
 
     await this.withTransaction(async (client) => {
-      if (expectedVersion !== null || callerCtx !== null) {
-        // Bind tenant-scoped admin inspection first so FORCE ROW LEVEL SECURITY never hides
-        // an existing restricted row from optimistic-lock or ACL-overwrite verification.
-        await PostgresWikiStore.bindRls(client, fm.tenant_id, ["admin"]);
-      } else {
-        await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
-      }
+      // Bind tenant-scoped admin inspection first so FORCE ROW LEVEL SECURITY never hides
+      // an existing restricted row from optimistic-lock, human-lock, or ACL-overwrite verification.
+      await PostgresWikiStore.bindRls(client, fm.tenant_id, ["admin"]);
       // Serialize concurrent writers per (tenant_id, slug) inside transaction
       await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey.toString()]);
 
       let effectiveVersion = fm.version;
-      if (expectedVersion !== null || callerCtx !== null) {
-        const res = await client.query(
-          "SELECT version, acl_roles FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
-          [fm.tenant_id, fm.slug],
-        );
-        const firstRow = res.rows[0];
-        if (firstRow && callerCtx !== null) {
+      const res = await client.query(
+        "SELECT version, acl_roles, locked_by_human, markdown, body FROM wiki_pages WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+        [fm.tenant_id, fm.slug],
+      );
+      const firstRow = res.rows[0];
+      if (firstRow) {
+        if (callerCtx !== null) {
           const existingAcl = Array.isArray(firstRow["acl_roles"])
             ? (firstRow["acl_roles"] as string[])
             : ["__malformed_acl_deny__"];
@@ -220,19 +221,33 @@ export class PostgresWikiStore {
             );
           }
         }
-        if (expectedVersion !== null) {
-          const actualVersion = firstRow ? Number(firstRow["version"]) : 0;
-          if (actualVersion !== expectedVersion) {
-            throw new OptimisticLockConflictError(
-              `Optimistic lock conflict for wiki_page:${fm.slug} ` +
-                `(expected v${expectedVersion}, actual v${actualVersion}).`,
-            );
-          }
-          effectiveVersion = Math.max(fm.version, actualVersion + 1);
+        const effectiveOverride =
+          allowHumanOverride && (callerCtx === null || callerCtx.acl_roles.has("admin"));
+        if (Boolean(firstRow["locked_by_human"]) && !effectiveOverride) {
+          throw new OptimisticLockConflictError(
+            `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
+          );
         }
-        // Re-bind strict caller/target RLS context before executing DML
-        await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
+        const existingMd = String(firstRow["markdown"] ?? firstRow["body"] ?? "");
+        assertHumanLockedBlocksIntact({
+          slug: fm.slug,
+          existingMarkdown: existingMd,
+          candidateMarkdown: page.markdown || page.body,
+          allowHumanOverride: effectiveOverride,
+        });
       }
+      if (expectedVersion !== null) {
+        const actualVersion = firstRow ? Number(firstRow["version"]) : 0;
+        if (actualVersion !== expectedVersion) {
+          throw new OptimisticLockConflictError(
+            `Optimistic lock conflict for wiki_page:${fm.slug} ` +
+              `(expected v${expectedVersion}, actual v${actualVersion}).`,
+          );
+        }
+        effectiveVersion = Math.max(fm.version, actualVersion + 1);
+      }
+      // Re-bind strict caller/target RLS context before executing DML
+      await PostgresWikiStore.bindRls(client, fm.tenant_id, rlsRoles);
 
       await client.query(
         `

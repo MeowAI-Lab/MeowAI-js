@@ -132,6 +132,16 @@ export class OfflinePolicyCompiler {
           );
         }
       }
+      if (spec.operator === "lte" || spec.operator === "gte") {
+        try {
+          toComparableRational(spec.value);
+        } catch (err) {
+          throw new TerminalBusinessError(
+            `Rule '${spec.rule_id}' requires a valid numeric threshold for '${spec.operator}': ${err instanceof Error ? err.message : String(err)}`,
+            { errorCode: "INVALID_RULE_THRESHOLD" },
+          );
+        }
+      }
       seenIds.add(spec.rule_id);
       compiled.push(spec);
     }
@@ -151,13 +161,26 @@ export class OfflinePolicyCompiler {
 }
 
 function toComparableRational(val: unknown): Rational {
-  if (typeof val === "boolean") {
-    throw new Error("Boolean is not a valid numeric field value");
+  if (val === null || val === undefined || typeof val === "boolean" || typeof val === "symbol") {
+    throw new Error("Non-numeric value cannot be converted to Rational");
   }
   if (val instanceof Rational) {
     return val;
   }
-  return Rational.fromString(String(val));
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) {
+      throw new Error("Non-finite number cannot be converted to Rational");
+    }
+    return Rational.fromString(String(val));
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) {
+      throw new Error("Empty string cannot be converted to Rational");
+    }
+    return Rational.fromString(trimmed);
+  }
+  throw new Error("Unsupported type for numeric comparison");
 }
 
 export class ZeroLlmComplianceEngine {
@@ -173,8 +196,9 @@ export class ZeroLlmComplianceEngine {
     let hasNeedsReview = false;
 
     for (const rule of options.bundle.rules) {
-      const val = options.record[rule.field];
-      const present = rule.field in options.record && val !== null && val !== undefined;
+      const hasOwn = Object.prototype.hasOwnProperty.call(options.record, rule.field);
+      const val = hasOwn ? options.record[rule.field] : undefined;
+      const present = hasOwn && val !== null && val !== undefined;
 
       if (rule.operator === "judged_field") {
         hasNeedsReview = true;
@@ -274,12 +298,20 @@ export class ZeroLlmComplianceEngine {
       return [ok, `${JSON.stringify(val)} != ${JSON.stringify(rule.value)}`];
     }
     if (op === "lte") {
-      const ok = toComparableRational(val).lte(toComparableRational(rule.value));
-      return [ok, `${String(val)} <= ${String(rule.value)}`];
+      try {
+        const ok = toComparableRational(val).lte(toComparableRational(rule.value));
+        return [ok, `${String(val)} <= ${String(rule.value)}`];
+      } catch {
+        return [false, `Non-numeric value ${JSON.stringify(val)} cannot satisfy <= ${String(rule.value)}`];
+      }
     }
     if (op === "gte") {
-      const ok = toComparableRational(val).gte(toComparableRational(rule.value));
-      return [ok, `${String(val)} >= ${String(rule.value)}`];
+      try {
+        const ok = toComparableRational(val).gte(toComparableRational(rule.value));
+        return [ok, `${String(val)} >= ${String(rule.value)}`];
+      } catch {
+        return [false, `Non-numeric value ${JSON.stringify(val)} cannot satisfy >= ${String(rule.value)}`];
+      }
     }
     if (op === "in") {
       const allowed = Array.isArray(rule.value)

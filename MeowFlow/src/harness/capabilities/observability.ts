@@ -52,7 +52,10 @@ export function redactTelemetryValue(
     }
     return cleaned;
   }
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactTelemetryValue(item, options));
+  }
+  if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       out[String(k)] = redactTelemetryValue(v, options);
@@ -269,17 +272,26 @@ export class ObservabilityCapability extends BaseCapability {
     });
   }
 
+  private spanSeq = 0;
+
+  private nextChildSpanId(seed: string): string {
+    this.spanSeq += 1;
+    return sha256Hex(`${seed}:${this.spanSeq}`).slice(0, 16);
+  }
+
   public override async wrapModelCall(
     ctx: RunContext<unknown>,
     request: ModelRequest,
     callNext: ModelCallNext,
   ): Promise<ModelResponse> {
     const rawTp = ctx.metadata["traceparent"];
-    const [traceId, spanId, traceparent] = parseOrMintTraceparent(
+    const [traceId, incomingSpanId, traceparent] = parseOrMintTraceparent(
       typeof rawTp === "string" ? rawTp : null,
       { seedKey: `${ctx.thread_id}:${ctx.run_id}:chat:${ctx.step}` },
     );
     ctx.metadata["traceparent"] = traceparent;
+    const parentSpanId = currentActiveSpanId() ?? (typeof rawTp === "string" ? incomingSpanId : null);
+    const spanId = this.nextChildSpanId(`${traceId}:chat:${ctx.step}`);
     const safeModel = sanitizeMetricLabel(request.model, { allowlist: this.allowed_models });
     const t0 = ctx.env.clock.monotonicSeconds();
     const isReplay = Boolean(ctx.metadata["is_durable_replay"]);
@@ -296,6 +308,7 @@ export class ObservabilityCapability extends BaseCapability {
         createGenAISpan({
           trace_id: traceId,
           span_id: spanId,
+          parent_span_id: parentSpanId,
           operation_name: "chat",
           status: "ERROR",
           billing_side: this.billing_side,
@@ -337,6 +350,7 @@ export class ObservabilityCapability extends BaseCapability {
       createGenAISpan({
         trace_id: traceId,
         span_id: spanId,
+        parent_span_id: parentSpanId,
         operation_name: "chat",
         status: spanStatus,
         is_streaming: isStreaming,
@@ -355,10 +369,12 @@ export class ObservabilityCapability extends BaseCapability {
     callNext: ToolCallNext,
   ): Promise<ToolResult> {
     const rawTp = ctx.metadata["traceparent"];
-    const [traceId, spanId] = parseOrMintTraceparent(
+    const [traceId, incomingSpanId] = parseOrMintTraceparent(
       typeof rawTp === "string" ? rawTp : null,
       { seedKey: `${ctx.thread_id}:${ctx.run_id}:tool:${toolReq.call.call_id}` },
     );
+    const parentSpanId = currentActiveSpanId() ?? (typeof rawTp === "string" ? incomingSpanId : null);
+    const spanId = this.nextChildSpanId(`${traceId}:tool:${toolReq.call.call_id}`);
     const effectiveAllowlist = new Set(this.allowed_tools);
     effectiveAllowlist.add(toolReq.spec.name);
     const safeTool = sanitizeMetricLabel(toolReq.call.name, { allowlist: effectiveAllowlist });
@@ -371,7 +387,7 @@ export class ObservabilityCapability extends BaseCapability {
       createGenAISpan({
         trace_id: traceId,
         span_id: spanId,
-        parent_span_id: currentActiveSpanId(),
+        parent_span_id: parentSpanId,
         operation_name: "execute_tool",
         status: result.is_error ? "ERROR" : "OK",
         billing_side: this.billing_side,

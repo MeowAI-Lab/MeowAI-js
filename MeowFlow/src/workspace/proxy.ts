@@ -508,8 +508,11 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
   let eocdOffset = -1;
   for (let i = buf.length - minEocd; i >= searchStart; i -= 1) {
     if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + minEocd + commentLen === buf.length) {
+        eocdOffset = i;
+        break;
+      }
     }
   }
   if (eocdOffset === -1) {

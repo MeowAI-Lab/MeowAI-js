@@ -4,6 +4,7 @@
 
 import type { RequestContext } from "../domain/context.js";
 import { TenantAccessDeniedError } from "../domain/errors.js";
+import { deriveConservativeCallerAcl, intersectAclRoleSets } from "./ingest.js";
 import { getCloseMatches } from "./difflib.js";
 import {
   createWikiFrontmatter,
@@ -154,7 +155,7 @@ export class WikiLinter {
       // 3. Raw source anchor existence
       for (const rawRef of fm.sources) {
         const basePath = rawRef.split("#", 1)[0] ?? "";
-        if (rawRelPaths.size > 0 && !rawRelPaths.has(basePath)) {
+        if (basePath && !rawRelPaths.has(basePath)) {
           issues.push(
             createWikiLintIssue({
               code: "MISSING_RAW_SOURCE",
@@ -246,7 +247,11 @@ export class WikiLinter {
       .slice(0, 20)
       .map(([targetSlug, count]) => ({ target_slug: targetSlug, inbound_refs: count }));
 
-    const hasHighOrStructural = brokenCount > 0 || oversizedCount > 0 || contradictionCount > 0;
+    const hasHighOrStructural =
+      brokenCount > 0 ||
+      oversizedCount > 0 ||
+      contradictionCount > 0 ||
+      issues.some((iss) => iss.severity === "HIGH");
     return {
       total_pages: contentPages.length,
       healthy: !hasHighOrStructural,
@@ -269,11 +274,23 @@ export class WikiLinter {
     const createdStubs: string[] = [];
 
     if (createStubs) {
+      const visiblePages = await this.store.listPages(ctx);
+      const createdStubAclSets: ReadonlySet<string>[] = [];
       for (const item of report.wanted_pages) {
         const targetSlug = item.target_slug.replace(/^\/+|\/+$/g, "");
         if (!targetSlug || (await this.store.getPage(ctx, targetSlug)) !== null) {
           continue;
         }
+        const refAclSets: ReadonlySet<string>[] = [];
+        for (const p of visiblePages) {
+          if (p.wikilinks.includes(targetSlug)) {
+            refAclSets.push(new Set(p.frontmatter.acl_roles));
+          }
+        }
+        const stubAclRoles =
+          refAclSets.length > 0
+            ? intersectAclRoleSets(refAclSets)
+            : deriveConservativeCallerAcl(ctx);
         const leaf = targetSlug.split("/").pop() ?? targetSlug;
         const pageType = targetSlug.startsWith("entities/") ? "entity" : "concept";
         const stub = createWikiPageRecord({
@@ -285,7 +302,7 @@ export class WikiLinter {
             status: "draft",
             confidence: "low",
             tenant_id: ctx.tenant_id,
-            acl_roles: [...ctx.acl_roles].sort(),
+            acl_roles: stubAclRoles,
           }),
           body:
             `# ${leaf}（待补充 Stub）\n\n` +
@@ -299,6 +316,7 @@ export class WikiLinter {
             callerCtx: ctx,
           });
           createdStubs.push(targetSlug);
+          createdStubAclSets.push(new Set(stubAclRoles));
         } catch (err) {
           if (err instanceof TenantAccessDeniedError) {
             continue;
@@ -306,21 +324,31 @@ export class WikiLinter {
           throw err;
         }
       }
+
+      const swept = await this.sweepReviews(ctx);
+      if (createdStubs.length > 0) {
+        const logAcl =
+          createdStubAclSets.length > 0
+            ? intersectAclRoleSets(createdStubAclSets)
+            : deriveConservativeCallerAcl(ctx);
+        await this.store.appendLog(
+          createWikiLogEntry({
+            tenant_id: ctx.tenant_id,
+            operation: "lint",
+            summary: `AutoFix created ${createdStubs.length} stub(s), swept ${swept} resolved review(s)`,
+            affected_slugs: createdStubs,
+            acl_roles: logAcl,
+          }),
+        );
+      }
+
+      return {
+        created_stubs: createdStubs,
+        swept_reviews: swept,
+      };
     }
 
     const swept = await this.sweepReviews(ctx);
-    if (createdStubs.length > 0) {
-      await this.store.appendLog(
-        createWikiLogEntry({
-          tenant_id: ctx.tenant_id,
-          operation: "lint",
-          summary: `AutoFix created ${createdStubs.length} stub(s), swept ${swept} resolved review(s)`,
-          affected_slugs: createdStubs,
-          acl_roles: [...ctx.acl_roles].sort(),
-        }),
-      );
-    }
-
     return {
       created_stubs: createdStubs,
       swept_reviews: swept,

@@ -195,7 +195,19 @@ export function buildTwimlStreamResponse(input: {
   );
 }
 
-/** Verify Plivo V3 HMAC-SHA256 signature. */
+const PLIVO_NONCE_REPLAY_WINDOW_MS = 300_000;
+const PLIVO_NONCE_MAX_ENTRIES = 10_000;
+const DEFAULT_PLIVO_NONCE_CACHE = new Map<string, number>();
+
+function prunePlivoNonceCache(cache: Map<string, number>, nowMs: number): void {
+  for (const [k, exp] of cache.entries()) {
+    if (exp <= nowMs) {
+      cache.delete(k);
+    }
+  }
+}
+
+/** Verify Plivo V3 HMAC-SHA256 signature with port-variant retry & nonce replay protection. */
 export function verifyPlivoV3Signature(input: {
   auth_token: string;
   method: string;
@@ -203,20 +215,51 @@ export function verifyPlivoV3Signature(input: {
   nonce: string;
   signature_header: string;
   params?: Record<string, string> | null;
+  nonce_cache?: Map<string, number> | null;
+  now_ms?: number;
 }): boolean {
   if (!input.signature_header || !input.nonce) {
     return false;
   }
-  const baseUrl = input.url.split("?")[0] ?? input.url;
+  const cache = input.nonce_cache === undefined ? DEFAULT_PLIVO_NONCE_CACHE : input.nonce_cache;
+  const nowMs = input.now_ms ?? Date.now();
+  const nonceKey = `${input.nonce}:${input.signature_header.trim()}`;
+  if (cache) {
+    prunePlivoNonceCache(cache, nowMs);
+    if (cache.has(nonceKey)) {
+      return false;
+    }
+  }
   const p = input.params ?? {};
   const sortedKeys = Object.keys(p).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const sortedParams = sortedKeys.map((k) => `${k}${p[k] ?? ""}`).join("");
-  const payload = `${input.method.toUpperCase()}${baseUrl}${sortedParams}.${input.nonce}`;
-  const expected = crypto
-    .createHmac("sha256", Buffer.from(input.auth_token, "utf8"))
-    .update(payload, "utf8")
-    .digest("base64");
-  return timingSafeEqualStr(expected, input.signature_header.trim());
+  const sigTrimmed = input.signature_header.trim();
+  const methodUpper = input.method.toUpperCase();
+  let matched = false;
+  for (const candidateUrl of urlPortVariants(input.url)) {
+    const baseUrl = candidateUrl.split("?")[0] ?? candidateUrl;
+    const payload = `${methodUpper}${baseUrl}${sortedParams}.${input.nonce}`;
+    const expected = crypto
+      .createHmac("sha256", Buffer.from(input.auth_token, "utf8"))
+      .update(payload, "utf8")
+      .digest("base64");
+    if (timingSafeEqualStr(expected, sigTrimmed)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    return false;
+  }
+  if (cache) {
+    while (cache.size >= PLIVO_NONCE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(nonceKey, nowMs + PLIVO_NONCE_REPLAY_WINDOW_MS);
+  }
+  return true;
 }
 
 /**
@@ -296,7 +339,7 @@ export class ReplayProtectedTelnyxVerifier {
       if (oldestKey === undefined) break;
       this._seen_signatures.delete(oldestKey);
     }
-    this._seen_signatures.set(replayKey, now + this.replay_window_seconds);
+    this._seen_signatures.set(replayKey, Math.max(now, ts) + this.replay_window_seconds);
     return true;
   }
 

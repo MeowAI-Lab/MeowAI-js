@@ -74,13 +74,17 @@ export class RuntimeControlPlane {
 export class TrustLadder {
   private readonly scores = new Map<string, number>();
 
+  private keyOf(principal: Principal): string {
+    return `${principal.tenant_id}\0${principal.user_id}`;
+  }
+
   public scoreOf(principal: Principal): number {
-    return this.scores.get(principal.user_id) ?? principal.trust_score;
+    return this.scores.get(this.keyOf(principal)) ?? principal.trust_score;
   }
 
   public penalize(principal: Principal, delta = 100): number {
     const val = Math.max(0, this.scoreOf(principal) - Math.abs(delta));
-    this.scores.set(principal.user_id, val);
+    this.scores.set(this.keyOf(principal), val);
     return val;
   }
 
@@ -289,7 +293,7 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
         hasExpandableVar = false;
       }
     } else {
-      if (ch === "*" || ch === "?" || ch === "[") {
+      if (ch === "*" || ch === "?" || ch === "[" || ch === "{" || ch === "}") {
         hasUnquotedGlob = true;
       } else if (ch === "$" && isVarStarter(segment[i + 1])) {
         hasExpandableVar = true;
@@ -309,7 +313,27 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
 }
 
 const ENV_OPTION_WITH_ARG = new Set(["-u", "--unset", "-C", "--chdir"]);
-const SHELL_WRAPPER_VERBS = new Set(["command", "exec", "nohup", "time"]);
+const SHELL_WRAPPER_VERBS = new Set([
+  "command",
+  "exec",
+  "nohup",
+  "time",
+  "nice",
+  "stdbuf",
+  "timeout",
+]);
+const WRAPPER_OPTS_WITH_ARG: Readonly<Record<string, ReadonlySet<string>>> = {
+  exec: new Set(["-a"]),
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+};
+const WRAPPER_SHORT_ARG_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  exec: new Set(["a"]),
+  nice: new Set(["n"]),
+  stdbuf: new Set(["i", "o", "e"]),
+  timeout: new Set(["k", "s"]),
+};
 
 function tokenTouchesProtectedPath(tok: string): boolean {
   if (isProtectedPath(tok)) return true;
@@ -511,6 +535,55 @@ export class ShellAstGuard {
               cursor += 2;
               continue;
             }
+            if (!endOpts && a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+              const shortFlags = a.slice(1);
+              if (shortFlags.includes("S")) {
+                const sIdx = shortFlags.indexOf("S");
+                const inlinePayload = shortFlags.slice(sIdx + 1);
+                const splitPayload = inlinePayload || (toks[cursor + 1] ?? "");
+                if (splitPayload) {
+                  const nested = this.inspectCommand(splitPayload);
+                  if (nested.action === PolicyAction.DENY) {
+                    return nested;
+                  }
+                }
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_ENV_SPLIT_DENY",
+                  reason: "env -S / --split-string wrapper denied.",
+                  bypass_immune: true,
+                });
+              }
+              const argFlagIdx = [...shortFlags].findIndex((f) => f === "u" || f === "C");
+              if (argFlagIdx !== -1) {
+                const inlineArg = shortFlags.slice(argFlagIdx + 1);
+                if (inlineArg.length > 0) {
+                  if (tokenTouchesProtectedPath(inlineArg)) {
+                    return createPolicyDecision({
+                      action: PolicyAction.DENY,
+                      rule_id: "SHELL_PROTECTED_PATH",
+                      reason: `Protected path '${inlineArg}' in env option.`,
+                      bypass_immune: true,
+                    });
+                  }
+                  cursor += 1;
+                } else {
+                  const nextVal = toks[cursor + 1];
+                  if (nextVal !== undefined && tokenTouchesProtectedPath(nextVal)) {
+                    return createPolicyDecision({
+                      action: PolicyAction.DENY,
+                      rule_id: "SHELL_PROTECTED_PATH",
+                      reason: `Protected path '${nextVal}' in env option.`,
+                      bypass_immune: true,
+                    });
+                  }
+                  cursor += 2;
+                }
+                continue;
+              }
+              cursor += 1;
+              continue;
+            }
             if (!endOpts && a.startsWith("-")) {
               cursor += 1;
               continue;
@@ -550,11 +623,48 @@ export class ShellAstGuard {
         }
         if (SHELL_WRAPPER_VERBS.has(curVerb)) {
           let cursor = idx + 1;
+          const optsWithArg = WRAPPER_OPTS_WITH_ARG[curVerb];
+          const shortArgFlags = WRAPPER_SHORT_ARG_FLAGS[curVerb];
           while (cursor < toks.length && toks[cursor]!.startsWith("-")) {
-            if (toks[cursor] === "--") {
+            const flag = toks[cursor]!;
+            if (flag === "--") {
               cursor += 1;
               break;
             }
+            if (optsWithArg?.has(flag)) {
+              const nextVal = toks[cursor + 1];
+              if (nextVal !== undefined && tokenTouchesProtectedPath(nextVal)) {
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_PROTECTED_PATH",
+                  reason: `Protected path '${nextVal}' in ${curVerb} option.`,
+                  bypass_immune: true,
+                });
+              }
+              cursor += 2;
+              continue;
+            }
+            if (!flag.startsWith("--") && flag.length > 2 && shortArgFlags) {
+              const shortChars = flag.slice(1);
+              const argIdx = [...shortChars].findIndex((c) => shortArgFlags.has(c));
+              if (argIdx !== -1 && argIdx === shortChars.length - 1) {
+                const nextVal = toks[cursor + 1];
+                if (nextVal !== undefined && tokenTouchesProtectedPath(nextVal)) {
+                  return createPolicyDecision({
+                    action: PolicyAction.DENY,
+                    rule_id: "SHELL_PROTECTED_PATH",
+                    reason: `Protected path '${nextVal}' in ${curVerb} option.`,
+                    bypass_immune: true,
+                  });
+                }
+                cursor += 2;
+                continue;
+              }
+            }
+            cursor += 1;
+          }
+          if (curVerb === "timeout" && cursor < toks.length) {
+            // Skip mandatory positional DURATION argument of `timeout`
             cursor += 1;
           }
           if (cursor < toks.length) {
@@ -976,6 +1086,7 @@ export class DualAuthorityReceiptVerifier {
     action: SignedReceipt;
     toolName: string;
     arguments: Record<string, unknown>;
+    consume?: boolean;
   }): void {
     const digest = sha256Hex({ tool_name: options.toolName, arguments: options.arguments });
     this.verifyOne(options.approval, "human.approval.v1", digest);
@@ -993,7 +1104,9 @@ export class DualAuthorityReceiptVerifier {
     if (this.consumed.has(options.action.idempotency_key)) {
       throw new ReceiptVerificationError("Receipt replay blocked", { errorCode: "REPLAY" });
     }
-    this.consumed.add(options.action.idempotency_key);
+    if (options.consume !== false) {
+      this.consumed.add(options.action.idempotency_key);
+    }
   }
 }
 
@@ -1030,6 +1143,7 @@ export class GovernancePolicyEngine {
     mode: PermissionMode;
     consecaAllowed?: ReadonlySet<string> | null;
     receipts?: readonly [SignedReceipt, SignedReceipt] | null;
+    consumeReceipt?: boolean;
   }): Promise<PolicyDecision> {
     const { spec, arguments: args, principal, mode } = options;
     this.control_plane.assertToolAllowed(spec.name, spec.permission_tier);
@@ -1073,9 +1187,7 @@ export class GovernancePolicyEngine {
       rule_id: "DEFAULT_ALLOW",
       reason: "Permitted.",
     });
-    if (typeof args["command"] === "string") {
-      decision = this.shell_guard.inspectCommand(args["command"]);
-    } else if (spec.permission_tier === PermissionTier.L2_HIGH_RISK_WRITE) {
+    if (spec.permission_tier === PermissionTier.L2_HIGH_RISK_WRITE) {
       if (mode === PermissionMode.BYPASS_PERMISSIONS && !spec.bypass_immune) {
         decision = createPolicyDecision({
           action: PolicyAction.ALLOW,
@@ -1097,6 +1209,17 @@ export class GovernancePolicyEngine {
           rule_id: "L2_ASK",
           reason: "L2 write requires approval.",
         });
+      }
+    }
+    if (typeof args["command"] === "string") {
+      const shellDecision = this.shell_guard.inspectCommand(args["command"]);
+      if (spec.permission_tier === PermissionTier.L2_HIGH_RISK_WRITE) {
+        // P0-17: shell_guard may ONLY escalate an L2 tool to DENY; it can NEVER downgrade L2_ASK to ALLOW!
+        if (shellDecision.action === PolicyAction.DENY) {
+          decision = shellDecision;
+        }
+      } else {
+        decision = shellDecision;
       }
     }
 
@@ -1128,6 +1251,7 @@ export class GovernancePolicyEngine {
           action: options.receipts[1],
           toolName: spec.name,
           arguments: args,
+          consume: options.consumeReceipt ?? true,
         });
         return createPolicyDecision({
           action: PolicyAction.ALLOW,

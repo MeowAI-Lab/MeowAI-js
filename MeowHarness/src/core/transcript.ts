@@ -248,25 +248,24 @@ export class EventSourcedTranscriptStore {
       return [];
     }
 
-    let rewindTarget: string | null = null;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const ent = entries[i]!;
-      if (ent.kind === "rewind_marker") {
-        rewindTarget = String(ent.metadata["up_to_message_id"] ?? "");
-        break;
-      }
-    }
-
+    // Apply rewind_markers chronologically so messages appended AFTER a rewind remain visible!
     const rawMsgs: Message[] = [];
     for (const ent of entries) {
-      if (ent.kind === "progress" || ent.kind === "rewind_marker") {
+      if (ent.kind === "progress") {
+        continue;
+      }
+      if (ent.kind === "rewind_marker") {
+        const targetId = String(ent.metadata["up_to_message_id"] ?? "");
+        if (targetId) {
+          const cutIdx = rawMsgs.findIndex((m) => m.message_id === targetId);
+          if (cutIdx !== -1) {
+            rawMsgs.length = cutIdx + 1;
+          }
+        }
         continue;
       }
       if (ent.message !== null) {
         rawMsgs.push(ent.message);
-        if (rewindTarget && ent.message.message_id === rewindTarget) {
-          break;
-        }
       }
     }
 
@@ -287,11 +286,10 @@ export class EventSourcedTranscriptStore {
       throw new Error(`Source session '${options.sourceSessionId}' not found`);
     }
 
-    const forked: TranscriptEntry[] = [];
-    let prevParent: string | null = null;
     const upTo = options.upToMessageId ?? null;
+    // Validate tenant ownership & target message existence BEFORE writing any files or FTS rows
+    const selected: TranscriptEntry[] = [];
     let found = upTo === null;
-
     for (const ent of srcEntries) {
       if (ent.tenant_id !== options.tenantId) {
         throw new Error("Cross-tenant fork denied");
@@ -299,6 +297,19 @@ export class EventSourcedTranscriptStore {
       if (ent.kind === "progress") {
         continue;
       }
+      selected.push(ent);
+      if (upTo !== null && ent.message !== null && ent.message.message_id === upTo) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      throw new Error(`Message '${upTo}' not found in '${options.sourceSessionId}'`);
+    }
+
+    const forked: TranscriptEntry[] = [];
+    let prevParent: string | null = null;
+    for (const ent of selected) {
       const clonedMsg =
         ent.message !== null
           ? createMessage({
@@ -323,16 +334,8 @@ export class EventSourcedTranscriptStore {
       });
       prevParent = newEnt.entry_id;
       forked.push(newEnt);
-
-      if (upTo !== null && ent.message !== null && ent.message.message_id === upTo) {
-        found = true;
-        break;
-      }
     }
 
-    if (!found) {
-      throw new Error(`Message '${upTo}' not found in '${options.sourceSessionId}'`);
-    }
     return forked;
   }
 

@@ -28,10 +28,18 @@ const SteerBodySchema = z
 const ResumeRunBodySchema = z
   .object({
     ticket_id: z.string(),
-    decision: z.enum(["approve", "approved", "reject", "rejected", "respond"]),
+    decision: z.enum([
+      "approve",
+      "approved",
+      "edit_and_approve",
+      "reject",
+      "rejected",
+      "respond",
+    ]),
     reason: z.string().optional().default(""),
     response_text: z.string().nullable().optional(),
     action_digest: z.string().nullable().optional(),
+    edited_args: z.record(z.string(), z.unknown()).nullable().optional(),
   })
   .strict();
 
@@ -206,6 +214,7 @@ export function registerHarnessRestRoutes(
         reason: parsed.data.reason,
         responseText: parsed.data.response_text ?? null,
         actionDigest: parsed.data.action_digest ?? null,
+        editedArgs: parsed.data.edited_args ?? null,
       });
     } catch (err) {
       if (err instanceof RunConflictError) {

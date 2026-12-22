@@ -23,6 +23,18 @@ import { ScriptedBatchProvider } from "../../testing/scripted.js";
 
 export type BatchFetchLike = typeof fetch;
 
+const MAX_REMOTE_BATCH_IDS = 10_000;
+
+function setBoundedMapEntry(map: Map<string, string>, key: string, value: string): void {
+  if (!map.has(key) && map.size >= MAX_REMOTE_BATCH_IDS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
 function mapStatus(raw: string): BatchJobStatus {
   const norm = raw.trim().toLowerCase();
   if (
@@ -85,14 +97,15 @@ async function raiseForHttpError(provider: string, resp: Response): Promise<void
   if (resp.status < 400) {
     return;
   }
-  const snippet = (await resp.text()).slice(0, 300);
+  await resp.body?.cancel().catch(() => undefined);
   if (resp.status === 408 || resp.status === 429 || resp.status >= 500) {
-    throw new TransientInfraError(`${provider} batch HTTP ${resp.status}: ${snippet}`, {
+    throw new TransientInfraError(`${provider} batch HTTP ${resp.status}`, {
       statusCode: resp.status,
       errorCode: `${provider.toUpperCase()}_BATCH_HTTP_${resp.status}`,
     });
   }
-  throw new TerminalBusinessError(`${provider} batch HTTP ${resp.status}: ${snippet}`, {
+  throw new TerminalBusinessError(`${provider} batch HTTP ${resp.status}`, {
+    statusCode: resp.status,
     errorCode: `${provider.toUpperCase()}_BATCH_HTTP_${resp.status}`,
   });
 }
@@ -295,7 +308,7 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     );
 
     const remoteId = String(data["id"] ?? params.batchId);
-    this.remoteIds.set(params.batchId, remoteId);
+    setBoundedMapEntry(this.remoteIds, params.batchId, remoteId);
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
       batch_id: params.batchId,
@@ -346,7 +359,7 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
   public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
     const trimmed = remoteId.trim();
     if (trimmed && !this.remoteIds.has(batchId)) {
-      this.remoteIds.set(batchId, trimmed);
+      setBoundedMapEntry(this.remoteIds, batchId, trimmed);
     }
   }
 
@@ -559,7 +572,7 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
     );
 
     const remoteId = String(data["id"] ?? params.batchId);
-    this.remoteIds.set(params.batchId, remoteId);
+    setBoundedMapEntry(this.remoteIds, params.batchId, remoteId);
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     const succeeded = Number(counts["succeeded"] ?? 0);
     const errored = Number(counts["errored"] ?? 0) + Number(counts["expired"] ?? 0);
@@ -582,7 +595,7 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
   public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
     const trimmed = remoteId.trim();
     if (trimmed && !this.remoteIds.has(batchId)) {
-      this.remoteIds.set(batchId, trimmed);
+      setBoundedMapEntry(this.remoteIds, batchId, trimmed);
     }
   }
 
@@ -754,16 +767,17 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
         inputConfig: { requests: { requests: inlinedRequests } },
       },
     };
+    const normalizedModel = params.model.trim().replace(/^models\//, "");
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "gemini",
-      `${this.baseUrl}/models/${encodeURIComponent(params.model)}:batchGenerateContent`,
+      `${this.baseUrl}/models/${encodeURIComponent(normalizedModel)}:batchGenerateContent`,
       { method: "POST", headers: this.headers(), body: JSON.stringify(payload) },
       this.timeoutSeconds,
     );
 
     const remoteName = String(data["name"] ?? `batches/${params.batchId}`);
-    this.remoteNames.set(params.batchId, remoteName);
+    setBoundedMapEntry(this.remoteNames, params.batchId, remoteName);
     const meta = (data["metadata"] as Record<string, unknown> | undefined) ?? {};
     const state = String(meta["state"] || data["state"] || "JOB_STATE_PENDING");
     const stats = (meta["batchStats"] as Record<string, unknown> | undefined) ?? {};
@@ -784,7 +798,7 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
   public rehydrateRemoteBatchId(batchId: string, remoteId: string): void {
     const trimmed = remoteId.trim();
     if (trimmed && !this.remoteNames.has(batchId)) {
-      this.remoteNames.set(batchId, trimmed);
+      setBoundedMapEntry(this.remoteNames, batchId, trimmed);
     }
   }
 
@@ -798,8 +812,16 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
       this.timeoutSeconds,
     );
     const meta = (data["metadata"] as Record<string, unknown> | undefined) ?? {};
+    const hasError =
+      data["error"] !== undefined &&
+      data["error"] !== null &&
+      (typeof data["error"] !== "object" || Object.keys(data["error"] as object).length > 0);
     const state = String(
-      meta["state"] || data["state"] || (data["done"] ? "JOB_STATE_SUCCEEDED" : "JOB_STATE_RUNNING"),
+      hasError
+        ? "JOB_STATE_FAILED"
+        : meta["state"] ||
+            data["state"] ||
+            (data["done"] ? "JOB_STATE_SUCCEEDED" : "JOB_STATE_RUNNING"),
     );
     const stats = (meta["batchStats"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
@@ -910,7 +932,13 @@ export function buildOfflineBatchProvidersFromEnv(options: {
   )
     .trim()
     .toLowerCase();
-  if (resolved !== "http") {
+  if (resolved !== "http" && resolved !== "scripted") {
+    throw new TerminalBusinessError(
+      `Unsupported MEOWGATE_BATCH_PROVIDER_MODE '${resolved}'; expected 'scripted' or 'http'.`,
+      { errorCode: "INVALID_BATCH_PROVIDER_MODE" },
+    );
+  }
+  if (resolved === "scripted") {
     return new Map<ProviderName, ProviderBatchProtocol>([
       [ProviderName.OPENAI, new ScriptedBatchProvider(ProviderName.OPENAI)],
       [ProviderName.ANTHROPIC, new ScriptedBatchProvider(ProviderName.ANTHROPIC)],

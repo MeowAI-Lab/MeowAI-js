@@ -6,6 +6,10 @@ import {
   getConsoleRuntimeMode,
   isDevPersonaSwitchEnabled,
   resolvePrincipalFromRequest,
+  SESSION_COOKIE_NAME,
+  verifyMutationSecurity,
+  verifyOriginHeader,
+  verifySignedSessionToken,
 } from "@/server/auth/session";
 
 export const runtime = "nodejs";
@@ -38,18 +42,6 @@ const SwitchSchema = z.object({
   persona: z.enum(["engineer", "approver", "admin"]),
 });
 
-function isSameOriginRequest(req: NextRequest): boolean {
-  const origin = req.headers.get("origin");
-  if (!origin) return true;
-  const host = req.headers.get("host");
-  if (!host) return false;
-  try {
-    return new URL(origin).host.toLowerCase() === host.toLowerCase();
-  } catch {
-    return false;
-  }
-}
-
 export async function POST(req: NextRequest): Promise<NextResponse> {
   // W0-04: Fail-closed — NEVER allow persona/admin switching in strict production or by default in dev!
   if (!isDevPersonaSwitchEnabled()) {
@@ -62,8 +54,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       { status: 403 },
     );
   }
-  if (!isSameOriginRequest(req)) {
-    return NextResponse.json({ error: "CSRF_ORIGIN_MISMATCH" }, { status: 403 });
+
+  // Console-P1-6: Enforce strict Origin + CSRF protection (never allow missing Origin on mutations!)
+  const existingPrincipal = verifySignedSessionToken(req.cookies.get(SESSION_COOKIE_NAME)?.value);
+  const sec = existingPrincipal
+    ? verifyMutationSecurity(req, existingPrincipal)
+    : verifyOriginHeader(req);
+  if (!sec.ok) {
+    return NextResponse.json({ error: sec.error }, { status: sec.status });
   }
   const body = (await req.json().catch(() => null)) as unknown;
   const parsed = SwitchSchema.safeParse(body);

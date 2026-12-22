@@ -3,7 +3,7 @@
 `MeowAI-js` 是一套面向生产环境的 **全栈 TypeScript Strict / Node.js 24+ 企业级 AI 服务模板套件**（8 大独立模板 + 1 个共享工程底座），覆盖 **前端交互控制面、实时音视频网关、多 Harness 统一托管平台、编排与纯 Harness 执行层、System-1 高频网关、独立知识层（RAG + LLM Wiki）以及共享工程底座**。
 
 所有模板均遵循以下核心架构原则：
-- **全栈同构 TypeScript Strict → 标准 ESM JS**：全部 9 仓统一采用 TypeScript 严格模式（`strict: true`, `noUncheckedIndexedAccess: true`）与 **Zod v4** 契约校验，编译产出标准 Node ESM `.js` + `.d.ts`；HTTP / SSE / WebSocket 服务端统一采用 **Fastify v5**（+ `@fastify/websocket` / `ws`）；MCP 统一采用官方 **`@modelcontextprotocol/sdk`**；零 Docker 本地持久化统一采用 **Node.js 24+ 内置 `node:sqlite` (`DatabaseSync` WAL + FTS5)**，生产一键切换 PostgreSQL 16 (`pgvector` + FTS + RLS) + Redis 8 + MinIO。
+- **全栈同构 TypeScript Strict → 标准 ESM JS**：全部 9 仓统一采用 TypeScript 严格模式（`strict: true`, `noUncheckedIndexedAccess: true`）与 **Zod v4** 契约校验，编译产出标准 Node ESM `.js` + `.d.ts`；HTTP / SSE / WebSocket 服务端统一采用 **Fastify v5**（+ `@fastify/websocket` / `ws`）；MCP 统一采用官方 **`@modelcontextprotocol/sdk`**；零 Docker 本地持久化统一采用 **Node.js 24+ 内置 `node:sqlite` (`DatabaseSync` WAL + FTS5)**，生产按服务能力无缝切换 PostgreSQL 16（`MeowRAG` / `MeowWiki` / `MeowFlow`，支持 `pgvector` + FTS + RLS）与 Redis 8（全 7 后端分布式限流 / 状态 / 审批同步；`--profile infra` 另附带可选 MinIO 对象存储容器供业务扩展）。
 - **单仓独立可用（ADR-001）**：全部 9 个目录均保持独立 `package.json` + `package-lock.json`；7 个后端服务仅通过 `"@meowai/core": "file:../MeowCore"` 引用 Layer-0 共享底座，严禁任何跨兄弟包静态/动态 `import` 或 `require`（由 `scripts/check_domain_purity.mjs` 在 CI 强制校验）。
 - **统一密码学黄金契约与运维接口**：`MeowCore` 与 `MeowConsole` 共享标准黄金测试向量 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json)，确保 RFC 8785 UTF-16 JCS、SHA-256、无状态 HMAC-SHA256 UI Challenge 与 Ed25519 双权威回执前后端逐字节一致；全部 7 个后端统一暴露 `GET /healthz`、`GET /readyz`、`GET /metrics`、`POST /v1/admin/kill-switch` 与 Bearer 保护的 `/mcp`。整体工程设计、安全红线与协议规范详见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
@@ -28,8 +28,9 @@ make up-hub       # 多 Harness 平台套件：Hub (:8040/:8041) + Harness (:809
 make status       # 查看全部端口 /healthz 状态
 make down         # 一键优雅停机
 
-# 4. 生产容器化按需组合启动（共享 PostgreSQL 16 pgvector + Redis 8 + MinIO）
+# 4. 生产容器化按需组合启动（共享 PostgreSQL 16 pgvector + Redis 8 + 可选 MinIO）
 cp .env.example .env
+# 若启用 `--profile infra`，请在 `.env` 中取消注释 `COMPOSE_DATABASE_URL` 与 `COMPOSE_REDIS_URL`
 docker compose --profile infra --profile kb up --build
 ```
 

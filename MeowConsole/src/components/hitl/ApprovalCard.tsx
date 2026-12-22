@@ -69,14 +69,31 @@ export function ApprovalCard({
   if (prevInitialTicket !== initialTicket) {
     setPrevInitialTicket(initialTicket);
     setTicket(initialTicket);
+    const nextEdited: Record<string, string> = {};
+    for (const f of initialTicket.editableFields) {
+      nextEdited[f] = String(initialTicket.proposedArgsRedacted[f] ?? "");
+    }
+    setEditedValues(nextEdited);
+    if (prevInitialTicket.ticketId !== initialTicket.ticketId) {
+      setEditMode(false);
+      setRespondMode(false);
+      setFeedback(null);
+    }
   }
 
   useEffect(() => {
-    if (ticket.status !== "PENDING") return;
-    const t = setInterval(() => {
+    const syncRemaining = () => {
       setRemainingSec(Math.max(0, Math.floor((Date.parse(ticket.expiresAt) - Date.now()) / 1000)));
-    }, 1000);
-    return () => clearInterval(t);
+    };
+    const immediate = setTimeout(syncRemaining, 0);
+    if (ticket.status !== "PENDING") {
+      return () => clearTimeout(immediate);
+    }
+    const t = setInterval(syncRemaining, 1000);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(t);
+    };
   }, [ticket.expiresAt, ticket.status]);
 
   const diffInspections = ticket.diffs.map((d) => ({
@@ -88,6 +105,11 @@ export function ApprovalCard({
     (d) => d.beforeScan.hasDanger || d.afterScan.hasDanger,
   );
   const isSelfRequester = currentUserId !== undefined && currentUserId === ticket.requesterId;
+  const supportsRespond = ticket.backend !== "meowvoice" && ticket.backend !== "meowhub";
+  const supportsEditAndApprove =
+    ticket.backend !== "meowvoice" &&
+    ticket.backend !== "meowhub" &&
+    ticket.editableFields.length > 0;
 
   async function submitDecision(params: {
     readonly decision: "approve" | "edit_and_approve" | "reject" | "respond";
@@ -349,7 +371,7 @@ export function ApprovalCard({
         )}
 
         {/* Editable Args Form for Edit-and-Approve */}
-        {editMode && ticket.editableFields.length > 0 && ticket.status === "PENDING" && (
+        {editMode && supportsEditAndApprove && ticket.status === "PENDING" && (
           <div className="rounded-lg border border-sky-500/40 bg-slate-950 p-3">
             <div className="mb-2 text-[11px] font-semibold text-sky-300">
               修改白名单字段（提交后服务端将强制重算 `action_digest` 并重新签名）
@@ -411,7 +433,7 @@ export function ApprovalCard({
         )}
 
         {/* Direct Human Respond Box (Wave C-06: 4th HITL Decision skipping risky tool execution) */}
-        {respondMode && ticket.status === "PENDING" && (
+        {respondMode && supportsRespond && ticket.status === "PENDING" && (
           <div className="rounded-lg border border-cyan-500/40 bg-slate-950 p-3">
             <div className="mb-1.5 text-[11px] font-semibold text-cyan-300">
               人工直接代答（Respond · 跳过高危工具执行，零副作用）
@@ -459,7 +481,7 @@ export function ApprovalCard({
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{editMode ? "保存修改并双权威签批" : "批准并签名提交 (HMAC+Ed25519)"}</span>
               </button>
-              {ticket.editableFields.length > 0 && (
+              {supportsEditAndApprove && (
                 <button
                   type="button"
                   disabled={submitting}
@@ -470,16 +492,18 @@ export function ApprovalCard({
                   <span>{editMode ? "取消修改" : "编辑参数后批准"}</span>
                 </button>
               )}
-              <button
-                type="button"
-                disabled={submitting}
-                data-testid={`approval-respond-toggle-${ticket.ticketId}`}
-                onClick={() => setRespondMode((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-950/40 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-900/50 disabled:opacity-50"
-              >
-                <MessageSquareReply className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{respondMode ? "收起人工代答" : "人工代答并跳过工具"}</span>
-              </button>
+              {supportsRespond && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid={`approval-respond-toggle-${ticket.ticketId}`}
+                  onClick={() => setRespondMode((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-950/40 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-900/50 disabled:opacity-50"
+                >
+                  <MessageSquareReply className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{respondMode ? "收起人工代答" : "人工代答并跳过工具"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={submitting}

@@ -466,6 +466,9 @@ export function parseTarEntriesSafe(
     const name = effectivePax["path"] ?? nextLongName ?? defaultName;
     const linkname = effectivePax["linkpath"] ?? nextLongLink ?? linkField;
 
+    if (entries.length >= maxEntries) {
+      throw new SandboxSecurityError(`TAR_ENTRY_CAP_EXCEEDED:${entries.length + 1}>${maxEntries}`);
+    }
     entries.push({
       name,
       typeflag,

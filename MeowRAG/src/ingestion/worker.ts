@@ -5,7 +5,11 @@
 import crypto from "node:crypto";
 
 import { RequestContext } from "../domain/context.js";
-import { EmbeddingDimensionMismatchError, TenantAccessDeniedError } from "../domain/errors.js";
+import {
+  EmbeddingDimensionMismatchError,
+  MeowRAGError,
+  TenantAccessDeniedError,
+} from "../domain/errors.js";
 import {
   ContentStatus,
   TaintLevel,
@@ -75,7 +79,12 @@ export class TenantIsolatedTaskQueue {
   private readonly tenantRing: string[] = [];
   private readonly inflight = new Map<string, IngestionJob>();
   private readonly _dlq: IngestionJob[] = [];
+  private readonly maxDlqSize: number;
   private fencingCounter = 0;
+
+  public constructor(options: { maxDlqSize?: number } = {}) {
+    this.maxDlqSize = Math.max(16, Math.trunc(options.maxDlqSize ?? 500));
+  }
 
   public get dlq(): IngestionJob[] {
     return [...this._dlq];
@@ -158,6 +167,9 @@ export class TenantIsolatedTaskQueue {
     job.last_error = error;
     if (job.attempts >= job.max_attempts) {
       this._dlq.push(job);
+      while (this._dlq.length > this.maxDlqSize) {
+        this._dlq.shift();
+      }
       return "dlq";
     }
     this.enqueue(job);
@@ -180,6 +192,7 @@ export class IngestionWorker {
   private readonly docStore: DocumentStore;
   private readonly vectorIndex: VectorIndex;
   private readonly appliedFencing = new Map<string, number>();
+  private readonly maxAppliedFencingEntries: number;
   private readonly maxCachedChunkEmbeddings: number;
   private readonly chunkEmbeddingCache = new Map<string, number[]>();
 
@@ -190,6 +203,7 @@ export class IngestionWorker {
     docStore: DocumentStore;
     vectorIndex: VectorIndex;
     maxCachedChunkEmbeddings?: number;
+    maxAppliedFencingEntries?: number;
   }) {
     this.queue = options.queue;
     this.parser = options.parser;
@@ -197,6 +211,7 @@ export class IngestionWorker {
     this.docStore = options.docStore;
     this.vectorIndex = options.vectorIndex;
     this.maxCachedChunkEmbeddings = Math.max(128, options.maxCachedChunkEmbeddings ?? 50_000);
+    this.maxAppliedFencingEntries = Math.max(128, options.maxAppliedFencingEntries ?? 10_000);
   }
 
   private cacheGetVector(cacheKey: string): number[] | null {
@@ -222,13 +237,19 @@ export class IngestionWorker {
     return await this.processLeasedJob(job);
   }
 
-  public async processJob(jobId: string): Promise<Record<string, unknown> | null> {
+  public async processJob(
+    jobId: string,
+    options: { discardOnFailure?: boolean } = {},
+  ): Promise<Record<string, unknown> | null> {
     const job = this.queue.leaseJob(jobId);
     if (!job) return null;
-    return await this.processLeasedJob(job);
+    return await this.processLeasedJob(job, options);
   }
 
-  private async processLeasedJob(job: IngestionJob): Promise<Record<string, unknown>> {
+  private async processLeasedJob(
+    job: IngestionJob,
+    options: { discardOnFailure?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
     const docKey = `${job.tenant_id}\0${job.doc_id}`;
     try {
       const [text, parseMeta] = await this.parser.parseBytes(job.raw_bytes, {
@@ -349,7 +370,13 @@ export class IngestionWorker {
       if ((this.vectorIndex as unknown) !== (this.docStore as unknown)) {
         await this.vectorIndex.upsertChunks(embeddedChunks, { callerCtx: job.caller_ctx });
       }
+      this.appliedFencing.delete(docKey);
       this.appliedFencing.set(docKey, job.fencing_token);
+      while (this.appliedFencing.size > this.maxAppliedFencingEntries) {
+        const oldest = this.appliedFencing.keys().next();
+        if (oldest.done) break;
+        this.appliedFencing.delete(oldest.value);
+      }
       this.queue.ack(job.job_id);
 
       return {
@@ -369,12 +396,22 @@ export class IngestionWorker {
       }
       const name = err instanceof Error ? err.constructor.name : typeof err;
       const msg = err instanceof Error ? err.message : String(err);
+      const safeError = err instanceof MeowRAGError ? err.safePublicMessage : "Ingestion failed.";
+      if (options.discardOnFailure) {
+        this.queue.ack(job.job_id);
+        return {
+          job_id: job.job_id,
+          doc_id: job.doc_id,
+          action: "failed",
+          error: safeError,
+        };
+      }
       const outcome = this.queue.nack(job.job_id, `${name}: ${msg}`);
       return {
         job_id: job.job_id,
         doc_id: job.doc_id,
         action: outcome,
-        error: msg,
+        error: safeError,
       };
     }
   }

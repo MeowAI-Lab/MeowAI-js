@@ -57,9 +57,7 @@ import {
   stripEgressFileMetadata,
 } from "../engines/extraction/document-and-vision.js";
 import {
-  DEFAULT_PRICE_CARDS,
   FiveWindowFractionBudget,
-  ModelPriceCard,
   ResilientSystem1Gateway,
 } from "../engines/gateway/budget-and-resilience.js";
 import {
@@ -281,6 +279,7 @@ export class MeowGateSidecar {
       text: options.text,
       principal: options.principal,
       mimeType: options.mimeType ?? "text/plain",
+      traceparent: options.traceparent ?? null,
     });
     const [, childTp] = this.telemetry.recordSpan({
       operationName: "meowgate.pre_route",
@@ -881,21 +880,9 @@ export function buildDefaultSidecar(
     gw = options.gateway;
   } else if (resolveLlmProviderMode() === "openai_compat") {
     const oaiCfg = OpenAICompatibleConfig.fromEnv();
+    // Fail closed on unknown real models: standard OpenAI/Anthropic/Gemini models are covered
+    // by DEFAULT_PRICE_CARDS & prefix resolution; never auto-register unknown models at fast-mini rates.
     const budget = new FiveWindowFractionBudget();
-    try {
-      budget.priceCard(oaiCfg.model);
-    } catch {
-      const refCard = DEFAULT_PRICE_CARDS["fast-mini"]!;
-      budget.registerPriceCard(
-        new ModelPriceCard({
-          modelId: oaiCfg.model,
-          inputPer1mUsd: refCard.input_per_1m_usd,
-          cacheReadPer1mUsd: refCard.cache_read_per_1m_usd,
-          cacheWritePer1mUsd: refCard.cache_write_per_1m_usd,
-          outputPer1mUsd: refCard.output_per_1m_usd,
-        }),
-      );
-    }
     gw = new ResilientSystem1Gateway({
       transport: new OpenAICompatibleGateTransport(oaiCfg),
       budget,

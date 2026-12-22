@@ -2,25 +2,34 @@ name: MeowWiki CI
 
 on:
   push:
-    paths:
-      - "MeowCore/**"
-      - "MeowWiki/**"
+    branches: [main]
   pull_request:
-    paths:
-      - "MeowCore/**"
-      - "MeowWiki/**"
+
+permissions:
+  contents: read
 
 jobs:
   ci:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build MeowCore
-        working-directory: MeowCore
-        run: npm install --no-audit --no-fund && npm run build
+      - name: Build MeowCore if present in monorepo checkout
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
       - name: Install & CI MeowWiki
-        working-directory: MeowWiki
-        run: npm install --no-audit --no-fund && npm run ci
+        run: |
+          TARGET="."
+          if [ -d "MeowWiki" ] && [ -f "MeowWiki/package.json" ]; then
+            TARGET="MeowWiki"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run ci

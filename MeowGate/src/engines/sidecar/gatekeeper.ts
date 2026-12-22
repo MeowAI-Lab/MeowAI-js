@@ -197,6 +197,9 @@ export function checkEgressMarkdownImages(
     violations.push("FORBIDDEN_URL_SCHEME");
   }
 
+  const normalizeUrlForCheck = (raw: string): string =>
+    raw.startsWith("//") ? `https:${raw}` : raw;
+
   const mdRanges: Array<readonly [number, number]> = [];
   const mdRe = new RegExp(MD_IMAGE_RE.source, "g");
   let match: RegExpExecArray | null;
@@ -204,7 +207,7 @@ export function checkEgressMarkdownImages(
     mdRanges.push([match.index, match.index + match[0].length]);
     const rawUrl = (match[1] ?? "").trim();
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = new URL(normalizeUrlForCheck(rawUrl));
       const host = parsed.hostname.toLowerCase();
       if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
         violations.push(`EXFIL_MARKDOWN_IMAGE:${host}`);
@@ -218,7 +221,7 @@ export function checkEgressMarkdownImages(
   while ((match = imgRe.exec(text)) !== null) {
     const rawUrl = (match[1] ?? match[2] ?? match[3] ?? "").trim();
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = new URL(normalizeUrlForCheck(rawUrl));
       const host = parsed.hostname.toLowerCase();
       if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
         violations.push(`EXFIL_HTML_IMAGE:${host}`);
@@ -235,7 +238,7 @@ export function checkEgressMarkdownImages(
     if (insideMdImage) continue;
     const rawUrl = (match[1] ?? "").trim();
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = new URL(normalizeUrlForCheck(rawUrl));
       const host = parsed.hostname.toLowerCase();
       if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
         violations.push(`EXFIL_ANGLE_URL:${host}`);
@@ -332,15 +335,19 @@ interface GatekeeperScopeState {
   consecutive_blocks: number;
   cumulative_blocks: number;
   manual_fallback_active: boolean;
+  updated_at_ms: number;
 }
 
 const MAX_GATEKEEPER_SCOPES = 10_000;
+const DEFAULT_GATEKEEPER_SCOPE_TTL_MS = 5 * 60 * 1000;
 
 export class BlindToolOutputGatekeeper {
   public readonly pii_gateway: FailClosedPiiGateway;
   public readonly allowlisted_image_hosts: ReadonlySet<string>;
   public readonly max_consecutive_blocks: number;
   public readonly max_cumulative_blocks: number;
+  private readonly scopeTtlMs: number;
+  private readonly nowMs: () => number;
   private readonly scopeStates = new Map<string, GatekeeperScopeState>();
   private readonly externalReviewer:
     | ((
@@ -356,6 +363,8 @@ export class BlindToolOutputGatekeeper {
       allowlistedImageHosts?: ReadonlySet<string>;
       maxConsecutiveBlocks?: number;
       maxCumulativeBlocks?: number;
+      scopeTtlMs?: number;
+      nowMs?: () => number;
       externalReviewer?:
         | ((
             trustedUserIntent: string,
@@ -369,42 +378,61 @@ export class BlindToolOutputGatekeeper {
     this.allowlisted_image_hosts = options.allowlistedImageHosts ?? new Set();
     this.max_consecutive_blocks = options.maxConsecutiveBlocks ?? 3;
     this.max_cumulative_blocks = options.maxCumulativeBlocks ?? 20;
+    this.scopeTtlMs = Math.max(1_000, options.scopeTtlMs ?? DEFAULT_GATEKEEPER_SCOPE_TTL_MS);
+    this.nowMs = options.nowMs ?? (() => Date.now());
     this.externalReviewer = options.externalReviewer ?? null;
   }
 
   private getOrInitScope(scopeKey: string): GatekeeperScopeState {
+    const now = this.nowMs();
     let st = this.scopeStates.get(scopeKey);
+    if (st && now - st.updated_at_ms > this.scopeTtlMs) {
+      this.scopeStates.delete(scopeKey);
+      st = undefined;
+    }
     if (!st) {
       if (this.scopeStates.size >= MAX_GATEKEEPER_SCOPES) {
         const oldest = this.scopeStates.keys().next().value;
         if (oldest !== undefined) this.scopeStates.delete(oldest);
       }
-      st = { consecutive_blocks: 0, cumulative_blocks: 0, manual_fallback_active: false };
+      st = {
+        consecutive_blocks: 0,
+        cumulative_blocks: 0,
+        manual_fallback_active: false,
+        updated_at_ms: now,
+      };
       this.scopeStates.set(scopeKey, st);
     }
     return st;
   }
 
   public get consecutive_blocks(): number {
-    return this.scopeStates.get("__default__")?.consecutive_blocks ?? 0;
+    return this.getScopeState("__default__").consecutive_blocks;
   }
 
   public get cumulative_blocks(): number {
-    return this.scopeStates.get("__default__")?.cumulative_blocks ?? 0;
+    return this.getScopeState("__default__").cumulative_blocks;
   }
 
   public get manual_fallback_active(): boolean {
-    return this.scopeStates.get("__default__")?.manual_fallback_active ?? false;
+    return this.getScopeState("__default__").manual_fallback_active;
   }
 
   public getScopeState(scopeKey: string): Readonly<GatekeeperScopeState> {
-    return (
-      this.scopeStates.get(scopeKey) ?? {
-        consecutive_blocks: 0,
-        cumulative_blocks: 0,
-        manual_fallback_active: false,
-      }
-    );
+    const now = this.nowMs();
+    const st = this.scopeStates.get(scopeKey);
+    if (st && now - st.updated_at_ms <= this.scopeTtlMs) {
+      return st;
+    }
+    if (st) {
+      this.scopeStates.delete(scopeKey);
+    }
+    return {
+      consecutive_blocks: 0,
+      cumulative_blocks: 0,
+      manual_fallback_active: false,
+      updated_at_ms: now,
+    };
   }
 
   public inspectTextIngress(
@@ -414,20 +442,7 @@ export class BlindToolOutputGatekeeper {
     const failMode = options.failMode ?? FailMode.CLOSED;
     const norm = normalizeAndStripControlTokens(text);
     const [sanitized, failedClosed] = this.pii_gateway.sanitize(norm);
-    if (failedClosed) {
-      if (failMode === FailMode.OPEN) {
-        return Object.freeze({
-          action: "allow",
-          risk_tier: RiskTier.LOW,
-          fail_mode: failMode,
-          rule_id: "PII_FAIL_OPEN_HELPER",
-          reason: "Helper lane fail-open on detector fault.",
-          redacted_text: sanitized,
-          triggered_categories: Object.freeze([]),
-          args_sha256: null,
-          blind_to_tool_output: true,
-        });
-      }
+    if (failedClosed && failMode !== FailMode.OPEN) {
       return Object.freeze({
         action: "deny",
         risk_tier: RiskTier.HIGH,
@@ -461,6 +476,19 @@ export class BlindToolOutputGatekeeper {
         reason: `Blocked by deterministic L0 guardrail: ${JSON.stringify(triggered)}`,
         redacted_text: sanitized,
         triggered_categories: Object.freeze(triggered),
+        args_sha256: null,
+        blind_to_tool_output: true,
+      });
+    }
+    if (failedClosed) {
+      return Object.freeze({
+        action: "allow",
+        risk_tier: RiskTier.LOW,
+        fail_mode: failMode,
+        rule_id: "PII_FAIL_OPEN_HELPER",
+        reason: "Helper lane fail-open on PII detector fault after passing deterministic injection/egress checks.",
+        redacted_text: sanitized,
+        triggered_categories: Object.freeze([]),
         args_sha256: null,
         blind_to_tool_output: true,
       });
@@ -588,6 +616,33 @@ export class BlindToolOutputGatekeeper {
             blind_to_tool_output: true,
           });
         }
+        if (verdict !== "allow") {
+          if (failMode === FailMode.OPEN) {
+            return Object.freeze({
+              action: "ask",
+              risk_tier: effectiveRisk,
+              fail_mode: FailMode.OPEN,
+              rule_id: "BLIND_CLASSIFIER_UNKNOWN_VERDICT",
+              reason: `Unrecognized blind classifier verdict '${String(verdict)}'; requiring confirmation.`,
+              redacted_text: null,
+              triggered_categories: Object.freeze([]),
+              args_sha256: digest,
+              blind_to_tool_output: true,
+            });
+          }
+          this.recordBlock(scopeKey);
+          return Object.freeze({
+            action: "deny",
+            risk_tier: RiskTier.HIGH,
+            fail_mode: FailMode.CLOSED,
+            rule_id: "BLIND_CLASSIFIER_UNKNOWN_VERDICT",
+            reason: `Unrecognized blind classifier verdict '${String(verdict)}'; failing closed.`,
+            redacted_text: null,
+            triggered_categories: Object.freeze([]),
+            args_sha256: digest,
+            blind_to_tool_output: true,
+          });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (failMode === FailMode.OPEN) {
@@ -633,6 +688,7 @@ export class BlindToolOutputGatekeeper {
     }
 
     scopeState.consecutive_blocks = 0;
+    scopeState.updated_at_ms = this.nowMs();
     return Object.freeze({
       action: "allow",
       risk_tier: effectiveRisk,
@@ -650,6 +706,7 @@ export class BlindToolOutputGatekeeper {
     const st = this.getOrInitScope(scopeKey);
     st.consecutive_blocks += 1;
     st.cumulative_blocks += 1;
+    st.updated_at_ms = this.nowMs();
     if (
       st.consecutive_blocks >= this.max_consecutive_blocks ||
       st.cumulative_blocks >= this.max_cumulative_blocks

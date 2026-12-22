@@ -36,10 +36,10 @@ export async function POST(
 
   let remoteForwarded = false;
   if (aborted && activeRun && activeRun.remoteRunId && activeRun.backend !== "agui_external") {
-    const abortUrl = buildNormalizedAbortUrl(activeRun.backend, activeRun.remoteRunId);
-    if (abortUrl) {
-      const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
-      try {
+    const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
+    try {
+      const abortUrl = buildNormalizedAbortUrl(activeRun.backend, activeRun.remoteRunId);
+      if (abortUrl) {
         const res = await fetch(abortUrl, {
           method: "POST",
           headers: {
@@ -51,9 +51,9 @@ export async function POST(
           signal: AbortSignal.timeout(1500),
         });
         remoteForwarded = res.ok;
-      } catch {
-        // Best-effort remote abort: never fail local abort if remote is offline
       }
+    } catch {
+      // Best-effort remote abort: never fail local abort if remote ID is invalid or offline
     }
   }
 

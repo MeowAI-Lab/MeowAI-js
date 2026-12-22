@@ -93,9 +93,19 @@ export function createApp(
       return undefined;
     }
     const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
-    const hostName = rawHost.startsWith("[")
-      ? (rawHost.slice(1).split("]")[0]?.trim().toLowerCase() ?? "")
-      : (rawHost.split(":")[0]?.trim().toLowerCase() ?? "");
+    let hostName = "";
+    if (rawHost.startsWith("[")) {
+      const closeIdx = rawHost.indexOf("]");
+      if (closeIdx > 1) {
+        const rest = rawHost.slice(closeIdx + 1);
+        if (rest === "" || /^:\d+$/.test(rest)) {
+          hostName = rawHost.slice(1, closeIdx).trim().toLowerCase();
+        }
+      }
+    } else if (rawHost) {
+      const colonIdx = rawHost.indexOf(":");
+      hostName = (colonIdx === -1 ? rawHost : rawHost.slice(0, colonIdx)).trim().toLowerCase();
+    }
     if (!hostName || !effectiveHosts.has(hostName)) {
       return reply.code(403).send(`Forbidden Host '${hostName || "<missing>"}'`);
     }

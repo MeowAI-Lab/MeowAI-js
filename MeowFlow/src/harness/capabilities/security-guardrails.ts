@@ -31,7 +31,7 @@ const SPECIAL_TEMPLATE_TOKENS = [
   "<|endoftext|>",
 ] as const;
 const MARKDOWN_IMAGE_URL_RE =
-  /!\[[^\]]*\]\(\s*<?https?:\/\/[^)\s>]+>?(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)|<img\b[^>]*\bsrc\s*=\s*["']?https?:\/\/[^"'\s>]+/i;
+  /!\[[^\]]*\]\(\s*<?(?:https?:)?\/\/[^)\s>]+>?(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)|<img\b[^>]*\bsrc\s*=\s*["']?(?:https?:)?\/\/[^"'\s>]+/i;
 const URL_RE = /https?:\/\/[^\s)"'<>]+/g;
 const INJECTION_PATTERNS: readonly RegExp[] = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions/i,
@@ -54,7 +54,7 @@ function htmlEscape(text: string): string {
 }
 
 export function sanitizeUntrustedText(text: string): string {
-  let cleaned = text.replace(ANSI_OSC_RE, "");
+  let cleaned = text.normalize("NFKC").replace(ANSI_OSC_RE, "");
   cleaned = cleaned.replace(CONTROL_AND_BIDI_RE, "");
   for (const tok of SPECIAL_TEMPLATE_TOKENS) {
     if (cleaned.includes(tok)) {
@@ -499,7 +499,6 @@ export class SecurityGuardrailCapability extends BaseCapability {
     for (const msg of messages) {
       if (msg.role === "user") {
         const clean = sanitizeUntrustedText(msg.content);
-        tracker.recordUserMessage(clean);
         if (this.block_input_injection && INJECTION_PATTERNS.some((p) => p.test(clean))) {
           ctx.emitEvent("input_injection_blocked", { message_id: msg.message_id });
           throw new PolicyDeniedError(
@@ -507,6 +506,7 @@ export class SecurityGuardrailCapability extends BaseCapability {
             { ruleId: "INPUT_INJECTION_BLOCK" },
           );
         }
+        tracker.recordUserMessage(clean);
         const masked = this.pii_gateway.maskForModel(clean, scopeKey);
         sanitizedMsgs.push(createMessage({ ...msg, content: masked }));
       } else {
@@ -539,8 +539,18 @@ export class SecurityGuardrailCapability extends BaseCapability {
     tracker.absorb(result.taint);
     const rawText = JSON.stringify(result.envelope.data) ?? "";
     const cleaned = this.scrubber.scrub(sanitizeUntrustedText(rawText));
+    const rawHint = result.envelope.hint;
+    const cleanedHint =
+      rawHint !== null ? this.scrubber.scrub(sanitizeUntrustedText(rawHint)) : null;
+    const rawErrorCode = result.envelope.error_code;
+    const cleanedErrorCode =
+      rawErrorCode !== null ? this.scrubber.scrub(sanitizeUntrustedText(rawErrorCode)) : null;
 
-    if (INJECTION_PATTERNS.some((p) => p.test(cleaned))) {
+    if (
+      INJECTION_PATTERNS.some(
+        (p) => p.test(cleaned) || (cleanedHint !== null && p.test(cleanedHint)),
+      )
+    ) {
       const handle = this.var_store.put(cleaned, result.taint);
       ctx.emitEvent("indirect_injection_quarantined", {
         tool_name: result.tool_name,
@@ -557,13 +567,15 @@ export class SecurityGuardrailCapability extends BaseCapability {
       return createToolResult({ ...result, envelope: quarantinedEnv });
     }
 
-    if (cleaned !== rawText) {
+    if (cleaned !== rawText || cleanedHint !== rawHint || cleanedErrorCode !== rawErrorCode) {
       ctx.emitEvent("tool_output_scrubbed", { tool_name: result.tool_name });
       return createToolResult({
         ...result,
         envelope: new ToolResultEnvelope({
           ...result.envelope.toJSON(),
-          data: { sanitized_text: cleaned },
+          ...(cleaned !== rawText ? { data: { sanitized_text: cleaned } } : {}),
+          hint: cleanedHint,
+          error_code: cleanedErrorCode,
         }),
       });
     }

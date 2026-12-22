@@ -4,12 +4,20 @@
  */
 
 import { parseArgs } from "node:util";
-import { configureRuntimeLogging, isMainCliEntry } from "@meowai/core";
+import {
+  configureRuntimeLogging,
+  isDevEnvironment,
+  isMainCliEntry,
+  parseEnvBool,
+  parseEnvIntStrict,
+  resolveStrictEnvironment,
+  validateProductionSecret,
+} from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { createControlApp } from "./api/control-app.js";
 import { buildMcpServer } from "./api/mcp-server.js";
-import { HubSettings } from "./config.js";
+import { createManagedHardLocks, HubSettings, RuntimeProfile } from "./config.js";
 import { CrossHarnessBenchmarkRunner } from "./evaluation/benchmark.js";
 import { HarnessKind, SandboxBackendKind } from "./models.js";
 import { createEgressProxyApp } from "./proxy/egress-app.js";
@@ -97,25 +105,122 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     return help ? 0 : 1;
   }
 
-  const settings = new HubSettings();
-
   if (command === "info") {
+    const env = process.env;
+    const rawProfile = (env["MEOWHUB_PROFILE"] ?? RuntimeProfile.LOCAL_ZERO_DOCKER).trim();
+    const controlPort =
+      env["MEOWHUB_CONTROL_PORT"] !== undefined
+        ? parseEnvIntStrict(env["MEOWHUB_CONTROL_PORT"], "MEOWHUB_CONTROL_PORT")
+        : 8040;
+    const egressProxyPort =
+      env["MEOWHUB_EGRESS_PROXY_PORT"] !== undefined
+        ? parseEnvIntStrict(env["MEOWHUB_EGRESS_PROXY_PORT"], "MEOWHUB_EGRESS_PROXY_PORT")
+        : 8041;
+    const zeroDataRetention =
+      env["MEOWHUB_ZERO_DATA_RETENTION"] !== undefined
+        ? parseEnvBool(env["MEOWHUB_ZERO_DATA_RETENTION"], "MEOWHUB_ZERO_DATA_RETENTION")
+        : true;
     const payload = {
-      service: settings.service_name,
+      service: env["MEOWHUB_SERVICE_NAME"] ?? "meowhub",
       version: VERSION,
       mode: "pure_template",
-      control_port: settings.control_port,
-      egress_proxy_port: settings.egress_proxy_port,
-      profile: settings.profile,
-      managed_hard_locks: settings.managed_locks,
-      zero_data_retention: settings.zero_data_retention,
-      inference_geo: settings.inference_geo,
+      control_port: controlPort,
+      egress_proxy_port: egressProxyPort,
+      profile: rawProfile,
+      managed_hard_locks: createManagedHardLocks(),
+      zero_data_retention: zeroDataRetention,
+      inference_geo: env["MEOWHUB_INFERENCE_GEO"] ?? env["MEOW_INFERENCE_GEO"] ?? "cn-shanghai",
       supported_harnesses: Object.values(HarnessKind),
       supported_sandbox_backends: Object.values(SandboxBackendKind),
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
+
+  if (command === "serve-proxy") {
+    const env = process.env;
+    const rawProfile = (env["MEOWHUB_PROFILE"] ?? "").trim().toLowerCase();
+    const strictEnv = resolveStrictEnvironment("MEOWHUB", env, { fallbackToMeow: true });
+    const effectiveEnv =
+      rawProfile === RuntimeProfile.PRODUCTION && isDevEnvironment(strictEnv)
+        ? "production"
+        : strictEnv;
+    const isProd = !isDevEnvironment(effectiveEnv);
+
+    const proxyAllowRedirects =
+      env["MEOWHUB_PROXY_ALLOW_REDIRECTS"] !== undefined
+        ? parseEnvBool(env["MEOWHUB_PROXY_ALLOW_REDIRECTS"], "MEOWHUB_PROXY_ALLOW_REDIRECTS")
+        : false;
+    if (proxyAllowRedirects) {
+      throw new Error(
+        "SECURITY REDLINE: Egress proxy auto-redirects must remain false (anti-GHSA-565j)",
+      );
+    }
+
+    const defaultProxyPort =
+      env["MEOWHUB_EGRESS_PROXY_PORT"] !== undefined
+        ? parseEnvIntStrict(env["MEOWHUB_EGRESS_PROXY_PORT"], "MEOWHUB_EGRESS_PROXY_PORT")
+        : 8041;
+    let port: number;
+    try {
+      port = parsePortOption(parsed.port, defaultProxyPort);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+
+    const proxyMaxBindings =
+      env["MEOWHUB_PROXY_MAX_BINDINGS"] !== undefined
+        ? parseEnvIntStrict(env["MEOWHUB_PROXY_MAX_BINDINGS"], "MEOWHUB_PROXY_MAX_BINDINGS")
+        : 32;
+    const proxyMaxBodyBytes =
+      env["MEOWHUB_PROXY_MAX_BODY_SUB_BYTES"] !== undefined
+        ? parseEnvIntStrict(
+            env["MEOWHUB_PROXY_MAX_BODY_SUB_BYTES"],
+            "MEOWHUB_PROXY_MAX_BODY_SUB_BYTES",
+          )
+        : 16 * 1024 * 1024;
+    const redisUrl = env["MEOWHUB_REDIS_URL"] ?? env["REDIS_URL"] ?? null;
+
+    const proxyControlToken = (
+      env["MEOWHUB_PROXY_CONTROL_TOKEN"]?.trim() ||
+      env["MEOWHUB_ADMIN_BEARER_TOKEN"]?.trim() ||
+      (isProd ? "" : "meowhub-dev-admin-token")
+    ).trim();
+    if (isProd) {
+      validateProductionSecret(proxyControlToken, {
+        fieldName: "proxy_control_token",
+        environment: effectiveEnv,
+        minLength: 24,
+      });
+    }
+
+    const logger = configureRuntimeLogging("MeowHubProxy");
+    const host = parsed.host ?? env["MEOWHUB_EGRESS_PROXY_HOST"] ?? "127.0.0.1";
+    const app = createEgressProxyApp({
+      control_token: proxyControlToken,
+      max_bindings: proxyMaxBindings,
+      max_body_bytes: proxyMaxBodyBytes,
+      redis_url: redisUrl,
+      production_mode: isProd,
+    });
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`Received ${signal}; shutting down MeowHub egress proxy cleanly`);
+      void app.close().finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", () => shutdown("SIGINT"));
+    process.once("SIGTERM", () => shutdown("SIGTERM"));
+    await app.listen({ host, port });
+    logger.info(`MeowHub egress proxy listening on http://${host}:${port}`);
+    return 0;
+  }
+
+  const settings = new HubSettings();
 
   if (command === "eval") {
     const trialsRaw = parsed.trials;
@@ -156,37 +261,6 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     process.once("SIGTERM", () => shutdown("SIGTERM"));
     await app.listen({ host, port });
     logger.info(`MeowHub control plane listening on http://${host}:${port}`);
-    return 0;
-  }
-
-  if (command === "serve-proxy") {
-    let port: number;
-    try {
-      port = parsePortOption(parsed.port, settings.egress_proxy_port);
-    } catch (err) {
-      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-      return 1;
-    }
-    const logger = configureRuntimeLogging("MeowHubProxy");
-    const host = parsed.host ?? settings.egress_proxy_host;
-    const proxyControlToken =
-      process.env["MEOWHUB_PROXY_CONTROL_TOKEN"]?.trim() || settings.admin_bearer_token;
-    const app = createEgressProxyApp({
-      control_token: proxyControlToken,
-    });
-    let shuttingDown = false;
-    const shutdown = (signal: NodeJS.Signals) => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      logger.info(`Received ${signal}; shutting down MeowHub egress proxy cleanly`);
-      void app.close().finally(() => {
-        process.exit(0);
-      });
-    };
-    process.once("SIGINT", () => shutdown("SIGINT"));
-    process.once("SIGTERM", () => shutdown("SIGTERM"));
-    await app.listen({ host, port });
-    logger.info(`MeowHub egress proxy listening on http://${host}:${port}`);
     return 0;
   }
 

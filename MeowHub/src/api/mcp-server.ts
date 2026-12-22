@@ -189,6 +189,18 @@ export function buildMcpServer(
         : (caller.team_id ?? team_id ?? "platform-team");
 
       try {
+        if (
+          caller.auth_scheme === "signed_bearer" &&
+          boundOrgId === caller.org_id &&
+          boundPrincipalId === caller.principal_id
+        ) {
+          rt.ensureSignedBearerPrincipal({
+            principal_id: caller.principal_id,
+            org_id: caller.org_id,
+            team_id: boundTeamId,
+            roles: caller.roles,
+          });
+        }
         const rec = await rt.createHostedSession({
           principal_id: boundPrincipalId,
           org_id: boundOrgId,

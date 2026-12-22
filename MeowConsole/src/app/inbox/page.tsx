@@ -15,7 +15,9 @@ import { useTheme } from "@/components/ThemeProvider";
 export default function ApprovalInboxPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [devPersonaSwitchEnabled, setDevPersonaSwitchEnabled] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const { theme, toggleTheme } = useTheme();
   const [tickets, setTickets] = useState<ApprovalTicketView[]>([]);
   const [receipts, setReceipts] = useState<DualAuthorityReceipt[]>([]);
@@ -30,9 +32,14 @@ export default function ApprovalInboxPage() {
       return;
     }
     if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+      const a = (await authRes.json()) as {
+        principal: ClientPrincipal;
+        csrfToken: string;
+        devPersonaSwitchEnabled?: boolean;
+      };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
       setAuthRequired(false);
     }
     const aprRes = await fetch("/api/approvals");
@@ -62,10 +69,15 @@ export default function ApprovalInboxPage() {
         return;
       }
       if (authRes.ok) {
-        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        const a = (await authRes.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
           setAuthRequired(false);
         }
       }
@@ -91,17 +103,35 @@ export default function ApprovalInboxPage() {
   }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
-    const res = await fetch("/api/auth/persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ persona }),
-    });
-    if (res.ok) {
-      const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(d.principal);
-      setCsrfToken(d.csrfToken);
-      setAuthRequired(false);
-      await loadAll();
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/auth/persona", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
+        },
+        body: JSON.stringify({ persona }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        setPrincipal(d.principal);
+        setCsrfToken(d.csrfToken);
+        setDevPersonaSwitchEnabled(Boolean(d.devPersonaSwitchEnabled));
+        setAuthRequired(false);
+        await loadAll();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+        setErrorBanner(
+          `[HTTP ${res.status} ${err.error ?? "PERSONA_SWITCH_FAILED"}] ${err.message ?? "切换登录角色失败。"}`,
+        );
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "切换登录角色时网络异常。");
     }
   }
 
@@ -122,6 +152,7 @@ export default function ApprovalInboxPage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        devPersonaSwitchEnabled={devPersonaSwitchEnabled}
         onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -144,6 +175,14 @@ export default function ApprovalInboxPage() {
         />
       ) : (
       <main className="mx-auto max-w-5xl space-y-6 px-4 py-6">
+        {errorBanner && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/50 bg-rose-950/60 px-4 py-2 text-xs text-rose-100"
+          >
+            {errorBanner}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 className="flex items-center gap-2 text-lg font-bold text-white">

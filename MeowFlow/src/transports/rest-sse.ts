@@ -40,9 +40,18 @@ const ForkSessionBodySchema = z
 const ResumeRunBodySchema = z
   .object({
     ticket_id: z.string(),
-    decision: z.enum(["approve", "approved", "reject", "rejected", "respond"]),
+    decision: z.enum([
+      "approve",
+      "approved",
+      "edit_and_approve",
+      "reject",
+      "rejected",
+      "respond",
+    ]),
     reason: z.string().optional().default(""),
     response_text: z.string().nullable().optional().default(null),
+    edited_args: z.record(z.string(), z.unknown()).nullable().optional().default(null),
+    action_digest: z.string().min(1).nullable().optional().default(null),
   })
   .strict();
 
@@ -151,6 +160,8 @@ export function registerFlowRestRoutes(
           decision: parsed.data.decision,
           reason: parsed.data.reason,
           responseText: parsed.data.response_text,
+          editedArgs: parsed.data.edited_args,
+          actionDigest: parsed.data.action_digest,
         });
         const activeTicketId =
           resumed.pending_interrupt &&

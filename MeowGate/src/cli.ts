@@ -261,9 +261,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         if (closing) return;
         closing = true;
         logger.info("MeowGate shutting down", { signal: sig });
-        void app.close().finally(() => {
-          process.exit(0);
-        });
+        void app
+          .close()
+          .catch((err) => {
+            logger.error("MeowGate shutdown error", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            process.exit(0);
+          });
       };
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
@@ -280,6 +287,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     case "mcp-stdio": {
       // CRITICAL INVARIANT: zero stdout pollution in stdio mode!
       configureRuntimeLogging("MeowGate", { level: "INFO" });
+      assertSingleWorkerForSqlite({
+        databaseUrl: null,
+        sqlitePath: parsed.sqlitePath,
+      });
       process.stderr.write("Starting MeowGate Stateless MCP stdio server...\n");
       const sidecar = buildDefaultSidecar({ sqlitePath: parsed.sqlitePath });
       const mcp = createStatelessMcpServer(sidecar);
@@ -288,9 +299,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const onSignal = (): void => {
         if (closing) return;
         closing = true;
-        void mcp
-          .close()
+        void Promise.resolve()
+          .then(() => mcp.close())
+          .catch(() => undefined)
           .then(() => sidecar.aclose())
+          .catch(() => undefined)
           .finally(() => {
             process.exit(0);
           });

@@ -11,7 +11,7 @@ COPY MeowGate/src /workspace/MeowGate/src
 
 RUN cd /workspace/MeowCore && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
     && cd /workspace/MeowGate && npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
-    && npm install --no-save --omit=dev --no-audit --no-fund ioredis@^5.6.1
+    && npm install --save-prod --no-package-lock --omit=dev --no-audit --no-fund ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 

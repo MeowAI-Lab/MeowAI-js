@@ -23,5 +23,5 @@ COPY --from=builder --chown=10001:10001 /app/sandbox-proxy ./sandbox-proxy
 USER 10001:10001
 EXPOSE 3000 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "const url = process.env.SANDBOX_PROXY_PORT ? 'http://127.0.0.1:' + process.env.SANDBOX_PROXY_PORT + '/healthz' : 'http://127.0.0.1:' + (process.env.PORT || '3000') + '/api/ops/health'; fetch(url).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "const isSandbox = process.env.MEOWCONSOLE_PROCESS_ROLE === 'sandbox-proxy'; const url = isSandbox ? 'http://127.0.0.1:' + (process.env.SANDBOX_PROXY_PORT || '3001') + '/healthz' : 'http://127.0.0.1:' + (process.env.PORT || '3000') + '/api/ops/health'; fetch(url).then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 CMD ["node", "server.js"]

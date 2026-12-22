@@ -57,6 +57,11 @@ interface CachedSqliteHandles {
   readonly insertEvent: SqliteLikeStatement;
   readonly replayAfter: SqliteLikeStatement;
   readonly selectLatestPerRun: SqliteLikeStatement;
+  readonly selectTerminalEvents: SqliteLikeStatement;
+  readonly selectMaxSeqForRun: SqliteLikeStatement;
+  readonly selectTerminalForRun: SqliteLikeStatement;
+  readonly deleteRunEvents: SqliteLikeStatement;
+  readonly deleteRunMeta: SqliteLikeStatement;
   readonly upsertMeta: SqliteLikeStatement;
   readonly selectMeta: SqliteLikeStatement;
 }
@@ -105,6 +110,29 @@ function tryOpenNodeSqlite(dbPath: string): CachedSqliteHandles | null {
           GROUP BY run_id
         ) m ON e.run_id = m.run_id AND e.seq = m.max_seq
       `),
+      selectTerminalEvents: db.prepare(`
+        SELECT run_id, event_json
+        FROM run_events
+        WHERE event_json LIKE '%"type":"run_completed"%'
+           OR event_json LIKE '%"type":"run_aborted"%'
+           OR event_json LIKE '%"type":"run_error"%'
+      `),
+      selectMaxSeqForRun: db.prepare(
+        "SELECT MAX(seq) AS max_seq FROM run_events WHERE run_id = ?",
+      ),
+      selectTerminalForRun: db.prepare(`
+        SELECT event_json
+        FROM run_events
+        WHERE run_id = ?
+          AND (
+            event_json LIKE '%"type":"run_completed"%'
+            OR event_json LIKE '%"type":"run_aborted"%'
+            OR event_json LIKE '%"type":"run_error"%'
+          )
+        LIMIT 1
+      `),
+      deleteRunEvents: db.prepare("DELETE FROM run_events WHERE run_id = ?"),
+      deleteRunMeta: db.prepare("DELETE FROM run_meta WHERE run_id = ?"),
       upsertMeta: db.prepare(`
         INSERT INTO run_meta(run_id, tenant_id, owner_id, session_id, backend, remote_run_id)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -157,6 +185,19 @@ export class DurableEventLog {
           if (typeof ev.textBytes === "number" && Number.isFinite(ev.textBytes)) {
             this.textByteCounters.set(row.run_id, ev.textBytes);
           }
+        } catch {
+          // Ignore malformed persisted event JSON while preserving max_seq
+        }
+      }
+      // Console-P1-8: Detect terminal status across ANY persisted event for each run, not only MAX(seq)
+      const terminalRows = this.sqlite.selectTerminalEvents.all() as Array<{
+        run_id: string;
+        event_json: string;
+      }>;
+      for (const row of terminalRows) {
+        if (typeof row.run_id !== "string" || this.terminalRuns.has(row.run_id)) continue;
+        try {
+          const ev = JSON.parse(row.event_json) as Partial<CanonicalStreamEvent>;
           if (
             ev.type === "run_completed" ||
             ev.type === "run_aborted" ||
@@ -166,7 +207,7 @@ export class DurableEventLog {
             this.completedRunOrder.push(row.run_id);
           }
         } catch {
-          // Ignore malformed persisted event JSON while preserving max_seq
+          // Ignore malformed persisted event JSON
         }
       }
       this.evictCompletedRunsIfNeeded();
@@ -242,6 +283,10 @@ export class DurableEventLog {
       this.textByteCounters.delete(oldestRunId);
       this.terminalRuns.delete(oldestRunId);
       this.runMetadata.delete(oldestRunId);
+      if (this.sqlite) {
+        this.sqlite.deleteRunEvents.run(oldestRunId);
+        this.sqlite.deleteRunMeta.run(oldestRunId);
+      }
     }
   }
 
@@ -267,7 +312,16 @@ export class DurableEventLog {
       });
     }
 
-    const nextSeq = (this.seqCounters.get(input.runId) ?? 0) + 1;
+    let currentSeq = this.seqCounters.get(input.runId);
+    if (currentSeq === undefined && this.sqlite) {
+      const row = this.sqlite.selectMaxSeqForRun.get(input.runId) as
+        | { max_seq: number | null }
+        | undefined;
+      if (row && typeof row.max_seq === "number" && Number.isFinite(row.max_seq)) {
+        currentSeq = row.max_seq;
+      }
+    }
+    const nextSeq = (currentSeq ?? 0) + 1;
     this.seqCounters.set(input.runId, nextSeq);
 
     let textBytes = this.textByteCounters.get(input.runId) ?? 0;
@@ -330,7 +384,27 @@ export class DurableEventLog {
   }
 
   isTerminal(runId: string): boolean {
-    return this.terminalRuns.has(runId);
+    if (this.terminalRuns.has(runId)) return true;
+    if (this.sqlite) {
+      const row = this.sqlite.selectTerminalForRun.get(runId) as
+        | { event_json: string }
+        | undefined;
+      if (row) {
+        try {
+          const ev = JSON.parse(row.event_json) as Partial<CanonicalStreamEvent>;
+          if (
+            ev.type === "run_completed" ||
+            ev.type === "run_aborted" ||
+            ev.type === "run_error"
+          ) {
+            return true;
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+    }
+    return false;
   }
 
   getTrackedCompletedCount(): number {

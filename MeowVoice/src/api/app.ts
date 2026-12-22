@@ -46,7 +46,10 @@ import { z } from "zod";
 
 import { EngineMode, RuntimeProfile, VoiceSettings } from "../config.js";
 import { VoiceEvalHarness } from "../evaluation/runner.js";
+import { MuteControlQueueSaturatedError } from "../media-worker/mute-privacy.js";
+import { BackpressureRejectedError } from "../media-worker/worker.js";
 import { AudioCodec, AudioFormat, KillSwitchLevel } from "../models.js";
+import { BudgetExhaustedError } from "../observability/budget.js";
 import {
   MeowVoiceRuntime,
   SessionNotFoundError,
@@ -521,11 +524,25 @@ export function createApp(
       let initialTurn: Record<string, unknown> | null = null;
       const initialInput = req.prompt ?? req.query ?? null;
       if (initialInput) {
-        initialTurn = await rt.processUserTurn(ctx.session_id, {
-          utterance: initialInput,
-          use_scripted: true,
-          front_brain_delegated: true,
-        });
+        try {
+          initialTurn = await rt.processUserTurn(ctx.session_id, {
+            utterance: initialInput,
+            use_scripted: true,
+            front_brain_delegated: true,
+          });
+        } catch (err) {
+          await rt.closeSession(ctx.session_id).catch(() => undefined);
+          if (err instanceof BudgetExhaustedError || err instanceof BackpressureRejectedError) {
+            return reply.code(429).send({ detail: err.message });
+          }
+          if (err instanceof Error && err.message.includes("FAIL_CLOSED_SECRET_VIOLATION")) {
+            return reply.code(502).send({ detail: err.message });
+          }
+          if (err instanceof Error && err.message.startsWith("KILL_SWITCH_")) {
+            return reply.code(503).send({ detail: err.message });
+          }
+          return reply.code(503).send({ detail: err instanceof Error ? err.message : String(err) });
+        }
       }
 
       const summary = await rt.summarizeSession(ctx.session_id);
@@ -670,12 +687,25 @@ export function createApp(
       if (tenantErr) {
         return reply.code(403).send({ detail: tenantErr });
       }
-      return await rt.processUserTurn(request.params.session_id, {
-        utterance: req.utterance,
-        use_scripted: req.use_scripted,
-        front_brain_delegated: req.front_brain_delegated,
-        silence_elapsed_ms: req.silence_elapsed_ms,
-      });
+      try {
+        return await rt.processUserTurn(request.params.session_id, {
+          utterance: req.utterance,
+          use_scripted: req.use_scripted,
+          front_brain_delegated: req.front_brain_delegated,
+          silence_elapsed_ms: req.silence_elapsed_ms,
+        });
+      } catch (err) {
+        if (err instanceof BudgetExhaustedError || err instanceof BackpressureRejectedError) {
+          return reply.code(429).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.includes("FAIL_CLOSED_SECRET_VIOLATION")) {
+          return reply.code(502).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.startsWith("KILL_SWITCH_")) {
+          return reply.code(503).send({ detail: err.message });
+        }
+        throw err;
+      }
     },
   );
 
@@ -711,18 +741,39 @@ export function createApp(
         });
       }
       if (req.action === "mute" || req.action === "unmute") {
-        const res = ctx.mute.setMuted(req.action === "mute", req.seq);
-        rt.control_bus.publish(sessionId, "state_delta", {
-          muted: res.is_muted,
-          generation: res.generation,
-        });
-        return {
-          muted: res.is_muted,
-          generation: res.generation,
-          buffers_reset: res.buffers_reset,
-        };
+        try {
+          const res = ctx.mute.setMuted(req.action === "mute", req.seq);
+          rt.control_bus.publish(sessionId, "state_delta", {
+            muted: res.is_muted,
+            generation: res.generation,
+          });
+          return {
+            muted: res.is_muted,
+            generation: res.generation,
+            buffers_reset: res.buffers_reset,
+          };
+        } catch (err) {
+          if (err instanceof MuteControlQueueSaturatedError) {
+            await rt.closeSession(sessionId).catch(() => undefined);
+            return reply.code(503).send({ detail: err.message });
+          }
+          throw err;
+        }
       }
-      return rt.processUserTurn(sessionId, { utterance: req.text, use_scripted: true });
+      try {
+        return await rt.processUserTurn(sessionId, { utterance: req.text, use_scripted: true });
+      } catch (err) {
+        if (err instanceof BudgetExhaustedError || err instanceof BackpressureRejectedError) {
+          return reply.code(429).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.includes("FAIL_CLOSED_SECRET_VIOLATION")) {
+          return reply.code(502).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.startsWith("KILL_SWITCH_")) {
+          return reply.code(503).send({ detail: err.message });
+        }
+        throw err;
+      }
     },
   );
 
@@ -751,22 +802,32 @@ export function createApp(
         return reply.code(403).send({ detail: tenantErr });
       }
 
-      const res = await rt.resolveApproval(sessionId, {
-        ticket_id: req.ticket_id,
-        decision: req.decision,
-        hmac_challenge: req.hmac_challenge,
-        expected_plan_hash: req.expected_plan_hash ?? null,
-        approver_key_id: req.approver_key_id ?? null,
-        ed25519_signature_b64url: req.ed25519_signature_b64url ?? null,
-      });
+      let res: Record<string, unknown>;
+      try {
+        res = await rt.resolveApproval(sessionId, {
+          ticket_id: req.ticket_id,
+          decision: req.decision,
+          hmac_challenge: req.hmac_challenge,
+          expected_plan_hash: req.expected_plan_hash ?? null,
+          approver_key_id: req.approver_key_id ?? null,
+          ed25519_signature_b64url: req.ed25519_signature_b64url ?? null,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("FAIL_CLOSED_SECRET_VIOLATION")) {
+          return reply.code(502).send({ detail: err.message });
+        }
+        throw err;
+      }
       if (!res["ok"]) {
         const errCode = String(res["code"] ?? "APPROVAL_REJECTED");
         const status =
           errCode === "KILL_SWITCH_L2_WRITES_BLOCKED"
             ? 503
-            : errCode === "SIBLING_EXECUTION_FAILED"
-              ? 502
-              : 403;
+            : errCode === "APPROVAL_IN_FLIGHT"
+              ? 409
+              : errCode === "SIBLING_EXECUTION_FAILED"
+                ? 502
+                : 403;
         return reply.code(status).send({ detail: errCode, ...res });
       }
       return res;
@@ -812,6 +873,9 @@ export function createApp(
         const tenantErr = assertSessionTenantAccess(principal, request, ctx);
         if (tenantErr) {
           return reply.code(403).send({ detail: tenantErr });
+        }
+        if (ctx.active_webrtc_call_id) {
+          rt.webrtc.hangUp(ctx.active_webrtc_call_id, true);
         }
         const offerRes = rt.webrtc.acceptOffer({
           session_id: req.session_id,
@@ -975,7 +1039,15 @@ export function createApp(
         }
 
         const fmt = negotiatedTelephonyFormat(normProvider);
-        const ctx = await rt.createSession({ direction: "inbound", audio_format: fmt });
+        let ctx: VoiceSessionContext;
+        try {
+          ctx = await rt.createSession({ direction: "inbound", audio_format: fmt });
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("KILL_SWITCH_")) {
+            return reply.code(503).send({ detail: err.message });
+          }
+          throw err;
+        }
         const ephemeralStreamToken = rt.ws_governor.issueEphemeralStreamToken({
           session_id: ctx.session_id,
           ttl_seconds: rt.settings.ws_hard_session_max_seconds,
@@ -1162,6 +1234,30 @@ export function createApp(
               played_ms: parsedPlayed,
             });
             safeSend(JSON.stringify({ type: "server.barge_in", data: res }));
+          } else if (msgType === "client.mute" || msgType === "client.unmute") {
+            const seq = typeof msg["seq"] === "number" && Number.isFinite(msg["seq"]) ? msg["seq"] : 0;
+            try {
+              const res = sessionCtx.mute.setMuted(msgType === "client.mute", seq);
+              rt.control_bus.publish(sessionId, "state_delta", {
+                muted: res.is_muted,
+                generation: res.generation,
+              });
+              safeSend(
+                JSON.stringify({
+                  type: "server.ack",
+                  received: msgType,
+                  muted: res.is_muted,
+                  generation: res.generation,
+                }),
+              );
+            } catch (err) {
+              if (err instanceof MuteControlQueueSaturatedError) {
+                await rt.closeSession(sessionId).catch(() => undefined);
+                safeClose(1008, sanitizeWsCloseReason("MUTE_CONTROL_QUEUE_SATURATED"));
+                return;
+              }
+              throw err;
+            }
           } else {
             safeSend(JSON.stringify({ type: "server.ack", received: msgType }));
           }

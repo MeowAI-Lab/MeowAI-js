@@ -265,6 +265,7 @@ export function mountStandardOpsRoutes(
     mountKillSwitch?: boolean;
     metricsRegistry?: MeowMetricsRegistry | null;
     metricsBearerToken?: string | null;
+    environment?: string | null;
     adminPreHandler?: FastifyPreHandler | null;
     adminBearerToken?: string | null;
     adminHmacSecret?: string | null;
@@ -353,6 +354,7 @@ export function mountStandardOpsRoutes(
       metricsRegistry: options.metricsRegistry,
       killSwitchProvider: () => controller.state.level,
       metricsBearerToken: options.metricsBearerToken,
+      environment: options.environment,
     });
   }
 

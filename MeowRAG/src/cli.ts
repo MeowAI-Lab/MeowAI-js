@@ -163,7 +163,10 @@ async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> 
   }
 
   const logger = configureRuntimeLogging("MeowRAG", { level: "INFO" });
-  const app = createApp(container);
+  const app = createApp(container, {
+    allowedOrigins: cfg.cors_allowed_origins.length > 0 ? cfg.cors_allowed_origins : undefined,
+    environment: cfg.environment,
+  });
   await app.listen({ host: parsed.host, port: parsed.port });
   logger.info("MeowRAG HTTP+SSE+MCP server listening", {
     host: parsed.host,

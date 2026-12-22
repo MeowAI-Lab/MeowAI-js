@@ -17,6 +17,7 @@ export const DEFAULT_LOCAL_HOSTS: ReadonlySet<string> = new Set([
   "127.0.0.1",
   "testserver",
   "::1",
+  "host.docker.internal",
 ]);
 
 export const DEV_ENVIRONMENTS: ReadonlySet<string> = new Set([
@@ -68,9 +69,10 @@ export function resolveAllowedHosts(
     const cleaned = h.trim().toLowerCase();
     if (cleaned) hosts.add(cleaned);
   }
+  const svcEnvPrefix = svc.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
   const allEnvVars = [
     "MEOW_ALLOWED_HOSTS",
-    `${svc.toUpperCase()}_ALLOWED_HOSTS`,
+    ...(svcEnvPrefix ? [`${svcEnvPrefix}_ALLOWED_HOSTS`] : []),
     ...(options.envVars ?? []),
   ];
   for (const varName of allEnvVars) {

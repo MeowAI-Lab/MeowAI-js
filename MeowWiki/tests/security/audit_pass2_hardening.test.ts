@@ -32,6 +32,7 @@ import {
 import { RuntimeControlPlane } from "../../src/security/kill-switch.js";
 import { createWikiOnlyApp } from "../../src/transports/app.js";
 import {
+  BearerAuthVerifier,
   issueDevJwt,
   resolveJwtSecret,
   resolveRuntimeEnvironment,
@@ -353,14 +354,20 @@ describe("MeowWiki Second-Pass Audit Hardening", () => {
 
     const svc = await WikiService.createStandalone();
     const metricsSecret = "M9x!pR4vL7nK2wT8zB5yC3dF6gH1jQ0s";
+    const prodJwtSecret = "J7k#mN2pQ5rS8tV1wX4yZ6bC9dF0gH3j";
     const app = createWikiOnlyApp(svc, {
       environment: "production",
       metricsBearerToken: metricsSecret,
+      authVerifier: new BearerAuthVerifier({
+        secret: prodJwtSecret,
+        environment: "production",
+      }),
     });
     const adminTok = issueDevJwt({
       tenantId: "t_ops",
       userId: "ops_admin",
       aclRoles: ["public", "admin"],
+      secret: prodJwtSecret,
     });
 
     try {

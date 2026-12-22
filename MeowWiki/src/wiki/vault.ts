@@ -193,10 +193,21 @@ export class ObsidianVaultSync {
       }
 
       const existing = await this.store.getPage(ctx, fm.slug);
+      const sameArr = (a: readonly string[], b: readonly string[]): boolean =>
+        a.length === b.length && a.every((v, idx) => v === b[idx]);
       if (
         existing !== null &&
         existing.body.trim() === body.trim() &&
-        existing.frontmatter.title === fm.title
+        existing.frontmatter.title === fm.title &&
+        existing.frontmatter.type === fm.type &&
+        existing.frontmatter.summary === fm.summary &&
+        existing.frontmatter.status === fm.status &&
+        existing.frontmatter.confidence === fm.confidence &&
+        existing.frontmatter.locked_by_human === fm.locked_by_human &&
+        sameArr([...existing.frontmatter.tags].sort(), [...fm.tags].sort()) &&
+        sameArr([...existing.frontmatter.aliases].sort(), [...fm.aliases].sort()) &&
+        sameArr([...existing.frontmatter.sources].sort(), [...fm.sources].sort()) &&
+        sameArr([...existing.frontmatter.acl_roles].sort(), [...fm.acl_roles].sort())
       ) {
         skippedUnchanged += 1;
         continue;

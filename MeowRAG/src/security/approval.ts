@@ -317,14 +317,43 @@ export class ApprovalManager {
   private readonly control: RuntimeControlPlane;
   private readonly tickets = new Map<string, ApprovalTicket>();
   private readonly byIdempotency = new Map<string, ApprovalTicket>();
+  private readonly maxTickets: number;
   private lockChain: Promise<void> = Promise.resolve();
 
   public constructor(options: {
     registry: RAGPinnedKeyRegistry;
     controlPlane: RuntimeControlPlane;
+    maxTickets?: number;
   }) {
     this.registry = options.registry;
     this.control = options.controlPlane;
+    this.maxTickets = Math.max(16, Math.trunc(options.maxTickets ?? 5000));
+  }
+
+  private evictIfNeeded(nowMs: number): void {
+    if (this.tickets.size < this.maxTickets && this.byIdempotency.size < this.maxTickets) {
+      return;
+    }
+    for (const [k, t] of this.tickets.entries()) {
+      if (t.status !== "EXECUTED" && t.expires_at.getTime() <= nowMs) {
+        this.tickets.delete(k);
+      }
+    }
+    for (const [k, t] of this.byIdempotency.entries()) {
+      if (t.status !== "EXECUTED" && t.expires_at.getTime() <= nowMs) {
+        this.byIdempotency.delete(k);
+      }
+    }
+    while (this.tickets.size >= this.maxTickets) {
+      const oldest = this.tickets.keys().next();
+      if (oldest.done) break;
+      this.tickets.delete(oldest.value);
+    }
+    while (this.byIdempotency.size >= this.maxTickets) {
+      const oldest = this.byIdempotency.keys().next();
+      if (oldest.done) break;
+      this.byIdempotency.delete(oldest.value);
+    }
   }
 
   private async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -354,13 +383,26 @@ export class ApprovalManager {
     },
   ): Promise<ApprovalTicket> {
     return this.withLock(() => {
+      const nowMs = Date.now();
       const payloadSha = crypto
         .createHash("sha256")
         .update(canonicalizeJcsBytes(params.payload))
         .digest("hex");
       const idemKey = `${ctx.tenant_id}\0${ctx.user_id}\0${params.targetResourceId}\0${payloadSha}\0${params.idempotencyKey}`;
       const existing = this.byIdempotency.get(idemKey);
-      if (existing) return existing;
+      if (existing) {
+        if (
+          (existing.status === "PENDING" || existing.status === "EXPIRED") &&
+          existing.expires_at.getTime() <= nowMs
+        ) {
+          existing.status = "EXPIRED";
+          this.tickets.delete(`${existing.tenant_id}\0${existing.ticket_id}`);
+          this.byIdempotency.delete(idemKey);
+        } else {
+          return existing;
+        }
+      }
+      this.evictIfNeeded(nowMs);
       const ticket = createApprovalTicket({
         tenant_id: ctx.tenant_id,
         idempotency_key: params.idempotencyKey,
@@ -368,7 +410,7 @@ export class ApprovalManager {
         expected_version: params.expectedVersion,
         action_type: params.actionType,
         payload: params.payload,
-        expires_at: new Date(Date.now() + (params.ttlSeconds ?? 900) * 1000),
+        expires_at: new Date(nowMs + (params.ttlSeconds ?? 900) * 1000),
       });
       this.tickets.set(`${ctx.tenant_id}\0${ticket.ticket_id}`, ticket);
       this.byIdempotency.set(idemKey, ticket);

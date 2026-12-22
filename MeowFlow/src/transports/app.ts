@@ -108,7 +108,8 @@ export function createApp(
       "statusCode" in err && typeof err.statusCode === "number" && err.statusCode >= 400
         ? err.statusCode
         : 500;
-    return reply.code(statusCode).send({ detail: err.message || "Internal Server Error" });
+    const detail = statusCode >= 500 ? "Internal Server Error" : err.message || "Bad Request";
+    return reply.code(statusCode).send({ detail });
   });
 
   // Install HTTP rate-limiting & metrics FIRST so unauthenticated /mcp floods are rate-limited (429).

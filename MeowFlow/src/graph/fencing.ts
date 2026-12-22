@@ -145,16 +145,21 @@ class AsyncMutex {
   }
 }
 
+const MAX_OUTBOX_ENTRIES = 50_000;
+const MAX_GENERATION_HISTORY = 50_000;
+
 export class IdempotencyOutbox {
   private readonly clock: ClockPort;
+  private readonly maxEntries: number;
   private readonly committed = new Map<
     string,
     { action_digest: string; result: Record<string, unknown>; committed_at_utc: string }
   >();
   private readonly keyLocks = new Map<string, AsyncMutex>();
 
-  public constructor(options: { clock?: ClockPort | null } = {}) {
+  public constructor(options: { clock?: ClockPort | null; maxEntries?: number } = {}) {
     this.clock = options.clock ?? new SystemClock();
+    this.maxEntries = Math.max(64, options.maxEntries ?? MAX_OUTBOX_ENTRIES);
   }
 
   public hasKey(idempotencyKey: string): boolean {
@@ -173,6 +178,10 @@ export class IdempotencyOutbox {
   }): Promise<[Record<string, unknown>, boolean]> {
     let lock = this.keyLocks.get(options.idempotencyKey);
     if (!lock) {
+      if (this.keyLocks.size >= this.maxEntries) {
+        const oldest = this.keyLocks.keys().next().value;
+        if (oldest !== undefined) this.keyLocks.delete(oldest);
+      }
       lock = new AsyncMutex();
       this.keyLocks.set(options.idempotencyKey, lock);
     }
@@ -188,6 +197,10 @@ export class IdempotencyOutbox {
       }
 
       const result = await options.fn();
+      if (this.committed.size >= this.maxEntries) {
+        const oldest = this.committed.keys().next().value;
+        if (oldest !== undefined) this.committed.delete(oldest);
+      }
       this.committed.set(options.idempotencyKey, {
         action_digest: options.actionDigest,
         result: { ...result },
@@ -271,6 +284,7 @@ export class GenerationFence {
   private readonly clock: ClockPort;
   private readonly leaseTtlSeconds: number;
   private readonly leases = new Map<string, LeaseRecord>();
+  private readonly lastGeneration = new Map<string, number>();
 
   public constructor(options: { clock?: ClockPort | null; leaseTtlSeconds?: number } = {}) {
     this.clock = options.clock ?? new SystemClock();
@@ -286,7 +300,16 @@ export class GenerationFence {
           `(generation=${existing.generation}) until ${new Date(existing.expires_at_ms).toISOString()}`,
       );
     }
-    const nextGen = existing !== undefined ? existing.generation + 1 : 1;
+    const prevGen = Math.max(
+      existing !== undefined ? existing.generation : 0,
+      this.lastGeneration.get(options.threadId) ?? 0,
+    );
+    const nextGen = prevGen + 1;
+    if (!this.lastGeneration.has(options.threadId) && this.lastGeneration.size >= MAX_GENERATION_HISTORY) {
+      const oldest = this.lastGeneration.keys().next().value;
+      if (oldest !== undefined) this.lastGeneration.delete(oldest);
+    }
+    this.lastGeneration.set(options.threadId, nextGen);
     this.leases.set(options.threadId, {
       thread_id: options.threadId,
       owner_id: options.ownerId,

@@ -150,7 +150,18 @@ export class RedisEventStore implements EventStore {
       pipe.xadd(sk, ...xaddArgs);
       pipe.expire(sk, this.ttl);
       pipe.expire(this.seqKey(runId), this.ttl);
-      await pipe.exec();
+      const results = await pipe.exec();
+      if (results === null) {
+        throw new Error("Redis pipeline execution failed (null result).");
+      }
+      if (Array.isArray(results)) {
+        for (const entry of results) {
+          const err = Array.isArray(entry) ? entry[0] : null;
+          if (err != null) {
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+        }
+      }
     } else {
       await this.redis.xadd(sk, ...xaddArgs);
       await this.redis.expire(sk, this.ttl);

@@ -21,10 +21,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - run: npm --prefix MeowCore ci && npm --prefix MeowCore run build
-      - run: npm --prefix MeowFlow install --no-audit --no-fund
-      - run: npm --prefix MeowFlow run ci
-      - run: node MeowFlow/dist/cli.js info
+      - name: Build MeowCore if present in monorepo checkout
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
+      - name: Install & Verify MeowFlow
+        run: |
+          TARGET="."
+          if [ -d "MeowFlow" ] && [ -f "MeowFlow/package.json" ]; then
+            TARGET="MeowFlow"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run ci
+          node dist/cli.js info
 
   # Job 2: Isolated release/publish gate (NEVER runs on untrusted forked PRs; never mixes untrusted PR code + API keys)
   publish-release:

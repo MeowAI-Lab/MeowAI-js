@@ -443,10 +443,11 @@ export class MeowHubRuntime {
     }
     if (tunnelToken) {
       try {
-        await this._proxy_fetch(
-          `${baseUrl}/proxy/tunnels/${encodeURIComponent(tunnelToken)}`,
-          { method: "DELETE", headers },
-        );
+        await this._proxy_fetch(`${baseUrl}/proxy/tunnels/revoke`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ token: tunnelToken }),
+        });
       } catch {
         // Best-effort cleanup when external proxy is unavailable
       }
@@ -455,7 +456,7 @@ export class MeowHubRuntime {
 
   private scheduleExternalProxyRevocation(
     bindingIds: readonly string[],
-    tunnelToken: string,
+    tunnelToken: string | null,
   ): Promise<void> {
     const p = this.revokeSessionFromExternalProxy(bindingIds, tunnelToken).finally(() => {
       this._pending_proxy_cleanups.delete(p);
@@ -698,6 +699,9 @@ export class MeowHubRuntime {
     input: { prompt: string; trigger_prod_release_approval?: boolean },
   ): Promise<Record<string, unknown>> {
     const rec = this.requireSession(sessionId);
+    if (rec.status === "killed" || rec.status === "closed" || rec.status === "suspended") {
+      throw new Error(`SESSION_NOT_ACTIVE:${rec.status}`);
+    }
     if (!this.kill_switch.state.allowAnyExecution()) {
       throw new Error("KILL_SWITCH_GLOBAL_ACTIVE");
     }
@@ -823,6 +827,15 @@ export class MeowHubRuntime {
     },
   ): Record<string, unknown> {
     const rec = this.requireSession(sessionId);
+    if (rec.status === "killed" || rec.status === "closed") {
+      return { ok: false, code: `SESSION_NOT_ACTIVE:${rec.status}` };
+    }
+    if (!this.kill_switch.state.allowAnyExecution()) {
+      return { ok: false, code: "KILL_SWITCH_GLOBAL_ACTIVE" };
+    }
+    if (input.decision === "approved" && !this.kill_switch.state.allowHighRiskWrites()) {
+      return { ok: false, code: "KILL_SWITCH_HIGH_RISK_WRITES_BLOCKED" };
+    }
     const [ok, code, ticket] = this.hitl.claimAndSettleApproval({
       ticket_id: input.ticket_id,
       decision: input.decision,
@@ -890,10 +903,17 @@ export class MeowHubRuntime {
       return killed;
     };
 
+    const revokedVaultBindings: string[] = [];
     const res = this.identity.scimOffboardUserInstantKill(principalId, {
-      on_revoke_vault_binding: (bid) => this.broker.revokeBinding(bid),
+      on_revoke_vault_binding: (bid) => {
+        this.broker.revokeBinding(bid);
+        revokedVaultBindings.push(bid);
+      },
       on_kill_user_sandboxes: killSandboxes,
     });
+    if (this.sync_external_proxy && revokedVaultBindings.length > 0) {
+      void this.scheduleExternalProxyRevocation(revokedVaultBindings, null);
+    }
     const effectiveOrgId = String(res["org_id"] ?? principal?.org_id ?? "org-default");
     this.audit.appendPolicyMutation({
       orgId: effectiveOrgId,

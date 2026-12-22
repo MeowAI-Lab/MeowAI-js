@@ -17,7 +17,7 @@ COPY MeowFlow/.agents ./.agents
 RUN npm ci --no-audit --no-fund \
     && npm run build \
     && npm prune --omit=dev \
-    && npm install --no-save --omit=dev --no-audit --no-fund pg@^8.15.0 ioredis@^5.6.1
+    && npm install --save-prod --no-package-lock --omit=dev --no-audit --no-fund pg@^8.15.0 ioredis@^5.6.1
 
 FROM node:24-slim AS runtime
 

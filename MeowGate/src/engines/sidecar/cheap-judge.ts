@@ -7,6 +7,11 @@ import crypto from "node:crypto";
 import { z } from "zod";
 
 import {
+  BudgetExceededError,
+  ModelRefusalError,
+  PolicyDeniedError,
+} from "../../domain/errors.js";
+import {
   type JudgeCriterionVerdict,
   type JudgeVerdict,
   ProviderName,
@@ -49,7 +54,8 @@ export function recomputeHostScore(
   if (totalW <= 0.0) {
     return [0.0, false];
   }
-  const raw = criteria.reduce((acc, c) => acc + (c.passed ? c.weight : 0.0), 0.0) / totalW;
+  const raw =
+    criteria.reduce((acc, c) => acc + (c.passed ? Math.max(0.0, c.weight) : 0.0), 0.0) / totalW;
   const blockerFailed = criteria.some((c) => blockerIds.has(c.criterion_id) && !c.passed);
   if (blockerFailed) {
     return [Number(Math.min(raw, 0.4).toFixed(4)), false];
@@ -246,13 +252,21 @@ const PAIRWISE_CONTRACT: TypedSchemaContract<PairwiseOutput> = {
 };
 
 const MAX_JUDGE_SCOPES = 10_000;
+const DEFAULT_JUDGE_SCOPE_TTL_MS = 5 * 60 * 1000;
+
+interface JudgeScopeState {
+  count: number;
+  updatedAtMs: number;
+}
 
 export class CalibratedCheapJudge {
   public readonly gateway: ModelGatewayProtocol;
   public readonly provider: ProviderName;
   public readonly judge_model: string;
   public readonly stop_hook_block_cap: number;
-  private readonly stopBlocksByScope = new Map<string, number>();
+  private readonly scopeTtlMs: number;
+  private readonly nowMs: () => number;
+  private readonly stopBlocksByScope = new Map<string, JudgeScopeState>();
   private readonly bgTasks = new Set<Promise<void>>();
 
   public constructor(options: {
@@ -260,19 +274,29 @@ export class CalibratedCheapJudge {
     provider?: ProviderName;
     judgeModel?: string;
     stopHookBlockCap?: number;
+    scopeTtlMs?: number;
+    nowMs?: () => number;
   }) {
     this.gateway = options.gateway;
     this.provider = options.provider ?? ProviderName.ANTHROPIC;
     this.judge_model = options.judgeModel ?? "fast-mini";
     this.stop_hook_block_cap = options.stopHookBlockCap ?? 3;
+    this.scopeTtlMs = Math.max(1_000, options.scopeTtlMs ?? DEFAULT_JUDGE_SCOPE_TTL_MS);
+    this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
   public get stop_blocks_used(): number {
-    return this.stopBlocksByScope.get("__default__") ?? 0;
+    return this.stopBlocksUsedFor("__default__");
   }
 
   public stopBlocksUsedFor(scopeKey: string): number {
-    return this.stopBlocksByScope.get(scopeKey) ?? 0;
+    const entry = this.stopBlocksByScope.get(scopeKey);
+    if (!entry) return 0;
+    if (this.nowMs() - entry.updatedAtMs > this.scopeTtlMs) {
+      this.stopBlocksByScope.delete(scopeKey);
+      return 0;
+    }
+    return entry.count;
   }
 
   public async judge(options: {
@@ -345,7 +369,14 @@ export class CalibratedCheapJudge {
         });
         rawOut = res.parsed;
         pathUsed = "cache_first";
-      } catch {
+      } catch (err) {
+        if (
+          err instanceof BudgetExceededError ||
+          err instanceof PolicyDeniedError ||
+          err instanceof ModelRefusalError
+        ) {
+          throw err;
+        }
         rawOut = null;
       }
     }
@@ -415,12 +446,15 @@ export class CalibratedCheapJudge {
       tenantId: options.tenantId,
     });
     if (!verdict.passed) {
-      if (!this.stopBlocksByScope.has(scopeKey) && this.stopBlocksByScope.size >= MAX_JUDGE_SCOPES) {
+      const now = this.nowMs();
+      const prev = this.stopBlocksByScope.get(scopeKey);
+      const validPrev = prev && now - prev.updatedAtMs <= this.scopeTtlMs ? prev.count : 0;
+      if (!prev && this.stopBlocksByScope.size >= MAX_JUDGE_SCOPES) {
         const oldest = this.stopBlocksByScope.keys().next().value;
         if (oldest !== undefined) this.stopBlocksByScope.delete(oldest);
       }
-      const nextCount = (this.stopBlocksByScope.get(scopeKey) ?? 0) + 1;
-      this.stopBlocksByScope.set(scopeKey, nextCount);
+      const nextCount = validPrev + 1;
+      this.stopBlocksByScope.set(scopeKey, { count: nextCount, updatedAtMs: now });
       if (nextCount >= this.stop_hook_block_cap) {
         return Object.freeze({ ...verdict, stop_block_cap_reached: true });
       }
@@ -432,6 +466,7 @@ export class CalibratedCheapJudge {
     rubric: string;
     outputLeft: string;
     outputRight: string;
+    tenantId?: string;
   }): Promise<Record<string, unknown>> {
     const pipe = new StructuredOutputPipeline(this.gateway, { maxRepairRetries: 1 });
     const [, p1] = buildNonceFencedJudgePrompt({
@@ -451,6 +486,7 @@ export class CalibratedCheapJudge {
         contract: PAIRWISE_CONTRACT,
         enforceEvidenceFirst: true,
         maxTokens: 256,
+        tenantId: options.tenantId,
       }),
       pipe.extractTyped({
         provider: this.provider,
@@ -460,6 +496,7 @@ export class CalibratedCheapJudge {
         contract: PAIRWISE_CONTRACT,
         enforceEvidenceFirst: true,
         maxTokens: 256,
+        tenantId: options.tenantId,
       }),
     ]);
     const w1 = r1.parsed.winner;
@@ -480,12 +517,14 @@ export class CalibratedCheapJudge {
     rubric: string;
     candidateOutput: string;
     onVerdict: (verdict: JudgeVerdict) => void;
+    tenantId?: string;
   }): Promise<void> {
     const task = (async (): Promise<void> => {
       try {
         const verdict = await this.judge({
           rubric: options.rubric,
           candidateOutput: options.candidateOutput,
+          tenantId: options.tenantId,
         });
         options.onVerdict(verdict);
       } catch {

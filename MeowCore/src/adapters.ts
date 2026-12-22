@@ -554,6 +554,7 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
         const stripped = line.trim();
         if (!stripped.startsWith("data:")) continue;
         const rawData = stripped.slice(5).trim();
+        if (!rawData) continue;
         if (rawData === "[DONE]") return;
         yield JSON.parse(rawData) as Record<string, unknown>;
       }
@@ -579,6 +580,7 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
           nlIdx = buffer.indexOf("\n");
           if (!line.startsWith("data:")) continue;
           const rawData = line.slice(5).trim();
+          if (!rawData) continue;
           if (rawData === "[DONE]") return;
           yield JSON.parse(rawData) as Record<string, unknown>;
         }

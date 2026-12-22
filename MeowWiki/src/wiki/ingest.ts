@@ -102,6 +102,25 @@ export function intersectAclRoleSets(aclSets: ReadonlyArray<ReadonlySet<string>>
   return [...restrictedIntersection].sort();
 }
 
+export function deriveConservativeCallerAcl(
+  ctx: RequestContext,
+  explicitRoles?: readonly string[] | null,
+): string[] {
+  if (explicitRoles && explicitRoles.length > 0) {
+    const cleaned = [...new Set(explicitRoles.map((r) => r.trim()).filter(Boolean))].sort();
+    if (cleaned.length > 0) {
+      if (!ctx.canAccessRoles(new Set(cleaned))) {
+        throw new TenantAccessDeniedError(
+          "Caller lacks permission for one or more requested acl_roles.",
+        );
+      }
+      return cleaned;
+    }
+  }
+  const restricted = [...ctx.acl_roles].filter((r) => r !== "public").sort();
+  return restricted.length > 0 ? restricted : ["public"];
+}
+
 export function buildAclSlugSuffix(aclRoles: ReadonlySet<string>): string {
   if (aclRoles.has("public")) {
     return "";
@@ -480,13 +499,16 @@ export class WikiIngestEngine {
     const recompilePages = [...res.recompile_candidates];
     const rebuiltPages: string[] = [];
     const manualRecompilePages: string[] = [];
+    const visibleRecompilePages: string[] = [];
 
     for (const slug of recompilePages) {
       const existingPage = await this.store.getPage(ctx, slug);
-      let reviewAcl = existingPage ? [...existingPage.frontmatter.acl_roles] : retractedAcl;
+      let reviewAcl = existingPage ? [...existingPage.frontmatter.acl_roles] : ["admin"];
       let manualReason: string | null = null;
+      const pageAccessible = existingPage !== null;
 
       if (existingPage !== null) {
+        visibleRecompilePages.push(slug);
         const contribSourceIds = await this.store.listContributingSourceIds(ctx, slug);
         const survivingForSlug: RawSource[] = [];
         let hasUnauthorizedContributor = false;
@@ -586,7 +608,7 @@ export class WikiIngestEngine {
       }
 
       const wasRebuilt = rebuiltPages.includes(slug);
-      if (!wasRebuilt) {
+      if (!wasRebuilt && pageAccessible) {
         manualRecompilePages.push(slug);
       }
 
@@ -608,8 +630,8 @@ export class WikiIngestEngine {
       createWikiLogEntry({
         tenant_id: ctx.tenant_id,
         operation: "retract",
-        summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${recompilePages.length}, rebuilt=${rebuiltPages.length}, manual=${manualRecompilePages.length})`,
-        affected_slugs: [...deletedPages, ...recompilePages],
+        summary: `Retracted source '${sourceId}' (deleted=${deletedPages.length}, recompile=${visibleRecompilePages.length}, rebuilt=${rebuiltPages.length}, manual=${manualRecompilePages.length})`,
+        affected_slugs: [...deletedPages, ...visibleRecompilePages],
         acl_roles: retractedAcl,
       }),
     );
@@ -618,7 +640,7 @@ export class WikiIngestEngine {
       retracted: true,
       source_id: sourceId,
       deleted_pages: deletedPages,
-      recompile_pages: recompilePages,
+      recompile_pages: visibleRecompilePages,
       rebuilt_pages: rebuiltPages,
       manual_recompile_pages: manualRecompilePages,
     };

@@ -314,7 +314,7 @@ export class DualBucketRateLimiter {
   public readonly rpm_limit: number;
   public readonly tpm_limit: number;
   private readonly clock: ClockPort;
-  private windowStart = 0.0;
+  private windowStart: number | null = null;
   private usedRequests = 0;
   private usedTokens = 0;
 
@@ -328,7 +328,7 @@ export class DualBucketRateLimiter {
 
   private maybeResetWindow(): void {
     const now = this.clock.monotonicSeconds();
-    if (this.windowStart === 0.0 || now - this.windowStart >= 60.0) {
+    if (this.windowStart === null || now - this.windowStart >= 60.0) {
       this.windowStart = now;
       this.usedRequests = 0;
       this.usedTokens = 0;
@@ -513,9 +513,9 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
           1,
           Math.floor(activeReq.messages.reduce((acc, m) => acc + m.content.length, 0) / 4),
         ) + activeReq.max_tokens;
-      this.rate_limiter.reserve(estTokens);
       let response: ModelResponse;
       try {
+        this.rate_limiter.reserve(estTokens);
         response = await callNext(ctx, activeReq);
         this.rate_limiter.reconcile({
           estimatedTokens: estTokens,

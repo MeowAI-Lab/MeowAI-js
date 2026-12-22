@@ -16,9 +16,15 @@ const SOFT_BLOCK_PATTERNS: readonly RegExp[] = [
   /\b403\s+forbidden\b/i,
 ];
 
-const PDF_META_KEY_RE =
-  /\/(Author|Creator|Producer|Subject|Keywords|Title)\s*\((?:\\.|[^\\)])*\)/g;
+const PDF_META_KEYS = new Set(["Author", "Creator", "Producer", "Subject", "Keywords", "Title"]);
+const PDF_META_HEX_RE =
+  /\/(Author|Creator|Producer|Subject|Keywords|Title)\s*<[0-9A-Fa-f\s]*>/g;
+const PDF_XMP_RE = /<x:xmpmeta\b[\s\S]*?<\/x:xmpmeta>/gi;
 const PDF_ANNOT_RE = /\/Annots\s*\[[^\]]*\]/g;
+
+export function normalizeMimeType(mimeType: string): string {
+  return (mimeType.split(";")[0] ?? "").trim().toLowerCase();
+}
 
 export function isRealSuccess(text: string): [boolean, string] {
   const stripped = text.trim();
@@ -53,7 +59,7 @@ export class MimeAndPageCostRouter {
     mimeType: string;
     pageProbes?: readonly PageProbeTuple[] | null;
   }): PageProbeResult[] {
-    const low = options.mimeType.toLowerCase().trim();
+    const low = normalizeMimeType(options.mimeType);
     if (
       low === "text/plain" ||
       low === "text/markdown" ||
@@ -206,6 +212,21 @@ export function mapCropToOriginal(options: {
   const [rw, rh] = options.resizedDims;
   const [ow, oh] = options.originalDims;
 
+  if (
+    !Number.isFinite(rw) ||
+    !Number.isFinite(rh) ||
+    !Number.isFinite(ow) ||
+    !Number.isFinite(oh) ||
+    rw <= 0 ||
+    rh <= 0 ||
+    ow <= 0 ||
+    oh <= 0
+  ) {
+    throw new TerminalBusinessError("Image dimensions must be finite positive numbers.", {
+      errorCode: "INVALID_IMAGE_DIMS",
+    });
+  }
+
   const allInUnit = options.cropBoxAbs.every((v) => v >= 0.0 && v <= 1.0);
   const hasFractional = options.cropBoxAbs.some((v) => !Number.isInteger(v));
   const fullUnitBoxOnMultiPixel =
@@ -224,10 +245,10 @@ export function mapCropToOriginal(options: {
 
   const sx = ow / rw;
   const sy = oh / rh;
-  const ox1 = Math.max(0, Math.min(ow, Math.round(x1 * sx)));
-  const oy1 = Math.max(0, Math.min(oh, Math.round(y1 * sy)));
-  const ox2 = Math.max(ox1 + 1, Math.min(ow, Math.round(x2 * sx)));
-  const oy2 = Math.max(oy1 + 1, Math.min(oh, Math.round(y2 * sy)));
+  const ox1 = Math.max(0, Math.min(ow - 1, Math.round(x1 * sx)));
+  const oy1 = Math.max(0, Math.min(oh - 1, Math.round(y1 * sy)));
+  const ox2 = Math.min(ow, Math.max(ox1 + 1, Math.round(x2 * sx)));
+  const oy2 = Math.min(oh, Math.max(oy1 + 1, Math.round(y2 * sy)));
   return [ox1, oy1, ox2, oy2];
 }
 
@@ -336,29 +357,82 @@ function padReplacementToByteLength(replacement: string, targetLength: number): 
   return replacement + " ".repeat(targetLength - replacement.length);
 }
 
+function stripBalancedPdfMetaStrings(latin: string): [string, number] {
+  const out: string[] = [];
+  let count = 0;
+  let i = 0;
+  const n = latin.length;
+  const keyRe = /\/(Author|Creator|Producer|Subject|Keywords|Title)\s*\(/g;
+  while (i < n) {
+    keyRe.lastIndex = i;
+    const m = keyRe.exec(latin);
+    if (!m) {
+      out.push(latin.slice(i));
+      break;
+    }
+    const key = m[1]!;
+    if (!PDF_META_KEYS.has(key)) {
+      out.push(latin.slice(i, m.index + m[0].length));
+      i = m.index + m[0].length;
+      continue;
+    }
+    out.push(latin.slice(i, m.index));
+    let j = m.index + m[0].length;
+    let depth = 1;
+    let escaped = false;
+    while (j < n && depth > 0) {
+      const ch = latin[j]!;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      j += 1;
+    }
+    if (depth === 0) {
+      count += 1;
+      out.push(padReplacementToByteLength(`/${key}()`, j - m.index));
+      i = j;
+    } else {
+      out.push(latin.slice(m.index, m.index + m[0].length));
+      i = m.index + m[0].length;
+    }
+  }
+  return [out.join(""), count];
+}
+
 export function stripPdfMetadataAnnotations(raw: Buffer): [Buffer, number] {
   if (raw.length < 4 || raw.subarray(0, 4).toString("latin1") !== "%PDF") {
     return [raw, 0];
   }
   const latin = raw.toString("latin1");
-  let count = 0;
   // Preserve exact byte lengths via space-padding so PDF xref table offsets stay valid.
-  const cleaned1 = latin.replace(PDF_META_KEY_RE, (match: string, key: string) => {
+  const [cleaned1, parenCount] = stripBalancedPdfMetaStrings(latin);
+  let count = parenCount;
+  const cleaned2 = cleaned1.replace(PDF_META_HEX_RE, (match: string, key: string) => {
     count += 1;
-    return padReplacementToByteLength(`/${key}()`, match.length);
+    return padReplacementToByteLength(`/${key}<>`, match.length);
   });
-  const cleaned2 = cleaned1.replace(PDF_ANNOT_RE, (match: string) => {
+  const cleaned3 = cleaned2.replace(PDF_XMP_RE, (match: string) => {
+    count += 1;
+    return " ".repeat(match.length);
+  });
+  const cleaned4 = cleaned3.replace(PDF_ANNOT_RE, (match: string) => {
     count += 1;
     return padReplacementToByteLength("/Annots[]", match.length);
   });
-  return [Buffer.from(cleaned2, "latin1"), count];
+  return [Buffer.from(cleaned4, "latin1"), count];
 }
 
 export function stripEgressFileMetadata(options: {
   mimeType: string;
   raw: Buffer;
 }): [Buffer, number] {
-  const low = options.mimeType.toLowerCase();
+  const low = normalizeMimeType(options.mimeType);
   if (low === "image/jpeg" || low === "image/jpg") {
     return stripJpegExifAndComments(options.raw);
   }

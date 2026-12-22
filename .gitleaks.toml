@@ -11,7 +11,7 @@ useDefault = true
 [allowlist]
 description = "Allow synthetic DLP/security test fixtures, documented local-dev placeholders, and initial baseline synthetic strings"
 commits = [
-  "6475f91",
+  "6475f918e9bcd60c3a07f27bcb46c74ce55fecf3",
 ]
 paths = [
   '''^\.env\.example$''',

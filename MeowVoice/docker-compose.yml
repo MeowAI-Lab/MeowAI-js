@@ -49,6 +49,7 @@ services:
       MEOWVOICE_PROFILE: ${MEOWVOICE_PROFILE:-local_zero_docker}
       MEOWVOICE_REDIS_URL: redis://:${REDIS_PASSWORD:-meowvoice_redis_dev_pass}@redis:6379/0
       MEOWVOICE_DATABASE_URL: postgresql://meowvoice:${POSTGRES_PASSWORD:-meowvoice_dev_change_me}@postgres:5432/meowvoice
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
       MEOWVOICE_HITL_HMAC_SECRET: ${MEOWVOICE_HITL_HMAC_SECRET:-meowvoice-dev-hitl-hmac-secret-32bytes!!}

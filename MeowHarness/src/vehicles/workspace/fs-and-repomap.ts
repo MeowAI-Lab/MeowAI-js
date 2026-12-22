@@ -613,7 +613,7 @@ export class LocalWorkspaceFS implements WorkspaceFilesystemProtocol {
     pattern: string,
     options: { path?: string; maxHits?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
-    if (pattern.length > 200 || /\([^)]*[+*][^)]*\)[+*]/.test(pattern)) {
+    if (pattern.length > 200 || hasNestedRegexQuantifier(pattern)) {
       throw new PolicyDeniedError("Potential ReDoS regex blocked by safe grep.", {
         ruleId: "REDOS_DENY",
       });
@@ -834,6 +834,54 @@ export class RepoMapBuilder {
 /**
  * 3-Parent Git Stash / content-addressed transactional rollback covering Shell + File edits.
  */
+function hasNestedRegexQuantifier(pattern: string): boolean {
+  let inCharClass = false;
+  let escaped = false;
+  const groupHasQuantifier: boolean[] = [];
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupHasQuantifier.push(false);
+      continue;
+    }
+    if (ch === ")") {
+      const innerHadQuant = groupHasQuantifier.pop() ?? false;
+      const next = pattern[i + 1];
+      const isQuant = next === "+" || next === "*" || next === "{";
+      if (innerHadQuant && isQuant) {
+        return true;
+      }
+      if ((innerHadQuant || isQuant) && groupHasQuantifier.length > 0) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      if (groupHasQuantifier.length > 0) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+    }
+  }
+  return false;
+}
+
 export class WorkspaceCheckpointer {
   private readonly rootDir: string;
   private readonly snapshots = new Map<string, Map<string, Buffer>>();
@@ -883,6 +931,9 @@ export class WorkspaceCheckpointer {
     const gitTree = this.gitTrees.get(checkpointId);
     if (gitTree !== undefined && fs.existsSync(path.join(this.rootDir, ".git"))) {
       await execFileAsync("git", ["read-tree", "--reset", "-u", gitTree], {
+        cwd: this.rootDir,
+      });
+      await execFileAsync("git", ["clean", "-fd"], {
         cwd: this.rootDir,
       });
       return;

@@ -108,6 +108,8 @@ function extractHostName(rawHost: string | undefined): string {
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
     if (closeIdx <= 1) return "";
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest !== "" && !/^:\d+$/.test(rest)) return "";
     return trimmed.slice(1, closeIdx);
   }
   const colonIdx = trimmed.indexOf(":");
@@ -275,7 +277,7 @@ export function createControlApp(
       typeof request.headers["authorization"] === "string"
         ? request.headers["authorization"].trim()
         : "";
-    if (rawAuth.startsWith("Bearer v1.")) {
+    if (rawAuth.startsWith("Bearer v1.") || rawAuth.startsWith("Bearer mh_vk_")) {
       try {
         const caller = authenticateBearerHeader(rt, rawAuth);
         if (!caller.is_admin) {
@@ -317,6 +319,15 @@ export function createControlApp(
         .send({ detail: code });
       return reply;
     }
+  };
+
+  const hasCapability = (caller: HubCallerPrincipal, capability: string): boolean => {
+    if (caller.is_admin) return true;
+    const principal = rt.identity.getPrincipal(caller.principal_id);
+    if (principal && !principal.disabled && principal.capabilities.includes(capability)) {
+      return true;
+    }
+    return false;
   };
 
   const getCaller = (request: FastifyRequest): HubCallerPrincipal => {
@@ -469,7 +480,25 @@ export function createControlApp(
     let initialTurn: Record<string, unknown> | null = null;
     const initialPrompt = req.prompt || req.query || null;
     if (initialPrompt) {
-      initialTurn = await rt.promptSession(rec.session_id, { prompt: initialPrompt });
+      try {
+        initialTurn = await rt.promptSession(rec.session_id, { prompt: initialPrompt });
+      } catch (err) {
+        await rt.closeSessionAsync(rec.session_id).catch(() => undefined);
+        if (err instanceof UnpricedModelError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        if (
+          err instanceof BudgetExceededError ||
+          (err instanceof Error &&
+            (err.name === "RateLimitError" || err.message.startsWith("RATE_LIMITED")))
+        ) {
+          return reply.code(429).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.startsWith("SESSION_NOT_ACTIVE:")) {
+          return reply.code(409).send({ detail: err.message });
+        }
+        return reply.code(503).send({ detail: err instanceof Error ? err.message : String(err) });
+      }
     }
 
     return {
@@ -583,6 +612,9 @@ export function createControlApp(
             (err.name === "RateLimitError" || err.message.startsWith("RATE_LIMITED")))
         ) {
           return reply.code(429).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.startsWith("SESSION_NOT_ACTIVE:")) {
+          return reply.code(409).send({ detail: err.message });
         }
         if (err instanceof Error && err.message.startsWith("KILL_SWITCH_")) {
           return reply.code(503).send({ detail: err.message });
@@ -700,6 +732,9 @@ export function createControlApp(
     { preHandler: [requireApiAuth] },
     async (request, reply) => {
       const caller = getCaller(request);
+      if (!hasCapability(caller, "finops.billing.read")) {
+        return reply.code(403).send({ detail: "MISSING_CAPABILITY:finops.billing.read" });
+      }
       if (!caller.is_admin && request.query.org_id && request.query.org_id !== caller.org_id) {
         return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
       }
@@ -713,6 +748,13 @@ export function createControlApp(
     { preHandler: [requireApiAuth] },
     async (request, reply) => {
       const caller = getCaller(request);
+      const canReadAudit =
+        hasCapability(caller, "audit.evidence.read") ||
+        hasCapability(caller, "finops.billing.read") ||
+        caller.roles.some((r) => r.trim().toLowerCase() === "auditor");
+      if (!canReadAudit) {
+        return reply.code(403).send({ detail: "MISSING_CAPABILITY:audit.evidence.read" });
+      }
       if (!caller.is_admin && request.query.org_id && request.query.org_id !== caller.org_id) {
         return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
       }
@@ -748,6 +790,10 @@ export function createControlApp(
   );
 
   app.post("/v1/eval/benchmark", { preHandler: [requireApiAuth] }, async (request, reply) => {
+    const caller = getCaller(request);
+    if (!hasCapability(caller, "eval.benchmark.run")) {
+      return reply.code(403).send({ detail: "MISSING_CAPABILITY:eval.benchmark.run" });
+    }
     const parsed = BenchmarkRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ detail: parsed.error.message });

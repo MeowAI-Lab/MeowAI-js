@@ -120,6 +120,17 @@ export class PolicyDeniedError extends MeowGateError {
   }
 }
 
+export class TenantAccessDeniedError extends MeowGateError {
+  public constructor(message: string, options: { errorCode?: string } = {}) {
+    super(message, {
+      errorCode: options.errorCode ?? "TENANT_ACCESS_DENIED",
+      errorClass: ErrorClass.FATAL_SECURITY,
+      retryable: false,
+      statusCode: 403,
+    });
+  }
+}
+
 export class ApprovalRequiredError extends MeowGateError {
   public readonly ticket_id: string;
   public readonly action_digest: string;

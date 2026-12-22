@@ -59,7 +59,8 @@ if (parentPort) {
               }),
             );
       const rms = pcm16RmsLevel(pcmForRms);
-      const rssMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2));
+      // Track worker-local V8 heapUsed (not shared process-wide RSS) so main-thread memory never causes worker thrash
+      const rssMb = Number((process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(2));
       const copied = new Uint8Array(out.byteLength);
       copied.set(out);
       const reply: TranscodeWorkerReplyOk = {

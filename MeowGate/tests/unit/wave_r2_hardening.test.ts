@@ -517,7 +517,10 @@ describe("Wave R2 MeowGate Hardening Regressions", () => {
         expect("temperature" in (capturedOaiBody ?? {})).toBe(false);
 
         // When polled later, response.status_code >= 400 is recorded as failed DLQ item!
-        const res = await oai.getBatchResults("b_inprog");
+        const res = await eng.getOfflineBatchResults({
+          provider: ProviderName.OPENAI,
+          batchId: "b_inprog",
+        });
         expect(res).toHaveLength(1);
         expect(res[0]?.ok).toBe(false);
         expect(res[0]?.dlq).toBe(true);

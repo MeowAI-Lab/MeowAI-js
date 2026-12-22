@@ -76,14 +76,19 @@ jobs:
         include:
           - repo: MeowCore
             peers: "ioredis@^5.6.0 @opentelemetry/api@1.9.1 @opentelemetry/resources@^2.0.0 @opentelemetry/sdk-trace-node@^2.0.0 @opentelemetry/exporter-trace-otlp-http@0.200.0"
+            verify_imports: "ioredis @opentelemetry/api @opentelemetry/resources @opentelemetry/sdk-trace-node @opentelemetry/exporter-trace-otlp-http"
           - repo: MeowRAG
             peers: "pg@^8.15.0 ioredis@^5.6.0 pdf-parse@^1.1.1 mammoth@^1.9.0"
+            verify_imports: "pg ioredis pdf-parse/lib/pdf-parse.js mammoth"
           - repo: MeowWiki
             peers: "pg@^8.14.0 ioredis@^5.6.0"
+            verify_imports: "pg ioredis"
           - repo: MeowFlow
             peers: "pg@^8.15.0 ioredis@^5.6.0"
+            verify_imports: "pg ioredis"
           - repo: MeowVoice
             peers: "ioredis@^5.6.0"
+            verify_imports: "ioredis"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -99,7 +104,17 @@ jobs:
         working-directory: ${{ matrix.repo }}
         run: |
           npm ci --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund ${{ matrix.peers }}
+          npm install --save-prod --no-package-lock --no-audit --no-fund ${{ matrix.peers }}
+      - name: Verify optional peers are genuinely importable
+        working-directory: ${{ matrix.repo }}
+        run: |
+          node -e '
+            const mods = process.argv.slice(1);
+            Promise.all(mods.map(async (m) => {
+              await import(m);
+              console.log("Verified optional peer import:", m);
+            })).catch((err) => { console.error(err); process.exit(1); });
+          ' ${{ matrix.verify_imports }}
       - name: Verify typecheck and tests with optional peers installed
         working-directory: ${{ matrix.repo }}
         run: |

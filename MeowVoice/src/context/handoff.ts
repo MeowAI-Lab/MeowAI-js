@@ -151,6 +151,16 @@ export class TwoPhaseVoiceTextHandoff {
     if (this.activeReservedId === handoffId) {
       this.activeReservedId = null;
     }
+    // Invalidate overlapping prepared tickets so already-committed segments can never be re-claimed
+    for (const other of this.tickets.values()) {
+      if (
+        other.handoff_id !== handoffId &&
+        other.phase === "prepared" &&
+        other.watermark_start_ms <= this.committedWatermarkMs
+      ) {
+        other.phase = "aborted";
+      }
+    }
     return ticket;
   }
 

@@ -137,6 +137,7 @@ export interface CliLaunchSpec {
   readonly prompt_flag: string | null;
   readonly workdir: string | null;
   readonly egress_proxy_url: string | null;
+  readonly tunnel_token?: string | null;
   readonly placeholder_env: Record<string, string>;
   readonly timeout_seconds: number;
   readonly max_stderr_bytes: number;
@@ -158,6 +159,7 @@ export function createCliLaunchSpec(
     workdir: input.workdir ?? null,
     egress_proxy_url:
       input.egress_proxy_url !== undefined ? input.egress_proxy_url : "http://127.0.0.1:8041",
+    tunnel_token: input.tunnel_token ?? null,
     placeholder_env: { ...(input.placeholder_env ?? {}) },
     timeout_seconds: input.timeout_seconds ?? 120.0,
     max_stderr_bytes: input.max_stderr_bytes ?? 65_536,
@@ -304,13 +306,15 @@ export class SubprocessCliHarnessBridge extends BaseHarnessV1Adapter {
       }),
     ];
 
+    const safeSessionId = handle.session_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "session";
     const isolatedHome = fs.mkdtempSync(
-      path.join(os.tmpdir(), `meowhub_cli_${handle.session_id}_`),
+      path.join(os.tmpdir(), `meowhub_cli_${safeSessionId}_`),
     );
     try {
       const env = buildScrubbedCliEnv({
         isolated_home: isolatedHome,
         egress_proxy_url: this.spec.egress_proxy_url,
+        tunnel_token: this.spec.tunnel_token ?? null,
         placeholder_env: this.spec.placeholder_env,
       });
       const cwdStr = this.spec.workdir ? path.resolve(this.spec.workdir) : isolatedHome;

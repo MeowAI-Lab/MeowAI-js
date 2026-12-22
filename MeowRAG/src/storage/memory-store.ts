@@ -129,6 +129,28 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
         throw new Error(`Non-finite embedding detected in chunk ${ch.chunk_id}.`);
       }
       const key = InMemoryKnowledgeStore.docKey(ch.tenant_id, ch.doc_id);
+      // Enforce chunk_id ownership & existing chunk ACL across all docs in the tenant.
+      const tenantPrefix = `${ch.tenant_id}\0`;
+      for (const [existingKey, existingList] of this.chunks.entries()) {
+        if (!existingKey.startsWith(tenantPrefix)) continue;
+        const match = existingList.find((c) => c.chunk_id === ch.chunk_id);
+        if (match) {
+          if (match.doc_id !== ch.doc_id) {
+            throw new TenantAccessDeniedError(
+              `Chunk '${ch.chunk_id}' belongs to document '${match.doc_id}', not '${ch.doc_id}'.`,
+            );
+          }
+          if (
+            callerCtx &&
+            !callerCtx.acl_roles.has("admin") &&
+            !callerCtx.canAccessRoles(match.acl_roles)
+          ) {
+            throw new TenantAccessDeniedError(
+              `Caller lacks ACL permission to update chunk '${ch.chunk_id}'.`,
+            );
+          }
+        }
+      }
       if (callerCtx && !callerCtx.acl_roles.has("admin")) {
         const existingDoc = this.docs.get(key);
         if (existingDoc && !callerCtx.canAccessRoles(existingDoc.acl_roles)) {
@@ -142,7 +164,15 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
       grouped.set(key, list);
     }
     for (const [key, items] of grouped.entries()) {
-      this.chunks.set(key, items);
+      const existing = this.chunks.get(key) ?? [];
+      const merged = new Map<string, Chunk>();
+      for (const old of existing) {
+        merged.set(old.chunk_id, old);
+      }
+      for (const incoming of items) {
+        merged.set(incoming.chunk_id, incoming);
+      }
+      this.chunks.set(key, [...merged.values()]);
     }
   }
 
@@ -375,6 +405,11 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
 
 export class InMemoryBlobSpillStore implements BlobSpillStore {
   private readonly items = new Map<string, { content: string; expiresAt: number }>();
+  private readonly maxEntries: number;
+
+  public constructor(options: { maxEntries?: number } = {}) {
+    this.maxEntries = Math.max(16, Math.trunc(options.maxEntries ?? 1000));
+  }
 
   public async putSpill(
     key: string,
@@ -382,8 +417,22 @@ export class InMemoryBlobSpillStore implements BlobSpillStore {
     options: { ttlSeconds?: number } = {},
   ): Promise<string> {
     const uri = `spill://memory/${key}`;
+    const now = performance.now();
     const ttlMs = (options.ttlSeconds ?? 604800) * 1000;
-    this.items.set(uri, { content, expiresAt: performance.now() + ttlMs });
+    this.items.delete(uri);
+    if (this.items.size >= this.maxEntries) {
+      for (const [k, entry] of this.items.entries()) {
+        if (now > entry.expiresAt) {
+          this.items.delete(k);
+        }
+      }
+      while (this.items.size >= this.maxEntries) {
+        const oldest = this.items.keys().next();
+        if (oldest.done) break;
+        this.items.delete(oldest.value);
+      }
+    }
+    this.items.set(uri, { content, expiresAt: now + ttlMs });
     return uri;
   }
 
@@ -400,22 +449,41 @@ export class InMemoryBlobSpillStore implements BlobSpillStore {
 
 export class InMemoryEventStore implements EventStore {
   private readonly events = new Map<string, RunEvent[]>();
+  private readonly maxRuns: number;
+  private readonly maxEventsPerRun: number;
+
+  public constructor(options: { maxRuns?: number; maxEventsPerRun?: number } = {}) {
+    this.maxRuns = Math.max(16, Math.trunc(options.maxRuns ?? 2000));
+    this.maxEventsPerRun = Math.max(16, Math.trunc(options.maxEventsPerRun ?? 1000));
+  }
 
   public async append(
     runId: string,
     eventType: string,
     payload: Record<string, unknown>,
   ): Promise<RunEvent> {
-    const list = this.events.get(runId) ?? [];
+    let list = this.events.get(runId);
+    if (!list) {
+      while (this.events.size >= this.maxRuns) {
+        const oldest = this.events.keys().next();
+        if (oldest.done) break;
+        this.events.delete(oldest.value);
+      }
+      list = [];
+      this.events.set(runId, list);
+    }
+    const nextSeq = list.length > 0 ? list[list.length - 1]!.seq + 1 : 1;
     const ev: RunEvent = {
-      seq: list.length + 1,
+      seq: nextSeq,
       run_id: runId,
       event_type: eventType,
       payload,
       timestamp: new Date(),
     };
     list.push(ev);
-    this.events.set(runId, list);
+    if (list.length > this.maxEventsPerRun) {
+      list.splice(0, list.length - this.maxEventsPerRun);
+    }
     return ev;
   }
 

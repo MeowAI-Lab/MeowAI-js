@@ -19,9 +19,10 @@ export function validateAcpInstallSource(installMode: string, command: string): 
       `SUPPLY_CHAIN_BLOCKED: ACP install_mode=${JSON.stringify(installMode)} forbidden; use 'npm-locked' or 'pinned-oci-digest'`,
     );
   }
-  const lower = command.toLowerCase();
-  if (lower.includes("curl ") && lower.includes("| bash")) {
-    throw new HarnessCapabilityError("SUPPLY_CHAIN_BLOCKED: unpinned `curl | bash` forbidden");
+  if (/\b(?:curl|wget)\b[\s\S]*\|\s*(?:ba|z|da|a|k)?sh\b/i.test(command)) {
+    throw new HarnessCapabilityError(
+      "SUPPLY_CHAIN_BLOCKED: unpinned curl/wget pipe-to-shell forbidden",
+    );
   }
 }
 

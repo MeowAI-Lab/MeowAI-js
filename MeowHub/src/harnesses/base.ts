@@ -175,6 +175,15 @@ export function resolveNativePermissionConfig(input: {
       "MANAGED_HARD_LOCK: disable_bypass_permissions_mode=true forbids SANDBOXED_AUTO / bypassPermissions",
     );
   }
+  if (
+    input.managed_locks.disable_auto_mode &&
+    (input.requested_tier === UnifiedPermissionTier.SANDBOXED_AUTO ||
+      input.requested_tier === UnifiedPermissionTier.RISKY_CONFIRM)
+  ) {
+    throw new HarnessCapabilityError(
+      "MANAGED_HARD_LOCK: disable_auto_mode=true forbids automatic approval modes",
+    );
+  }
   return { ...PERMISSION_MODE_CROSS_MAP[input.harness_kind][input.requested_tier] };
 }
 

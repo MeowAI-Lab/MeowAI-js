@@ -247,7 +247,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const dbPath =
       (args.sqlitePath ?? settings.sqlite_path ?? "").trim() || ".meowharness_state.db";
     assertSingleWorkerForSqlite({
-      databaseUrl: process.env["DATABASE_URL"] ?? null,
+      databaseUrl: null,
       sqlitePath: dbPath,
     });
     const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });

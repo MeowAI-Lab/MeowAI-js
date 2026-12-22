@@ -225,7 +225,18 @@ export const WikiFrontmatterSchema = z
     id: z
       .string()
       .default(() => `wiki_${crypto.randomBytes(6).toString("hex")}`),
-    slug: z.string().min(1).max(200),
+    slug: z
+      .string()
+      .min(1)
+      .max(200)
+      .refine(
+        (s) =>
+          !s.startsWith("/") &&
+          !s.includes("\\") &&
+          !s.includes("\0") &&
+          !s.split("/").some((seg) => seg === ".."),
+        "Wiki slug must not start with '/', contain '\\', null bytes, or '..' traversal segments.",
+      ),
     title: z.string().min(1).max(256),
     type: z.enum(["source", "concept", "entity", "synthesis", "decision"]).default("concept"),
     summary: z.string().max(120).default(""),

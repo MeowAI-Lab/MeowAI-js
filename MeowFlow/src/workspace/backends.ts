@@ -3,6 +3,7 @@
  */
 
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,14 +89,21 @@ export class PendingStartJournal {
     fs.mkdirSync(this.journal_dir, { recursive: true });
     const payload = { sandbox_id: sandboxId, ...metadata };
     this.inMemory.set(sandboxId, payload);
-    fs.writeFileSync(this.entryPath(sandboxId), JSON.stringify(payload), "utf8");
+    const target = this.entryPath(sandboxId);
+    const tmp = `${target}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+    fs.renameSync(tmp, target);
   }
 
   public clearSync(sandboxId: string): void {
     this.inMemory.delete(sandboxId);
     const p = this.entryPath(sandboxId);
-    if (fs.existsSync(p)) {
+    try {
       fs.unlinkSync(p);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw err;
+      }
     }
   }
 
@@ -314,13 +322,20 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
   }
 
   public buildSeatbeltProfile(): string {
+    if (/[\0\r\n]/.test(this.workspaceRoot)) {
+      throw new PolicyDeniedError(
+        "Workspace root contains forbidden control characters for Seatbelt profile.",
+        { ruleId: "INVALID_SEATBELT_PATH" },
+      );
+    }
+    const escapedRoot = this.workspaceRoot.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     return (
       "(version 1)\n" +
       "(deny default)\n" +
       "(allow process*)\n" +
       "(allow file-read*)\n" +
       "(allow sysctl-read)\n" +
-      `(allow file-write* (subpath "${this.workspaceRoot}") (subpath "/tmp") (subpath "/private/tmp"))\n` +
+      `(allow file-write* (subpath "${escapedRoot}") (subpath "/tmp") (subpath "/private/tmp"))\n` +
       "(deny network*)\n"
     );
   }
@@ -562,7 +577,7 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
       "run",
       "--rm",
       "--name",
-      `meowflow_${this.sandbox_id}`,
+      `meowflow_${this.sandbox_id}_${crypto.randomUUID().slice(0, 8)}`,
       ...MANDATORY_DOCKER_HARDENING_FLAGS,
       "--user",
       "10001:10001",
@@ -721,6 +736,13 @@ export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
   }
 
   public async reset(): Promise<Record<string, unknown>> {
+    if (this.leased_vm_id !== null) {
+      this.pool.destroy(this.leased_vm_id);
+      if (this.journal) {
+        await this.journal.clear(this.leased_vm_id);
+      }
+      this.leased_vm_id = null;
+    }
     this.closed = false;
     this.steps = 0;
     this.leased_vm_id = this.pool.acquire(this.provider);

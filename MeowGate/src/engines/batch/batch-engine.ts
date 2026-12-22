@@ -12,6 +12,7 @@ import {
   MeowGateError,
   ModelRefusalError,
   PolicyDeniedError,
+  TenantAccessDeniedError,
   TerminalBusinessError,
 } from "../../domain/errors.js";
 import {
@@ -27,6 +28,7 @@ import type { ProviderBatchProtocol } from "../../domain/protocols.js";
 
 const ACTIVE_JOURNAL_LOCKS = new Set<string>();
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_OFFLINE_OWNERS = 10_000;
 
 class AsyncSemaphore {
   private permits: number;
@@ -218,11 +220,25 @@ export class WorkflowJournal {
     }
     const done = new Map<string, BatchItemResult>();
     const content = fs.readFileSync(this.journal_path, "utf8");
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) {
+    const nonEmptyLines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    for (let i = 0; i < nonEmptyLines.length; i += 1) {
+      const line = nonEmptyLines[i]!;
+      let row: { semantic_key: string; result: BatchItemResult };
+      try {
+        row = JSON.parse(line) as { semantic_key: string; result: BatchItemResult };
+      } catch (err) {
+        // Tolerate a torn/truncated trailing JSONL line from a mid-write crash.
+        if (i === nonEmptyLines.length - 1) {
+          break;
+        }
+        throw err;
+      }
+      if (!row || typeof row !== "object" || !row.result || typeof row.result !== "object") {
+        if (i === nonEmptyLines.length - 1) {
+          break;
+        }
         continue;
       }
-      const row = JSON.parse(line) as { semantic_key: string; result: BatchItemResult };
       done.set(
         String(row.semantic_key),
         createBatchItemResult({
@@ -490,13 +506,7 @@ export class DualTrackBatchEngine {
       const batchId = String(row["batch_id"] ?? "");
       if (!provider || !batchId) continue;
 
-      const ownerKey = `${provider}\0${batchId}`;
-      let owners = this.offlineOwners.get(ownerKey);
-      if (!owners) {
-        owners = new Set();
-        this.offlineOwners.set(ownerKey, owners);
-      }
-      owners.add(tenantId);
+      this.recordOfflineOwner(provider, batchId, tenantId);
 
       let remoteId = String(row["remote_batch_id"] ?? "").trim();
       if (!remoteId) {
@@ -565,8 +575,24 @@ export class DualTrackBatchEngine {
     this.close();
   }
 
+  private recordOfflineOwner(provider: ProviderName, batchId: string, tenantId: string): void {
+    const ownerKey = `${provider}\0${batchId}`;
+    let owners = this.offlineOwners.get(ownerKey);
+    if (!owners) {
+      if (this.offlineOwners.size >= MAX_OFFLINE_OWNERS) {
+        const oldest = this.offlineOwners.keys().next().value;
+        if (oldest !== undefined) {
+          this.offlineOwners.delete(oldest);
+        }
+      }
+      owners = new Set();
+      this.offlineOwners.set(ownerKey, owners);
+    }
+    owners.add(tenantId);
+  }
+
   private scopedAdapterBatchId(tenantId: string, batchId: string): string {
-    return tenantId === "tenant_default" ? batchId : `${tenantId}__${batchId}`;
+    return `${sha256Hex(tenantId).slice(0, 16)}_${batchId}`;
   }
 
   private assertTenantBatchAccess(
@@ -575,8 +601,8 @@ export class DualTrackBatchEngine {
     batchId: string,
   ): void {
     const owners = this.offlineOwners.get(`${provider}\0${batchId}`);
-    if (owners && owners.size > 0 && !owners.has(tenantId)) {
-      throw new Error(`Unknown batch_id '${batchId}'`);
+    if (owners && owners.has(tenantId)) {
+      return;
     }
     if (this.db !== null) {
       const ownRow = this.db
@@ -584,15 +610,14 @@ export class DualTrackBatchEngine {
           "SELECT 1 FROM offline_batch_jobs WHERE tenant_id = ? AND provider = ? AND batch_id = ?",
         )
         .get(tenantId, provider, batchId);
-      if (ownRow === undefined) {
-        const otherRow = this.db
-          .prepare("SELECT 1 FROM offline_batch_jobs WHERE provider = ? AND batch_id = ? LIMIT 1")
-          .get(provider, batchId);
-        if (otherRow !== undefined) {
-          throw new Error(`Unknown batch_id '${batchId}'`);
-        }
+      if (ownRow !== undefined) {
+        this.recordOfflineOwner(provider, batchId, tenantId);
+        return;
       }
     }
+    throw new TenantAccessDeniedError(
+      `Tenant '${tenantId}' does not own or have access to batch '${batchId}'.`,
+    );
   }
 
   private saveOfflineBatch(
@@ -737,6 +762,7 @@ export class DualTrackBatchEngine {
             try {
               const data = await options.workerFn(item);
               const res = createBatchItemResult({ item_id: item.item_id, ok: true, data });
+              journal.appendResult(skey, res);
               return [origIdx, skey, res, false];
             } catch (err) {
               if (
@@ -789,12 +815,10 @@ export class DualTrackBatchEngine {
           firstErr ??= out.reason;
           continue;
         }
-        const [origIdx, skey, res, wasResumed] = out.value;
+        const [origIdx, _skey, res, wasResumed] = out.value;
         if (wasResumed) {
           resumedCount += 1;
-        } else if (res.ok) {
-          journal.appendResult(skey, res);
-        } else {
+        } else if (!res.ok) {
           dlq.push(res);
         }
         resultsByIdx.set(origIdx, res);
@@ -932,13 +956,7 @@ export class DualTrackBatchEngine {
         tenant_id: tenantId,
       },
     });
-    const ownerKey = `${options.provider}\0${options.batchId}`;
-    let owners = this.offlineOwners.get(ownerKey);
-    if (!owners) {
-      owners = new Set();
-      this.offlineOwners.set(ownerKey, owners);
-    }
-    owners.add(tenantId);
+    this.recordOfflineOwner(options.provider, options.batchId, tenantId);
 
     if (this.db !== null) {
       let resItems: BatchItemResult[] = [];

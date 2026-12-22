@@ -267,6 +267,12 @@ export class CryptoApprovalBridge {
     return this._tickets.get(ticketId);
   }
 
+  public hydrateTicket(ticket: PendingApprovalRequest): void {
+    if (!this._tickets.has(ticket.ticket_id)) {
+      this._tickets.set(ticket.ticket_id, { ...ticket, args: { ...ticket.args } });
+    }
+  }
+
   public commitTicketStatus(
     ticketId: string,
     status: PendingApprovalRequest["status"],
@@ -299,6 +305,9 @@ export class CryptoApprovalBridge {
     }
     if (input.expected_tenant_id != null && ticket.tenant_id !== input.expected_tenant_id) {
       return [false, "APPROVAL_TENANT_MISMATCH", ticket];
+    }
+    if (ticket.status === "in_flight") {
+      return [false, "APPROVAL_IN_FLIGHT", ticket];
     }
     if (ticket.status !== "pending" && ticket.status !== "indeterminate") {
       return [false, "APPROVAL_TICKET_ALREADY_RESOLVED", ticket];
@@ -362,9 +371,7 @@ export class CryptoApprovalBridge {
     }
 
     if (input.decision === "approved") {
-      if (!input.defer_approve_commit) {
-        ticket.status = "approved";
-      }
+      ticket.status = input.defer_approve_commit ? "in_flight" : "approved";
       return [true, "APPROVED", ticket];
     }
     ticket.status = "rejected";

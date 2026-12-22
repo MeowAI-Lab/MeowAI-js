@@ -176,6 +176,11 @@ export class WebhookHmacVerifier {
         );
       }
     } else {
+      if (!Number.isFinite(options.timestamp)) {
+        throw new PolicyDeniedError("Webhook timestamp is not a finite number.", {
+          ruleId: "WEBHOOK_TIMESTAMP_INVALID",
+        });
+      }
       const nowUnix = Math.floor(this.clock.nowUtc().getTime() / 1000);
       if (Math.abs(nowUnix - Math.trunc(options.timestamp)) > this.maxAgeSeconds) {
         throw new PolicyDeniedError(
@@ -405,13 +410,18 @@ export class DurableStreamQueue {
 export class AlwaysOnCronGuard {
   public server_credentials_configured: boolean;
   private readonly clock: ClockPort;
-  public readonly last_fired_at: Record<string, number> = {};
+  private readonly lastFiredMap = new Map<string, number>();
+  private readonly maxTrackedJobs = 10_000;
 
   public constructor(
     options: { serverCredentialsConfigured?: boolean; clock?: ClockPort } = {},
   ) {
     this.server_credentials_configured = options.serverCredentialsConfigured ?? false;
     this.clock = options.clock ?? new SystemClock();
+  }
+
+  public get last_fired_at(): Record<string, number> {
+    return Object.fromEntries(this.lastFiredMap.entries());
   }
 
   public evaluateJob(options: {
@@ -429,15 +439,19 @@ export class AlwaysOnCronGuard {
         { ruleId: "CRON_L2_FORBIDDEN" },
       );
     }
-    this.last_fired_at[options.jobId] = this.clock.monotonicSeconds();
-    if (dryRun) {
-      return { job_id: options.jobId, executed_real_send: false, dry_run: true };
-    }
-    if (!this.server_credentials_configured) {
+    if (!dryRun && !this.server_credentials_configured) {
       throw new PolicyDeniedError(
         `Cron job '${options.jobId}' requested dryRun=false without verified server credentials.`,
         { ruleId: "CRON_MISSING_SERVER_CREDS" },
       );
+    }
+    if (!this.lastFiredMap.has(options.jobId) && this.lastFiredMap.size >= this.maxTrackedJobs) {
+      const oldest = this.lastFiredMap.keys().next().value;
+      if (oldest !== undefined) this.lastFiredMap.delete(oldest);
+    }
+    this.lastFiredMap.set(options.jobId, this.clock.monotonicSeconds());
+    if (dryRun) {
+      return { job_id: options.jobId, executed_real_send: false, dry_run: true };
     }
     return { job_id: options.jobId, executed_real_send: true, dry_run: false };
   }

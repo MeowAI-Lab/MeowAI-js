@@ -22,6 +22,7 @@ export class RuntimeControlPlane {
   public kill_switch_level: string = StandardKillSwitchLevel.NORMAL;
   public kill_switch_reason = "";
   public readonly shedded_tools: Set<string> = new Set();
+  private readonly laneShedTools: Set<string> = new Set();
   public forced_fallback_model: string | null = null;
   public force_human_escalation = false;
 
@@ -39,9 +40,17 @@ export class RuntimeControlPlane {
     for (const tool of WIKI_WRITE_TOOLS) {
       this.shedded_tools.delete(tool);
     }
+    for (const tool of this.laneShedTools) {
+      this.shedded_tools.delete(tool);
+    }
+    this.laneShedTools.clear();
   }
 
-  public applyStandardLevel(level: StandardKillSwitchLevel, reason = ""): void {
+  public applyStandardLevel(
+    level: StandardKillSwitchLevel,
+    reason = "",
+    options: { shedLanes?: readonly string[] | null } = {},
+  ): void {
     if (level === StandardKillSwitchLevel.NORMAL) {
       this.deactivateKillSwitch();
       return;
@@ -55,6 +64,21 @@ export class RuntimeControlPlane {
     this.kill_switch_reason = reason || level;
     for (const tool of WIKI_WRITE_TOOLS) {
       this.shedded_tools.add(tool);
+    }
+    if (level === StandardKillSwitchLevel.TOOL_SHEDDING && options.shedLanes) {
+      for (const prev of this.laneShedTools) {
+        if (!WIKI_WRITE_TOOLS.has(prev)) {
+          this.shedded_tools.delete(prev);
+        }
+      }
+      this.laneShedTools.clear();
+      for (const rawLane of options.shedLanes) {
+        const lane = rawLane.trim();
+        if (lane) {
+          this.shedTool(lane);
+          this.laneShedTools.add(lane);
+        }
+      }
     }
     this.force_human_escalation = level === StandardKillSwitchLevel.DEGRADED_READ_ONLY;
   }

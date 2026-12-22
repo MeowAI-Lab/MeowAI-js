@@ -119,6 +119,8 @@ export class MeowGateTelemetry {
         "frontier-strong",
         "deterministic",
         "zero_llm_fts5",
+        "zero_llm_meowwiki_probe",
+        "encoder_prototype",
       ]);
   }
 
@@ -175,7 +177,12 @@ export class MeowGateTelemetry {
 
     if (spanKind === "SERVER") {
       this.total_requests += 1;
-      if (safeModel === "deterministic" || safeModel === "zero_llm_fts5") {
+      if (
+        safeModel === "deterministic" ||
+        safeModel === "zero_llm_fts5" ||
+        safeModel === "zero_llm_meowwiki_probe" ||
+        safeModel === "encoder_prototype"
+      ) {
         this.zero_llm_requests += 1;
       }
       if (status === "ERROR") {

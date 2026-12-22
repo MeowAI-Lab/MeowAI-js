@@ -76,7 +76,9 @@ spec:
               memory: "1Gi"
       volumes:
         - name: data
-          emptyDir: {}
+          # Provision a ReadWriteOnce PVC named `meowflow-data-pvc` for durable /data state
+          persistentVolumeClaim:
+            claimName: meowflow-data-pvc
         - name: tmp
           emptyDir: {}
 ---
@@ -135,7 +137,7 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16

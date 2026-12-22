@@ -170,17 +170,21 @@ export class StreamingCascadeEngine implements RealtimeVoiceEngine {
     effortLevel?: EffortLevel;
     revision?: number;
   }): Promise<EngineTurnOutput> {
-    this.ingestUserUtterance(options.userText);
+    const acceptedImmediately = this.ingestUserUtterance(options.userText);
     const itemId = `cas_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    const reply =
-      `已通过全流式级联管线收到您的消息：${options.userText.slice(0, 40)}。` +
-      "我正保持单连接流式合成，确保跨句韵律自然流畅。";
-    this.pushMessage({
-      role: "assistant",
-      content: reply,
-      tool_call_id: null,
-      is_function_call: false,
-    });
+    const reply = acceptedImmediately
+      ? `已通过全流式级联管线收到您的消息：${options.userText.slice(0, 40)}。` +
+        "我正保持单连接流式合成，确保跨句韵律自然流畅。"
+      : "正在处理前序工具调用，已暂存您的补充说明，完成后立即为您答复。";
+    // Preserve strict function_call -> tool message pairing invariant while a tool call is in flight
+    if (this.toolInFlightCallId === null) {
+      this.pushMessage({
+        role: "assistant",
+        content: reply,
+        tool_call_id: null,
+        is_function_call: false,
+      });
+    }
 
     async function* tokenStream(): AsyncGenerator<string> {
       const step = Math.max(1, Math.floor(reply.length / 4));

@@ -90,11 +90,23 @@ export enum TrustBand {
   SUSPENDED = "suspended",
 }
 
+const MAX_TRUST_SCORES = 10_000;
+
 export class TrustLadder {
   private readonly scores: Map<string, number>;
 
   public constructor(initialScores?: Record<string, number> | null) {
     this.scores = new Map(Object.entries(initialScores ?? {}));
+  }
+
+  private setBoundedScore(key: string, value: number): void {
+    if (!this.scores.has(key) && this.scores.size >= MAX_TRUST_SCORES) {
+      const oldest = this.scores.keys().next().value;
+      if (oldest !== undefined) {
+        this.scores.delete(oldest);
+      }
+    }
+    this.scores.set(key, value);
   }
 
   private static principalKey(principal: Principal): string {
@@ -120,13 +132,13 @@ export class TrustLadder {
 
   public penalize(principal: Principal, delta = 100): number {
     const nextScore = Math.max(0, this.scoreOf(principal) - Math.abs(delta));
-    this.scores.set(TrustLadder.principalKey(principal), nextScore);
+    this.setBoundedScore(TrustLadder.principalKey(principal), nextScore);
     return nextScore;
   }
 
   public reward(principal: Principal, delta = 20): number {
     const nextScore = Math.min(1000, this.scoreOf(principal) + Math.abs(delta));
-    this.scores.set(TrustLadder.principalKey(principal), nextScore);
+    this.setBoundedScore(TrustLadder.principalKey(principal), nextScore);
     return nextScore;
   }
 
@@ -511,10 +523,22 @@ function shlexSplit(segment: string): string[] {
   let current = "";
   let hasToken = false;
   let inSingle = false;
+  let inAnsiC = false;
   let inDouble = false;
 
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i]!;
+    if (inAnsiC) {
+      if (ch === "\\" && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+      } else if (ch === "'") {
+        inAnsiC = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
     if (inSingle) {
       if (ch === "'") {
         inSingle = false;
@@ -539,7 +563,11 @@ function shlexSplit(segment: string): string[] {
       }
       continue;
     }
-    if (ch === "'") {
+    if (ch === "$" && segment[i + 1] === "'") {
+      inAnsiC = true;
+      hasToken = true;
+      i += 1;
+    } else if (ch === "'") {
       inSingle = true;
       hasToken = true;
     } else if (ch === '"') {
@@ -564,7 +592,7 @@ function shlexSplit(segment: string): string[] {
     }
   }
 
-  if (inSingle || inDouble) {
+  if (inSingle || inAnsiC || inDouble) {
     throw new Error("Unclosed quote in shell command");
   }
   if (hasToken) {
@@ -580,9 +608,11 @@ function detectUnquotedShellDanger(command: string): {
   subshellParens: boolean;
   variableExpansion: boolean;
   globMeta: boolean;
+  braceExpansion: boolean;
   ansiCQuote: boolean;
 } {
   let inSingle = false;
+  let inAnsiC = false;
   let inDouble = false;
   let subshell = false;
   let processSubstitution = false;
@@ -590,10 +620,19 @@ function detectUnquotedShellDanger(command: string): {
   let subshellParens = false;
   let variableExpansion = false;
   let globMeta = false;
+  let braceExpansion = false;
   let ansiCQuote = false;
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]!;
+    if (inAnsiC) {
+      if (ch === "\\" && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") inAnsiC = false;
+      continue;
+    }
     if (inSingle) {
       if (ch === "'") inSingle = false;
       continue;
@@ -624,7 +663,7 @@ function detectUnquotedShellDanger(command: string): {
     }
     if (ch === "$" && command[i + 1] === "'") {
       ansiCQuote = true;
-      inSingle = true;
+      inAnsiC = true;
       i += 1;
       continue;
     }
@@ -659,6 +698,9 @@ function detectUnquotedShellDanger(command: string): {
     if (ch === "*" || ch === "?" || ch === "[") {
       globMeta = true;
     }
+    if (ch === "{" || ch === "}") {
+      braceExpansion = true;
+    }
   }
   return {
     subshell,
@@ -667,6 +709,7 @@ function detectUnquotedShellDanger(command: string): {
     subshellParens,
     variableExpansion,
     globMeta,
+    braceExpansion,
     ansiCQuote,
   };
 }
@@ -692,11 +735,23 @@ export class ShellAstGuard {
     const segments: string[] = [];
     let buf = "";
     let inSingle = false;
+    let inAnsiC = false;
     let inDouble = false;
     let i = 0;
     const n = command.length;
     while (i < n) {
       const ch = command[i]!;
+      if (inAnsiC) {
+        if (ch === "\\" && i + 1 < n) {
+          buf += ch + command[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (ch === "'") inAnsiC = false;
+        buf += ch;
+        i += 1;
+        continue;
+      }
       if (inSingle) {
         if (ch === "'") inSingle = false;
         buf += ch;
@@ -716,6 +771,12 @@ export class ShellAstGuard {
       }
       if (ch === "\\" && i + 1 < n) {
         buf += ch + command[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && i + 1 < n && command[i + 1] === "'") {
+        inAnsiC = true;
+        buf += "$'";
         i += 2;
         continue;
       }
@@ -1015,11 +1076,19 @@ export class ShellAstGuard {
           bypass_immune: true,
         });
       }
-      if (verb === "sed" && args.some((a) => a.startsWith("-i"))) {
+      if (
+        verb === "sed" &&
+        args.some(
+          (a) =>
+            a === "--in-place" ||
+            a.startsWith("--in-place=") ||
+            (!a.startsWith("--") && /^-[A-Za-z]*i/.test(a)),
+        )
+      ) {
         return createPolicyDecision({
           action: PolicyAction.DENY,
           rule_id: "SED_INPLACE_DENY",
-          reason: "In-place 'sed -i' bypasses controlled file editor.",
+          reason: "In-place 'sed -i/--in-place' bypasses controlled file editor.",
           bypass_immune: true,
         });
       }
@@ -1230,12 +1299,12 @@ export class ShellAstGuard {
     for (const v of verdicts) {
       if (v.action === PolicyAction.ASK) return v;
     }
-    if (danger.ansiCQuote || danger.variableExpansion || danger.globMeta) {
+    if (danger.ansiCQuote || danger.variableExpansion || danger.globMeta || danger.braceExpansion) {
       return createPolicyDecision({
         action: PolicyAction.ASK,
         rule_id: "SHELL_DYNAMIC_EXPANSION_ASK",
         reason:
-          "Unexpanded shell variables ($VAR/${VAR}), glob metacharacters (*, ?, [), or ANSI-C $'...' quoting require approval.",
+          "Unexpanded shell variables ($VAR/${VAR}), glob/brace metacharacters (*, ?, [, {, }), or ANSI-C $'...' quoting require approval.",
       });
     }
     return createPolicyDecision({
@@ -1410,7 +1479,19 @@ export class LocalRulePolicyEngine {
           });
         }
         if (this.workspace_root !== null) {
-          assertPathContained(this.workspace_root, val);
+          try {
+            assertPathContained(this.workspace_root, val);
+          } catch (err) {
+            return createPolicyDecision({
+              action: PolicyAction.DENY,
+              rule_id: "PATH_ESCAPE_DENY",
+              reason:
+                err instanceof Error
+                  ? err.message
+                  : `Path traversal blocked: '${val}' escapes workspace root`,
+              bypass_immune: true,
+            });
+          }
         }
       }
     }

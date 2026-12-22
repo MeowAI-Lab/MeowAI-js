@@ -18,6 +18,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="${ROOT_DIR}/.meow-runtime"
 mkdir -p "${RUNTIME_DIR}"
+export MEOW_ALLOWED_HOSTS="${MEOW_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,host.docker.internal}"
 
 KIT="${1:-kb}"
 START_CONSOLE=true

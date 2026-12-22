@@ -75,6 +75,18 @@ export const DEFAULT_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     cache_read_per_1m: Rational.of(25n, 100n),
     output_per_1m: Rational.of(10n),
   },
+  "gpt-4o": {
+    input_per_1m: Rational.of(25n, 10n),
+    cache_write_per_1m: Rational.of(25n, 10n),
+    cache_read_per_1m: Rational.of(125n, 100n),
+    output_per_1m: Rational.of(10n),
+  },
+  "gpt-4o-mini": {
+    input_per_1m: Rational.of(15n, 100n),
+    cache_write_per_1m: Rational.of(15n, 100n),
+    cache_read_per_1m: Rational.of(75n, 1000n),
+    output_per_1m: Rational.of(60n, 100n),
+  },
   "gemini-2.5-pro": {
     input_per_1m: Rational.of(125n, 100n),
     cache_write_per_1m: Rational.of(125n, 100n),
@@ -176,14 +188,30 @@ export class TeamFinOpsLedger {
   private readonly dedupTokens = new Set<string>();
   private readonly maxEntries: number;
   private readonly maxDedupTokens: number;
+  private readonly maxReservations: number;
 
   public constructor(
     pricing?: Record<string, ModelPricing>,
-    options: { maxEntries?: number; maxDedupTokens?: number } = {},
+    options: { maxEntries?: number; maxDedupTokens?: number; maxReservations?: number } = {},
   ) {
     this.pricing = { ...(pricing ?? DEFAULT_MODEL_PRICING) };
     this.maxEntries = Math.max(100, options.maxEntries ?? 100_000);
     this.maxDedupTokens = Math.max(100, options.maxDedupTokens ?? 100_000);
+    this.maxReservations = Math.max(1, Math.trunc(options.maxReservations ?? 10_000));
+  }
+
+  private pruneTerminalReservations(): void {
+    if (this.reservations.size <= this.maxReservations) {
+      return;
+    }
+    for (const [id, r] of this.reservations) {
+      if (this.reservations.size <= this.maxReservations) {
+        break;
+      }
+      if (r.status === "COMMITTED" || r.status === "RELEASED") {
+        this.reservations.delete(id);
+      }
+    }
   }
 
   private static teamKey(orgId: string, teamId: string): string {
@@ -284,6 +312,7 @@ export class TeamFinOpsLedger {
       created_at: utcNowIso(),
     };
     this.reservations.set(res.reservation_id, res);
+    this.pruneTerminalReservations();
     this.addTeamReserved(
       params.attribution.org_id,
       params.attribution.team_id,
@@ -311,6 +340,9 @@ export class TeamFinOpsLedger {
     if (spanKind.toUpperCase() !== "SERVER") {
       return Rational.ZERO;
     }
+    if (res.status === "COMMITTED" || res.status === "RELEASED") {
+      return res.actual_usd;
+    }
     if (this.dedupTokens.has(res.dedup_token)) {
       if (res.status === "RESERVED" || res.status === "LOCKED_FAIL_CLOSED") {
         res.status = "RELEASED";
@@ -319,6 +351,7 @@ export class TeamFinOpsLedger {
           res.attribution.team_id,
           Rational.ZERO.sub(res.reserved_usd),
         );
+        this.pruneTerminalReservations();
       }
       return res.actual_usd;
     }
@@ -352,6 +385,7 @@ export class TeamFinOpsLedger {
       );
     }
     this.recordDedupToken(res.dedup_token);
+    this.pruneTerminalReservations();
     this.pushEntry({
       entry_id: `led_${crypto.randomBytes(5).toString("hex")}`,
       category: "llm_tokens",
@@ -582,18 +616,20 @@ export class DrfFairScheduler {
   ): [boolean, number] {
     const vcpus = options.vcpus ?? 2.0;
     const ramGb = options.ramGb ?? 4.0;
-    let u = this.usage.get(tenantKey);
-    if (!u) {
-      u = { vcpus_used: 0, ram_gb_used: 0, active_sessions: 0 };
-      this.usage.set(tenantKey, u);
-    }
+    const existing = this.usage.get(tenantKey);
+    const currentVcpus = existing?.vcpus_used ?? 0;
+    const currentRamGb = existing?.ram_gb_used ?? 0;
     const projectedShare = Math.max(
-      (u.vcpus_used + vcpus) / this.totalVcpus,
-      (u.ram_gb_used + ramGb) / this.totalRamGb,
+      (currentVcpus + vcpus) / this.totalVcpus,
+      (currentRamGb + ramGb) / this.totalRamGb,
     );
     const rounded = Math.round(projectedShare * 10000) / 10000;
     if (projectedShare > this.maxDominantSharePerTenant) {
       return [false, rounded];
+    }
+    const u = existing ?? { vcpus_used: 0, ram_gb_used: 0, active_sessions: 0 };
+    if (!existing) {
+      this.usage.set(tenantKey, u);
     }
     u.vcpus_used += vcpus;
     u.ram_gb_used += ramGb;

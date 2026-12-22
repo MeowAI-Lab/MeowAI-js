@@ -80,7 +80,10 @@ export class VoiceEvalHarness {
 
   /** Stage 1 (Crawl): Deterministic single-turn PCM16/G.711, Provisional VAD & CJK truncation. */
   public async runCrawlStage(): Promise<EvalCaseVerdict> {
-    const rt = new MeowVoiceRuntime(this.settings);
+    const rt = new MeowVoiceRuntime(this.settings, {
+      allow_live_siblings: false,
+      redis_session_store: null,
+    });
     try {
       const ctx = await rt.createSession({
         direction: "webrtc",
@@ -131,14 +134,17 @@ export class VoiceEvalHarness {
         details: `cough_recovered=${String(coughRes["false_alarm_recovered"])}, heard_cjk='${heardCjk.slice(0, 24)}'`,
       };
     } finally {
-      rt.shutdown();
+      await rt.close();
     }
   }
 
   /** Stage 2 (Walk): Noisy/packet-loss outbound call + Legal verbatim replacement + PCI pause. */
   public async runWalkStage(): Promise<EvalCaseVerdict> {
     const preset = ACOUSTIC_PRESETS["mall_hvac_noise"]!;
-    const rt = new MeowVoiceRuntime(this.settings);
+    const rt = new MeowVoiceRuntime(this.settings, {
+      allow_live_siblings: false,
+      redis_session_store: null,
+    });
     try {
       const ctx = await rt.createSession({
         direction: "outbound",
@@ -183,13 +189,16 @@ export class VoiceEvalHarness {
         details: `preset=${preset.name}, legal_script=${String(objStep.matched_legal_script_id)}, pci_blocked_bytes=${ctx.pci_gate.blocked_pci_bytes}`,
       };
     } finally {
-      rt.shutdown();
+      await rt.close();
     }
   }
 
   /** Stage 3 (Run): Full-duplex simulated caller testing Consent Verifier + L2 Crypto HITL DB state. */
   public async runRunStage(): Promise<EvalCaseVerdict> {
-    const rt = new MeowVoiceRuntime(this.settings);
+    const rt = new MeowVoiceRuntime(this.settings, {
+      allow_live_siblings: false,
+      redis_session_store: null,
+    });
     try {
       const ctx = await rt.createSession({
         direction: "webrtc",
@@ -263,7 +272,7 @@ export class VoiceEvalHarness {
         details: `counter_blocked=${vCounter.verdict}, db_shipments=${rt.siblings.spare_shipments_db.size}`,
       };
     } finally {
-      rt.shutdown();
+      await rt.close();
     }
   }
 

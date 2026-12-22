@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # Job 1: Untrusted PR code runs strictly secret-free with read-only permissions
   verify_offline:
@@ -16,14 +19,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm ci --no-audit --no-fund
-        working-directory: MeowCore
-      - run: npm run build
-        working-directory: MeowCore
-      - run: npm ci --no-audit --no-fund
-        working-directory: MeowGate
-      - run: npm run typecheck && npm run lint && npm run test
-        working-directory: MeowGate
+      - name: Build MeowCore if present in monorepo checkout
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
+      - name: Install & Verify MeowGate
+        run: |
+          TARGET="."
+          if [ -d "MeowGate" ] && [ -f "MeowGate/package.json" ]; then
+            TARGET="MeowGate"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run typecheck && npm run lint && npm run test
 
   # Job 2: Build & CLI verification gate (0 live API keys)
   eval_gate:
@@ -36,7 +46,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm ci --no-audit --no-fund && npm run build
-        working-directory: MeowCore
-      - run: npm ci --no-audit --no-fund && npm run build && node dist/cli.js info
-        working-directory: MeowGate
+      - name: Build MeowCore if present in monorepo checkout
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
+      - name: Build & Run CLI Info
+        run: |
+          TARGET="."
+          if [ -d "MeowGate" ] && [ -f "MeowGate/package.json" ]; then
+            TARGET="MeowGate"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run build
+          node dist/cli.js info

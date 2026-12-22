@@ -20,7 +20,7 @@
 | 领域 | 工程实现 | 核心收益 |
 | :--- | :--- | :--- |
 | **原生异步 DNS 与拨号期 IP 固定** | `@meowai/core/security` 提供 `dns.promises.lookup` + `createPinnedUndiciAgent()` | 零子进程阻塞，真正消除校验与真实 HTTP 建连之间的 DNS Rebinding TOCTOU 窗口。 |
-| **原生 `node:sqlite` + PG16/Redis 8 双档** | 本地零 Docker 采用 Node 24 内置 `DatabaseSync`（WAL + FTS5 + `busy_timeout` + `BEGIN IMMEDIATE`）；生产一键切换 PG16 (`FORCE ROW LEVEL SECURITY`) + Redis 8 | 本地零外部依赖秒启，生产强租户隔离与跨副本一致。 |
+| **原生 `node:sqlite` + PG16/Redis 8 双档** | 本地零 Docker 采用 Node 24 内置 `DatabaseSync`（WAL + FTS5 + `busy_timeout` + `BEGIN IMMEDIATE`）；生产按服务支持切换 PG16（`MeowRAG`/`MeowWiki`/`MeowFlow`，含 `FORCE ROW LEVEL SECURITY`）与 Redis 8（全 7 后端）；使用 `--profile infra` 时需在 `.env` 中取消注释 `COMPOSE_DATABASE_URL` 与 `COMPOSE_REDIS_URL` | 本地零外部依赖秒启，生产强租户隔离与跨副本一致。 |
 | **`node:worker_threads` 媒体离主线程卸载** | `MeowVoice` `IsolatedMediaWorker` 通过独立编译 ESM Worker 执行 PCM 编解码/重采样与 `recycleIfIdle()` 回收 | 避免实时音视频重采样阻塞 Fastify/WebSocket 控制面事件循环。 |
 | **原生异步 I/O 与二进制加速** | 全链路采用 `node:fs/promises`、Node 24 原生 `zlib.crc32()`、`fs.globSync` / `fs.promises.glob`、`promisify(execFile)` 与 `Symbol.asyncDispose` | 无热路径事件循环阻塞、零手写低效位循环、资源确定性释放。 |
 | **原生 `node:util` `parseArgs` 与共享原语** | 全部 7 后端 CLI 统一 `parseArgs({ strict: true })`，共享原语与 MCP HTTP 适配收敛至 `@meowai/core` 子路径导出 | 零第三方 CLI 框架膨胀、严格拒绝未知参数、默认 `Accept: */*` 直通 `/mcp`。 |

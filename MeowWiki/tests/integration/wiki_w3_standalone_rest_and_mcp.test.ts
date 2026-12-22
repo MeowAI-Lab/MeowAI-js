@@ -471,6 +471,7 @@ describe("W3 Standalone REST API, Skill ZIP Export & Standard MCP Server", () =>
             content: "# 走廊雷达\nDET-COR09 适用于写字楼走廊，感应距离 12 米。\n",
             category: "hardware_manual",
             idempotency_key: "idem_mcp_01",
+            acl_roles: ["public"],
           },
         })) as Record<string, unknown>,
       );

@@ -80,6 +80,7 @@ export class GenAITelemetryRecorder {
   private readonly highCost: Rational;
   private readonly highLatencyMs: number;
   private readonly normalSampleRate: number;
+  private readonly maxSpans: number;
   private readonly _spans: GenAISpanRecord[] = [];
   private _totalBilledUsd: Rational = Rational.ZERO;
   private _completedTasks = 0;
@@ -89,12 +90,14 @@ export class GenAITelemetryRecorder {
     highCostThresholdUsd?: Rational | string;
     highLatencyMs?: number;
     normalSampleRate?: number;
+    maxSpans?: number;
   } = {}) {
     this.contentMode = options.contentMode ?? "metadata_only";
     const hc = options.highCostThresholdUsd ?? Rational.fromString("0.05");
     this.highCost = typeof hc === "string" ? Rational.fromString(hc) : hc;
     this.highLatencyMs = options.highLatencyMs ?? 5000.0;
     this.normalSampleRate = options.normalSampleRate ?? 0.1;
+    this.maxSpans = Math.max(64, Math.trunc(options.maxSpans ?? 5000));
   }
 
   public get spans(): GenAISpanRecord[] {
@@ -208,6 +211,9 @@ export class GenAITelemetryRecorder {
       citation_failed: params.citationFailed ?? false,
     };
     this._spans.push(rec);
+    if (this._spans.length > this.maxSpans) {
+      this._spans.splice(0, this._spans.length - this.maxSpans);
+    }
     return rec;
   }
 

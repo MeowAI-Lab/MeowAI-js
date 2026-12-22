@@ -96,7 +96,9 @@ describe("PostgresWikiStore DDL, NOT NULL columns & CJK FTS", () => {
     });
     const hits = await store.searchPagesPrefiltered(ctx, "差旅报销发票");
     expect(hits).toHaveLength(1);
-    const searchEntry = executed.find(([s]) => s.includes("FROM wiki_pages"));
+    const searchEntry = executed.find(
+      ([s]) => s.includes("FROM wiki_pages") && s.includes("ts_rank_cd"),
+    );
     expect(searchEntry).toBeDefined();
     expect(searchEntry![0]).toContain("plainto_tsquery('simple'");
     expect(String(searchEntry![1]![0])).toContain("差旅");

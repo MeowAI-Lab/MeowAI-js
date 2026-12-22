@@ -20,6 +20,7 @@ import { z } from "zod";
 import { getRequestContext, type RequestContext } from "../../domain/context.js";
 import { MeowWikiError } from "../../domain/errors.js";
 import { MEOWWIKI_VERSION } from "../../version.js";
+import { deriveConservativeCallerAcl } from "../../wiki/ingest.js";
 import { createRawSource } from "../../wiki/models.js";
 import { safeUtf8Filename } from "../../wiki/raw-store.js";
 import type { WikiService } from "../../wiki/service.js";
@@ -106,14 +107,42 @@ export function registerWikiMcp(
           truncated,
         };
         if (include_pagerank) {
-          payload["docmap"] = await wikiService.search_engine.buildDocmap(ctx);
+          const docmap = await wikiService.search_engine.buildDocmap(ctx);
+          const rawNodes = Array.isArray(docmap["nodes"])
+            ? (docmap["nodes"] as Array<Record<string, unknown>>)
+            : [];
+          const keptNodes: Array<Record<string, unknown>> = [];
+          let mapTruncated = truncated;
+          const baseBytes = Buffer.byteLength(
+            JSON.stringify({
+              ...payload,
+              truncated: true,
+              docmap: { ...docmap, nodes: [] },
+            }),
+            "utf8",
+          );
+          let usedBytes = baseBytes;
+          for (const node of rawNodes) {
+            const nodeBytes = Buffer.byteLength(JSON.stringify(node), "utf8") + 1;
+            if (usedBytes + nodeBytes > maxResponseBytes) {
+              mapTruncated = true;
+              break;
+            }
+            keptNodes.push(node);
+            usedBytes += nodeBytes;
+          }
+          payload["truncated"] = mapTruncated;
+          payload["docmap"] = { ...docmap, nodes: keptNodes };
         }
         return toolJsonResult(payload);
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -142,12 +171,31 @@ export function registerWikiMcp(
           pageType: page_type,
           tag,
         });
-        const items = res.hits.map((hit) => {
+        const items: Array<Record<string, unknown>> = [];
+        let truncated = false;
+        const baseOut: Record<string, unknown> = {
+          query,
+          bm25_short_circuit: res.bm25_short_circuit,
+          expanded_graph_slugs: res.expanded_graph_slugs,
+          count: 0,
+          truncated: false,
+          items: [],
+        };
+        let usedBytes = Buffer.byteLength(JSON.stringify(baseOut), "utf8");
+        for (const hit of res.hits) {
+          const remaining = maxResponseBytes - usedBytes;
+          if (remaining <= 160) {
+            truncated = true;
+            break;
+          }
           const text = response_format === "concise" ? hit.snippet : hit.page.body;
-          const [safeText] = truncateUtf8Bytes(text, {
-            maxBytes: response_format === "concise" ? 500 : 3000,
-          });
-          return {
+          const cap = Math.min(
+            response_format === "concise" ? 500 : 3000,
+            Math.max(64, remaining - 128),
+          );
+          const [safeText, itemTrunc] = truncateUtf8Bytes(text, { maxBytes: cap });
+          if (itemTrunc) truncated = true;
+          const entry: Record<string, unknown> = {
             slug: hit.page.frontmatter.slug,
             title: hit.page.frontmatter.title,
             type: hit.page.frontmatter.type,
@@ -157,12 +205,20 @@ export function registerWikiMcp(
             sources: hit.page.frontmatter.sources,
             content: safeText,
           };
-        });
+          const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+          if (items.length > 0 && usedBytes + entryBytes > maxResponseBytes) {
+            truncated = true;
+            break;
+          }
+          items.push(entry);
+          usedBytes += entryBytes;
+        }
         const out: Record<string, unknown> = {
           query,
           bm25_short_circuit: res.bm25_short_circuit,
           expanded_graph_slugs: res.expanded_graph_slugs,
           count: items.length,
+          truncated,
           items,
         };
         if (items.length === 0) {
@@ -170,10 +226,13 @@ export function registerWikiMcp(
         }
         return toolJsonResult(out);
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -228,10 +287,13 @@ export function registerWikiMcp(
           next_cursor: nextCursor,
         });
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -276,10 +338,13 @@ export function registerWikiMcp(
           next_cursor: nextCursor,
         });
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -358,7 +423,7 @@ export function registerWikiMcp(
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -381,10 +446,13 @@ export function registerWikiMcp(
           prompt_messages: report.issues.map((iss) => iss.prompt_message),
         });
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowWikiError) {
           throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
         }
-        throw err;
+        throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
       }
     },
   );
@@ -403,14 +471,16 @@ export function registerWikiMcp(
           content: z.string().min(1),
           category: z.string().optional().default("general"),
           idempotency_key: z.string().optional().default(""),
+          acl_roles: z.array(z.string().min(1)).nullable().optional().default(null),
         },
         annotations: WRITE_PROPOSAL_ANNOTATIONS,
       },
-      async ({ source_id, title, content, category, idempotency_key }) => {
+      async ({ source_id, title, content, category, idempotency_key, acl_roles }) => {
         try {
           wikiService.control_plane.assertWriteAllowed("wiki_ingest_source");
           const ctx = activeCtx();
           requireWikiWriter(ctx);
+          const resolvedAclRoles = deriveConservativeCallerAcl(ctx, acl_roles);
           const fname = safeUtf8Filename(source_id, { suffix: ".md" });
           const raw = createRawSource({
             source_id,
@@ -419,16 +489,19 @@ export function registerWikiMcp(
             rel_path: `raw/sources/${fname}`,
             category,
             content,
-            acl_roles: ctx.acl_roles,
+            acl_roles: resolvedAclRoles,
             metadata: { idempotency_key },
           });
           const res = await wikiService.ingest_engine.ingestSource(ctx, raw);
           return toolJsonResult(res);
         } catch (err) {
+          if (err instanceof McpError) {
+            throw err;
+          }
           if (err instanceof MeowWikiError) {
             throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
           }
-          throw err;
+          throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
         }
       },
     );
@@ -461,13 +534,13 @@ export function registerWikiMcp(
           });
           return toolJsonResult(res);
         } catch (err) {
+          if (err instanceof McpError) {
+            throw err;
+          }
           if (err instanceof MeowWikiError) {
             throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
           }
-          if (err instanceof Error) {
-            throw new McpError(ErrorCode.InvalidParams, err.message);
-          }
-          throw err;
+          throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
         }
       },
     );
@@ -499,10 +572,13 @@ export function registerWikiMcp(
           });
           return toolJsonResult(res);
         } catch (err) {
+          if (err instanceof McpError) {
+            throw err;
+          }
           if (err instanceof MeowWikiError) {
             throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
           }
-          throw err;
+          throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
         }
       },
     );
@@ -516,10 +592,13 @@ export function registerWikiMcp(
       wikiService.control_plane.assertServiceAvailable();
       return await fn();
     } catch (err) {
+      if (err instanceof McpError) {
+        throw err;
+      }
       if (err instanceof MeowWikiError) {
         throw new McpError(ErrorCode.InternalError, err.safePublicMessage);
       }
-      throw err;
+      throw new McpError(ErrorCode.InternalError, "Resource read failed.");
     }
   };
 

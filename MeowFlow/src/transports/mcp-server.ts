@@ -5,6 +5,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import { PolicyDeniedError } from "../domain/errors.js";
 import { Principal } from "../domain/models.js";
 import { MEOWFLOW_VERSION } from "../version.js";
 import type { MeowFlowService } from "./service.js";
@@ -87,6 +88,15 @@ export function buildMcpServer(
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ query, session_id }) => {
+      if (
+        !principal.scopes.includes("write") &&
+        !principal.scopes.includes("admin") &&
+        !principal.roles.includes("admin")
+      ) {
+        throw new PolicyDeniedError("Write scope required for flow_start_run.", {
+          ruleId: "OAUTH_INSUFFICIENT_SCOPE",
+        });
+      }
       const rec = await service.astartRun({
         principal,
         query,

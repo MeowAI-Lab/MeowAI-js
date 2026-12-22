@@ -121,30 +121,51 @@ export function buildMcpServer(
         );
         const ranked = rerankRes.items;
         const items: Array<Record<string, unknown>> = [];
-        let budgetBytes = maxResponseBytes;
+        let truncated = false;
+        const baseOverhead = Buffer.byteLength(
+          JSON.stringify({ query, response_format, count: 0, truncated: false, items: [] }),
+          "utf8",
+        );
+        let usedBytes = baseOverhead;
         for (const ev of ranked) {
-          let rawText = ev.chunk.content;
-          if (response_format === "concise") {
-            [rawText] = truncateUtf8Bytes(rawText, { maxBytes: 600 });
-          } else {
-            [rawText] = truncateUtf8Bytes(rawText, { maxBytes: Math.min(4096, budgetBytes) });
+          const remaining = maxResponseBytes - usedBytes;
+          if (remaining <= 160) {
+            truncated = true;
+            break;
           }
-          budgetBytes = Math.max(256, budgetBytes - Buffer.byteLength(rawText, "utf8"));
-          items.push({
+          const redactedContent = (await container.pii_gateway.redactForHumanUi(ev.chunk.content))
+            .redacted_text;
+          const redactedTitle = (await container.pii_gateway.redactForHumanUi(ev.chunk.title))
+            .redacted_text;
+          const perItemCap =
+            response_format === "concise"
+              ? Math.min(600, Math.max(64, remaining - 128))
+              : Math.min(4096, Math.max(64, remaining - 128));
+          const [rawText, itemTrunc] = truncateUtf8Bytes(redactedContent, { maxBytes: perItemCap });
+          if (itemTrunc) truncated = true;
+          const item: Record<string, unknown> = {
             doc_id: ev.chunk.doc_id,
             chunk_id: ev.chunk.chunk_id,
-            title: ev.chunk.title,
+            title: redactedTitle,
             section_path: ev.chunk.section_path,
             score: ev.score,
             artifact_hash: ev.artifact_hash,
             line_range: `${ev.chunk.start_line}-${ev.chunk.end_line}`,
             content: rawText,
-          });
+          };
+          const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 1;
+          if (items.length > 0 && usedBytes + itemBytes > maxResponseBytes) {
+            truncated = true;
+            break;
+          }
+          items.push(item);
+          usedBytes += itemBytes;
         }
         return toolJsonResult({
           query,
           response_format,
           count: items.length,
+          truncated,
           items,
         });
       } catch (err) {
@@ -201,7 +222,10 @@ export function buildMcpServer(
           endLine: end_line,
           maxBytes: Math.min(30720, maxResponseBytes),
         });
-        const [safeText, truncated] = truncateUtf8Bytes(text, { maxBytes: maxResponseBytes });
+        const redactedText = (await container.pii_gateway.redactForHumanUi(text)).redacted_text;
+        const [safeText, truncated] = truncateUtf8Bytes(redactedText, {
+          maxBytes: Math.max(256, maxResponseBytes - 256),
+        });
         return toolJsonResult({
           doc_id,
           content: safeText,
@@ -233,13 +257,48 @@ export function buildMcpServer(
       try {
         container.control_plane.assertToolAvailable("kb_grep");
         const ctx = activeCtx();
-        const matches = await container.explorer.grepDocs(ctx, pattern, {
+        const rawMatches = await container.explorer.grepDocs(ctx, pattern, {
           docIds: doc_ids,
           limit: Math.max(1, Math.min(limit, 30)),
         });
+        const matches: Array<Record<string, unknown>> = [];
+        let truncated = false;
+        let usedBytes = Buffer.byteLength(
+          JSON.stringify({ pattern, count: 0, truncated: false, matches: [] }),
+          "utf8",
+        );
+        for (const m of rawMatches) {
+          const remaining = maxResponseBytes - usedBytes;
+          if (remaining <= 128) {
+            truncated = true;
+            break;
+          }
+          const redactedLine = (await container.pii_gateway.redactForHumanUi(m.line_text))
+            .redacted_text;
+          const redactedTitle = (await container.pii_gateway.redactForHumanUi(m.title))
+            .redacted_text;
+          const [safeLine, lineTrunc] = truncateUtf8Bytes(redactedLine, {
+            maxBytes: Math.min(1024, Math.max(64, remaining - 96)),
+          });
+          if (lineTrunc) truncated = true;
+          const entry: Record<string, unknown> = {
+            doc_id: m.doc_id,
+            title: redactedTitle,
+            line_no: m.line_no,
+            line_text: safeLine,
+          };
+          const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+          if (matches.length > 0 && usedBytes + entryBytes > maxResponseBytes) {
+            truncated = true;
+            break;
+          }
+          matches.push(entry);
+          usedBytes += entryBytes;
+        }
         return toolJsonResult({
           pattern,
           count: matches.length,
+          truncated,
           matches,
         });
       } catch (err) {
@@ -320,20 +379,53 @@ export function buildMcpServer(
               .redacted_text,
           })),
         );
-        const [safeAnswer, truncated] = truncateUtf8Bytes(redactedAnswer, {
-          maxBytes: maxResponseBytes,
-        });
-        return toolJsonResult({
+        const buildPayload = (
+          ans: string,
+          cits: typeof redactedCitations,
+          trunc: boolean,
+        ): Record<string, unknown> => ({
           status: "completed",
           run_id: result.run_id,
-          answer: safeAnswer,
-          truncated,
+          answer: ans,
+          truncated: trunc,
           refused: result.refused,
           refusal_reason: result.refusal_reason,
           turns_used: result.turns_used,
           cost_usd_exact: result.cost_usd_exact,
-          citations: redactedCitations,
+          citations: cits,
         });
+        let safeCitations = [...redactedCitations];
+        let truncated = false;
+        const baseWithoutAnswer = Buffer.byteLength(
+          JSON.stringify(buildPayload("", safeCitations, true)),
+          "utf8",
+        );
+        if (baseWithoutAnswer > Math.floor(maxResponseBytes / 2)) {
+          const maxCitBytes = Math.floor(maxResponseBytes / 2);
+          const fitted: typeof redactedCitations = [];
+          let used = 0;
+          for (const cit of safeCitations) {
+            const citBytes = Buffer.byteLength(JSON.stringify(cit), "utf8") + 1;
+            if (used + citBytes > maxCitBytes) {
+              truncated = true;
+              break;
+            }
+            fitted.push(cit);
+            used += citBytes;
+          }
+          safeCitations = fitted;
+        }
+        const overhead = Buffer.byteLength(
+          JSON.stringify(buildPayload("", safeCitations, true)),
+          "utf8",
+        );
+        const answerBudget = Math.max(256, maxResponseBytes - overhead - 16);
+        const [safeAnswer, answerTrunc] = truncateUtf8Bytes(redactedAnswer, {
+          maxBytes: answerBudget,
+        });
+        return toolJsonResult(
+          buildPayload(safeAnswer, safeCitations, truncated || answerTrunc),
+        );
       } catch (err) {
         if (err instanceof McpError) {
           throw err;
@@ -362,9 +454,14 @@ export function buildMcpServer(
         const ctx = activeCtx();
         const docId = String(variables["doc_id"] ?? "");
         const doc = await container.doc_store.getDocument(ctx, docId);
-        const text = doc
-          ? truncateUtf8Bytes(doc.content, { maxBytes: maxResponseBytes })[0]
-          : `Document '${docId}' not found or access denied.`;
+        let text: string;
+        if (doc) {
+          const redactedDoc = (await container.pii_gateway.redactForHumanUi(doc.content))
+            .redacted_text;
+          [text] = truncateUtf8Bytes(redactedDoc, { maxBytes: maxResponseBytes });
+        } else {
+          text = `Document '${docId}' not found or access denied.`;
+        }
         return {
           contents: [{ uri: uri.href, mimeType: "text/markdown", text }],
         };

@@ -188,16 +188,30 @@ export const FilterGroupSchema: z.ZodType<FilterGroup> = z.lazy(() =>
 );
 
 export function parseFilterGroup(input: unknown): FilterGroup {
-  return FilterGroupSchema.parse(input);
+  const parsed = FilterGroupSchema.parse(input);
+  validateFilterBounds(parsed);
+  return parsed;
 }
 
 function validateFilterBounds(group: FilterGroup, depth = 0, counter: { count: number } = { count: 0 }): void {
   if (depth > 3) {
-    throw new Error("FILTER_AST_MAX_DEPTH_EXCEEDED: max nesting depth is 3");
+    throw new z.ZodError([
+      {
+        code: "custom",
+        path: ["metadata_filter"],
+        message: "FILTER_AST_MAX_DEPTH_EXCEEDED: max nesting depth is 3",
+      },
+    ]);
   }
   counter.count += group.predicates.length;
   if (counter.count > 16) {
-    throw new Error("FILTER_AST_MAX_PREDICATES_EXCEEDED: max predicates is 16");
+    throw new z.ZodError([
+      {
+        code: "custom",
+        path: ["metadata_filter"],
+        message: "FILTER_AST_MAX_PREDICATES_EXCEEDED: max predicates is 16",
+      },
+    ]);
   }
   for (const sub of group.groups) {
     validateFilterBounds(sub, depth + 1, counter);

@@ -186,6 +186,9 @@ export async function runCli(
     const app = createWikiOnlyApp(wikiSvc, {
       allowWikiWrite: args.allowWikiWrite,
       vaultExportRoot: settings.vault_export_root,
+      allowedOrigins:
+        settings.cors_allowed_origins.length > 0 ? settings.cors_allowed_origins : undefined,
+      environment: settings.environment,
     });
     let shuttingDown = false;
     const shutdown = (signal: NodeJS.Signals): void => {

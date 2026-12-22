@@ -356,10 +356,10 @@ export class PerRunBudgetController {
   public readonly pricing: ModelPricingRegistry;
   public readonly limits: BudgetWindowLimits;
   public readonly clock: ClockPort;
-  private readonly mutex = new AsyncMutex();
+  private readonly mutex: AsyncMutex;
   private readonly started: number;
-  private readonly spent = new Map<string, Rational>();
-  private readonly held = new Map<string, Rational>();
+  private readonly spent: Map<string, Rational>;
+  private readonly held: Map<string, Rational>;
   public blocked = false;
   public block_reason = "";
   public steps_used = 0;
@@ -379,6 +379,9 @@ export class PerRunBudgetController {
       maxSteps?: number;
       maxTotalTokens?: number;
       maxWallSeconds?: number;
+      sharedSpent?: Map<string, Rational> | null;
+      sharedHeld?: Map<string, Rational> | null;
+      sharedMutex?: AsyncMutex | null;
     } = {},
   ) {
     this.pricing = options.pricing ?? ModelPricingRegistry.default();
@@ -388,6 +391,24 @@ export class PerRunBudgetController {
     this.max_steps = options.maxSteps ?? 12;
     this.max_total_tokens = options.maxTotalTokens ?? 200_000;
     this.max_wall_seconds = options.maxWallSeconds ?? 180.0;
+    this.spent = options.sharedSpent ?? new Map<string, Rational>();
+    this.held = options.sharedHeld ?? new Map<string, Rational>();
+    this.mutex = options.sharedMutex ?? new AsyncMutex();
+  }
+
+  /** Create a fresh per-run budget controller sharing persistent session/day/month/total spend maps. */
+  public forkForRun(): PerRunBudgetController {
+    return new PerRunBudgetController({
+      pricing: this.pricing,
+      limits: this.limits,
+      clock: this.clock,
+      maxSteps: this.max_steps,
+      maxTotalTokens: this.max_total_tokens,
+      maxWallSeconds: this.max_wall_seconds,
+      sharedSpent: this.spent,
+      sharedHeld: this.held,
+      sharedMutex: this.mutex,
+    });
   }
 
   private capFor(win: string): Rational | null {
@@ -781,7 +802,8 @@ export class GatewayResilienceEngine {
       providerOptions: Record<string, unknown>,
       maxTokens: number,
     ) => Promise<ModelResponse>;
-    onModelSwitch?: ((nextModel: string) => void) | null;
+    onModelSwitch?: ((nextModel: string) => Promise<void> | void) | null;
+    onTokenEscalation?: ((model: string, nextMaxTokens: number) => Promise<void> | void) | null;
     onIntermediateUsage?: ((model: string, usage: UsageMetrics) => Promise<void> | void) | null;
   }): Promise<ModelResponse> {
     let attempts = 0;
@@ -810,7 +832,7 @@ export class GatewayResilienceEngine {
             });
             curModel = this.fallback_model;
             usedFallback = true;
-            options.onModelSwitch?.(curModel);
+            await options.onModelSwitch?.(curModel);
             continue;
           }
           if (attempts > this.max_retries) {
@@ -845,6 +867,7 @@ export class GatewayResilienceEngine {
         priorUsage = resp.usage;
         await options.onIntermediateUsage?.(curModel, resp.usage);
         curMax = Math.min(curMax * 2, 16_384);
+        await options.onTokenEscalation?.(curModel, curMax);
         continue;
       }
       return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;

@@ -15,7 +15,7 @@ import {
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
-import { ZodError } from "zod";
+import { ZodError, z } from "zod";
 
 import { runWithRequestContext, type RequestContext } from "../domain/context.js";
 import {
@@ -26,6 +26,7 @@ import {
   PromptInjectionBlockedError,
   TenantAccessDeniedError,
   ToolSheddedError,
+  WikiPageNotFoundError,
 } from "../domain/errors.js";
 import { ReceiptVerificationError } from "../security/approval.js";
 import { MEOWWIKI_VERSION } from "../version.js";
@@ -55,6 +56,13 @@ function isGlobalKillExempt(urlPath: string): boolean {
   );
 }
 
+const SheddingPayloadSchema = z
+  .object({
+    tool_name: z.string().min(1).max(64),
+    shed: z.boolean(),
+  })
+  .strict();
+
 function statusCodeForError(exc: MeowWikiError): number {
   if (exc instanceof AuthContextError) {
     return 401;
@@ -66,6 +74,9 @@ function statusCodeForError(exc: MeowWikiError): number {
     exc instanceof PollutedSessionWritebackError
   ) {
     return 403;
+  }
+  if (exc instanceof WikiPageNotFoundError) {
+    return 404;
   }
   if (exc instanceof OptimisticLockConflictError) {
     return 409;
@@ -137,12 +148,17 @@ export function createWikiOnlyApp(
 ): MeowWikiApp {
   const allowWikiWrite = options.allowWikiWrite ?? false;
   const resourceUrl = options.resourceUrl ?? DEFAULT_RESOURCE_AUD;
-  const verifier = options.authVerifier ?? new BearerAuthVerifier({ expectedAudience: resourceUrl });
-  const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
-  const requireMcpAuth = options.requireMcpAuth ?? true;
   const resolvedEnvironment = resolveRuntimeEnvironment(process.env, {
     explicitEnvironment: options.environment ?? null,
   });
+  const verifier =
+    options.authVerifier ??
+    new BearerAuthVerifier({
+      expectedAudience: resourceUrl,
+      environment: resolvedEnvironment,
+    });
+  const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
+  const requireMcpAuth = options.requireMcpAuth ?? true;
 
   const mcpServer = buildStandaloneWikiMcpServer(wikiService, { allowWikiWrite });
 
@@ -274,7 +290,9 @@ export function createWikiOnlyApp(
     } catch (err) {
       return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
     }
-    wikiService.control_plane.applyStandardLevel(resolved, req.reason);
+    wikiService.control_plane.applyStandardLevel(resolved, req.reason, {
+      shedLanes: req.shed_lanes,
+    });
     return {
       ok: true,
       service: "MeowWiki",
@@ -282,7 +300,30 @@ export function createWikiOnlyApp(
       active: resolved !== StandardKillSwitchLevel.NORMAL,
       kill_switch_active: wikiService.control_plane.kill_switch_active,
       reason: wikiService.control_plane.kill_switch_reason || `set_${resolved}`,
+      shedded_tools: [...wikiService.control_plane.shedded_tools].sort(),
       updated_by: ctx.user_id,
+    };
+  });
+
+  app.post("/v1/admin/shedding", async (request: FastifyRequest, reply: FastifyReply) => {
+    const authHeader =
+      typeof request.headers["authorization"] === "string"
+        ? request.headers["authorization"]
+        : null;
+    const ctx = verifier.verifyAuthorizationHeader(authHeader);
+    if (!ctx.acl_roles.has("admin")) {
+      return reply.code(403).send({ detail: "ADMIN_ROLE_REQUIRED" });
+    }
+    const body = SheddingPayloadSchema.parse(request.body ?? {});
+    if (body.shed) {
+      wikiService.control_plane.shedTool(body.tool_name);
+    } else {
+      wikiService.control_plane.restoreTool(body.tool_name);
+    }
+    return {
+      ok: true,
+      service: "MeowWiki",
+      shedded_tools: [...wikiService.control_plane.shedded_tools].sort(),
     };
   });
 

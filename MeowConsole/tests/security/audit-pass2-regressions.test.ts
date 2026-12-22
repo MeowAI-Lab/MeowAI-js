@@ -174,7 +174,7 @@ describe("Second-Pass Audit P0/P1/P2 Hardening Regression Suite", () => {
     );
     expect(wrongPassRes.status).toBe(401);
 
-    // 4. Accepts valid passcode, sets HttpOnly session + csrf cookies, allows authenticated GET /api/auth/persona & CSRF-checked logout
+    // 4. Accepts valid passcode, IGNORES client-supplied tenantId/roles (P0-06), sets HttpOnly session + csrf cookies
     const okLoginRes = await loginPost(
       makeReq("https://console.corp.example/api/auth/login", {
         method: "POST",
@@ -182,7 +182,7 @@ describe("Second-Pass Audit P0/P1/P2 Hardening Regression Suite", () => {
         body: {
           userId: "dir_chen",
           tenantId: "tenant_prod_1",
-          roles: ["approver", "engineer"],
+          roles: ["admin", "approver"],
           passcode: "super-strong-prod-passcode-9876543210",
         },
       }),
@@ -194,8 +194,10 @@ describe("Second-Pass Audit P0/P1/P2 Hardening Regression Suite", () => {
       authMethod: string;
     };
     expect(loginBody.principal.userId).toBe("dir_chen");
-    expect(loginBody.principal.tenantId).toBe("tenant_prod_1");
-    expect(loginBody.principal.roles).toEqual(["approver", "engineer"]);
+    // Client-supplied tenantId & roles MUST be ignored in favor of server-side defaults!
+    expect(loginBody.principal.tenantId).toBe("tenant_default");
+    expect(loginBody.principal.roles).toEqual(["engineer", "support", "sales"]);
+    expect(loginBody.principal.roles).not.toContain("admin");
     expect(loginBody.authMethod).toBe("passcode");
     const sessionCookieVal = okLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value;
     const csrfCookieVal = okLoginRes.cookies.get(CSRF_COOKIE_NAME)?.value;

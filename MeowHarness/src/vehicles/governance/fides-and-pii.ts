@@ -54,6 +54,14 @@ export function stripJpegExif(raw: Uint8Array): Buffer {
       chunks.push(buf.subarray(i));
       break;
     }
+    // Skip repeated 0xFF fill bytes per JPEG spec (ISO/IEC 10918-1)
+    while (i + 1 < buf.length && buf[i + 1] === 0xff) {
+      i += 1;
+    }
+    if (i + 1 >= buf.length) {
+      chunks.push(buf.subarray(i));
+      break;
+    }
     const marker = buf[i + 1]!;
     if (marker === 0xd8 || marker === 0xd9 || marker === 0xda || i + 4 > buf.length) {
       chunks.push(buf.subarray(i));
@@ -185,19 +193,20 @@ function scrubUntrustedValue(
   if (value instanceof Date) {
     return new Date(value.getTime());
   }
-  if (Buffer.isBuffer(value)) {
-    const decoded = value.toString("utf8");
-    const isUtf8Text = !value.includes(0) && Buffer.from(decoded, "utf8").equals(value);
+  if (value instanceof Uint8Array) {
+    const asBuf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    const stripped =
+      asBuf.length >= 2 && asBuf[0] === 0xff && asBuf[1] === 0xd8 ? stripJpegExif(asBuf) : asBuf;
+    const decoded = stripped.toString("utf8");
+    const isUtf8Text = !stripped.includes(0) && Buffer.from(decoded, "utf8").equals(stripped);
     if (isUtf8Text) {
       const cleaned = pii.maskForModel(scrubber.scrub(sanitizeUntrustedText(decoded)));
       if (cleaned !== decoded) {
-        return Buffer.from(cleaned, "utf8");
+        const cleanedBuf = Buffer.from(cleaned, "utf8");
+        return Buffer.isBuffer(value) ? cleanedBuf : new Uint8Array(cleanedBuf);
       }
     }
-    return Buffer.from(value);
-  }
-  if (value instanceof Uint8Array) {
-    return new Uint8Array(value);
+    return Buffer.isBuffer(value) ? Buffer.from(stripped) : new Uint8Array(stripped);
   }
   if (activeStack.has(value)) {
     return "[Circular]";
@@ -297,15 +306,18 @@ export class FidesGuard {
   }): void {
     for (const k of ["url", "endpoint", "webhook_url"]) {
       const val = options.arguments[k];
-      if (
-        typeof val === "string" &&
-        (val.startsWith("http://") || val.startsWith("https://")) &&
-        this.current_taint.integrity === IntegrityLabel.UNTRUSTED &&
-        !this.user_urls.has(val.replace(/[.,;]+$/, ""))
-      ) {
-        throw new PolicyDeniedError("FIDES unmentioned URL exfiltration blocked.", {
-          ruleId: "FIDES_URL_EXFIL",
-        });
+      if (typeof val === "string") {
+        const trimmedUrl = val.trim();
+        const lowerUrl = trimmedUrl.toLowerCase();
+        if (
+          (lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://")) &&
+          this.current_taint.integrity === IntegrityLabel.UNTRUSTED &&
+          !this.user_urls.has(trimmedUrl.replace(/[.,;]+$/, ""))
+        ) {
+          throw new PolicyDeniedError("FIDES unmentioned URL exfiltration blocked.", {
+            ruleId: "FIDES_URL_EXFIL",
+          });
+        }
       }
     }
     if (
@@ -332,14 +344,28 @@ export class FidesGuard {
     if (INJECTION_RES.some((p) => p.test(inspectionText))) {
       const handle = `$fides_var:${Object.keys(this.var_store).length + 1}`;
       this.var_store[handle] = serializedData;
+      const quarantinedPayload = {
+        quarantined_handle: handle,
+        untrusted_context: "<untrusted_context>[QUARANTINED]</untrusted_context>",
+      };
+      const quarantinedEnvelope =
+        !result.envelope.ok || result.is_error
+          ? new ToolResultEnvelope({
+              status: result.envelope.status,
+              ok: false,
+              data: quarantinedPayload,
+              error_code: result.envelope.error_code ?? "QUARANTINED_TOOL_ERROR",
+              hint: "Tool failed and untrusted output was quarantined.",
+              idempotency_key: result.envelope.idempotency_key,
+            })
+          : ToolResultEnvelope.success(quarantinedPayload, {
+              idempotencyKey: result.envelope.idempotency_key,
+            });
       return createToolResult({
         call_id: result.call_id,
         tool_name: result.tool_name,
-        envelope: ToolResultEnvelope.success({
-          quarantined_handle: handle,
-          untrusted_context: "<untrusted_context>[QUARANTINED]</untrusted_context>",
-        }),
-        is_error: result.is_error,
+        envelope: quarantinedEnvelope,
+        is_error: result.is_error || !result.envelope.ok,
         taint: result.taint,
       });
     }

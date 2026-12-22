@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS wiki_page_revisions (
     slug        TEXT        NOT NULL,
     version     INTEGER     NOT NULL,
     markdown    TEXT        NOT NULL,
+    acl_roles   TEXT[]      NOT NULL DEFAULT ARRAY['public']::TEXT[],
     reason      TEXT        NOT NULL DEFAULT 'update',
     author_id   TEXT        NOT NULL DEFAULT 'system',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS wiki_page_revisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wiki_rev_slug ON wiki_page_revisions (tenant_id, slug, version DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_rev_acl  ON wiki_page_revisions USING GIN (acl_roles);
 
 -- 6. HITL Review Queue
 CREATE TABLE IF NOT EXISTS wiki_review_queue (
@@ -202,8 +204,22 @@ CREATE POLICY wiki_contrib_tenant_policy ON wiki_contributions
 
 DROP POLICY IF EXISTS wiki_rev_tenant_policy ON wiki_page_revisions;
 CREATE POLICY wiki_rev_tenant_policy ON wiki_page_revisions
-    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
-    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+    USING (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+        AND (
+            'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
+        AND (
+            'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
+            OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
+        )
+    );
 
 DROP POLICY IF EXISTS wiki_review_acl_policy ON wiki_review_queue;
 CREATE POLICY wiki_review_acl_policy ON wiki_review_queue

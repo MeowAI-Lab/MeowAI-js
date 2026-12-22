@@ -390,37 +390,61 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       }
     }
     await this.withTransaction(async (client) => {
-      if (callerCtx && !callerCtx.acl_roles.has("admin")) {
-        // Inspect parent document ACLs under tenant-scoped admin RLS first so FORCE RLS
-        // never hides restricted parent rows from caller authorization checks.
-        const checkedDocs = new Set<string>();
-        let inspectedTenant: string | null = null;
-        for (const ch of chunks) {
-          const dk = `${ch.tenant_id}\0${ch.doc_id}`;
-          if (checkedDocs.has(dk)) continue;
-          checkedDocs.add(dk);
-          if (inspectedTenant !== ch.tenant_id) {
-            await PostgresKnowledgeStore.bindRls(
-              client,
-              new RequestContext({
-                tenant_id: ch.tenant_id,
-                user_id: callerCtx.user_id,
-                acl_roles: ["admin"],
-              }),
-            );
-            inspectedTenant = ch.tenant_id;
-          }
-          const parentRes = await client.query(
-            "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2",
-            [ch.tenant_id, ch.doc_id],
+      // Inspect existing chunk ownership and parent document ACLs under tenant-scoped admin RLS
+      // first so FORCE RLS never hides restricted rows from cross-doc or caller ACL checks.
+      const checkedDocs = new Set<string>();
+      let inspectedTenant: string | null = null;
+      for (const ch of chunks) {
+        if (inspectedTenant !== ch.tenant_id) {
+          await PostgresKnowledgeStore.bindRls(
+            client,
+            new RequestContext({
+              tenant_id: ch.tenant_id,
+              user_id: callerCtx?.user_id ?? "system_writer",
+              acl_roles: ["admin"],
+            }),
           );
-          const parentRow = parentRes.rows[0];
-          if (parentRow) {
-            const parentRoles = toStringArray(parentRow["acl_roles"]);
-            if (!callerCtx.canAccessRoles(parentRoles)) {
+          inspectedTenant = ch.tenant_id;
+        }
+
+        const existingChunkRes = await client.query(
+          "SELECT doc_id, acl_roles FROM chunks WHERE tenant_id = $1 AND chunk_id = $2",
+          [ch.tenant_id, ch.chunk_id],
+        );
+        const existingChunkRow = existingChunkRes.rows[0];
+        if (existingChunkRow) {
+          const existingDocId = String(existingChunkRow["doc_id"] ?? "");
+          if (existingDocId !== ch.doc_id) {
+            throw new TenantAccessDeniedError(
+              `Chunk '${ch.chunk_id}' belongs to document '${existingDocId}', not '${ch.doc_id}'.`,
+            );
+          }
+          if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+            const existingChunkRoles = toStringArray(existingChunkRow["acl_roles"]);
+            if (!callerCtx.canAccessRoles(existingChunkRoles)) {
               throw new TenantAccessDeniedError(
-                `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
+                `Caller lacks ACL permission to update chunk '${ch.chunk_id}'.`,
               );
+            }
+          }
+        }
+
+        if (callerCtx && !callerCtx.acl_roles.has("admin")) {
+          const dk = `${ch.tenant_id}\0${ch.doc_id}`;
+          if (!checkedDocs.has(dk)) {
+            checkedDocs.add(dk);
+            const parentRes = await client.query(
+              "SELECT acl_roles FROM documents WHERE tenant_id = $1 AND doc_id = $2",
+              [ch.tenant_id, ch.doc_id],
+            );
+            const parentRow = parentRes.rows[0];
+            if (parentRow) {
+              const parentRoles = toStringArray(parentRow["acl_roles"]);
+              if (!callerCtx.canAccessRoles(parentRoles)) {
+                throw new TenantAccessDeniedError(
+                  `Caller lacks ACL permission to update chunks for document '${ch.doc_id}'.`,
+                );
+              }
             }
           }
         }
@@ -460,6 +484,9 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
               content = EXCLUDED.content,
               index_text = EXCLUDED.index_text,
               search_tokens = EXCLUDED.search_tokens,
+              start_line = EXCLUDED.start_line,
+              end_line = EXCLUDED.end_line,
+              page_no = EXCLUDED.page_no,
               acl_roles = EXCLUDED.acl_roles,
               content_hash = EXCLUDED.content_hash,
               embedding = EXCLUDED.embedding,
@@ -498,7 +525,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
         `
         DELETE FROM documents
         WHERE tenant_id = $1 AND doc_id = $2
-          AND ('public' = ANY(acl_roles) OR acl_roles && $3::text[])
+          AND ('public' = ANY(acl_roles) OR 'admin' = ANY($3::text[]) OR acl_roles && $3::text[])
         `,
         [ctx.tenant_id, docId, [...ctx.acl_roles].sort()],
       );
@@ -513,7 +540,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
         `
         DELETE FROM chunks
         WHERE tenant_id = $1 AND doc_id = $2
-          AND ('public' = ANY(acl_roles) OR acl_roles && $3::text[])
+          AND ('public' = ANY(acl_roles) OR 'admin' = ANY($3::text[]) OR acl_roles && $3::text[])
         `,
         [ctx.tenant_id, docId, [...ctx.acl_roles].sort()],
       );
@@ -530,7 +557,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
                updated_at, content_hash, status, taint_level, metadata
         FROM documents
         WHERE tenant_id = $1 AND doc_id = $2
-          AND ('public' = ANY(acl_roles) OR acl_roles && $3::text[])
+          AND ('public' = ANY(acl_roles) OR 'admin' = ANY($3::text[]) OR acl_roles && $3::text[])
         `,
         [ctx.tenant_id, docId, [...ctx.acl_roles].sort()],
       );
@@ -547,7 +574,7 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       await PostgresKnowledgeStore.bindRls(client, ctx);
       const clauses = [
         "tenant_id = $1",
-        "('public' = ANY(acl_roles) OR acl_roles && $2::text[])",
+        "('public' = ANY(acl_roles) OR 'admin' = ANY($2::text[]) OR acl_roles && $2::text[])",
       ];
       const params: unknown[] = [ctx.tenant_id, [...ctx.acl_roles].sort()];
       if (options.category != null) {
@@ -694,8 +721,8 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
             FROM chunks c
             JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
             WHERE c.tenant_id = $1
-              AND ('public' = ANY(c.acl_roles) OR c.acl_roles && $2::text[])
-              AND ('public' = ANY(d.acl_roles) OR d.acl_roles && $3::text[])
+              AND ('public' = ANY(c.acl_roles) OR 'admin' = ANY($2::text[]) OR c.acl_roles && $2::text[])
+              AND ('public' = ANY(d.acl_roles) OR 'admin' = ANY($3::text[]) OR d.acl_roles && $3::text[])
               AND ($4::text IS NULL OR d.category = $5::text)
         ),
         fts AS (

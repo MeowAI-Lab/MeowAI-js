@@ -269,9 +269,16 @@ export class PersistentMemoryStore {
     ctx: RequestContext,
     options: { ownerId?: string | null } = {},
   ): Promise<ForgetReceipt> {
+    if (options.ownerId && options.ownerId !== ctx.user_id && !ctx.acl_roles.has("admin")) {
+      throw new TenantAccessDeniedError(
+        "Admin role is required to forget another user's memories.",
+      );
+    }
     const targetOwner = options.ownerId ?? ctx.user_id;
     const res = this.db
-      .prepare("DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ?")
+      .prepare(
+        "DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ? AND scope != 'app:'",
+      )
       .run(ctx.tenant_id, targetOwner);
     return {
       tenant_id: ctx.tenant_id,

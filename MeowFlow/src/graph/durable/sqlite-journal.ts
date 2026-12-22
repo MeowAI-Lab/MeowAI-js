@@ -365,6 +365,16 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
           String(dr["delta_json"]),
         );
       }
+      const markerRows = this.conn
+        .prepare("SELECT change_id FROM patched_markers WHERE thread_id = ?")
+        .all(options.sourceThreadId) as Array<Record<string, unknown>>;
+      const insertMarker = this.conn.prepare(
+        "INSERT OR IGNORE INTO patched_markers (thread_id, change_id) VALUES (?, ?)",
+      );
+      for (const mr of markerRows) {
+        insertMarker.run(options.targetThreadId, String(mr["change_id"]));
+      }
+
       this.conn.exec("COMMIT;");
       return lastNewCp;
     } catch (err) {

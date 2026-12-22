@@ -19,7 +19,6 @@ import { canonicalizeJcs } from "@meowai/core";
 import { requireRequestContext } from "../domain/context.js";
 import {
   CitationVerificationError,
-  KillSwitchActiveError,
   ToolCircuitOpenError,
   ToolLoopDetectedError,
   ToolSheddedError,
@@ -34,6 +33,7 @@ import {
   createToolDefinition,
   createToolResult,
   type Citation,
+  type Document,
   type Message,
   type QueryRequest,
   type QueryResponse,
@@ -251,12 +251,11 @@ export class AgenticRAGHarness {
       emitCompleted?: boolean;
       signal?: AbortSignal | null;
       disallowedTools?: ReadonlySet<string> | Iterable<string> | null;
+      drainSteers?: (() => string[]) | null;
     } = {},
   ): Promise<QueryResponse> {
     const ctx = requireRequestContext();
-    if (this.killSwitchActive) {
-      throw new KillSwitchActiveError();
-    }
+    this.controlPlane.assertServiceAvailable();
 
     const emitCompleted = options.emitCompleted ?? true;
     const runDisallowedTools = new Set<string>(options.disallowedTools ?? []);
@@ -295,7 +294,11 @@ export class AgenticRAGHarness {
     let refused = false;
     let refusalReason: string | null = null;
 
+    const steerInjectionProc = new UnicodeAndInjectionProcessor();
+    const steerPiiProc = new FailClosedPIIProcessor();
+
     for (let turn = 1; turn <= this.maxTurns; turn += 1) {
+      this.controlPlane.assertServiceAvailable();
       if (options.signal?.aborted) {
         refused = true;
         refusalReason = "RUN_ABORTED";
@@ -304,6 +307,32 @@ export class AgenticRAGHarness {
         break;
       }
       turnsUsed = turn;
+
+      const queuedSteers = options.drainSteers?.() ?? [];
+      if (queuedSteers.length > 0) {
+        let steerReq = createLLMRequest({
+          model_id: this.llm.model_id,
+          messages: queuedSteers.map((instruction) =>
+            createMessage({ role: "user", content: instruction }),
+          ),
+          tools: [],
+          allowed_tools: [],
+        });
+        steerReq = await steerInjectionProc.processRequest(steerReq, processorState);
+        steerReq = await steerPiiProc.processRequest(steerReq, processorState);
+        for (const sanitizedSteer of steerReq.messages) {
+          messages.push(
+            createMessage({
+              role: "user",
+              content: `[用户实时引导] ${sanitizedSteer.content}`,
+            }),
+          );
+        }
+        await this.eventStore.append(ctx.run_id, "steer_applied", {
+          count: steerReq.messages.length,
+          turn,
+        });
+      }
 
       // 4-Step Deterministic-First Compaction (Step 2 Sawtooth)
       messages = sawtoothSnipCompact(messages, {
@@ -746,10 +775,18 @@ export class AgenticRAGHarness {
         const pattern = String(call.arguments["pattern"] ?? "");
         const rawDocIds = call.arguments["doc_ids"];
         const docIds = Array.isArray(rawDocIds) ? rawDocIds.map(String) : null;
-        const limit = Math.max(1, requireFiniteIntArg(call.arguments["limit"], 15, "limit"));
+        const limit = Math.max(
+          1,
+          Math.min(30, requireFiniteIntArg(call.arguments["limit"], 15, "limit")),
+        );
         const matches = await this.explorer.grepDocs(ctx, pattern, { docIds, limit });
+        const docCache = new Map<string, Document | null>();
         for (const m of matches) {
-          const doc = await this.docStore.getDocument(ctx, m.doc_id);
+          let doc = docCache.get(m.doc_id);
+          if (doc === undefined) {
+            doc = await this.docStore.getDocument(ctx, m.doc_id);
+            docCache.set(m.doc_id, doc);
+          }
           if (!doc || !docMatchesFilters(doc)) continue;
           const ch = createChunk({
             chunk_id: `${m.doc_id}::L${m.line_no}`,

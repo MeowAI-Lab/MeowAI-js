@@ -151,6 +151,9 @@ export class DBOSPostgresRuntime implements DurableExecutionBackend {
 
   private recordLock(threadId: string): bigint {
     const key = pgAdvisoryLockKey(`${this.tenant_id}\0${threadId}`);
+    if (this.advisory_locks_acquired.length >= 10_000) {
+      this.advisory_locks_acquired.shift();
+    }
     this.advisory_locks_acquired.push(key);
     return key;
   }
@@ -323,6 +326,10 @@ export class DBOSPostgresRuntime implements DurableExecutionBackend {
             .map(([step, delta]) => [step, structuredClone(delta)]),
         );
       }
+    }
+    const srcMarkers = this.patches.get(options.sourceThreadId);
+    if (srcMarkers && srcMarkers.size > 0) {
+      this.patches.set(options.targetThreadId, new Set(srcMarkers));
     }
     return copied[copied.length - 1]!.checkpoint_id;
   }

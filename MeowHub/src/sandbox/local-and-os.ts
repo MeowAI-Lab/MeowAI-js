@@ -94,9 +94,11 @@ export function createLocalIsolatedSandbox(input: {
   set_http_proxy_env?: boolean;
 }): [NetworkSandboxSession, Record<string, string>] {
   const ownsTempRoot = !input.base_dir;
+  const safeSessionId =
+    input.session_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "session";
   const root = input.base_dir
     ? path.resolve(input.base_dir)
-    : fs.mkdtempSync(path.join(os.tmpdir(), `meowhub-${input.session_id}-`));
+    : fs.mkdtempSync(path.join(os.tmpdir(), `meowhub-${safeSessionId}-`));
   const ws = path.join(root, "workspace");
   const home = path.join(root, "home");
   fs.mkdirSync(ws, { recursive: true });

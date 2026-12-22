@@ -243,7 +243,17 @@ export function applyCanonicalStreamEvent(
     ev.type !== "run_completed" &&
     ev.type !== "steer_accepted"
   ) {
-    return state;
+    // Advance observedTextBytes watermark for intentionally discarded old-revision frames
+    // so subsequent new-revision text_delta frames don't trigger false-positive gapDetected!
+    const nextSeen = new Set(state.seenSeqs);
+    nextSeen.add(ev.seq);
+    return {
+      ...state,
+      lastSeq: Math.max(state.lastSeq, ev.seq),
+      seenSeqs: nextSeen,
+      observedTextBytes:
+        ev.textBytes > state.observedTextBytes ? ev.textBytes : state.observedTextBytes,
+    };
   }
 
   const nextSeen = new Set(state.seenSeqs);

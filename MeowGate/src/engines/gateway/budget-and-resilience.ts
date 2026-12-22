@@ -110,10 +110,10 @@ export class ModelPriceCard {
 export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Object.freeze({
   "system1-fast": new ModelPriceCard({
     modelId: "system1-fast",
-    inputPer1mUsd: Rational.of(42, 1000),
+    inputPer1mUsd: Rational.of(5, 100),
     cacheReadPer1mUsd: Rational.of(1, 100),
-    cacheWritePer1mUsd: Rational.of(42, 1000),
-    outputPer1mUsd: Rational.ZERO,
+    cacheWritePer1mUsd: Rational.of(5, 100),
+    outputPer1mUsd: Rational.of(2, 10),
   }),
   "fast-mini": new ModelPriceCard({
     modelId: "fast-mini",
@@ -205,6 +205,20 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheReadPer1mUsd: Rational.of(75, 10),
     cacheWritePer1mUsd: Rational.of(15, 1),
     outputPer1mUsd: Rational.of(60, 1),
+  }),
+  "claude-3-5-sonnet": new ModelPriceCard({
+    modelId: "claude-3-5-sonnet",
+    inputPer1mUsd: Rational.of(3, 1),
+    cacheReadPer1mUsd: Rational.of(3, 10),
+    cacheWritePer1mUsd: Rational.of(375, 100),
+    outputPer1mUsd: Rational.of(15, 1),
+  }),
+  "claude-3-5-haiku": new ModelPriceCard({
+    modelId: "claude-3-5-haiku",
+    inputPer1mUsd: Rational.of(8, 10),
+    cacheReadPer1mUsd: Rational.of(8, 100),
+    cacheWritePer1mUsd: Rational.of(1, 1),
+    outputPer1mUsd: Rational.of(4, 1),
   }),
 });
 
@@ -511,7 +525,7 @@ export class FiveWindowFractionBudget {
 
   public settle(
     reservationId: string,
-    options: { usage: NormalizedUsage; completed?: boolean },
+    options: { usage: NormalizedUsage; completed?: boolean; actualModelId?: string },
   ): Rational {
     const res = this.pending.get(reservationId);
     if (!res) {
@@ -532,7 +546,22 @@ export class FiveWindowFractionBudget {
       this.addBlockedRun(res.runKey);
       return res.amountUsd;
     }
-    const card = this.priceCard(res.modelId);
+    const billingModelId = options.actualModelId?.trim() || res.modelId;
+    let card: ModelPriceCard;
+    try {
+      card = this.priceCard(billingModelId);
+    } catch (err) {
+      // Fail closed on unpriced actual model: charge worst-case reservation and block runId.
+      addBoundedRational(this.runSpent, res.runKey, res.amountUsd);
+      if (res.batchKey !== null) {
+        addBoundedRational(this.batchSpent, res.batchKey, res.amountUsd);
+      }
+      addBoundedRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd);
+      addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, res.amountUsd);
+      this.globalSpent = this.globalSpent.add(res.amountUsd);
+      this.addBlockedRun(res.runKey);
+      throw err;
+    }
     const actual = card.exactUsageUsd(options.usage, { tier: res.tier });
     addBoundedRational(this.runSpent, res.runKey, actual);
     if (res.batchKey !== null) {
@@ -1028,8 +1057,12 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             throw toCallerAbortError(options.signal);
           }
 
+          const effectiveModel =
+            typeof this.transport.resolveTargetModel === "function"
+              ? this.transport.resolveTargetModel(target.model)
+              : target.model;
           resId = this.budget.reserve({
-            modelId: target.model,
+            modelId: effectiveModel,
             inputTokens: estIn,
             maxOutputTokens: maxTokens,
             tier: serviceTier,
@@ -1065,7 +1098,11 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           );
 
           actualTok = resp.usage.full_input_tokens + resp.usage.output_tokens;
-          this.budget.settle(resId, { usage: resp.usage, completed: true });
+          this.budget.settle(resId, {
+            usage: resp.usage,
+            completed: true,
+            actualModelId: resp.model || effectiveModel,
+          });
           resId = null;
           this.breaker.recordSuccess(targetKey);
 
@@ -1103,8 +1140,12 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           }
           if (options.signal?.aborted) {
             // Caller abort short-circuits immediately WITHOUT poisoning circuit breakers!
+            // If request was already dispatched to upstream transport, settle fail-closed (completed: false).
             if (resId !== null) {
-              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              this.budget.settle(resId, {
+                usage: createNormalizedUsage(),
+                completed: !dispatchedToTransport,
+              });
               resId = null;
             }
             throw toCallerAbortError(options.signal);

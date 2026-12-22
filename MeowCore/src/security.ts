@@ -668,9 +668,17 @@ export async function pinnedFetch(
     bodyTimeoutMs: options.timeoutMs ?? 30_000,
   });
   try {
+    const outboundHeaders: Record<string, string> = {};
+    if (options.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        if (k.toLowerCase() === "accept-encoding") continue;
+        outboundHeaders[k] = v;
+      }
+    }
+    outboundHeaders["Accept-Encoding"] = pinned.safe_accept_encoding;
     const reqInit: UndiciRequestInit = {
       method: options.method ?? "GET",
-      headers: options.headers,
+      headers: outboundHeaders,
       body: options.body,
       redirect: options.redirect ?? "manual",
       dispatcher: agent,
@@ -681,11 +689,18 @@ export async function pinnedFetch(
       response: resp,
       pinned,
       close: async () => {
-        await agent.close();
+        if (resp.body && !resp.bodyUsed) {
+          await resp.body.cancel().catch(() => undefined);
+        }
+        try {
+          await agent.close();
+        } catch {
+          await agent.destroy().catch(() => undefined);
+        }
       },
     };
   } catch (err) {
-    await agent.close();
+    await agent.destroy().catch(() => undefined);
     throw err;
   }
 }
@@ -1069,11 +1084,13 @@ export class EightEncodingStreamRedactor {
     // 2. Redact GENERIC_SECRET_RE matches that are already terminated before the right edge of `combined`.
     // Matches touching `combined.length` may still be growing in the next chunk, so keep them intact in `tail`.
     let activeGenericStart: number | null = null;
+    let shift = 0;
     combined = combined.replace(GENERIC_SECRET_RE, (match, offset: number, full: string) => {
       if (offset + match.length >= full.length) {
-        activeGenericStart = offset;
+        activeGenericStart = offset + shift;
         return match;
       }
+      shift += "[REDACTED_KEY]".length - match.length;
       return "[REDACTED_KEY]";
     });
 

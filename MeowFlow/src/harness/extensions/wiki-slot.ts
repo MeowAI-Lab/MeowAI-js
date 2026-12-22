@@ -8,6 +8,8 @@
 
 import crypto from "node:crypto";
 
+import { issueSignedBearerToken } from "@meowai/core";
+
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import type { Principal } from "../../domain/models.js";
 import { type ToolProtocol, ToolSpec } from "../../domain/protocols.js";
@@ -56,6 +58,8 @@ export interface WikiCommitReceipt {
 export class MeowWikiConnector {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
+  private readonly hmacSecret: string | null;
+  private readonly audience: string;
   private readonly searchFn: WikiSearchFn | null;
   private readonly proposeFn: WikiProposeFn | null;
   private readonly commitFn: WikiCommitFn | null;
@@ -66,6 +70,8 @@ export class MeowWikiConnector {
     options: {
       wikiBaseUrl?: string | null;
       serviceToken?: string | null;
+      hmacSecret?: string | null;
+      audience?: string;
       searchFn?: WikiSearchFn | null;
       proposeFn?: WikiProposeFn | null;
       commitFn?: WikiCommitFn | null;
@@ -75,6 +81,12 @@ export class MeowWikiConnector {
   ) {
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
+    this.hmacSecret =
+      options.hmacSecret ??
+      process.env["MEOWWIKI_HMAC_SECRET"] ??
+      process.env["MEOW_HMAC_SECRET"] ??
+      null;
+    this.audience = options.audience ?? "meowwiki";
     this.searchFn = options.searchFn ?? null;
     this.proposeFn = options.proposeFn ?? null;
     this.commitFn = options.commitFn ?? null;
@@ -83,14 +95,31 @@ export class MeowWikiConnector {
   }
 
   private headers(options: {
+    principal?: Principal | null;
     traceparent?: string | null;
     idempotencyKey?: string | null;
+    scopes?: readonly string[];
   } = {}): Record<string, string> {
     const out: Record<string, string> = {
       Accept: "application/json",
       "Content-Type": "application/json",
     };
-    if (this.serviceToken) {
+    if (options.principal) {
+      out["X-Meow-Tenant-Id"] = options.principal.tenant_id;
+      out["X-Meow-Roles"] = options.principal.roles.join(",");
+    }
+    if (this.hmacSecret && options.principal) {
+      const perReqJwt = issueSignedBearerToken({
+        secret: this.hmacSecret,
+        tenantId: options.principal.tenant_id,
+        userId: options.principal.user_id,
+        roles: options.principal.roles,
+        scopes: options.scopes ?? ["read"],
+        audience: this.audience,
+        ttlSeconds: 60,
+      });
+      out["Authorization"] = `Bearer ${perReqJwt}`;
+    } else if (this.serviceToken) {
       out["Authorization"] = `Bearer ${this.serviceToken}`;
     }
     if (options.traceparent) {
@@ -105,13 +134,21 @@ export class MeowWikiConnector {
   private async postJsonNoRedirect(
     url: string,
     body: unknown,
-    options: { traceparent?: string | null; idempotencyKey?: string | null; label: string },
+    options: {
+      principal?: Principal | null;
+      traceparent?: string | null;
+      idempotencyKey?: string | null;
+      scopes?: readonly string[];
+      label: string;
+    },
   ): Promise<Record<string, unknown>> {
     const resp = await fetch(url, {
       method: "POST",
       headers: this.headers({
+        principal: options.principal,
         traceparent: options.traceparent,
         idempotencyKey: options.idempotencyKey,
+        scopes: options.scopes,
       }),
       body: JSON.stringify(body),
       redirect: "manual",
@@ -146,24 +183,32 @@ export class MeowWikiConnector {
       const json = (await this.postJsonNoRedirect(
         `${this.baseUrl}/v1/wiki/search`,
         { query: options.query, top_k: topK },
-        { traceparent: options.traceparent, label: "search" },
+        { principal: options.principal, traceparent: options.traceparent, scopes: ["read"], label: "search" },
       )) as { hits?: unknown[] };
       const hits = Array.isArray(json.hits) ? json.hits : [];
-      const roles = options.principal.roles.length > 0 ? options.principal.roles : ["public"];
       for (const h of hits) {
         if (h !== null && typeof h === "object" && "slug" in h) {
           const rec = h as Record<string, unknown>;
           const slug = String(rec["slug"]);
           const ver = Number(rec["version"] ?? 1);
+          // Preserve remote item's tenant_id and acl_roles (fail-closed if mismatched!)
+          const remoteTenantId =
+            typeof rec["tenant_id"] === "string" && rec["tenant_id"].trim().length > 0
+              ? rec["tenant_id"].trim()
+              : options.principal.tenant_id;
+          const remoteAclRoles = Array.isArray(rec["acl_roles"])
+            ? rec["acl_roles"].map(String)
+            : ["public"];
+          const rawScore = Number(rec["score"] ?? 0.0);
           rawItems.push(
             createEvidenceItem({
               evidence_id: `wiki::${slug}::v${ver}`,
-              tenant_id: options.principal.tenant_id,
-              acl_roles: roles,
+              tenant_id: remoteTenantId,
+              acl_roles: remoteAclRoles,
               source_uri: `wiki://${slug}`,
               locator: `slug=${slug}@v${ver}`,
               verbatim_text: String(rec["snippet"] || rec["title"] || ""),
-              score: Math.max(0.0, Number(rec["score"] ?? 0.0)),
+              score: Number.isFinite(rawScore) ? Math.max(0.0, rawScore) : 0.0,
             }),
           );
         }
@@ -196,8 +241,10 @@ export class MeowWikiConnector {
         idempotency_key: String(payload["idempotency_key"] ?? ""),
       };
       return this.postJsonNoRedirect(`${this.baseUrl}/v1/wiki/propose-edit`, bodyPayload, {
+        principal,
         traceparent: options.traceparent,
         idempotencyKey: String(bodyPayload["idempotency_key"]),
+        scopes: ["read", "write"],
         label: "propose",
       });
     }
@@ -229,8 +276,10 @@ export class MeowWikiConnector {
         `${this.baseUrl}/v1/wiki/approvals/${ticketId}/resume`,
         bodyPayload,
         {
+          principal,
           traceparent: options.traceparent,
           idempotencyKey: String(payload["idempotency_key"] ?? ""),
+          scopes: ["read", "write"],
           label: "commit",
         },
       );
@@ -253,7 +302,7 @@ export class MeowWikiConnector {
       return this.postJsonNoRedirect(
         `${this.baseUrl}/v1/wiki/revisions/${targetVersion}/rollback`,
         { slug },
-        { traceparent: options.traceparent, label: "rollback" },
+        { principal, traceparent: options.traceparent, scopes: ["read", "write"], label: "rollback" },
       );
     }
     throw new PolicyDeniedError("MeowWiki rollback backend is not configured.", {

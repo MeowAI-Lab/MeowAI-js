@@ -393,9 +393,26 @@ describe("Phase 5 extensions & unified transports", () => {
       expect(sseResume.body).not.toContain("event: run_started");
       expect(sseResume.body).toContain("event: completed");
 
-      const steerResp = await app.inject({
+      // Terminal runs reject steer with 409; non-terminal (interrupted) runs accept steer with 200
+      const terminalSteer = await app.inject({
         method: "POST",
         url: `/v1/runs/${runId}/steer`,
+        headers: salesHeaders,
+        payload: { instruction: "Prefer standard presets" },
+      });
+      expect(terminalSteer.statusCode).toBe(409);
+
+      const hitlRunResp = await app.inject({
+        method: "POST",
+        url: "/v1/runs",
+        headers: salesHeaders,
+        payload: { query: "Please approve hardware_module change" },
+      });
+      expect(hitlRunResp.statusCode).toBe(200);
+      const hitlRunId = String(hitlRunResp.json()["run_id"]);
+      const steerResp = await app.inject({
+        method: "POST",
+        url: `/v1/runs/${hitlRunId}/steer`,
         headers: salesHeaders,
         payload: { instruction: "Prefer standard presets" },
       });

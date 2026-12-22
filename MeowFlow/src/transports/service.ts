@@ -72,6 +72,7 @@ export interface RunStateRecord {
   run_id: string;
   session_id: string;
   tenant_id: string;
+  requester_user_id?: string;
   status: "running" | "completed" | "aborted" | "interrupted" | "failed";
   answer: string;
   steers: string[];
@@ -331,6 +332,7 @@ function cloneRun(rec: RunStateRecord): RunStateRecord {
     run_id: rec.run_id,
     session_id: rec.session_id,
     tenant_id: rec.tenant_id,
+    ...(rec.requester_user_id !== undefined ? { requester_user_id: rec.requester_user_id } : {}),
     status: rec.status,
     answer: rec.answer,
     steers: [...rec.steers],
@@ -346,11 +348,39 @@ interface ActiveRunController {
   aborted: boolean;
 }
 
+const MAX_SERVICE_RECORDS = 10_000;
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize = MAX_SERVICE_RECORDS): void {
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
+function assertWriteScope(principal: Principal, operation: string): void {
+  const hasWriteScope =
+    principal.scopes.includes("write") || principal.scopes.includes("admin");
+  const hasWriteRole = principal.roles.some(
+    (r) => r === "admin" || r === "approver" || r === "engineer" || r === "sales" || r === "operator",
+  );
+  if (hasWriteScope || hasWriteRole) {
+    return;
+  }
+  throw new PolicyDeniedError(
+    `Principal '${principal.user_id}' lacks write scope for '${operation}'.`,
+    { ruleId: "OAUTH_INSUFFICIENT_SCOPE" },
+  );
+}
+
 export class MeowFlowService {
   public readonly env: DeterministicEnv;
   public readonly environment: string;
   public readonly control_plane: RuntimeControlPlane;
   public readonly oauth_config: OAuthResourceConfig;
+  private readonly enforceApproverSod: boolean;
   private readonly sqlitePath: string | null;
   private db: DatabaseSync | null = null;
   private checkpointer: SQLiteCheckpointer | null = null;
@@ -372,6 +402,7 @@ export class MeowFlowService {
       settings?: FlowSettings | null;
       environment?: string | null;
       hmacSecret?: string | null;
+      enforceApproverSod?: boolean;
     } = {},
   ) {
     // Default to live system clock/UUID; keep DeterministicEnv.deterministic() opt-in for tests.
@@ -379,6 +410,8 @@ export class MeowFlowService {
     this.environment = resolveFlowEnvironment(
       options.settings?.environment ?? options.environment,
     );
+    this.enforceApproverSod =
+      options.enforceApproverSod ?? !isDevEnvironment(this.environment);
     const resolvedHmacSecret =
       options.hmacSecret ??
       options.settings?.hmac_secret ??
@@ -625,6 +658,7 @@ export class MeowFlowService {
       new LastValue("requires_approval", false),
       new LastValue("approval_decision", "auto"),
       new LastValue("human_response", ""),
+      new LastValue("edited_args", null),
       new LastValue("answer", ""),
       new Topic("trace", { accumulate: true }),
     ]);
@@ -673,16 +707,23 @@ export class MeowFlowService {
       const humanResp = String(
         ctx.resume_command.response_text || ctx.resume_command.reason || "",
       );
+      const editedArgs = ctx.resume_command.edited_arguments;
+      const updatedQuery =
+        editedArgs && typeof editedArgs["query"] === "string"
+          ? editedArgs["query"]
+          : String(state["query"] ?? "");
       return {
+        query: updatedQuery,
         approval_decision: decision,
         human_response: humanResp,
+        edited_args: editedArgs ? { ...editedArgs } : null,
         trace: [`approval_gate:${decision}`],
       };
     };
 
     const execute = async (
       state: Record<string, unknown>,
-      _ctx: NodeContext,
+      ctx: NodeContext,
     ): Promise<Record<string, unknown>> => {
       const decision = String(state["approval_decision"] ?? "auto");
       const query = String(state["query"] ?? "");
@@ -706,10 +747,13 @@ export class MeowFlowService {
             OpenAICompatibleConfig.fromEnv(),
           );
         }
-        const res = await this.chatAdapter.complete([
-          { role: "system", content: "You are a concise enterprise workflow assistant." },
-          { role: "user", content: query },
-        ]);
+        const res = await this.chatAdapter.complete(
+          [
+            { role: "system", content: "You are a concise enterprise workflow assistant." },
+            { role: "user", content: query },
+          ],
+          { signal: ctx.signal },
+        );
         return { answer: res.content, trace: ["execute:openai_compat"] };
       }
       return {
@@ -737,7 +781,7 @@ export class MeowFlowService {
     let bucket = this.runEvents.get(runId);
     if (!bucket) {
       bucket = [];
-      this.runEvents.set(runId, bucket);
+      setBoundedMap(this.runEvents, runId, bucket);
     }
     const evt = createRunEvent({
       seq: bucket.length + 1,
@@ -777,6 +821,7 @@ export class MeowFlowService {
     title?: string | null;
     tags?: string[] | null;
   }): SessionRecord {
+    assertWriteScope(options.principal, "rename_session");
     const sess = this.sessions.get(options.sessionId);
     if (!sess || sess.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Session '${options.sessionId}' not found`);
@@ -792,6 +837,7 @@ export class MeowFlowService {
     sourceSessionId: string;
     upToMessageId?: string | null;
   }): SessionRecord {
+    assertWriteScope(options.principal, "fork_session");
     const src = this.sessions.get(options.sourceSessionId);
     if (!src || src.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Session '${options.sourceSessionId}' not found`);
@@ -824,12 +870,13 @@ export class MeowFlowService {
       tags: [...src.tags],
       messages: copiedMsgs,
     };
-    this.sessions.set(newId, forked);
+    setBoundedMap(this.sessions, newId, forked);
     this.saveSession(forked);
     return cloneSession(forked);
   }
 
   public deleteSession(options: { principal: Principal; sessionId: string }): boolean {
+    assertWriteScope(options.principal, "delete_session");
     const sess = this.sessions.get(options.sessionId);
     if (!sess || sess.tenant_id !== options.principal.tenant_id) {
       return false;
@@ -845,6 +892,7 @@ export class MeowFlowService {
     query: string;
     sessionId?: string | null;
   }): Promise<RunStateRecord> {
+    assertWriteScope(options.principal, "start_run");
     this.control_plane.assertModelAllowed();
     const sid = options.sessionId || this.nextUniqueId("sess", this.sessions);
     let sess = this.sessions.get(sid);
@@ -857,7 +905,7 @@ export class MeowFlowService {
         tags: [],
         messages: [],
       };
-      this.sessions.set(sid, sess);
+      setBoundedMap(this.sessions, sid, sess);
     } else if (sess.tenant_id !== options.principal.tenant_id) {
       throw new PolicyDeniedError("Cross-tenant session access denied.", {
         ruleId: "TENANT_ISOLATION",
@@ -877,6 +925,7 @@ export class MeowFlowService {
       run_id: runId,
       session_id: sid,
       tenant_id: options.principal.tenant_id,
+      requester_user_id: options.principal.user_id,
       status: "running",
       answer: "",
       steers: [],
@@ -884,7 +933,7 @@ export class MeowFlowService {
       pending_interrupt: null,
       executed_nodes: [],
     };
-    this.runs.set(runId, runningRec);
+    setBoundedMap(this.runs, runId, runningRec);
     this.saveRun(runningRec);
     this.appendEvent(runId, "run_started", { session_id: sid, query: options.query });
 
@@ -911,7 +960,9 @@ export class MeowFlowService {
       this.saveRun(runningRec);
       throw err;
     } finally {
-      this.activeRunControllers.delete(runId);
+      if (this.activeRunControllers.get(runId) === controller) {
+        this.activeRunControllers.delete(runId);
+      }
     }
 
     for (const ev of graphRes.events) {
@@ -968,10 +1019,22 @@ export class MeowFlowService {
     principal: Principal;
     runId: string;
     ticketId: string;
-    decision: "approve" | "approved" | "reject" | "rejected" | "respond";
+    decision: "approve" | "approved" | "edit_and_approve" | "reject" | "rejected" | "respond";
     reason?: string;
     responseText?: string | null;
+    editedArgs?: Record<string, unknown> | null;
+    actionDigest?: string | null;
+    allowSelfApproval?: boolean;
   }): Promise<RunStateRecord> {
+    assertWriteScope(options.principal, "resume_run");
+    if (
+      options.principal.roles.length > 0 &&
+      options.principal.roles.every((r) => r === "viewer")
+    ) {
+      throw new PolicyDeniedError("Viewer role cannot approve or resume workflow interrupts.", {
+        ruleId: "APPROVER_ROLE_REQUIRED",
+      });
+    }
     this.control_plane.assertModelAllowed();
     const rec = this.runs.get(options.runId);
     if (!rec || rec.tenant_id !== options.principal.tenant_id) {
@@ -982,8 +1045,46 @@ export class MeowFlowService {
         ruleId: "NO_PENDING_INTERRUPT",
       });
     }
+    if (this.enforceApproverSod) {
+      const hasApproverRole =
+        options.principal.roles.includes("approver") ||
+        options.principal.roles.includes("admin");
+      if (!hasApproverRole) {
+        throw new PolicyDeniedError(
+          `Principal '${options.principal.user_id}' lacks 'approver' or 'admin' role to resume interrupt.`,
+          { ruleId: "APPROVER_ROLE_REQUIRED" },
+        );
+      }
+      if (
+        !options.allowSelfApproval &&
+        rec.requester_user_id &&
+        options.principal.user_id &&
+        rec.requester_user_id === options.principal.user_id
+      ) {
+        throw new PolicyDeniedError(
+          "Segregation of Duties violation: requester cannot approve their own workflow interrupt.",
+          { ruleId: "SOD_SELF_APPROVAL_DENY" },
+        );
+      }
+    }
+
+    if (options.actionDigest) {
+      const expectedDigest = String(rec.pending_interrupt["action_digest"] ?? "");
+      if (options.decision === "edit_and_approve") {
+        if (!/^[0-9a-f]{64}$/i.test(options.actionDigest)) {
+          throw new PolicyDeniedError("Invalid action_digest format for edit_and_approve.", {
+            ruleId: "ACTION_DIGEST_MISMATCH",
+          });
+        }
+      } else if (expectedDigest && options.actionDigest !== expectedDigest) {
+        throw new PolicyDeniedError("Provided action_digest does not match pending interrupt.", {
+          ruleId: "ACTION_DIGEST_MISMATCH",
+        });
+      }
+    }
 
     let effectiveResponse: string | null = null;
+    let editedArguments: Record<string, unknown> | null = null;
     let normDecision: ApprovalDecisionType;
     if (options.decision === "respond") {
       effectiveResponse = (options.responseText || options.reason || "").trim();
@@ -993,11 +1094,28 @@ export class MeowFlowService {
         });
       }
       normDecision = ApprovalDecisionType.RESPOND;
+    } else if (options.decision === "edit_and_approve") {
+      if (
+        !options.editedArgs ||
+        typeof options.editedArgs !== "object" ||
+        Array.isArray(options.editedArgs)
+      ) {
+        throw new PolicyDeniedError(
+          "Decision 'edit_and_approve' requires an edited_args object.",
+          { ruleId: "EDITED_ARGS_REQUIRED" },
+        );
+      }
+      editedArguments = { ...options.editedArgs };
+      normDecision = ApprovalDecisionType.EDIT;
     } else if (options.decision === "approve" || options.decision === "approved") {
       normDecision = ApprovalDecisionType.APPROVE;
     } else {
       normDecision = ApprovalDecisionType.REJECT;
     }
+
+    // Atomically transition to 'running' before awaiting workflowGraph.aresume to prevent concurrent resume races!
+    rec.status = "running";
+    this.saveRun(rec);
 
     const controller: ActiveRunController = {
       abortController: new AbortController(),
@@ -1013,6 +1131,7 @@ export class MeowFlowService {
           ticket_id: options.ticketId,
           decision: normDecision,
           approver_id: options.principal.user_id,
+          edited_arguments: editedArguments,
           response_text: effectiveResponse,
           reason: options.reason ?? "",
         }),
@@ -1023,8 +1142,16 @@ export class MeowFlowService {
           steerQueue: controller.steerQueue,
         },
       );
+    } catch (err) {
+      if (rec.status === "running") {
+        rec.status = rec.pending_interrupt !== null ? "interrupted" : "failed";
+        this.saveRun(rec);
+      }
+      throw err;
     } finally {
-      this.activeRunControllers.delete(options.runId);
+      if (this.activeRunControllers.get(options.runId) === controller) {
+        this.activeRunControllers.delete(options.runId);
+      }
     }
 
     for (const ev of resumed.events) {
@@ -1096,6 +1223,7 @@ export class MeowFlowService {
   }
 
   public abortRun(options: { principal: Principal; runId: string }): RunStateRecord {
+    assertWriteScope(options.principal, "abort_run");
     const rec = this.runs.get(options.runId);
     if (!rec || rec.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Run '${options.runId}' not found`);
@@ -1122,9 +1250,15 @@ export class MeowFlowService {
     runId: string;
     instruction: string;
   }): RunStateRecord {
+    assertWriteScope(options.principal, "steer_run");
     const rec = this.runs.get(options.runId);
     if (!rec || rec.tenant_id !== options.principal.tenant_id) {
       throw new NotFoundError(`Run '${options.runId}' not found`);
+    }
+    if (rec.status === "completed" || rec.status === "aborted" || rec.status === "failed") {
+      throw new WorkflowBlockedError(
+        `Cannot steer run '${options.runId}' in terminal state '${rec.status}'.`,
+      );
     }
     rec.steers.push(options.instruction);
     const controller = this.activeRunControllers.get(options.runId);
@@ -1182,6 +1316,7 @@ export class MeowFlowService {
     principal: Principal;
     inputText: string;
   }): A2ATaskRecord {
+    assertWriteScope(options.principal, "submit_a2a_task");
     this.control_plane.assertModelAllowed();
     const tid = this.nextUniqueId("a2a", this.a2aTasks);
     const task: A2ATaskRecord = {
@@ -1191,7 +1326,7 @@ export class MeowFlowService {
       input_text: options.inputText,
       artifacts: [{ type: "text", content: `A2A completed: ${options.inputText}` }],
     };
-    this.a2aTasks.set(tid, task);
+    setBoundedMap(this.a2aTasks, tid, task);
     this.saveA2a(task);
     return structuredClone(task);
   }

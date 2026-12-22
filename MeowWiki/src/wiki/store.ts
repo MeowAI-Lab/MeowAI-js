@@ -320,10 +320,14 @@ function parseSafeJsonObject(raw: unknown): Record<string, unknown> {
   return {};
 }
 
-function safeJsonAclPredicate(colExpr: string, rolePlaceholders: string): string {
+function safeJsonAclPredicate(
+  colExpr: string,
+  rolePlaceholders: string,
+  isAdmin = false,
+): string {
   return (
     `(CASE WHEN json_valid(${colExpr}) AND json_type(${colExpr}) = 'array' ` +
-    `THEN (json_array_length(${colExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${colExpr}) AS r WHERE r.value IN (${rolePlaceholders}))) ` +
+    `THEN (${isAdmin ? "1 = 1 OR " : ""}json_array_length(${colExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${colExpr}) AS r WHERE r.value IN (${rolePlaceholders}))) ` +
     `ELSE 0 END)`
   );
 }
@@ -397,6 +401,11 @@ export class SQLiteWikiStore {
   private lockFor(tenantId: string): AsyncMutex {
     let lock = this.tenantLocks.get(tenantId);
     if (!lock) {
+      while (this.tenantLocks.size >= 2000) {
+        const oldest = this.tenantLocks.keys().next();
+        if (oldest.done) break;
+        this.tenantLocks.delete(oldest.value);
+      }
       lock = new AsyncMutex();
       this.tenantLocks.set(tenantId, lock);
     }
@@ -1077,18 +1086,37 @@ export class SQLiteWikiStore {
           )
           .all(ctx.tenant_id, slug) as DbRow[],
     );
-    return rows.map((r) =>
-      createWikiPageRevision({
-        revision_id: String(r["revision_id"]),
-        tenant_id: String(r["tenant_id"]),
-        slug: String(r["slug"]),
-        version: Number(r["version"]),
-        markdown: String(r["markdown"]),
-        reason: String(r["reason"]),
-        author_id: String(r["author_id"]),
-        created_at: new Date(String(r["created_at"])),
-      }),
-    );
+    const out: WikiPageRevision[] = [];
+    for (const r of rows) {
+      const markdown = String(r["markdown"]);
+      let revAclRoles: string[];
+      try {
+        const [revFm] = parseWikiMarkdown(markdown);
+        revAclRoles = revFm.acl_roles;
+      } catch {
+        // Fail-closed: hide unparseable/corrupt revisions from non-admin callers
+        if (!ctx.acl_roles.has("admin")) {
+          continue;
+        }
+        revAclRoles = ["admin"];
+      }
+      if (!ctx.canAccessRoles(new Set(revAclRoles))) {
+        continue;
+      }
+      out.push(
+        createWikiPageRevision({
+          revision_id: String(r["revision_id"]),
+          tenant_id: String(r["tenant_id"]),
+          slug: String(r["slug"]),
+          version: Number(r["version"]),
+          markdown,
+          reason: String(r["reason"]),
+          author_id: String(r["author_id"]),
+          created_at: new Date(String(r["created_at"])),
+        }),
+      );
+    }
+    return out;
   }
 
   public async rollbackPage(
@@ -1131,7 +1159,7 @@ export class SQLiteWikiStore {
     const sqlClauses = [
       "f.tenant_id = ?",
       "wiki_pages_fts MATCH ?",
-      safeJsonAclPredicate("p.acl_roles", rolePlaceholders),
+      safeJsonAclPredicate("p.acl_roles", rolePlaceholders, ctx.acl_roles.has("admin")),
     ];
     const sqlParams: SQLInputValue[] = [ctx.tenant_id, matchExpr, ...allowedRoles];
     if (options.pageType != null) {
@@ -1297,7 +1325,10 @@ export class SQLiteWikiStore {
     ctx: RequestContext,
     options: { limit?: number } = {},
   ): Promise<WikiLogEntry[]> {
-    const limit = options.limit ?? 50;
+    const rawLimit = options.limit ?? 50;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(500, Math.trunc(rawLimit)))
+      : 50;
     const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
     const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
     const rows = await this.globalLock.run(
@@ -1307,7 +1338,7 @@ export class SQLiteWikiStore {
             `
             SELECT * FROM wiki_log_entries
             WHERE tenant_id = ?
-              AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders)}
+              AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders, ctx.acl_roles.has("admin"))}
             ORDER BY created_at DESC LIMIT ?
             `,
           )
@@ -1390,7 +1421,7 @@ export class SQLiteWikiStore {
     const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
     let sql =
       `SELECT * FROM wiki_review_queue WHERE tenant_id = ? ` +
-      `AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders)}`;
+      `AND ${safeJsonAclPredicate("acl_roles", rolePlaceholders, ctx.acl_roles.has("admin"))}`;
     const params: SQLInputValue[] = [ctx.tenant_id, ...allowedRoles];
     const status = options.status === undefined ? "open" : options.status;
     if (status !== null) {

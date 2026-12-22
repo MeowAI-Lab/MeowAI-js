@@ -2,6 +2,8 @@
  * Loose-coupled MeowWiki 0-LLM `/v1/wiki/probe` Adapter for MeowGate Pre-Router.
  */
 
+import { issueSignedBearerToken } from "@meowai/core";
+
 import { type Principal, type RouteDecision, RouteTarget } from "../../domain/models.js";
 
 export type WikiProbeFn = (
@@ -23,6 +25,8 @@ export interface WikiProbeOutcome {
 export class RemoteMeowWikiProbeAdapter {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
+  private readonly hmacSecret: string | null;
+  private readonly audience: string;
   private readonly probeFn: WikiProbeFn | null;
   private readonly conceptThreshold: number;
   private readonly timeoutSeconds: number;
@@ -33,6 +37,8 @@ export class RemoteMeowWikiProbeAdapter {
     options: {
       wikiBaseUrl?: string | null;
       serviceToken?: string | null;
+      hmacSecret?: string | null;
+      audience?: string;
       probeFn?: WikiProbeFn | null;
       conceptRouteThreshold?: number;
       timeoutSeconds?: number;
@@ -41,6 +47,12 @@ export class RemoteMeowWikiProbeAdapter {
   ) {
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
+    this.hmacSecret =
+      options.hmacSecret ??
+      process.env["MEOWWIKI_HMAC_SECRET"] ??
+      process.env["MEOW_HMAC_SECRET"] ??
+      null;
+    this.audience = options.audience ?? "meowwiki";
     this.probeFn = options.probeFn ?? null;
     this.conceptThreshold = options.conceptRouteThreshold ?? 0.55;
     this.timeoutSeconds = options.timeoutSeconds ?? 2.5;
@@ -64,7 +76,10 @@ export class RemoteMeowWikiProbeAdapter {
     if (!raw || Object.keys(raw).length === 0) {
       return null;
     }
-    const clamp01 = (v: unknown): number => Math.max(0.0, Math.min(1.0, Number(v ?? 0.0)));
+    const clamp01 = (v: unknown): number => {
+      const n = Number(v ?? 0.0);
+      return Number.isFinite(n) ? Math.max(0.0, Math.min(1.0, n)) : 0.0;
+    };
     return Object.freeze({
       shortcut_eligible: Boolean(raw["shortcut_eligible"] ?? false),
       top_score: clamp01(raw["top_score"]),
@@ -148,8 +163,21 @@ export class RemoteMeowWikiProbeAdapter {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "Content-Type": "application/json",
+      "X-Meow-Tenant-Id": principal.tenant_id,
+      "X-Meow-Roles": principal.roles.join(","),
     };
-    if (this.serviceToken) {
+    if (this.hmacSecret) {
+      const perReqJwt = issueSignedBearerToken({
+        secret: this.hmacSecret,
+        tenantId: principal.tenant_id,
+        userId: principal.user_id,
+        roles: principal.roles,
+        scopes: ["read"],
+        audience: this.audience,
+        ttlSeconds: 60,
+      });
+      headers["Authorization"] = `Bearer ${perReqJwt}`;
+    } else if (this.serviceToken) {
       headers["Authorization"] = `Bearer ${this.serviceToken}`;
     }
     if (options.traceparent) {

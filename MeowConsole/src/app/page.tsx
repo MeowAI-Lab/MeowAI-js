@@ -52,6 +52,7 @@ export default function WorkspacePage() {
   const router = useRouter();
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [devPersonaSwitchEnabled, setDevPersonaSwitchEnabled] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [backend, setBackend] = useState<BackendKind>("meowrag");
@@ -89,9 +90,14 @@ export default function WorkspacePage() {
       return;
     }
     if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+      const a = (await authRes.json()) as {
+        principal: ClientPrincipal;
+        csrfToken: string;
+        devPersonaSwitchEnabled?: boolean;
+      };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
       setAuthRequired(false);
     }
     const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
@@ -146,10 +152,15 @@ export default function WorkspacePage() {
         return;
       }
       if (authRes.ok) {
-        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        const a = (await authRes.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
           setAuthRequired(false);
         }
       }
@@ -199,19 +210,37 @@ export default function WorkspacePage() {
   }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
-    const res = await fetch("/api/auth/persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ persona }),
-    });
-    if (res.ok) {
-      const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(d.principal);
-      setCsrfToken(d.csrfToken);
-      setAuthRequired(false);
-      setActiveSessionId("");
-      setMessages([]);
-      await refreshMetadata();
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/auth/persona", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
+        },
+        body: JSON.stringify({ persona }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        setPrincipal(d.principal);
+        setCsrfToken(d.csrfToken);
+        setDevPersonaSwitchEnabled(Boolean(d.devPersonaSwitchEnabled));
+        setAuthRequired(false);
+        setActiveSessionId("");
+        setMessages([]);
+        await refreshMetadata();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+        setErrorBanner(
+          `[HTTP ${res.status} ${err.error ?? "PERSONA_SWITCH_FAILED"}] ${err.message ?? "切换登录角色失败。"}`,
+        );
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "切换登录角色时网络异常。");
     }
   }
 
@@ -255,24 +284,34 @@ export default function WorkspacePage() {
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
 
-    const startRes = await fetch("/api/stream/runs", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-csrf-token": csrfToken,
-      },
-      body: JSON.stringify({
-        backend,
-        input: trimmed,
-        sessionId: activeSessionId || undefined,
-      }),
-    });
+    let startRes: Response;
+    try {
+      startRes = await fetch("/api/stream/runs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-csrf-token": csrfToken,
+        },
+        body: JSON.stringify({
+          backend,
+          input: trimmed,
+          sessionId: activeSessionId || undefined,
+        }),
+      });
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      setInput(trimmed);
+      setErrorBanner(err instanceof Error ? err.message : "网络错误，启动流式任务失败");
+      return;
+    }
 
     if (!startRes.ok) {
       const errData = (await startRes.json().catch(() => ({}))) as {
         error?: string;
         message?: string;
       };
+      setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      setInput(trimmed);
       setErrorBanner(`[HTTP ${startRes.status} ${errData.error ?? "ERROR"}] ${errData.message ?? "启动流式任务失败"}`);
       return;
     }
@@ -369,10 +408,14 @@ export default function WorkspacePage() {
   }
 
   async function handleDeleteSession(sid: string) {
-    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
       method: "DELETE",
       headers: { "x-csrf-token": csrfToken },
     });
+    if (res.ok && activeSessionId === sid) {
+      setActiveSessionId("");
+      setMessages([]);
+    }
     await refreshMetadata();
   }
 
@@ -420,6 +463,7 @@ export default function WorkspacePage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        devPersonaSwitchEnabled={devPersonaSwitchEnabled}
         onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}

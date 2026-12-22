@@ -4,14 +4,6 @@ import React, { useState } from "react";
 import { KeyRound, Lock, ShieldCheck } from "lucide-react";
 import type { ClientPrincipal } from "@/components/workspace/TopNavBar";
 
-type RolePreset = "engineer" | "approver" | "admin";
-
-const ROLE_PRESETS: Record<RolePreset, readonly string[]> = {
-  engineer: ["engineer", "support", "sales"],
-  approver: ["approver", "engineer", "support"],
-  admin: ["admin", "approver", "engineer", "support", "sales"],
-};
-
 interface SignInGateProps {
   readonly onAuthenticated: (auth: {
     readonly principal: ClientPrincipal;
@@ -20,9 +12,7 @@ interface SignInGateProps {
 }
 
 export function SignInGate({ onAuthenticated }: SignInGateProps) {
-  const [userId, setUserId] = useState("ops_admin");
-  const [tenantId, setTenantId] = useState("tenant_default");
-  const [rolePreset, setRolePreset] = useState<RolePreset>("engineer");
+  const [userId, setUserId] = useState("eng_lin");
   const [passcode, setPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -32,13 +22,12 @@ export function SignInGate({ onAuthenticated }: SignInGateProps) {
     setErrorMsg(null);
     setSubmitting(true);
     try {
+      // P0-06: Only send userId + passcode; tenantId & roles are strictly assigned server-side!
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: userId.trim(),
-          tenantId: tenantId.trim() || "tenant_default",
-          roles: ROLE_PRESETS[rolePreset],
           passcode,
         }),
       });
@@ -136,36 +125,10 @@ export function SignInGate({ onAuthenticated }: SignInGateProps) {
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="signin-tenant" className="mb-1 block font-medium text-slate-300">
-                租户 (Tenant ID)
-              </label>
-              <input
-                id="signin-tenant"
-                type="text"
-                value={tenantId}
-                onChange={(e) => setTenantId(e.target.value)}
-                placeholder="tenant_default"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:border-sky-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label htmlFor="signin-role" className="mb-1 block font-medium text-slate-300">
-                角色组 (Roles)
-              </label>
-              <select
-                id="signin-role"
-                value={rolePreset}
-                onChange={(e) => setRolePreset(e.target.value as RolePreset)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:border-sky-500 focus:outline-none"
-              >
-                <option value="engineer">Engineer (engineer/support/sales)</option>
-                <option value="approver">Approver (approver · SoD)</option>
-                <option value="admin">Admin (admin/approver)</option>
-              </select>
-            </div>
-          </div>
+          <p className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-400">
+            租户（Tenant）与角色权限由服务端权威目录（<code>MEOWCONSOLE_USERS_JSON</code> /{" "}
+            <code>MEOWCONSOLE_PASSCODE_*</code> / OIDC）签发，客户端不可自声明提权。
+          </p>
 
           <div>
             <label htmlFor="signin-passcode" className="mb-1 block font-medium text-slate-300">

@@ -64,6 +64,16 @@ export class WikiWriteForbiddenError extends TenantAccessDeniedError {
   }
 }
 
+export class WikiPageNotFoundError extends MeowWikiError {
+  public override readonly code = "WIKI_PAGE_NOT_FOUND";
+
+  public constructor(slug: string) {
+    super(`Wiki page '${slug}' not found or access denied.`, {
+      safePublicMessage: "Wiki page not found or access denied.",
+    });
+  }
+}
+
 export class BudgetExceededError extends MeowWikiError {
   public override readonly code = "BUDGET_EXCEEDED";
 

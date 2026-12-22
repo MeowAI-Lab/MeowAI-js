@@ -99,6 +99,148 @@ function extractResumedText(data: Record<string, unknown> | null): string {
   return "";
 }
 
+function registerAndEmitApprovalTicket(params: {
+  readonly runtimeSvc: ConsoleRuntime;
+  readonly backend: BackendKind;
+  readonly runId: string;
+  readonly remoteRunId: string;
+  readonly sessionId: string;
+  readonly tenantId: string;
+  readonly requesterId: string;
+  readonly ownerId: string;
+  readonly traceparent: string;
+  readonly rawPayload: Record<string, unknown>;
+}): void {
+  const {
+    runtimeSvc,
+    backend,
+    runId,
+    remoteRunId,
+    sessionId,
+    tenantId,
+    requesterId,
+    ownerId,
+    traceparent,
+    rawPayload,
+  } = params;
+  const nestedPayload =
+    rawPayload.payload &&
+    typeof rawPayload.payload === "object" &&
+    !Array.isArray(rawPayload.payload)
+      ? (rawPayload.payload as Record<string, unknown>)
+      : undefined;
+  const readOptionalStr = (...keys: string[]): string | undefined => {
+    for (const source of [rawPayload, nestedPayload]) {
+      if (!source) continue;
+      for (const key of keys) {
+        const val = source[key];
+        if (typeof val === "string" && val.trim().length > 0) {
+          return val.trim();
+        }
+      }
+    }
+    return undefined;
+  };
+  const readOptionalRecord = (...keys: string[]): Record<string, unknown> | undefined => {
+    for (const source of [rawPayload, nestedPayload]) {
+      if (!source) continue;
+      for (const key of keys) {
+        const val = source[key];
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          return val as Record<string, unknown>;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const explicitTicketId = readOptionalStr("ticket_id", "ticketId");
+  if (backend === "meowhub" && !explicitTicketId) {
+    runtimeSvc.eventLog.append({
+      runId,
+      sessionId,
+      backend,
+      type: "state_delta",
+      payload: {
+        originalEvent: "tool_approval_request_pending",
+        toolName: readOptionalStr("tool_name", "toolName") ?? "high_risk_action",
+        summary:
+          readOptionalStr("summary", "reason") ??
+          "Awaiting authoritative MeowHub approval ticket...",
+      },
+      traceparent,
+      tenantId,
+      ownerId,
+    });
+    return;
+  }
+
+  const rawTicketId =
+    explicitTicketId ?? `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  let ticketView = runtimeSvc.approvals.getTicket(rawTicketId, tenantId);
+  if (!ticketView) {
+    const toolName = readOptionalStr("tool_name", "toolName") ?? "high_risk_action";
+    const rawArgs = readOptionalRecord("args", "proposed_args", "arguments") ?? {};
+    const riskTierRaw = readOptionalStr("risk_tier", "riskTier") ?? "";
+    const riskTier =
+      riskTierRaw === "L0_READ" ||
+      riskTierRaw === "L1_REVERSIBLE_WRITE" ||
+      riskTierRaw === "L2_HIGH_RISK_WRITE" ||
+      riskTierRaw === "L3_CRITICAL_RESTRICTED"
+        ? riskTierRaw
+        : "L2_HIGH_RISK_WRITE";
+    const summary =
+      readOptionalStr("summary", "reason") ??
+      `Upstream ${backend} requested approval for '${toolName}'`;
+    const targetResourceId =
+      readOptionalStr("target_resource_id", "targetResourceId") ??
+      `${backend}:${remoteRunId || runId}`;
+    const rawExpectedVer = rawPayload.expected_version ?? nestedPayload?.expected_version;
+
+    ticketView = runtimeSvc.approvals.createTicket({
+      ticketId: rawTicketId,
+      runId,
+      sessionId,
+      backend,
+      tenantId,
+      requesterId,
+      actionType: `${backend}_hitl_approval`,
+      toolName,
+      targetResourceId,
+      riskTier,
+      rawSummary: summary,
+      blastRadiusSummary: `${backend} tool execution (${toolName})`,
+      rawProposedArgs: rawArgs,
+      expectedVersion:
+        typeof rawExpectedVer === "number" &&
+        Number.isInteger(rawExpectedVer) &&
+        rawExpectedVer >= 0
+          ? rawExpectedVer
+          : 1,
+      policyVersion: runtimeSvc.getOpsSnapshot(tenantId).activePolicyVersion,
+      planHash: readOptionalStr("plan_hash", "planHash"),
+      remoteHmacChallenge: readOptionalStr("hmac_challenge", "hmacChallenge"),
+      remoteHmacSignature: readOptionalStr("hmac_signature", "hmacSignature"),
+      remoteToolCallId: readOptionalStr("tool_call_id", "toolCallId"),
+      remoteInputDigest: readOptionalStr("input_digest", "inputDigest"),
+      remoteActionDigest: readOptionalStr("action_digest", "actionDigest"),
+      remoteTenantId: readOptionalStr("tenant_id", "tenantId", "org_id", "orgId"),
+      remotePolicyVersion: readOptionalStr("policy_version", "policyVersion"),
+    });
+  }
+
+  runtimeSvc.eventLog.append({
+    runId,
+    sessionId,
+    backend,
+    type: "approval_required",
+    payload: { ticket: ticketView },
+    traceparent,
+    tenantId,
+    ownerId,
+  });
+}
+
 function consumeResumedSseInBackground(params: {
   readonly runtimeSvc: ConsoleRuntime;
   readonly backend: RealBackendKind;
@@ -107,22 +249,47 @@ function consumeResumedSseInBackground(params: {
   readonly sessionId: string;
   readonly principal: SessionPrincipal;
   readonly ownerId: string;
+  readonly requesterId: string;
+  readonly lastRemoteEventId?: string;
+  readonly activeRunSignal?: AbortSignal;
   readonly traceId: string;
   readonly traceparent: string;
 }): void {
-  const { runtimeSvc, backend, remoteRunId, runId, sessionId, principal, ownerId, traceId, traceparent } = params;
+  const {
+    runtimeSvc,
+    backend,
+    remoteRunId,
+    runId,
+    sessionId,
+    principal,
+    ownerId,
+    requesterId,
+    lastRemoteEventId,
+    activeRunSignal,
+    traceId,
+    traceparent,
+  } = params;
   void (async () => {
     let accumulatedText = "";
+    let pausedForChainedApproval = false;
+    const minRemoteSeq =
+      lastRemoteEventId && /^\d+$/.test(lastRemoteEventId)
+        ? Number.parseInt(lastRemoteEventId, 10)
+        : 0;
     try {
       const streamUrl = buildNormalizedStreamUrl(backend, remoteRunId);
+      const signal = activeRunSignal
+        ? AbortSignal.any([activeRunSignal, AbortSignal.timeout(120_000)])
+        : AbortSignal.timeout(120_000);
       const res = await fetch(streamUrl, {
         method: "GET",
         headers: {
           ...buildBackendAuthHeaders(backend, principal, traceparent),
           Accept: "text/event-stream",
+          ...(lastRemoteEventId ? { "Last-Event-ID": lastRemoteEventId } : {}),
         },
         redirect: "error",
-        signal: AbortSignal.timeout(120_000),
+        signal,
       });
       if (!res.ok || !res.body) {
         throw new Error(`Post-approval stream ${streamUrl} failed with HTTP ${res.status}`);
@@ -131,6 +298,86 @@ function consumeResumedSseInBackground(params: {
       const decoder = new TextDecoder();
       let buf = "";
       let curEvent = "message";
+      let curFrameId = "";
+
+      const processLine = (ln: string): void => {
+        const trimmed = ln.trimEnd();
+        if (trimmed === "") {
+          curEvent = "message";
+          curFrameId = "";
+          return;
+        }
+        if (trimmed.startsWith("id:")) {
+          curFrameId = trimmed.slice(3).trim();
+          if (curFrameId) {
+            runtimeSvc.setActiveRunLastRemoteEventId(runId, curFrameId);
+          }
+          return;
+        }
+        if (trimmed.startsWith("event:")) {
+          curEvent = trimmed.slice(6).trim() || "message";
+          return;
+        }
+        if (trimmed.startsWith("data:")) {
+          const payloadStr = trimmed.slice(5).trim();
+          if (!payloadStr || payloadStr === "[DONE]") return;
+          let rawJson: Record<string, unknown>;
+          try {
+            const parsed = JSON.parse(payloadStr) as unknown;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+            rawJson = parsed as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          const observedSeq =
+            typeof rawJson.seq === "number" && Number.isFinite(rawJson.seq)
+              ? rawJson.seq
+              : curFrameId && /^\d+$/.test(curFrameId)
+                ? Number.parseInt(curFrameId, 10)
+                : 0;
+          if (observedSeq > 0) {
+            if (minRemoteSeq > 0 && observedSeq <= minRemoteSeq) {
+              return;
+            }
+            runtimeSvc.setActiveRunLastRemoteEventId(runId, String(observedSeq));
+          }
+          const norm = normalizeBackendSseFrame({
+            backend,
+            eventName: curEvent,
+            rawData: rawJson,
+          });
+          if (norm.type === "approval_required") {
+            pausedForChainedApproval = true;
+            registerAndEmitApprovalTicket({
+              runtimeSvc,
+              backend,
+              runId,
+              remoteRunId,
+              sessionId,
+              tenantId: principal.tenantId,
+              requesterId,
+              ownerId,
+              traceparent,
+              rawPayload: norm.payload,
+            });
+            return;
+          }
+          if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
+            accumulatedText += norm.payload.delta;
+          }
+          runtimeSvc.eventLog.append({
+            runId,
+            sessionId,
+            backend,
+            type: norm.type,
+            payload: norm.payload,
+            traceparent,
+            tenantId: principal.tenantId,
+            ownerId,
+          });
+        }
+      };
+
       try {
         while (true) {
           const { value, done } = await reader.read();
@@ -139,46 +386,15 @@ function consumeResumedSseInBackground(params: {
           const lines = buf.split("\n");
           buf = lines.pop() ?? "";
           for (const ln of lines) {
-            const trimmed = ln.trimEnd();
-            if (trimmed === "") {
-              curEvent = "message";
-              continue;
-            }
-            if (trimmed.startsWith("event:")) {
-              curEvent = trimmed.slice(6).trim() || "message";
-              continue;
-            }
-            if (trimmed.startsWith("data:")) {
-              const payloadStr = trimmed.slice(5).trim();
-              if (!payloadStr || payloadStr === "[DONE]") continue;
-              let rawJson: Record<string, unknown>;
-              try {
-                const parsed = JSON.parse(payloadStr) as unknown;
-                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-                rawJson = parsed as Record<string, unknown>;
-              } catch {
-                continue;
-              }
-              const norm = normalizeBackendSseFrame({
-                backend,
-                eventName: curEvent,
-                rawData: rawJson,
-              });
-              if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
-                accumulatedText += norm.payload.delta;
-              }
-              runtimeSvc.eventLog.append({
-                runId,
-                sessionId,
-                backend,
-                type: norm.type,
-                payload: norm.payload,
-                traceparent,
-                tenantId: principal.tenantId,
-                ownerId,
-              });
-            }
+            processLine(ln);
           }
+        }
+        buf += decoder.decode();
+        if (buf.length > 0) {
+          for (const trailingLine of buf.split("\n")) {
+            processLine(trailingLine);
+          }
+          buf = "";
         }
       } finally {
         reader.releaseLock();
@@ -201,7 +417,7 @@ function consumeResumedSseInBackground(params: {
           degradedBadges: [],
         });
       }
-      if (!runtimeSvc.eventLog.isTerminal(runId)) {
+      if (!pausedForChainedApproval && !runtimeSvc.eventLog.isTerminal(runId)) {
         runtimeSvc.eventLog.append({
           runId,
           sessionId,
@@ -214,7 +430,7 @@ function consumeResumedSseInBackground(params: {
         });
       }
     } catch (err) {
-      if (!runtimeSvc.eventLog.isTerminal(runId)) {
+      if (!activeRunSignal?.aborted && !runtimeSvc.eventLog.isTerminal(runId)) {
         runtimeSvc.eventLog.append({
           runId,
           sessionId,
@@ -231,7 +447,9 @@ function consumeResumedSseInBackground(params: {
         });
       }
     } finally {
-      runtimeSvc.finishActiveRun(runId);
+      if (!pausedForChainedApproval || activeRunSignal?.aborted) {
+        runtimeSvc.finishActiveRun(runId);
+      }
     }
   })();
 }
@@ -657,7 +875,27 @@ export async function POST(
     upstreamStatus === "in_progress" ||
     upstreamStatus === "queued";
 
-  if (willDispatchUpstream && dispatchedBackend && isStillRunning) {
+  if (hasChainedInterrupt && upstreamData) {
+    // Console-P1-2: Register and emit chained second interrupt cleanly so SSE never deadlocks!
+    const chainedRaw =
+      upstreamData.pending_interrupt &&
+      typeof upstreamData.pending_interrupt === "object" &&
+      !Array.isArray(upstreamData.pending_interrupt)
+        ? (upstreamData.pending_interrupt as Record<string, unknown>)
+        : upstreamData;
+    registerAndEmitApprovalTicket({
+      runtimeSvc,
+      backend: ticketBackend,
+      runId: finalTicket.runId,
+      remoteRunId,
+      sessionId: finalTicket.sessionId,
+      tenantId: principal.tenantId,
+      requesterId: finalTicket.requesterId,
+      ownerId: runOwnerId,
+      traceparent: trace.traceparent,
+      rawPayload: chainedRaw,
+    });
+  } else if (willDispatchUpstream && dispatchedBackend && isStillRunning) {
     consumeResumedSseInBackground({
       runtimeSvc,
       backend: dispatchedBackend,
@@ -666,6 +904,9 @@ export async function POST(
       sessionId: finalTicket.sessionId,
       principal,
       ownerId: runOwnerId,
+      requesterId: finalTicket.requesterId,
+      lastRemoteEventId: activeRun?.lastRemoteEventId,
+      activeRunSignal: activeRun?.controller.signal,
       traceId: trace.traceId,
       traceparent: trace.traceparent,
     });
@@ -723,9 +964,15 @@ export async function POST(
     });
   }
 
+  // Console-P2-8: Return committed message when provisional approval was dispatched & committed!
+  const committedMessage = willDispatchUpstream
+    ? "Approval verified, dispatched, and committed."
+    : result.message;
+
   return NextResponse.json(
     {
       ...result,
+      message: committedMessage,
       provisional: false,
       ticket: finalTicket,
       executionOutcome: finalExecutionOutcome,

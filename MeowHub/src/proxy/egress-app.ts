@@ -60,6 +60,8 @@ function extractHostName(rawHost: string | undefined): string {
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
     if (closeIdx <= 1) return "";
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest !== "" && !/^:\d+$/.test(rest)) return "";
     return trimmed.slice(1, closeIdx);
   }
   const colonIdx = trimmed.indexOf(":");
@@ -165,6 +167,8 @@ export interface CreateEgressProxyAppOptions {
   rateLimitRpm?: number | null;
   redis_url?: string | null;
   max_response_bytes?: number;
+  max_bindings?: number;
+  max_body_bytes?: number;
   production_mode?: boolean;
 }
 
@@ -222,7 +226,12 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
       allowedDomains: [...DEFAULT_ALLOWED_DOMAINS],
       resolverOverride: isProd ? {} : { ...DEV_STATIC_RESOLVER_OVERRIDE },
     });
-  const credBroker = options.broker ?? new ZeroCredentialBroker();
+  const credBroker =
+    options.broker ??
+    new ZeroCredentialBroker({
+      ...(options.max_bindings !== undefined ? { max_bindings: options.max_bindings } : {}),
+      ...(options.max_body_bytes !== undefined ? { max_body_bytes: options.max_body_bytes } : {}),
+    });
   const dlp = options.redactor ?? new EightEncodingStreamRedactor();
   const bindingSecrets = new Map<string, string>();
   const envMode = (process.env["MEOWHUB_PROXY_FORWARD_MODE"] ?? (isProd ? "live" : "simulate"))
@@ -245,10 +254,21 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     (isProd ? "" : "meowhub-dev-admin-token")
   ).trim();
 
+  const MAX_TUNNEL_TOKENS = 4096;
   const tunnelTokens = new Set<string>();
-  for (const tok of options.tunnel_tokens ?? []) {
+  const addTunnelTokenBounded = (tok: string): void => {
     const cleaned = tok.trim();
-    if (cleaned) tunnelTokens.add(cleaned);
+    if (!cleaned) return;
+    if (tunnelTokens.has(cleaned)) return;
+    while (tunnelTokens.size >= MAX_TUNNEL_TOKENS) {
+      const oldest = tunnelTokens.values().next().value;
+      if (oldest === undefined) break;
+      tunnelTokens.delete(oldest);
+    }
+    tunnelTokens.add(cleaned);
+  };
+  for (const tok of options.tunnel_tokens ?? []) {
+    addTunnelTokenBounded(tok);
   }
   const tunnelValidator = options.tunnel_token_validator ?? null;
 
@@ -320,8 +340,7 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
   app.decorate("dlp", dlp);
   app.decorate("liveForward", useLiveHttp);
   app.decorate("registerTunnelToken", (token: string) => {
-    const cleaned = token.trim();
-    if (cleaned) tunnelTokens.add(cleaned);
+    addTunnelTokenBounded(token);
   });
   app.decorate("revokeTunnelToken", (token: string) => {
     tunnelTokens.delete(token.trim());
@@ -440,6 +459,19 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     },
   );
 
+  app.post(
+    "/proxy/tunnels/revoke",
+    { preHandler: [requireControlPlaneAuth] },
+    async (request, reply) => {
+      const parsed = RegisterTunnelTokenSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      app.revokeTunnelToken(parsed.data.token);
+      return { ok: true, revoked: true };
+    },
+  );
+
   app.delete<{ Params: { token: string } }>(
     "/proxy/tunnels/:token",
     { preHandler: [requireControlPlaneAuth] },
@@ -502,10 +534,13 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
       if (req.simulate_upstream_response != null) {
         rawResponse = req.simulate_upstream_response;
       } else if (useLiveHttp) {
-        const outboundHeaders: Record<string, string> = {
-          ...transformed.headers,
-          "Accept-Encoding": pinned.safe_accept_encoding,
-        };
+        const outboundHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(transformed.headers)) {
+          if (k.toLowerCase() !== "accept-encoding") {
+            outboundHeaders[k] = v;
+          }
+        }
+        outboundHeaders["Accept-Encoding"] = pinned.safe_accept_encoding;
         let upstreamResp: EgressUpstreamResponse;
         try {
           upstreamResp = await fetcher({

@@ -5,17 +5,31 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   offline-gates:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build MeowCore
+      - name: Build MeowCore if present in monorepo checkout
         run: |
-          cd MeowCore && npm install --no-audit --no-fund && npm run build
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
       - name: Install & Verify MeowRAG
         run: |
-          cd MeowRAG && npm install --no-audit --no-fund && npm run ci
+          TARGET="."
+          if [ -d "MeowRAG" ] && [ -f "MeowRAG/package.json" ]; then
+            TARGET="MeowRAG"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run ci

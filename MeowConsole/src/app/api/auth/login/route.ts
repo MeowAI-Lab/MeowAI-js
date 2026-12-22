@@ -24,13 +24,51 @@ const VALID_ROLES: ReadonlySet<string> = new Set<AllowedRole>([
   "admin",
 ]);
 
-const PasscodeLoginSchema = z.object({
+const ServerDirectoryUserSchema = z.object({
   userId: z.string().trim().min(1).max(128),
-  tenantId: z.string().trim().min(1).max(128).optional(),
   displayName: z.string().trim().min(1).max(128).optional(),
-  roles: z.array(RoleSchema).min(1).max(5).optional(),
+  tenantId: z.string().trim().min(1).max(128),
+  roles: z.array(RoleSchema).min(1).max(5),
   passcode: z.string().min(1).max(512),
 });
+
+type ServerDirectoryUser = z.infer<typeof ServerDirectoryUserSchema>;
+
+// P0-06: NEVER accept or trust client-supplied `roles` or `tenantId` in passcode login!
+const PasscodeLoginSchema = z.object({
+  userId: z.string().trim().min(1).max(128).optional(),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  passcode: z.string().min(1).max(512),
+});
+
+function parseServerUsersDirectory(strictProd: boolean): ServerDirectoryUser[] {
+  const raw = (process.env.MEOWCONSOLE_USERS_JSON ?? "").trim();
+  if (!raw) return [];
+  try {
+    const parsedJson = JSON.parse(raw) as unknown;
+    const result = z.array(ServerDirectoryUserSchema).safeParse(parsedJson);
+    if (!result.success) return [];
+    if (strictProd) {
+      return result.data.filter((u) => !isWeakProductionSecret(u.passcode, 16));
+    }
+    return result.data;
+  } catch {
+    return [];
+  }
+}
+
+function parseServerPasscodeRoles(raw: string | undefined): readonly AllowedRole[] {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    // Safe non-admin default — NEVER includes "admin" unless explicitly configured on the server!
+    return ["engineer", "support", "sales"];
+  }
+  const parsed = trimmed
+    .split(/[,\s]+/)
+    .map((r) => r.trim().toLowerCase())
+    .filter((r): r is AllowedRole => VALID_ROLES.has(r));
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : ["engineer", "support", "sales"];
+}
 
 function parseOidcRoles(raw: string | null): AllowedRole[] {
   if (!raw) return ["engineer"];
@@ -88,18 +126,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ? !isWeakProductionSecret(configuredProxySecret, 16)
       : configuredProxySecret.length > 0);
 
+  const usersDirectory = parseServerUsersDirectory(strictProd);
+  const usersDirectoryConfigured = usersDirectory.length > 0;
+
   const configuredPasscode = (process.env.MEOWCONSOLE_LOGIN_PASSCODE ?? "").trim();
   const passcodeConfigured = strictProd
     ? !isWeakProductionSecret(configuredPasscode, 16)
     : configuredPasscode.length > 0;
 
   // Fail closed with 503 if neither auth mechanism is validly configured in strict production
-  if (strictProd && !oidcConfigured && !passcodeConfigured) {
+  if (strictProd && !oidcConfigured && !usersDirectoryConfigured && !passcodeConfigured) {
     return NextResponse.json(
       {
         error: "AUTH_NOT_CONFIGURED",
         message:
-          "Production login requires MEOWCONSOLE_LOGIN_PASSCODE (>= 16 chars) or MEOWCONSOLE_TRUST_OIDC_HEADERS=true with MEOWCONSOLE_OIDC_PROXY_SECRET (>= 16 chars).",
+          "Production login requires MEOWCONSOLE_USERS_JSON, MEOWCONSOLE_LOGIN_PASSCODE (>= 16 chars), or MEOWCONSOLE_TRUST_OIDC_HEADERS=true with MEOWCONSOLE_OIDC_PROXY_SECRET (>= 16 chars).",
       },
       { status: 503 },
     );
@@ -151,13 +192,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
   }
 
-  // 2. Configured Passcode Login
-  if (!passcodeConfigured) {
+  // 2. Server-Configured User Directory (`MEOWCONSOLE_USERS_JSON`) or Single Passcode Identity
+  if (!usersDirectoryConfigured && !passcodeConfigured) {
     return NextResponse.json(
       {
         error: "AUTH_NOT_CONFIGURED",
         message:
-          "Passcode login is not configured. Set MEOWCONSOLE_LOGIN_PASSCODE (>= 16 chars in production) or authenticate via trusted OIDC reverse-proxy headers.",
+          "Passcode login is not configured. Set MEOWCONSOLE_USERS_JSON, MEOWCONSOLE_LOGIN_PASSCODE (>= 16 chars in production), or authenticate via trusted OIDC reverse-proxy headers.",
       },
       { status: 503 },
     );
@@ -172,6 +213,32 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
   }
 
+  if (usersDirectoryConfigured) {
+    const requestedUserId = parsed.data.userId?.trim() ?? "";
+    let matchedUser: ServerDirectoryUser | null = null;
+    for (const entry of usersDirectory) {
+      const passOk = timingSafeEqualString(parsed.data.passcode, entry.passcode);
+      if (passOk && requestedUserId === entry.userId) {
+        matchedUser = entry;
+      }
+    }
+    if (!matchedUser) {
+      return NextResponse.json(
+        { error: "INVALID_CREDENTIALS", message: "Invalid userId or login passcode." },
+        { status: 401 },
+      );
+    }
+    return issueAuthenticatedResponse(
+      {
+        userId: matchedUser.userId,
+        tenantId: matchedUser.tenantId,
+        displayName: matchedUser.displayName ?? matchedUser.userId,
+        roles: matchedUser.roles,
+      },
+      "passcode",
+    );
+  }
+
   if (!timingSafeEqualString(parsed.data.passcode, configuredPasscode)) {
     return NextResponse.json(
       { error: "INVALID_CREDENTIALS", message: "Invalid login passcode." },
@@ -179,13 +246,24 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
   }
 
-  const roles: readonly AllowedRole[] = parsed.data.roles ?? ["engineer", "support", "sales"];
+  const serverFixedUserId = (process.env.MEOWCONSOLE_PASSCODE_USER_ID ?? "").trim();
+  const effectiveUserId = serverFixedUserId || parsed.data.userId?.trim() || "";
+  if (!effectiveUserId) {
+    return NextResponse.json(
+      { error: "INVALID_LOGIN_PAYLOAD", message: "Missing required userId." },
+      { status: 400 },
+    );
+  }
+  const serverTenantId = (process.env.MEOWCONSOLE_PASSCODE_TENANT_ID ?? "").trim() || "tenant_default";
+  const serverRoles = parseServerPasscodeRoles(process.env.MEOWCONSOLE_PASSCODE_ROLES);
   return issueAuthenticatedResponse(
     {
-      userId: parsed.data.userId,
-      tenantId: parsed.data.tenantId ?? "tenant_default",
-      displayName: parsed.data.displayName ?? parsed.data.userId,
-      roles,
+      userId: effectiveUserId,
+      tenantId: serverTenantId,
+      displayName: serverFixedUserId
+        ? serverFixedUserId
+        : (parsed.data.displayName ?? effectiveUserId),
+      roles: serverRoles,
     },
     "passcode",
   );

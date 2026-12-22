@@ -76,6 +76,8 @@ spec:
               memory: "1Gi"
       volumes:
         - name: data
-          emptyDir: {}
+          # Provision a ReadWriteOnce PVC named `meowgate-data-pvc` for durable /data state
+          persistentVolumeClaim:
+            claimName: meowgate-data-pvc
         - name: tmp
           emptyDir: {}

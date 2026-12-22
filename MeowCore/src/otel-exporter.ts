@@ -164,8 +164,8 @@ export class OtlpHttpSpanExporter {
       redirect: "manual",
       signal: AbortSignal.timeout(Math.max(100, Math.round(this.timeoutSeconds * 1000))),
     });
-    if (resp.status >= 400) {
-      const errText = await resp.text();
+    if (resp.status < 200 || resp.status >= 300) {
+      const errText = await resp.text().catch(() => "");
       throw new Error(`OTLP_EXPORT_FAILED: HTTP ${resp.status} (${errText.slice(0, 200)})`);
     }
     // Always consume/cancel body on 2xx to prevent undici keep-alive socket leaks

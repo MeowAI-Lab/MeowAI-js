@@ -46,14 +46,14 @@ export async function POST(
   let remoteForwarded = false;
   const activeRun = runtimeSvc.getActiveRun(runId, principal.tenantId);
   if (activeRun && activeRun.remoteRunId && activeRun.backend !== "agui_external") {
-    const steerReq = buildNormalizedSteerRequest(
-      activeRun.backend,
-      activeRun.remoteRunId,
-      parsed.data.instruction,
-    );
-    if (steerReq) {
-      const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
-      try {
+    const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
+    try {
+      const steerReq = buildNormalizedSteerRequest(
+        activeRun.backend,
+        activeRun.remoteRunId,
+        parsed.data.instruction,
+      );
+      if (steerReq) {
         const res = await fetch(steerReq.url, {
           method: "POST",
           headers: {
@@ -65,9 +65,9 @@ export async function POST(
           signal: AbortSignal.timeout(1500),
         });
         remoteForwarded = res.ok;
-      } catch {
-        // Best-effort remote steer: never fail local steer if remote is offline
       }
+    } catch {
+      // Best-effort remote steer: never fail local steer if remote ID is invalid or offline
     }
   }
 

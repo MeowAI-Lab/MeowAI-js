@@ -834,6 +834,8 @@ export class VirtualStateFilesystem implements WorkspaceFilesystemProtocol {
   }
 }
 
+const MAX_WORKSPACE_SNAPSHOTS = 64;
+
 export class WorkspaceCheckpointer {
   private readonly root: string;
   private readonly snapshots = new Map<string, Map<string, Buffer>>();
@@ -928,6 +930,10 @@ export class WorkspaceCheckpointer {
       files.set(rel, bytes);
       hashes[rel] = sha256Hex(bytes);
     }
+    if (!this.snapshots.has(checkpointId) && this.snapshots.size >= MAX_WORKSPACE_SNAPSHOTS) {
+      const oldest = this.snapshots.keys().next().value;
+      if (oldest !== undefined) this.snapshots.delete(oldest);
+    }
     this.snapshots.set(checkpointId, files);
     return sha256Hex(hashes);
   }
@@ -936,14 +942,42 @@ export class WorkspaceCheckpointer {
     WorkspaceCheckpointer.assertValidCheckpointId(checkpointId);
     const gitTree = this.gitRefs.get(checkpointId);
     if (gitTree && (await this.isGitRepoAsync())) {
-      await execFileAsync(
-        "git",
-        WorkspaceCheckpointer.hardenedGitArgs(["read-tree", "--reset", "-u", gitTree]),
-        {
-          cwd: this.root,
-          env: this.hardenedGitEnv(),
-        },
-      );
+      const tempIdx = path.join(this.root, ".git", `meowflow_restore_${checkpointId}_${Date.now()}`);
+      const env = this.hardenedGitEnv({ GIT_INDEX_FILE: tempIdx });
+      try {
+        await execFileAsync(
+          "git",
+          WorkspaceCheckpointer.hardenedGitArgs(["read-tree", "--reset", "-u", gitTree]),
+          {
+            cwd: this.root,
+            env,
+          },
+        );
+        const { stdout } = await execFileAsync(
+          "git",
+          WorkspaceCheckpointer.hardenedGitArgs(["ls-tree", "-r", "--name-only", gitTree]),
+          {
+            cwd: this.root,
+            env,
+            encoding: "utf8",
+          },
+        );
+        const capturedFiles = new Set(
+          stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean),
+        );
+        for (const p of await walkFilesRecursiveAsync(this.root)) {
+          const rel = toPosixRelative(this.root, p);
+          if (isProtectedPath(rel)) continue;
+          if (!capturedFiles.has(rel)) {
+            await fsp.unlink(p).catch(() => {});
+          }
+        }
+      } finally {
+        await fsp.unlink(tempIdx).catch(() => {});
+      }
       return;
     }
     const snapshot = this.snapshots.get(checkpointId);

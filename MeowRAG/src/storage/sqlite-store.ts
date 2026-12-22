@@ -188,6 +188,9 @@ function buildSqliteAclPredicate(
   columnExpr: string,
   roles: readonly string[],
 ): { sql: string; params: string[] } {
+  if (roles.includes("admin")) {
+    return { sql: "1 = 1", params: [] };
+  }
   const effectiveRoles = [...new Set(["public", ...roles])];
   const placeholders = effectiveRoles.map(() => "?").join(", ");
   return {
@@ -466,6 +469,31 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const checkExistingChunk = this.db.prepare(
+        "SELECT doc_id, acl_roles FROM chunks WHERE tenant_id = ? AND chunk_id = ?",
+      );
+      for (const ch of chunks) {
+        const existingChunk = checkExistingChunk.get(ch.tenant_id, ch.chunk_id) as
+          | { doc_id: string; acl_roles: string }
+          | undefined;
+        if (existingChunk) {
+          if (existingChunk.doc_id !== ch.doc_id) {
+            throw new TenantAccessDeniedError(
+              `Chunk '${ch.chunk_id}' belongs to document '${existingChunk.doc_id}', not '${ch.doc_id}'.`,
+            );
+          }
+          if (
+            callerCtx &&
+            !callerCtx.acl_roles.has("admin") &&
+            !canCtxAccessRawAcl(callerCtx, existingChunk.acl_roles)
+          ) {
+            throw new TenantAccessDeniedError(
+              `Caller lacks ACL permission to update chunk '${ch.chunk_id}'.`,
+            );
+          }
+        }
+      }
+
       if (callerCtx && !callerCtx.acl_roles.has("admin")) {
         const checkDoc = this.db.prepare(
           "SELECT acl_roles FROM documents WHERE tenant_id = ? AND doc_id = ?",
@@ -501,6 +529,9 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
             content = excluded.content,
             index_text = excluded.index_text,
             search_tokens = excluded.search_tokens,
+            start_line = excluded.start_line,
+            end_line = excluded.end_line,
+            page_no = excluded.page_no,
             acl_roles = excluded.acl_roles,
             content_hash = excluded.content_hash,
             embedding = excluded.embedding,

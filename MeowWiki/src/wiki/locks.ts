@@ -110,11 +110,21 @@ function resolveCanonicalLockKey(vaultRoot: string): string {
 
 export class CanonicalVaultMutationCoordinator {
   private readonly locks = new Map<string, AsyncMutex>();
+  private readonly maxLocks: number;
+
+  public constructor(options: { maxLocks?: number } = {}) {
+    this.maxLocks = Math.max(16, Math.trunc(options.maxLocks ?? 1000));
+  }
 
   private lockFor(vaultRoot: string): AsyncMutex {
     const canonical = resolveCanonicalLockKey(vaultRoot);
     let lock = this.locks.get(canonical);
     if (!lock) {
+      while (this.locks.size >= this.maxLocks) {
+        const oldest = this.locks.keys().next();
+        if (oldest.done) break;
+        this.locks.delete(oldest.value);
+      }
       lock = new AsyncMutex();
       this.locks.set(canonical, lock);
     }
@@ -128,10 +138,12 @@ export class CanonicalVaultMutationCoordinator {
 
 export class IngestCommitCoordinator {
   private readonly maxConcurrency: number;
+  private readonly maxCommitHistory: number;
   public readonly commit_history: string[] = [];
 
-  public constructor(options: { maxPrepareConcurrency?: number } = {}) {
+  public constructor(options: { maxPrepareConcurrency?: number; maxCommitHistory?: number } = {}) {
     this.maxConcurrency = Math.max(1, Math.trunc(options.maxPrepareConcurrency ?? 6));
+    this.maxCommitHistory = Math.max(64, Math.trunc(options.maxCommitHistory ?? 5000));
   }
 
   public async runBatchIngest(options: {
@@ -164,6 +176,9 @@ export class IngestCommitCoordinator {
     for (const [sid, draft] of prepared) {
       const res = await options.commitFn(sid, draft);
       this.commit_history.push(sid);
+      if (this.commit_history.length > this.maxCommitHistory) {
+        this.commit_history.splice(0, this.commit_history.length - this.maxCommitHistory);
+      }
       committed.push(res);
     }
     return committed;

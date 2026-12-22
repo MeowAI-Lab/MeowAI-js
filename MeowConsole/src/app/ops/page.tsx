@@ -33,6 +33,7 @@ interface OpsHealthPayload {
 export default function OpsControlPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [devPersonaSwitchEnabled, setDevPersonaSwitchEnabled] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [data, setData] = useState<OpsHealthPayload | null>(null);
@@ -51,9 +52,14 @@ export default function OpsControlPage() {
       return;
     }
     if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+      const a = (await authRes.json()) as {
+        principal: ClientPrincipal;
+        csrfToken: string;
+        devPersonaSwitchEnabled?: boolean;
+      };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
       setAuthRequired(false);
     }
     const opsRes = await fetch(`/api/ops/health?${probe ? "probe=1" : "detail=1"}`);
@@ -80,10 +86,15 @@ export default function OpsControlPage() {
         return;
       }
       if (authRes.ok) {
-        const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+        const a = (await authRes.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
         if (active) {
           setPrincipal(a.principal);
           setCsrfToken(a.csrfToken);
+          setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
           setAuthRequired(false);
         }
       }
@@ -103,17 +114,35 @@ export default function OpsControlPage() {
   }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
-    const res = await fetch("/api/auth/persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ persona }),
-    });
-    if (res.ok) {
-      const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(d.principal);
-      setCsrfToken(d.csrfToken);
-      setAuthRequired(false);
-      await loadAll(false);
+    setActionMsg(null);
+    try {
+      const res = await fetch("/api/auth/persona", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
+        },
+        body: JSON.stringify({ persona }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        setPrincipal(d.principal);
+        setCsrfToken(d.csrfToken);
+        setDevPersonaSwitchEnabled(Boolean(d.devPersonaSwitchEnabled));
+        setAuthRequired(false);
+        await loadAll(false);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+        setActionMsg(
+          `[HTTP ${res.status} ${err.error ?? "PERSONA_SWITCH_FAILED"}] ${err.message ?? "切换登录角色失败。"}`,
+        );
+      }
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "切换登录角色时网络异常。");
     }
   }
 
@@ -130,17 +159,25 @@ export default function OpsControlPage() {
 
   async function mutateControl(payload: Record<string, unknown>) {
     setActionMsg(null);
-    const res = await fetch("/api/ops/control", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
-      body: JSON.stringify(payload),
-    });
-    const d = (await res.json()) as { ok?: boolean; error?: string; message?: string };
-    if (!res.ok) {
-      setActionMsg(`[HTTP ${res.status} ${d.error ?? "DENIED"}] ${d.message ?? "无权限或参数非法"}`);
-    } else {
-      setActionMsg("运维止损策略已秒级生效（含挂起中的 HITL 审批重验门禁）。");
-      await loadAll(false);
+    try {
+      const res = await fetch("/api/ops/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
+        body: JSON.stringify(payload),
+      });
+      const d = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        setActionMsg(`[HTTP ${res.status} ${d.error ?? "DENIED"}] ${d.message ?? "无权限或参数非法"}`);
+      } else {
+        setActionMsg("运维止损策略已秒级生效（含挂起中的 HITL 审批重验门禁）。");
+        await loadAll(false);
+      }
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "运维控制请求失败，请检查网络连接。");
     }
   }
 
@@ -149,6 +186,7 @@ export default function OpsControlPage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        devPersonaSwitchEnabled={devPersonaSwitchEnabled}
         onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}

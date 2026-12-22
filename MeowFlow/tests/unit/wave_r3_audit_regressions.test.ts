@@ -218,7 +218,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
     expect(guard.inspectCommand("cat *.env").action).toBe(PolicyAction.ASK);
     expect(guard.inspectCommand("cat .en?").action).toBe(PolicyAction.ASK);
     expect(guard.inspectCommand("cat .[e]nv").action).toBe(PolicyAction.ASK);
-    expect(guard.inspectCommand("cat $'.env'").action).toBe(PolicyAction.ASK);
+    expect(guard.inspectCommand("cat $'.env'").action).toBe(PolicyAction.DENY);
     expect(guard.inspectCommand("F=/etc/passwd; cat $F").action).not.toBe(PolicyAction.ALLOW);
     expect(guard.inspectCommand("F=.env; cat $F").action).toBe(PolicyAction.DENY);
 

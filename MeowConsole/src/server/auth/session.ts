@@ -33,8 +33,8 @@ export type PrincipalResolution =
     }
   | {
       readonly ok: false;
-      readonly status: 401;
-      readonly error: "UNAUTHORIZED";
+      readonly status: 401 | 503;
+      readonly error: "UNAUTHORIZED" | "PRODUCTION_SECRET_REQUIRED";
       readonly message: string;
     };
 
@@ -227,7 +227,13 @@ export function verifySignedSessionToken(token: string | undefined): SessionPrin
   if (parts.length !== 2) return null;
   const [encoded, sigHex] = parts as [string, string];
   if (!/^[0-9a-f]{64}$/i.test(sigHex)) return null;
-  const expected = createHmac("sha256", getSessionSecret()).update(encoded).digest("hex");
+  let secret: string;
+  try {
+    secret = getSessionSecret();
+  } catch {
+    return null;
+  }
+  const expected = createHmac("sha256", secret).update(encoded).digest("hex");
   const a = Buffer.from(sigHex.toLowerCase(), "hex");
   const b = Buffer.from(expected, "hex");
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
@@ -419,6 +425,21 @@ export function verifyMutationSecurity(
 export function resolvePrincipalFromRequest(req: NextRequest): PrincipalResolution {
   const rawCookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
   if (rawCookie) {
+    if (isStrictProductionMode()) {
+      try {
+        getSessionSecret();
+      } catch (err) {
+        return {
+          ok: false,
+          status: 503,
+          error: "PRODUCTION_SECRET_REQUIRED",
+          message:
+            err instanceof Error
+              ? err.message
+              : "MEOWCONSOLE_SESSION_SECRET must be configured in production.",
+        };
+      }
+    }
     const verified = verifySignedSessionToken(rawCookie);
     if (verified) {
       return { ok: true, principal: verified };
@@ -658,30 +679,21 @@ export function buildBackendAuthHeaders(
     }
     case "meowhub": {
       headers["X-Audience"] = "meowhub";
-      if (isAdmin) {
-        const token = requireRuntimeSecret(
-          process.env.MEOWHUB_ADMIN_BEARER_TOKEN ?? process.env.MEOWHUB_ADMIN_TOKEN,
-          {
-            name: "MEOWHUB_ADMIN_BEARER_TOKEN",
-            devDefault: "meowhub-dev-admin-token",
-            minLength: 16,
-          },
-        );
-        headers["Authorization"] = `Bearer ${token}`;
-      } else {
-        const hmacSecret = requireRuntimeSecret(process.env.MEOWHUB_HMAC_SIGNING_SECRET, {
-          name: "MEOWHUB_HMAC_SIGNING_SECRET",
-          devDefault: DEFAULT_MEOWHUB_DEV_HMAC_SECRET,
-          minLength: 32,
-        });
-        const scopedToken = mintSignedCoreBearerToken({
-          secret: hmacSecret,
-          audience: "meowhub",
-          principal,
-          scopes,
-        });
-        headers["Authorization"] = `Bearer ${scopedToken}`;
-      }
+      // P0-05: Always mint a signed `v1.*` Bearer token carrying the caller's actual tenantId (`org_id`),
+      // userId, and roles (including "admin" when present) so admins with tenantId !== "org-default"
+      // never hit 403 CROSS_ORG_ACCESS_DENIED on MeowHub!
+      const hmacSecret = requireRuntimeSecret(process.env.MEOWHUB_HMAC_SIGNING_SECRET, {
+        name: "MEOWHUB_HMAC_SIGNING_SECRET",
+        devDefault: DEFAULT_MEOWHUB_DEV_HMAC_SECRET,
+        minLength: 32,
+      });
+      const scopedToken = mintSignedCoreBearerToken({
+        secret: hmacSecret,
+        audience: "meowhub",
+        principal,
+        scopes,
+      });
+      headers["Authorization"] = `Bearer ${scopedToken}`;
       break;
     }
     case "agui_external":

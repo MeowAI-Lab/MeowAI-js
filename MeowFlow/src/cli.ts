@@ -24,9 +24,15 @@ function installShutdownSignals(cleanup: () => Promise<void>): void {
   const handler = (sig: NodeJS.Signals): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void cleanup().finally(() => {
-      process.exit(sig === "SIGINT" ? 130 : 0);
-    });
+    void cleanup()
+      .catch((err) => {
+        process.stderr.write(
+          `MeowFlow shutdown error: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      })
+      .finally(() => {
+        process.exit(sig === "SIGINT" ? 130 : 0);
+      });
   };
   process.once("SIGINT", handler);
   process.once("SIGTERM", handler);
@@ -180,8 +186,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const service = createMcpStdioService(parsed.sqlitePath);
     const mcp = buildMcpServer(service);
     installShutdownSignals(async () => {
-      await mcp.close();
-      await service.aclose();
+      try {
+        await mcp.close();
+      } finally {
+        await service.aclose();
+      }
     });
     const transport = new StdioServerTransport();
     await mcp.connect(transport);

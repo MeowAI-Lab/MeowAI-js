@@ -62,6 +62,9 @@ export class ActivityHeartbeatTracker {
       cursor,
       recorded_at_utc: this.clock.nowUtc(),
     });
+    if (this.heartbeats.length >= 10_000) {
+      this.heartbeats.shift();
+    }
     this.heartbeats.push(entry);
     return entry;
   }
@@ -289,6 +292,10 @@ export class TemporalDurableRuntime implements DurableExecutionBackend {
             .map(([step, delta]) => [step, structuredClone(delta)]),
         );
       }
+    }
+    const srcMarkers = this.patches.get(options.sourceThreadId);
+    if (srcMarkers && srcMarkers.size > 0) {
+      this.patches.set(options.targetThreadId, new Set(srcMarkers));
     }
     return copied[copied.length - 1]!.checkpoint_id;
   }

@@ -78,9 +78,11 @@ export class WebRtcSidebandGateway {
 
   public readonly stun_url: string;
   private readonly _active_calls = new Map<string, WebRtcOfferResult>();
+  private readonly _max_active_calls: number;
 
-  public constructor(stunUrl = "stun:stun.l.google.com:19302") {
+  public constructor(stunUrl = "stun:stun.l.google.com:19302", maxActiveCalls = 2_048) {
     this.stun_url = stunUrl;
+    this._max_active_calls = Math.max(16, maxActiveCalls);
   }
 
   /** Validate browser SDP offer and synthesize isolated Answer + sideband metadata. */
@@ -145,6 +147,17 @@ export class WebRtcSidebandGateway {
       sideband_isolated: true,
       allowed_client_events: Array.from(WebRtcSidebandGateway.ALLOWED_DATACHANNEL_EVENTS),
     };
+    // Close any prior WebRTC call for this session before registering the new offer
+    for (const [existingCallId, existing] of this._active_calls.entries()) {
+      if (existing.session_id === input.session_id) {
+        this._active_calls.delete(existingCallId);
+      }
+    }
+    while (this._active_calls.size >= this._max_active_calls) {
+      const oldestCallId = this._active_calls.keys().next().value;
+      if (oldestCallId === undefined) break;
+      this._active_calls.delete(oldestCallId);
+    }
     this._active_calls.set(callId, result);
     return result;
   }

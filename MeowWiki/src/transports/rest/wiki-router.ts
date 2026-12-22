@@ -14,6 +14,7 @@ import type { RequestContext } from "../../domain/context.js";
 import { MeowWikiError } from "../../domain/errors.js";
 import { SignedReceiptSchema } from "../../security/approval.js";
 import { SAFE_BIZ_DATE_RE } from "../../wiki/dreaming.js";
+import { deriveConservativeCallerAcl, intersectAclRoleSets } from "../../wiki/ingest.js";
 import {
   createRawSource,
   frontmatterToYamlDict,
@@ -105,6 +106,7 @@ const WikiDreamPayloadSchema = z
     session_notes: z.array(z.string()).optional().default([]),
     biz_date: z.string().regex(SAFE_BIZ_DATE_RE, "biz_date must be YYYY-MM-DD").nullable().optional().default(null),
     dry_run: z.boolean().optional().default(true),
+    acl_roles: z.array(z.string().min(1)).nullable().optional().default(null),
   })
   .strict();
 
@@ -145,6 +147,7 @@ const WikiRawSessionPayloadSchema = z
     thread_polluted: z.boolean().optional().default(false),
     verifier_passed: z.boolean(),
     origin: z.string().min(1).max(128).optional().default("external_agent"),
+    acl_roles: z.array(z.string().min(1)).nullable().optional().default(null),
   })
   .strict();
 
@@ -329,7 +332,7 @@ export function registerWikiRestRoutes(
 
   app.get("/v1/wiki/log", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    const limit = queryInt(req, "limit", 50);
+    const limit = Math.max(1, Math.min(500, queryInt(req, "limit", 50)));
     return { log_markdown: await wikiService.store.renderLogMd(ctx, { limit }) };
   });
 
@@ -517,7 +520,7 @@ export function registerWikiRestRoutes(
         throw err;
       }
       if (err instanceof Error && err.message.toLowerCase().includes("not found")) {
-        return reply.code(404).send({ detail: err.message });
+        return reply.code(404).send({ detail: "Wiki page not found or access denied." });
       }
       throw err;
     }
@@ -590,6 +593,7 @@ export function registerWikiRestRoutes(
       sessionNotes: body.session_notes,
       bizDate: body.biz_date,
       dryRun: body.dry_run,
+      aclRoles: body.acl_roles,
     });
   });
 
@@ -679,6 +683,7 @@ export function registerWikiRestRoutes(
     });
     const sessionId = body.session_id;
     const title = body.title ?? `Postmortem ${sessionId}`;
+    const resolvedAclRoles = deriveConservativeCallerAcl(ctx, body.acl_roles);
     const raw = createRawSource({
       source_id: `session_${sessionId}`,
       tenant_id: ctx.tenant_id,
@@ -686,7 +691,7 @@ export function registerWikiRestRoutes(
       rel_path: `raw/sessions/${safeUtf8Filename(sessionId, { suffix: ".md" })}`,
       category: "postmortem",
       content: body.content,
-      acl_roles: ctx.acl_roles,
+      acl_roles: resolvedAclRoles,
     });
     const res = await wikiService.ingest_engine.ingestSource(ctx, raw);
     return { accepted: true, session_id: sessionId, ingest: res };
@@ -706,19 +711,33 @@ export function registerWikiRestRoutes(
     }
     const body = WikiRevisionRollbackPayloadSchema.parse(req.body ?? {});
     const slug = body.slug;
+    const current = await wikiService.store.getPage(ctx, slug);
+    if (!current || !ctx.canAccessRoles(new Set(current.frontmatter.acl_roles))) {
+      return reply.code(404).send({ detail: `Wiki page '${slug}' not found.` });
+    }
     const revs = await wikiService.store.listRevisions(ctx, slug);
     const target = revs.find((r) => r.version === version);
     if (!target) {
       return reply.code(404).send({ detail: `Revision v${version} not found for '${slug}'.` });
     }
-    const current = await wikiService.store.getPage(ctx, slug);
-    if (!current) {
-      return reply.code(404).send({ detail: `Wiki page '${slug}' not found.` });
-    }
     const [targetFm, targetBody] = parseWikiMarkdown(target.markdown);
+    if (!ctx.canAccessRoles(new Set(targetFm.acl_roles))) {
+      return reply.code(403).send({ detail: "Caller lacks ACL permission for target revision." });
+    }
+    const conservativeAcl = intersectAclRoleSets([
+      new Set(targetFm.acl_roles),
+      new Set(current.frontmatter.acl_roles),
+    ]);
     const restoredFm = {
       ...current.frontmatter,
+      title: targetFm.title,
       summary: targetFm.summary,
+      tags: [...targetFm.tags],
+      aliases: [...targetFm.aliases],
+      sources: [...targetFm.sources],
+      status: targetFm.status,
+      confidence: targetFm.confidence,
+      acl_roles: conservativeAcl,
     };
     const candidateMd = renderWikiMarkdown(restoredFm, targetBody);
     const restored = {

@@ -47,6 +47,9 @@ export class RequestContext {
   }
 
   public canAccessRoles(requiredRoles: ReadonlySet<string> | Iterable<string>): boolean {
+    if (this.acl_roles.has("admin")) {
+      return true;
+    }
     const reqSet = requiredRoles instanceof Set ? requiredRoles : new Set(requiredRoles);
     if (reqSet.size === 0 || reqSet.has("public")) {
       return true;

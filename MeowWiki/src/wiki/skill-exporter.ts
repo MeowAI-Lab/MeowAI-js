@@ -213,7 +213,7 @@ ${navRows || "| *(empty)* | - | 0.0 | No pages compiled yet |"}
 
   for (const page of pages) {
     const relSlug = page.frontmatter.slug.replace(/^\/+|\/+$/g, "");
-    if (relSlug.includes("..") || relSlug.startsWith("/")) {
+    if (relSlug.includes("..") || relSlug.includes("\\") || relSlug.startsWith("/")) {
       continue;
     }
     entries.push({ name: `references/wiki/${relSlug}.md`, content: page.markdown });

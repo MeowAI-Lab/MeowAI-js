@@ -10,6 +10,7 @@ export class RuntimeControlPlane {
   public kill_switch_level: StandardKillSwitchLevel = StandardKillSwitchLevel.NORMAL;
   public kill_switch_reason = "";
   public readonly shedded_tools = new Set<string>();
+  private readonly laneShedTools = new Set<string>();
   public forced_fallback_model: string | null = null;
   public force_human_escalation = false;
 
@@ -21,8 +22,7 @@ export class RuntimeControlPlane {
     if (active) {
       this.kill_switch_level = StandardKillSwitchLevel.GLOBAL_KILL;
     } else if (this.kill_switch_level === StandardKillSwitchLevel.GLOBAL_KILL) {
-      this.kill_switch_level = StandardKillSwitchLevel.NORMAL;
-      this.kill_switch_reason = "";
+      this.setKillSwitchLevel(StandardKillSwitchLevel.NORMAL, "");
     }
   }
 
@@ -33,10 +33,32 @@ export class RuntimeControlPlane {
     );
   }
 
-  public setKillSwitchLevel(level: StandardKillSwitchLevel, reason = ""): void {
+  public setKillSwitchLevel(
+    level: StandardKillSwitchLevel,
+    reason = "",
+    options: { shedLanes?: readonly string[] | null } = {},
+  ): void {
     this.kill_switch_level = level;
     this.kill_switch_reason =
       level === StandardKillSwitchLevel.NORMAL ? "" : reason || level;
+    if (level === StandardKillSwitchLevel.NORMAL) {
+      for (const tool of this.laneShedTools) {
+        this.shedded_tools.delete(tool);
+      }
+      this.laneShedTools.clear();
+    } else if (level === StandardKillSwitchLevel.TOOL_SHEDDING && options.shedLanes) {
+      for (const tool of this.laneShedTools) {
+        this.shedded_tools.delete(tool);
+      }
+      this.laneShedTools.clear();
+      for (const rawLane of options.shedLanes) {
+        const lane = rawLane.trim();
+        if (lane) {
+          this.shedTool(lane);
+          this.laneShedTools.add(lane);
+        }
+      }
+    }
   }
 
   public activateKillSwitch(reason: string): void {

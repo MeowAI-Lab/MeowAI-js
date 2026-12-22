@@ -50,7 +50,7 @@ export interface LegalScriptCheckResult {
 export class LegalComplianceSpeechStore {
   public static readonly RISKY_PROMISE_PATTERNS: readonly RegExp[] = [
     /(?:私下返点|免审批|口头承诺|无条件退款|包过|保本|100%保证|绝对收益)/,
-    /(?:[一二三四五六八九十\d.]+折|免费赠送|私下优惠)/,
+    /(?:[一二三四五六七八九十\d.]+折|免费赠送|私下优惠)/,
   ];
 
   public static readonly STATIC_SAFE_FALLBACK =

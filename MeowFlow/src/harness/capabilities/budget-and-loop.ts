@@ -8,6 +8,7 @@ import {
   ApprovalRequiredError,
   BudgetExceededError,
   LoopDetectedError,
+  TransientInfraError,
   UnpricedModelError,
 } from "../../domain/errors.js";
 import {
@@ -95,11 +96,26 @@ export class ModelPricingRegistry {
   }
 
   public get(model: string): ModelPrice {
-    const price = this.prices.get(model);
-    if (!price) {
-      throw new UnpricedModelError(model);
+    const exact = this.prices.get(model);
+    if (exact) {
+      return exact;
     }
-    return price;
+    const norm = model.trim().toLowerCase();
+    const base = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
+    // Match dated snapshot names (e.g. "gpt-4o-mini-2024-07-18" -> "gpt-4o-mini") by longest prefix.
+    let bestKey = "";
+    let bestPrice: ModelPrice | null = null;
+    for (const [key, price] of this.prices.entries()) {
+      const lowKey = key.toLowerCase();
+      if (base.startsWith(`${lowKey}-`) && lowKey.length > bestKey.length) {
+        bestKey = lowKey;
+        bestPrice = price;
+      }
+    }
+    if (bestPrice !== null) {
+      return bestPrice;
+    }
+    throw new UnpricedModelError(model);
   }
 
   public static default(): ModelPricingRegistry {
@@ -121,6 +137,31 @@ export class ModelPricingRegistry {
       "fallback-frontier": frontier,
       "small-default": small,
       "mock-small": small,
+      "gpt-4o-mini": new ModelPrice({
+        inputPerM: Rational.of(15, 100),
+        outputPerM: Rational.of(6, 10),
+        cacheReadPerM: Rational.of(75, 1000),
+        cacheWritePerM: Rational.of(15, 100),
+      }),
+      "gpt-4o": new ModelPrice({
+        inputPerM: Rational.of(25, 10),
+        outputPerM: Rational.of(10, 1),
+        cacheReadPerM: Rational.of(125, 100),
+        cacheWritePerM: Rational.of(25, 10),
+      }),
+      "gpt-5-mini": new ModelPrice({
+        inputPerM: Rational.of(25, 100),
+        outputPerM: Rational.of(2, 1),
+        cacheReadPerM: Rational.of(25, 1000),
+        cacheWritePerM: Rational.of(25, 100),
+      }),
+      "gpt-5": new ModelPrice({
+        inputPerM: Rational.of(125, 100),
+        outputPerM: Rational.of(10, 1),
+        cacheReadPerM: Rational.of(125, 1000),
+        cacheWritePerM: Rational.of(125, 100),
+      }),
+      "claude-3-5-sonnet": frontier,
       "system1-jev": new ModelPrice({
         inputPerM: Rational.of(42, 1000),
         outputPerM: Rational.ZERO,
@@ -561,6 +602,17 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     try {
       response = await callNext(ctx, request);
     } catch (err) {
+      // Local rate-limiter 429 occurred before any upstream LLM call: release reservation cleanly instead of locking budget!
+      if (
+        err instanceof TransientInfraError &&
+        (err.error_code === "RPM_LIMIT" || err.error_code === "TPM_LIMIT")
+      ) {
+        await this.controller.store.settle({
+          reservationId: reservation.reservation_id,
+          actualUsd: Rational.ZERO,
+        });
+        throw err;
+      }
       const name = err instanceof Error ? err.name : "Error";
       const msg = err instanceof Error ? err.message : String(err);
       await this.controller.blockFailClosed({
@@ -582,12 +634,23 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     }
 
     const billedModel = response.model || request.model;
-    const actual = await this.controller.postCallSettle({
-      reservation,
-      usage: response.usage,
-      actualModel: billedModel,
-      isBatch: Boolean(request.metadata["is_batch"]),
-    });
+    let actual: Rational;
+    try {
+      actual = await this.controller.postCallSettle({
+        reservation,
+        usage: response.usage,
+        actualModel: billedModel,
+        isBatch: Boolean(request.metadata["is_batch"]),
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "Error";
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.controller.blockFailClosed({
+        reservation,
+        reason: `Post-call settlement failed (${name}): ${msg}`,
+      });
+      throw err;
+    }
     ctx.emitEvent("budget_settled", {
       model: billedModel,
       actual_usd: actual.toString(),

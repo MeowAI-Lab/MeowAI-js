@@ -4,7 +4,7 @@
 
 import { DEFAULT_TENANT_ID } from "../data/index.js";
 import { RequestContext } from "../domain/context.js";
-import { OptimisticLockConflictError } from "../domain/errors.js";
+import { OptimisticLockConflictError, WikiPageNotFoundError } from "../domain/errors.js";
 import type { Document } from "../domain/models.js";
 import {
   ApprovalManager,
@@ -20,14 +20,17 @@ import { WikiLinter } from "./linter.js";
 import {
   assertHumanLockedBlocksIntact,
   createRawSource,
+  createWikiLogEntry,
   createWikiPageRecord,
   createWikiReviewItem,
   splitLines,
 } from "./models.js";
 import { WikiQueryEngine, type WikiQueryResponse } from "./query-engine.js";
+import { safeUtf8Filename } from "./raw-store.js";
 import { WikiSearchEngine } from "./search.js";
 import { SQLiteWikiStore } from "./store.js";
 import { ObsidianVaultSync } from "./vault.js";
+import { verifyRewriteQuality, verifyTableRowPreservation } from "./write-guards.js";
 
 export interface WikiContinuationEntry {
   readonly tenantId: string;
@@ -122,7 +125,7 @@ export class WikiService {
         source_id: doc.doc_id,
         tenant_id: doc.tenant_id,
         title: doc.title,
-        rel_path: `raw/sources/${doc.doc_id}.md`,
+        rel_path: `raw/sources/${safeUtf8Filename(doc.doc_id, { suffix: ".md" })}`,
         category: doc.category,
         content: doc.content,
         acl_roles: doc.acl_roles,
@@ -145,11 +148,16 @@ export class WikiService {
     this.control_plane.assertToolAvailable("wiki_propose_edit");
     const page = await this.store.getPage(ctx, options.slug);
     if (!page) {
-      throw new Error(`Wiki page '${options.slug}' not found or access denied.`);
+      throw new WikiPageNotFoundError(options.slug);
     }
     if (page.frontmatter.version !== options.expectedVersion) {
       throw new OptimisticLockConflictError(
         `Wiki page '${options.slug}' version conflict: expected ${options.expectedVersion}, actual ${page.frontmatter.version}.`,
+      );
+    }
+    if (page.frontmatter.locked_by_human) {
+      throw new OptimisticLockConflictError(
+        `Wiki page '${options.slug}' is locked_by_human=true; human override required.`,
       );
     }
 
@@ -209,6 +217,11 @@ export class WikiService {
         );
         reviewId = review.review_id;
       }
+      while (this.proposalReviewIds.size >= 2000) {
+        const oldest = this.proposalReviewIds.keys().next();
+        if (oldest.done) break;
+        this.proposalReviewIds.delete(oldest.value);
+      }
       this.proposalReviewIds.set(reviewCacheKey, reviewId);
     }
 
@@ -253,8 +266,16 @@ export class WikiService {
     const reason = String(ticket.payload["reason"] ?? "approved_edit");
     const page = await this.store.getPage(ctx, slug);
     if (!page) {
-      throw new Error(`Wiki page '${slug}' not found.`);
+      throw new WikiPageNotFoundError(slug);
     }
+    verifyTableRowPreservation({
+      existingMarkdown: page.body,
+      candidateMarkdown: patchBody,
+    });
+    verifyRewriteQuality({
+      candidateText: patchBody,
+      sourceInputChars: Math.max(page.body.length, patchBody.length),
+    });
     const updated = createWikiPageRecord({ frontmatter: page.frontmatter, body: patchBody });
     const saved = await this.store.savePage(updated, {
       expectedVersion: ticket.expected_version,
@@ -262,10 +283,39 @@ export class WikiService {
       authorId: ctx.user_id,
       callerCtx: ctx,
     });
+
+    const reviewCacheKey = `${ctx.tenant_id}\0${ticket.ticket_id}`;
+    let reviewId = this.proposalReviewIds.get(reviewCacheKey);
+    if (!reviewId) {
+      const openReviews = await this.store.listReviews(ctx, { status: "open" });
+      const matched = openReviews.find(
+        (r) =>
+          r.kind === "edit_proposal" &&
+          r.slug === slug &&
+          r.summary.includes(`(${ticket.ticket_id})`),
+      );
+      reviewId = matched?.review_id;
+    }
+    if (reviewId) {
+      await this.store.resolveReview(ctx, reviewId, { status: "resolved" });
+      this.proposalReviewIds.delete(reviewCacheKey);
+    }
+
+    await this.store.appendLog(
+      createWikiLogEntry({
+        tenant_id: ctx.tenant_id,
+        operation: "edit",
+        summary: `Applied L2 approved edit (${ticket.ticket_id}) to '${saved.frontmatter.slug}' -> v${saved.frontmatter.version}`,
+        affected_slugs: [saved.frontmatter.slug],
+        acl_roles: saved.frontmatter.acl_roles,
+      }),
+    );
+
     return {
       applied: true,
       slug: saved.frontmatter.slug,
       new_version: saved.frontmatter.version,
+      resolved_review_id: reviewId ?? null,
     };
   }
 

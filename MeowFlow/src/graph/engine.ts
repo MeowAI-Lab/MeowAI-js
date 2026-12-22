@@ -21,7 +21,16 @@ import {
   TimeTravelGuard,
   ZeroSideEffectGateViolationError,
 } from "./hitl.js";
-import { DeltaChannel, type DeltaSnapshot, type StateSchema } from "./state.js";
+import { DeltaChannel, type DeltaSnapshot, Overwrite, type StateSchema } from "./state.js";
+
+class SubgraphAbortedSignal extends Error {
+  public constructor() {
+    super("Subgraph execution aborted");
+    this.name = "SubgraphAbortedSignal";
+  }
+}
+
+const MAX_GRAPH_THREAD_LOCKS = 10_000;
 
 export const START = "__start__";
 export const END = "__end__";
@@ -104,6 +113,10 @@ export class NodeContext {
   private readonly steerQueue: string[];
   private readonly events: RunEvent[];
   private sideEffectsInNode = 0;
+
+  public get steer_queue(): string[] {
+    return this.steerQueue;
+  }
 
   public constructor(options: {
     threadId: string;
@@ -334,13 +347,24 @@ export class StateGraph {
     },
   ): this {
     const runSubgraph: NodeFn = async (state, ctx) => {
-      const subThread = `${ctx.thread_id}::sub::${name}::${ctx.step}`;
+      const subThread = `${ctx.thread_id}::sub::${name}::${ctx.task_id}`;
       let subResult: GraphRunResult;
       if (ctx.resume_command !== null) {
-        subResult = await subgraph.aresume(ctx.resume_command, { threadId: subThread });
+        subResult = await subgraph.aresume(ctx.resume_command, {
+          threadId: subThread,
+          signal: ctx.signal,
+          steerQueue: ctx.steer_queue,
+        });
       } else {
         const childInput = options.inputMapper(structuredClone(state));
-        subResult = await subgraph.ainvoke(childInput, { threadId: subThread });
+        subResult = await subgraph.ainvoke(childInput, {
+          threadId: subThread,
+          signal: ctx.signal,
+          steerQueue: ctx.steer_queue,
+        });
+      }
+      if (subResult.status === "aborted") {
+        throw new SubgraphAbortedSignal();
       }
       // FLOW-03: Never swallow child HITL interrupt; propagate InterruptSignal to parent graph!
       if (subResult.status === "interrupted" && subResult.pending_interrupt !== null) {
@@ -444,6 +468,12 @@ export class CompiledGraph {
   private getLock(threadId: string): AsyncMutex {
     let lock = this.threadLocks.get(threadId);
     if (!lock) {
+      if (this.threadLocks.size >= MAX_GRAPH_THREAD_LOCKS) {
+        const oldest = this.threadLocks.keys().next().value;
+        if (oldest !== undefined && !this.activeRuns.has(oldest)) {
+          this.threadLocks.delete(oldest);
+        }
+      }
       lock = new AsyncMutex();
       this.threadLocks.set(threadId, lock);
     }
@@ -453,6 +483,12 @@ export class CompiledGraph {
   private getAdmissionLock(threadId: string): AsyncMutex {
     let lock = this.admissionLocks.get(threadId);
     if (!lock) {
+      if (this.admissionLocks.size >= MAX_GRAPH_THREAD_LOCKS) {
+        const oldest = this.admissionLocks.keys().next().value;
+        if (oldest !== undefined && !this.activeRuns.has(oldest)) {
+          this.admissionLocks.delete(oldest);
+        }
+      }
       lock = new AsyncMutex();
       this.admissionLocks.set(threadId, lock);
     }
@@ -983,6 +1019,25 @@ export class CompiledGraph {
         latest.pending_interrupt["sibling_gotos"],
       );
 
+      const preReservedActive = await this.getAdmissionLock(options.threadId).runExclusive(
+        async () => {
+          const running = this.activeRuns.get(options.threadId);
+          if (running !== undefined) {
+            throw new WorkflowBlockedError(
+              `Double texting rejected: thread '${options.threadId}' is actively running.`,
+            );
+          }
+          const reserved: ActiveThreadRun = {
+            run_id: this.env.id_gen.nextId("run"),
+            cancel_event: new AsyncEvent(),
+            done_event: new AsyncEvent(),
+            rollback_checkpoint_id: latest.checkpoint_id,
+          };
+          this.activeRuns.set(options.threadId, reserved);
+          return reserved;
+        },
+      );
+
       return this.executeLoop({
         threadId: options.threadId,
         ownerId,
@@ -994,6 +1049,7 @@ export class CompiledGraph {
         resumeCommand,
         resumeTargetTaskId: matchedTaskId,
         recoverCheckpointId: null,
+        preReservedActive,
         carriedCompletedNodes: siblingCompleted,
         carriedGotos: siblingGotos,
         carriedPendingInterrupts: otherPendingInterrupts,
@@ -1016,6 +1072,7 @@ export class CompiledGraph {
     const recursionLimit = options.recursionLimit ?? 25;
     return this.getLock(options.threadId).runExclusive(async () => {
       const [blocked] = await this.runtime.isLineageBlocked({ threadId: options.threadId });
+      this.effect_ledger.assertSafeToAdvance(options.threadId);
       const record = await this.runtime.loadCheckpointRecord({
         threadId: options.threadId,
         checkpointId: options.checkpointId,
@@ -1038,19 +1095,40 @@ export class CompiledGraph {
         for (const [k, v] of Object.entries(options.statePatch)) writes[k] = [v];
         state = this.schema.applyWrites(state, writes);
       }
+      const deserializedTasks = CompiledGraph.deserializeTasks(record);
       const startTasks: ScheduledTask[] =
-        record.next_nodes.length > 0
-          ? record.next_nodes.map((n) => ({
-              task_id: `step${record.step + 1}:${n}`,
-              node_name: n,
-              send_payload: null,
-            }))
-          : this.resolveNextTasks({
-              completedNodes: [START],
-              explicitGotos: [],
-              state,
-              step: record.step + 1,
-            });
+        deserializedTasks.length > 0
+          ? deserializedTasks
+          : record.next_nodes.length > 0
+            ? record.next_nodes.map((n) => ({
+                task_id: `step${record.step + 1}:${n}`,
+                node_name: n,
+                send_payload: null,
+              }))
+            : this.resolveNextTasks({
+                completedNodes: [START],
+                explicitGotos: [],
+                state,
+                step: record.step + 1,
+              });
+      const preReservedActive = await this.getAdmissionLock(options.threadId).runExclusive(
+        async () => {
+          const running = this.activeRuns.get(options.threadId);
+          if (running !== undefined) {
+            throw new WorkflowBlockedError(
+              `Double texting rejected: thread '${options.threadId}' is actively running.`,
+            );
+          }
+          const reserved: ActiveThreadRun = {
+            run_id: this.env.id_gen.nextId("run"),
+            cancel_event: new AsyncEvent(),
+            done_event: new AsyncEvent(),
+            rollback_checkpoint_id: record.checkpoint_id,
+          };
+          this.activeRuns.set(options.threadId, reserved);
+          return reserved;
+        },
+      );
       return this.executeLoop({
         threadId: options.threadId,
         ownerId,
@@ -1061,6 +1139,7 @@ export class CompiledGraph {
         recursionLimit,
         resumeCommand: null,
         recoverCheckpointId: null,
+        preReservedActive,
         initialBaseSnapshots: this.extractBaseSnapshots(record),
       });
     });
@@ -1165,6 +1244,24 @@ export class CompiledGraph {
           scheduledTasks: tasks,
         });
       }
+
+      const pendingDeltaWrites: Record<string, unknown[]> = {};
+      const mergeIntoPendingDeltas = (stepDeltas: Record<string, unknown[]>): void => {
+        for (const [chName, items] of Object.entries(stepDeltas)) {
+          if (items.length === 0) continue;
+          const bucket = pendingDeltaWrites[chName] ?? [];
+          bucket.push(...items);
+          pendingDeltaWrites[chName] = bucket;
+        }
+      };
+      const drainPendingDeltas = (): Record<string, unknown[]> => {
+        const snapshot: Record<string, unknown[]> = {};
+        for (const [chName, items] of Object.entries(pendingDeltaWrites)) {
+          snapshot[chName] = items;
+          delete pendingDeltaWrites[chName];
+        }
+        return snapshot;
+      };
 
       while (tasks.length > 0) {
         if (active.cancel_event.isSet() || options.signal?.aborted) {
@@ -1293,6 +1390,7 @@ export class CompiledGraph {
         const settled = await Promise.allSettled(tasks.map((t) => runSingle(t)));
 
         const interruptHits: Array<[ScheduledTask, InterruptSignal]> = [];
+        let subgraphAborted = false;
         let firstError: unknown = null;
         const writesByChannel: Record<string, unknown[]> = {};
         const deltaWrites: Record<string, unknown[]> = {};
@@ -1305,6 +1403,8 @@ export class CompiledGraph {
           if (outcome.status === "rejected") {
             if (outcome.reason instanceof InterruptSignal) {
               interruptHits.push([taskObj, outcome.reason]);
+            } else if (outcome.reason instanceof SubgraphAbortedSignal) {
+              subgraphAborted = true;
             } else if (firstError === null) {
               firstError = outcome.reason;
             }
@@ -1317,9 +1417,13 @@ export class CompiledGraph {
               bucket.push(val);
               writesByChannel[chName] = bucket;
               if (this.schema.channels[chName] instanceof DeltaChannel) {
-                const batch = Array.isArray(val) ? val : [val];
                 const dBucket = deltaWrites[chName] ?? [];
-                dBucket.push(...batch);
+                if (val instanceof Overwrite) {
+                  dBucket.push({ __overwrite__: true, value: structuredClone(val.value) });
+                } else {
+                  const batch = Array.isArray(val) ? val : [val];
+                  dBucket.push(...batch);
+                }
                 deltaWrites[chName] = dBucket;
               }
             }
@@ -1330,7 +1434,7 @@ export class CompiledGraph {
           throw firstError;
         }
 
-        if (active.cancel_event.isSet() || options.signal?.aborted) {
+        if (subgraphAborted || active.cancel_event.isSet() || options.signal?.aborted) {
           const abortedState =
             Object.keys(writesByChannel).length > 0
               ? this.schema.applyWrites(state, writesByChannel)
@@ -1408,6 +1512,7 @@ export class CompiledGraph {
           };
           pendingCarriedInterrupts = [];
           pendingCarriedDeferredTasks = [];
+          mergeIntoPendingDeltas(deltaWrites);
           await this.persistCheckpoint({
             threadId: options.threadId,
             checkpointId: interruptCp,
@@ -1417,7 +1522,7 @@ export class CompiledGraph {
             nextNodes: allRemainingTasks.map((t) => t.node_name),
             pendingInterrupt: pendingInt,
             generation,
-            deltaWrites,
+            deltaWrites: drainPendingDeltas(),
             baseSnapshots,
             scheduledTasks: allRemainingTasks,
           });
@@ -1460,6 +1565,7 @@ export class CompiledGraph {
         });
         state = this.schema.finalizeSuperstep(state);
 
+        mergeIntoPendingDeltas(deltaWrites);
         const nextCpId = this.env.id_gen.nextId("cp");
         if (this.durability !== DurabilityMode.EXIT || nextTasks.length === 0) {
           await this.persistCheckpoint({
@@ -1471,7 +1577,7 @@ export class CompiledGraph {
             nextNodes: nextTasks.map((t) => t.node_name),
             pendingInterrupt: null,
             generation,
-            deltaWrites,
+            deltaWrites: drainPendingDeltas(),
             baseSnapshots,
             scheduledTasks: nextTasks,
           });

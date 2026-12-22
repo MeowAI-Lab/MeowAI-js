@@ -47,7 +47,7 @@ import {
   createToolCall,
   createToolResult,
 } from "../domain/models.js";
-import { DeterministicEnv } from "../domain/ports.js";
+import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
 import {
   type LLMGenerateOptions,
   type LLMProviderProtocol,
@@ -101,6 +101,7 @@ interface PendingApprovalTicket {
   readonly run_id: string;
   readonly tenant_id: string;
   readonly initiator_user_id: string;
+  readonly tool_name: string;
   readonly action_digest: string;
   resolved: boolean;
 }
@@ -630,7 +631,13 @@ export class OAuthConfig {
   }
 }
 
-export type ResumeDecision = "approve" | "approved" | "reject" | "rejected" | "respond";
+export type ResumeDecision =
+  | "approve"
+  | "approved"
+  | "edit_and_approve"
+  | "reject"
+  | "rejected"
+  | "respond";
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
   if (!map.has(key) && map.size >= maxSize) {
@@ -811,17 +818,20 @@ export class MeowHarnessService {
     this.db = conn;
 
     for (const row of conn
-      .prepare("SELECT payload FROM harness_sessions")
+      .prepare("SELECT payload FROM harness_sessions ORDER BY rowid ASC")
       .all() as Array<Record<string, unknown>>) {
       const sess = deserializeSessionView(String(row["payload"]));
       setBoundedMap(this.sessions, sess.session_id, sess, this.maxSessions);
     }
     for (const row of conn
-      .prepare("SELECT payload FROM harness_runs")
+      .prepare("SELECT payload FROM harness_runs ORDER BY rowid ASC")
       .all() as Array<Record<string, unknown>>) {
       const rv = JSON.parse(String(row["payload"])) as RunView;
       setBoundedMap(this.runs, rv.run_id, rv, this.maxRuns);
       if (rv.status === "requires_action" && rv.pending_ticket_id) {
+        const inferredTool = rv.pending_ticket_id.startsWith("apv_")
+          ? rv.pending_ticket_id.slice(4)
+          : rv.pending_ticket_id;
         setBoundedMap(
           this.pendingTickets,
           rv.run_id,
@@ -830,6 +840,7 @@ export class MeowHarnessService {
             run_id: rv.run_id,
             tenant_id: rv.tenant_id,
             initiator_user_id: rv.initiator_user_id ?? "",
+            tool_name: inferredTool,
             action_digest: rv.pending_action_digest ?? "",
             resolved: false,
           },
@@ -867,6 +878,11 @@ export class MeowHarnessService {
           "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
       )
       .run(sess.session_id, serializeSessionView(sess));
+    this.db
+      .prepare(
+        "DELETE FROM harness_sessions WHERE rowid NOT IN (SELECT rowid FROM harness_sessions ORDER BY rowid DESC LIMIT ?)",
+      )
+      .run(this.maxSessions);
   }
 
   private saveRun(rv: RunView): void {
@@ -877,6 +893,11 @@ export class MeowHarnessService {
           "ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
       )
       .run(rv.run_id, JSON.stringify(rv));
+    this.db
+      .prepare(
+        "DELETE FROM harness_runs WHERE rowid NOT IN (SELECT rowid FROM harness_runs ORDER BY rowid DESC LIMIT ?)",
+      )
+      .run(this.maxRuns);
   }
 
   private saveEvent(ev: RunEvent): void {
@@ -954,6 +975,7 @@ export class MeowHarnessService {
       principal: options.principal,
       sessionId: sid,
       maxSteps: 6,
+      priorMessages: sess.messages,
     });
 
     let rid = loopRes.run_id;
@@ -985,12 +1007,28 @@ export class MeowHarnessService {
         ? String(approvalEvent.payload["action_digest"] ?? "")
         : null;
 
+    const pendingToolName =
+      loopRes.stop_reason === StopReason.REQUIRES_ACTION && approvalEvent
+        ? String(
+            approvalEvent.payload["tool_name"] ??
+              (pendingTicketId?.startsWith("apv_") ? pendingTicketId.slice(4) : pendingTicketId ?? ""),
+          )
+        : "";
+
+    const isFailedStop =
+      loopRes.stop_reason === StopReason.BUDGET_EXCEEDED ||
+      loopRes.stop_reason === StopReason.LOOP_DETECTED ||
+      loopRes.stop_reason === StopReason.VERIFIER_LIMIT ||
+      loopRes.stop_reason === StopReason.REFUSAL;
+
     const status: RunStatus =
       loopRes.stop_reason === StopReason.ABORTED
         ? "aborted"
         : loopRes.stop_reason === StopReason.REQUIRES_ACTION
           ? "requires_action"
-          : "completed";
+          : isFailedStop
+            ? "failed"
+            : "completed";
 
     const rv: RunView = {
       run_id: rid,
@@ -1015,6 +1053,7 @@ export class MeowHarnessService {
           run_id: rid,
           tenant_id: options.principal.tenant_id,
           initiator_user_id: options.principal.user_id,
+          tool_name: pendingToolName,
           action_digest: pendingActionDigest ?? "",
           resolved: false,
         },
@@ -1030,6 +1069,12 @@ export class MeowHarnessService {
     if (status === "completed") {
       this.emit(rid, "token_delta", { delta: ans });
       this.emit(rid, "completed", { answer: ans, steps_used: loopRes.steps_used });
+    } else if (status === "failed") {
+      this.emit(rid, "error", {
+        stop_reason: loopRes.stop_reason,
+        answer: ans,
+        steps_used: loopRes.steps_used,
+      });
     }
     return cloneRun(rv);
   }
@@ -1104,6 +1149,9 @@ export class MeowHarnessService {
     if (!rv || rv.tenant_id !== options.principal.tenant_id) {
       throw new Error(`Run '${options.runId}' not found`);
     }
+    if (rv.status === "completed" || rv.status === "failed" || rv.status === "aborted") {
+      return cloneRun(rv);
+    }
     rv.status = "aborted";
     rv.pending_ticket_id = null;
     rv.pending_action_digest = null;
@@ -1128,6 +1176,7 @@ export class MeowHarnessService {
     reason?: string;
     responseText?: string | null;
     actionDigest?: string | null;
+    editedArgs?: Record<string, unknown> | null;
   }): ResumeRunView {
     const rv = this.runs.get(options.runId);
     if (!rv || rv.tenant_id !== options.principal.tenant_id) {
@@ -1165,7 +1214,35 @@ export class MeowHarnessService {
         ruleId: "TICKET_MISMATCH",
       });
     }
-    if (pending.action_digest) {
+    const isEditApprove = options.decision === "edit_and_approve";
+    if (isEditApprove) {
+      if (
+        !options.editedArgs ||
+        typeof options.editedArgs !== "object" ||
+        Array.isArray(options.editedArgs)
+      ) {
+        throw new PolicyDeniedError("Decision 'edit_and_approve' requires edited_args.", {
+          ruleId: "EDITED_ARGS_REQUIRED",
+        });
+      }
+      const expectedEditedDigest = sha256Hex({
+        tool_name: pending.tool_name,
+        arguments: options.editedArgs,
+      });
+      const providedDigest =
+        typeof options.actionDigest === "string" ? options.actionDigest.trim() : "";
+      if (!providedDigest) {
+        throw new PolicyDeniedError(
+          "Approval action_digest is required for edit_and_approve.",
+          { ruleId: "TICKET_DIGEST_REQUIRED" },
+        );
+      }
+      if (!timingSafeEqualStr(expectedEditedDigest, providedDigest)) {
+        throw new PolicyDeniedError("Approval action_digest mismatch for edited_args.", {
+          ruleId: "TICKET_DIGEST_MISMATCH",
+        });
+      }
+    } else if (pending.action_digest) {
       const providedDigest =
         typeof options.actionDigest === "string" ? options.actionDigest.trim() : "";
       if (!providedDigest) {
@@ -1252,17 +1329,25 @@ export class MeowHarnessService {
     rv.pending_action_digest = null;
     rv.status = "completed";
     if (!rv.answer.trim()) {
-      rv.answer = reason.trim()
-        ? `Approved by ${options.principal.user_id}: ${reason.trim()}`
-        : `Approved by ${options.principal.user_id}.`;
+      rv.answer = isEditApprove
+        ? `Edited and approved by ${options.principal.user_id}${reason.trim() ? `: ${reason.trim()}` : "."}`
+        : reason.trim()
+          ? `Approved by ${options.principal.user_id}: ${reason.trim()}`
+          : `Approved by ${options.principal.user_id}.`;
     }
     this.saveRun(rv);
+    const resolvedDecision = isEditApprove ? "edit_and_approve" : "approved";
     this.emit(options.runId, "approval_resolved", {
       ticket_id: options.ticketId,
-      decision: "approved",
+      decision: resolvedDecision,
+      ...(isEditApprove ? { edited_args: options.editedArgs } : {}),
       by: options.principal.user_id,
     });
-    this.emit(options.runId, "completed", { answer: rv.answer, decision: "approved" });
+    this.emit(options.runId, "completed", {
+      answer: rv.answer,
+      decision: resolvedDecision,
+      ...(isEditApprove ? { edited_args: options.editedArgs } : {}),
+    });
     return {
       ...cloneRun(rv),
       final_output: rv.answer,

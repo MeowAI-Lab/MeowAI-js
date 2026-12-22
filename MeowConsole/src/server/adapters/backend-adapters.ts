@@ -30,8 +30,14 @@ export interface BackendEndpointConfig {
   readonly supportsEditAndApprove: boolean;
 }
 
+const DEFAULT_EDIT_APPROVE_BACKENDS: readonly string[] = ["meowflow", "meowharness"];
+
 function getConfiguredEditApproveBackends(): ReadonlySet<string> {
-  const raw = (process.env.MEOWCONSOLE_EDIT_APPROVE_BACKENDS ?? "").trim();
+  const envVal = process.env.MEOWCONSOLE_EDIT_APPROVE_BACKENDS;
+  if (envVal === undefined) {
+    return new Set(DEFAULT_EDIT_APPROVE_BACKENDS);
+  }
+  const raw = envVal.trim();
   if (!raw) return new Set();
   return new Set(
     raw
@@ -108,7 +114,8 @@ export function getBackendRegistry(): Record<RealBackendKind, BackendEndpointCon
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
-      supportsEditAndApprove: editEnabled.has("meowvoice"),
+      // Fail-closed: MeowVoice uses immutable signed approval payloads
+      supportsEditAndApprove: false,
     },
     meowhub: {
       kind: "meowhub",
@@ -119,7 +126,8 @@ export function getBackendRegistry(): Record<RealBackendKind, BackendEndpointCon
       supportsStreaming: true,
       supportsSteer: true,
       supportsKillSwitch: true,
-      supportsEditAndApprove: editEnabled.has("meowhub"),
+      // Fail-closed: MeowHub uses immutable signed approval payloads
+      supportsEditAndApprove: false,
     },
   };
 }
@@ -371,6 +379,10 @@ export function buildNormalizedApprovalResumeRequest(params: {
     };
   }
   if (params.backend === "meowharness") {
+    const effectiveDigest =
+      params.decision === "edit_and_approve"
+        ? (params.updatedActionDigest ?? params.actionDigest)
+        : params.actionDigest;
     return {
       backend: "meowharness",
       url: `${reg.meowharness.baseUrl}/v1/runs/${safeRunId}/resume`,
@@ -378,13 +390,13 @@ export function buildNormalizedApprovalResumeRequest(params: {
         ticket_id: params.ticketId,
         decision: params.decision,
         reason: params.reason,
+        ...(effectiveDigest !== undefined ? { action_digest: effectiveDigest } : {}),
         ...(params.decision === "respond"
           ? { response_text: (params.responseText ?? params.reason).trim() }
           : {}),
         ...(params.decision === "edit_and_approve"
           ? {
               edited_args: params.editedArgs,
-              action_digest: params.updatedActionDigest ?? params.actionDigest,
             }
           : {}),
       },
@@ -481,10 +493,17 @@ export interface RemoteReconciliationResult {
 function classifyRemoteStatusString(raw: unknown): RemoteReconciliationResult["confirmedStatus"] | null {
   if (typeof raw !== "string") return null;
   const s = raw.trim().toLowerCase();
-  if (s === "completed" || s === "executed" || s === "approved" || s === "committed") {
+  if (s === "completed" || s === "executed" || s === "approved" || s === "committed" || s === "settled") {
     return "executed";
   }
-  if (s === "rejected" || s === "denied" || s === "aborted" || s === "cancelled" || s === "expired") {
+  if (
+    s === "rejected" ||
+    s === "reject" ||
+    s === "denied" ||
+    s === "aborted" ||
+    s === "cancelled" ||
+    s === "expired"
+  ) {
     return "rejected";
   }
   if (s === "responded" || s === "responded_by_human" || s === "respond") {
@@ -592,10 +611,17 @@ export async function queryRemoteApprovalReconciliationStatus(params: {
                 ? (frame.payload as Record<string, unknown>)
                 : frame;
             const frameTicketId = String(inner.ticket_id ?? inner.ticketId ?? "");
-            const evName = String(inner.event ?? frame.event ?? frame.event_type ?? "");
+            const evName = String(inner.event ?? frame.event ?? frame.event_type ?? frame.frame_type ?? "");
             if (frameTicketId && frameTicketId !== params.ticketId) continue;
             if (evName === "approval_settled" || evName === "approval_resolved") {
-              const cls = classifyRemoteStatusString(inner.status ?? inner.decision);
+              const rawStatus =
+                typeof inner.status === "string" ? inner.status.trim().toLowerCase() : "";
+              const cls =
+                rawStatus === "settled"
+                  ? inner.executed === false
+                    ? "rejected"
+                    : "executed"
+                  : classifyRemoteStatusString(inner.status ?? inner.decision);
               if (cls && cls !== "pending") {
                 return {
                   confirmedStatus: cls,
@@ -603,7 +629,11 @@ export async function queryRemoteApprovalReconciliationStatus(params: {
                 };
               }
             }
-            if (evName === "approval_required" || evName === "approval_requested") {
+            if (
+              evName === "approval_required" ||
+              evName === "approval_requested" ||
+              evName === "tool_approval_request"
+            ) {
               sawPending = true;
             }
           }
@@ -664,7 +694,12 @@ export async function queryRemoteApprovalReconciliationStatus(params: {
         }
       }
       if (evType === "completed" || evType === "run_completed") {
-        terminalObserved = "executed";
+        const decisionCls = classifyRemoteStatusString(payload.decision ?? payload.status);
+        if (decisionCls === "rejected" || decisionCls === "responded") {
+          terminalObserved = decisionCls;
+        } else {
+          terminalObserved = "executed";
+        }
       } else if (evType === "aborted" || evType === "run_aborted") {
         terminalObserved = "rejected";
       } else if (
@@ -772,7 +807,9 @@ export function normalizeBackendSseFrame(params: {
       params.backend === "meowhub") &&
     typeof params.rawData.event_type === "string" &&
     params.rawData.payload !== undefined &&
-    typeof params.rawData.payload === "object";
+    params.rawData.payload !== null &&
+    typeof params.rawData.payload === "object" &&
+    !Array.isArray(params.rawData.payload);
 
   const evType = isWrapped ? String(params.rawData.event_type) : params.eventName;
   const payload = isWrapped
@@ -794,8 +831,75 @@ export function normalizeBackendSseFrame(params: {
         payload: { delta: String(payload.delta ?? payload.content ?? "") },
       };
     case "tool_call":
-    case "TOOL_CALL_START":
-      return { type: "tool_call_start", payload };
+    case "tool_call_start":
+    case "TOOL_CALL_START": {
+      const toolName = String(
+        payload.toolName ?? payload.tool_name ?? payload.name ?? payload.tool ?? "unknown_tool",
+      );
+      const toolCallId = String(
+        payload.toolCallId ?? payload.tool_call_id ?? payload.id ?? `tc_${toolName}`,
+      );
+      const rawArgs =
+        payload.argsRedacted ?? payload.args_redacted ?? payload.args ?? payload.arguments ?? payload.input;
+      const argsRedacted =
+        rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+          ? (rawArgs as Record<string, unknown>)
+          : {};
+      return {
+        type: "tool_call_start",
+        payload: {
+          ...payload,
+          toolCallId,
+          toolName,
+          argsRedacted,
+          state: payload.state ?? "call",
+        },
+      };
+    }
+    case "tool_executed":
+    case "tool_result":
+    case "tool_call_result":
+    case "TOOL_CALL_RESULT": {
+      const toolName = String(
+        payload.toolName ?? payload.tool_name ?? payload.name ?? payload.tool ?? "unknown_tool",
+      );
+      const toolCallId = String(
+        payload.toolCallId ?? payload.tool_call_id ?? payload.id ?? `tc_${toolName}`,
+      );
+      const ok =
+        payload.ok !== false && payload.error === undefined && payload.error_code === undefined;
+      const outputPreview =
+        typeof payload.outputPreview === "string"
+          ? payload.outputPreview
+          : typeof payload.output_preview === "string"
+            ? payload.output_preview
+            : typeof payload.output === "string"
+              ? payload.output
+              : typeof payload.result === "string"
+                ? payload.result
+                : payload.output !== undefined
+                  ? JSON.stringify(payload.output)
+                  : payload.result !== undefined
+                    ? JSON.stringify(payload.result)
+                    : undefined;
+      return {
+        type: "tool_call_result",
+        payload: {
+          ...payload,
+          toolCallId,
+          toolName,
+          ok,
+          state: payload.state ?? (ok ? "output-available" : "output-error"),
+          ...(outputPreview !== undefined ? { outputPreview } : {}),
+          ...(typeof payload.duration_ms === "number" && payload.durationMs === undefined
+            ? { durationMs: payload.duration_ms }
+            : {}),
+          ...(typeof payload.error_code === "string" && payload.errorCode === undefined
+            ? { errorCode: payload.error_code }
+            : {}),
+        },
+      };
+    }
     case "citation_ready":
       return { type: "citation_ready", payload };
     case "approval_requested":
@@ -811,6 +915,7 @@ export function normalizeBackendSseFrame(params: {
     case "RUN_FINISHED":
       return { type: "run_completed", payload };
     case "aborted":
+    case "run_aborted":
       return { type: "run_aborted", payload };
     case "error":
     case "RUN_ERROR":

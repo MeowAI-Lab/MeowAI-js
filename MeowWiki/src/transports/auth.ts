@@ -48,8 +48,11 @@ export function resolveRuntimeEnvironment(
 export function resolveJwtSecret(
   explicitSecret?: string | null,
   env: NodeJS.ProcessEnv = process.env,
+  options: { environment?: string | null } = {},
 ): string {
-  const runtimeEnv = resolveRuntimeEnvironment(env);
+  const runtimeEnv = resolveRuntimeEnvironment(env, {
+    explicitEnvironment: options.environment ?? null,
+  });
   const candidate = explicitSecret?.trim() || env["MEOWWIKI_JWT_SECRET"]?.trim() || "";
   if (!isDevEnvironment(runtimeEnv)) {
     if (!candidate || candidate === DEFAULT_DEV_JWT_SECRET) {
@@ -168,9 +171,12 @@ export class BearerAuthVerifier {
       secret?: string;
       expectedAudience?: string;
       algorithms?: readonly string[];
+      environment?: string | null;
     } = {},
   ) {
-    this.secret = resolveJwtSecret(options.secret);
+    this.secret = resolveJwtSecret(options.secret, process.env, {
+      environment: options.environment ?? null,
+    });
     this.expectedAudience = options.expectedAudience ?? DEFAULT_RESOURCE_AUD;
     this.algorithms = new Set(options.algorithms ?? ["HS256"]);
   }

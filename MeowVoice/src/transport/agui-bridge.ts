@@ -22,6 +22,21 @@ export const STRIPPED_AUDIO_KEYS: ReadonlySet<string> = new Set([
   "audio_chunk",
 ]);
 
+function stripAudioValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return { bytes_stripped: value.byteLength };
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => !(item instanceof Uint8Array))
+      .map((item) => stripAudioValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return stripAudioFields(value as Record<string, unknown>);
+  }
+  return value;
+}
+
 /** Recursively remove raw audio blobs so SSE control bus NEVER leaks PCM/Base64 media. */
 export function stripAudioFields(payload: Record<string, unknown>): Record<string, unknown> {
   const cleaned: Record<string, unknown> = {};
@@ -34,19 +49,7 @@ export function stripAudioFields(payload: Record<string, unknown>): Record<strin
       cleaned[`${key}_bytes_stripped`] = value.byteLength;
       continue;
     }
-    if (Array.isArray(value)) {
-      cleaned[key] = value
-        .filter((item) => !(item instanceof Uint8Array))
-        .map((item) =>
-          item !== null && typeof item === "object" && !Array.isArray(item)
-            ? stripAudioFields(item as Record<string, unknown>)
-            : item,
-        );
-    } else if (value !== null && typeof value === "object") {
-      cleaned[key] = stripAudioFields(value as Record<string, unknown>);
-    } else {
-      cleaned[key] = value;
-    }
+    cleaned[key] = stripAudioValue(value);
   }
   return cleaned;
 }
@@ -54,12 +57,16 @@ export function stripAudioFields(payload: Record<string, unknown>): Record<strin
 class AsyncEventQueue {
   private readonly items: Array<VoiceControlEvent | null> = [];
   private readonly waiters: Array<(val: VoiceControlEvent | null) => void> = [];
+  private readonly maxItems = 1_024;
 
   public push(item: VoiceControlEvent | null): void {
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter(item);
     } else {
+      if (this.items.length >= this.maxItems) {
+        this.items.shift();
+      }
       this.items.push(item);
     }
   }

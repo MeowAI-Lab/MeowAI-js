@@ -67,6 +67,10 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
   private readonly llmSummarizer: LLMCommunitySummarizer | null;
   private readonly edges = new Map<string, Map<string, Map<string, number>>>();
   private readonly entityChunks = new Map<string, Map<string, Chunk[]>>();
+  private readonly docIndex = new Map<
+    string,
+    Map<string, Array<{ chunk: Chunk; entities: string[] }>>
+  >();
   private readonly communities = new Map<string, CommunitySummary[]>();
 
   public constructor(
@@ -101,6 +105,43 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
     return m;
   }
 
+  private rebuildTenantGraph(tenantId: string): void {
+    const tenantEdges = new Map<string, Map<string, number>>();
+    const tenantChunks = new Map<string, Chunk[]>();
+    const docsMap = this.docIndex.get(tenantId);
+    if (docsMap) {
+      for (const entries of docsMap.values()) {
+        for (const { chunk, entities } of entries) {
+          for (const ent of entities) {
+            const arr = tenantChunks.get(ent) ?? [];
+            arr.push(chunk);
+            tenantChunks.set(ent, arr);
+          }
+          for (let i = 0; i < entities.length; i += 1) {
+            const a = entities[i]!;
+            let aMap = tenantEdges.get(a);
+            if (!aMap) {
+              aMap = new Map();
+              tenantEdges.set(a, aMap);
+            }
+            for (let j = i + 1; j < entities.length; j += 1) {
+              const b = entities[j]!;
+              let bMap = tenantEdges.get(b);
+              if (!bMap) {
+                bMap = new Map();
+                tenantEdges.set(b, bMap);
+              }
+              aMap.set(b, (aMap.get(b) ?? 0) + 1);
+              bMap.set(a, (bMap.get(a) ?? 0) + 1);
+            }
+          }
+        }
+      }
+    }
+    this.edges.set(tenantId, tenantEdges);
+    this.entityChunks.set(tenantId, tenantChunks);
+  }
+
   public async indexDocument(
     ctx: RequestContext,
     doc: Document,
@@ -110,16 +151,13 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
       throw new Error("Cannot index document outside caller tenant.");
     }
 
-    const tenantEdges = this.getTenantEdges(doc.tenant_id);
-    const tenantChunks = this.getTenantChunks(doc.tenant_id);
-
-    for (const [ent, list] of tenantChunks.entries()) {
-      tenantChunks.set(
-        ent,
-        list.filter((c) => c.doc_id !== doc.doc_id),
-      );
+    let docsMap = this.docIndex.get(doc.tenant_id);
+    if (!docsMap) {
+      docsMap = new Map();
+      this.docIndex.set(doc.tenant_id, docsMap);
     }
 
+    const entries: Array<{ chunk: Chunk; entities: string[] }> = [];
     for (const ch of chunks) {
       const entSet = extractDomainEntities(`${ch.title} ${ch.content}`, this.extraPatterns);
       if (this.llmEntityExtractor) {
@@ -129,33 +167,23 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
           if (clean) entSet.add(clean);
         }
       }
-      const entities = [...entSet].sort();
-      for (const ent of entities) {
-        const arr = tenantChunks.get(ent) ?? [];
-        arr.push(ch);
-        tenantChunks.set(ent, arr);
-      }
-      for (let i = 0; i < entities.length; i += 1) {
-        const a = entities[i]!;
-        let aMap = tenantEdges.get(a);
-        if (!aMap) {
-          aMap = new Map();
-          tenantEdges.set(a, aMap);
-        }
-        for (let j = i + 1; j < entities.length; j += 1) {
-          const b = entities[j]!;
-          let bMap = tenantEdges.get(b);
-          if (!bMap) {
-            bMap = new Map();
-            tenantEdges.set(b, bMap);
-          }
-          aMap.set(b, (aMap.get(b) ?? 0) + 1);
-          bMap.set(a, (bMap.get(a) ?? 0) + 1);
-        }
-      }
+      entries.push({ chunk: ch, entities: [...entSet].sort() });
     }
+    docsMap.set(doc.doc_id, entries);
 
+    this.rebuildTenantGraph(doc.tenant_id);
     await this.rebuildCommunities(doc.tenant_id);
+  }
+
+  public async removeDocument(ctx: RequestContext, docId: string): Promise<boolean> {
+    const docsMap = this.docIndex.get(ctx.tenant_id);
+    if (!docsMap || !docsMap.has(docId)) {
+      return false;
+    }
+    docsMap.delete(docId);
+    this.rebuildTenantGraph(ctx.tenant_id);
+    await this.rebuildCommunities(ctx.tenant_id);
+    return true;
   }
 
   private clusterEntities(tenantId: string): string[][] {
@@ -307,16 +335,45 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
       return [];
     }
 
-    const tenantEdges = this.edges.get(ctx.tenant_id);
+    const docsMap = this.docIndex.get(ctx.tenant_id);
     const tenantChunks = this.entityChunks.get(ctx.tenant_id);
-    if (!tenantEdges || !tenantChunks) {
+    if (!docsMap || !tenantChunks) {
       return [];
+    }
+
+    // Build ACL-filtered neighbor edges ONLY from chunks authorized for this caller
+    // so restricted documents can NEVER bridge public entities via cross-ACL edges.
+    const allowedEdges = new Map<string, Map<string, number>>();
+    for (const entries of docsMap.values()) {
+      for (const { chunk, entities } of entries) {
+        if (chunk.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(chunk.acl_roles)) {
+          continue;
+        }
+        for (let i = 0; i < entities.length; i += 1) {
+          const a = entities[i]!;
+          let aMap = allowedEdges.get(a);
+          if (!aMap) {
+            aMap = new Map();
+            allowedEdges.set(a, aMap);
+          }
+          for (let j = i + 1; j < entities.length; j += 1) {
+            const b = entities[j]!;
+            let bMap = allowedEdges.get(b);
+            if (!bMap) {
+              bMap = new Map();
+              allowedEdges.set(b, bMap);
+            }
+            aMap.set(b, (aMap.get(b) ?? 0) + 1);
+            bMap.set(a, (bMap.get(a) ?? 0) + 1);
+          }
+        }
+      }
     }
 
     const entityWeights = new Map<string, number>();
     for (const ent of seedEntities) {
       entityWeights.set(ent, Math.max(entityWeights.get(ent) ?? 0.0, 1.0));
-      const nbrs = tenantEdges.get(ent);
+      const nbrs = allowedEdges.get(ent);
       if (nbrs) {
         for (const [neighbor, coCount] of nbrs.entries()) {
           const hopScore = Math.min(0.65, 0.4 + 0.05 * coCount);

@@ -35,6 +35,7 @@ interface ActiveRunEntry {
   revision: number;
   readonly steerQueue: string[];
   remoteRunId?: string;
+  lastRemoteEventId?: string;
 }
 
 interface StoredSession extends SessionSummary {
@@ -221,6 +222,13 @@ export class ConsoleRuntime {
         backend: r.backend,
         remoteRunId,
       });
+    }
+  }
+
+  setActiveRunLastRemoteEventId(runId: string, lastEventId: string): void {
+    const r = this.activeRuns.get(runId);
+    if (r && lastEventId.trim()) {
+      r.lastRemoteEventId = lastEventId.trim();
     }
   }
 

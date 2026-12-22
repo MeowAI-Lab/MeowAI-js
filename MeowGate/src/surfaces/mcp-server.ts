@@ -106,10 +106,11 @@ export function createStatelessMcpServer(
         proposed_action: z.string(),
         proposed_args: z.record(z.string(), z.unknown()),
         risk_tier: z.string().optional().default("medium"),
+        run_id: z.string().min(1).max(128).optional(),
       },
       annotations: READONLY_TOOL_ANNOTATIONS,
     },
-    async ({ trusted_user_intent, proposed_action, proposed_args, risk_tier }) => {
+    async ({ trusted_user_intent, proposed_action, proposed_args, risk_tier, run_id }) => {
       const rt = normalizeMcpRiskTier(risk_tier);
       const [verdict, tp] = await sidecar.guardActionBlind({
         trustedUserIntent: trusted_user_intent,
@@ -118,6 +119,7 @@ export function createStatelessMcpServer(
         principal: effectivePrincipal,
         riskTier: rt,
         failMode: FailMode.CLOSED,
+        runId: run_id,
       });
       return toolResult({ traceparent: tp, verdict });
     },
@@ -134,6 +136,7 @@ export function createStatelessMcpServer(
         expected_reference: z.string().nullable().optional(),
         trailing_cache_prefix: z.string().nullable().optional(),
         stop_gate: z.boolean().optional().default(false),
+        run_id: z.string().min(1).max(128).optional(),
       },
       annotations: READONLY_TOOL_ANNOTATIONS,
     },
@@ -143,6 +146,7 @@ export function createStatelessMcpServer(
       expected_reference,
       trailing_cache_prefix,
       stop_gate,
+      run_id,
     }) => {
       const [verdict, tp] = await sidecar.judgeOutput({
         rubric,
@@ -151,6 +155,7 @@ export function createStatelessMcpServer(
         expectedReference: expected_reference ?? null,
         trailingCachePrefix: trailing_cache_prefix ?? null,
         stopGate: stop_gate,
+        runId: run_id,
       });
       return toolResult({ traceparent: tp, verdict });
     },

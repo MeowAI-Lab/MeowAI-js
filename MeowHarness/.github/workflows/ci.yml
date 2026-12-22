@@ -20,12 +20,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build MeowCore
-        working-directory: MeowCore
-        run: npm install && npm run build
+      - name: Build MeowCore if present in monorepo checkout
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
       - name: Verify MeowHarness
-        working-directory: MeowHarness
-        run: npm install && npm run ci && node dist/cli.js info
+        run: |
+          TARGET="."
+          if [ -d "MeowHarness" ] && [ -f "MeowHarness/package.json" ]; then
+            TARGET="MeowHarness"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run ci
+          node dist/cli.js info
 
   publish-release:
     needs: [offline-verify]

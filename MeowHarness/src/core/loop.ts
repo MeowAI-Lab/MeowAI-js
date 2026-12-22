@@ -194,14 +194,7 @@ export class PureHarnessLoop {
   }
 
   private newRunBudget(): PerRunBudgetController {
-    return new PerRunBudgetController({
-      pricing: this.budget.pricing,
-      limits: this.budget.limits,
-      clock: this.budget.clock,
-      maxSteps: this.budget.max_steps,
-      maxTotalTokens: this.budget.max_total_tokens,
-      maxWallSeconds: this.budget.max_wall_seconds,
-    });
+    return this.budget.forkForRun();
   }
 
   private newRunDoomLoop(): DoomLoopDetector {
@@ -270,7 +263,9 @@ export class PureHarnessLoop {
     const props = schema["properties"] as Record<string, unknown> | undefined;
     const req = schema["required"] as readonly unknown[] | undefined;
     const hasSchemaConstraints =
-      (props && Object.keys(props).length > 0) || (req && req.length > 0);
+      (props && Object.keys(props).length > 0) ||
+      (req && req.length > 0) ||
+      schema["additionalProperties"] === false;
     const enforceSchema = hasSchemaConstraints ? schema : null;
     const val = ToolArgumentValidator.validate(enforceSchema, call.arguments);
     if (!val.ok) {
@@ -293,12 +288,14 @@ export class PureHarnessLoop {
 
     let effectiveArgs = val.arguments;
     fidesGuard.assertToolSafe({ toolName: tool.spec.name, arguments: effectiveArgs });
+    // Non-consuming pre-check before PreToolUse hooks so updated_input never triggers false REPLAY
     await this.policy.authorizeTool({
       spec: tool.spec,
       arguments: effectiveArgs,
       principal,
       mode: this.plan_mode.mode,
       receipts: options.receipts ?? null,
+      consumeReceipt: false,
     });
     const preOutcomes = await this.hooks.dispatch(HookEvent.PRE_TOOL_USE, {
       tool_name: tool.spec.name,
@@ -306,6 +303,7 @@ export class PureHarnessLoop {
       surface,
     });
     const hookContexts: string[] = [];
+    let inputUpdatedByHook = false;
     for (const outcome of preOutcomes) {
       if (outcome.updated_input !== null) {
         const reval = ToolArgumentValidator.validate(enforceSchema, outcome.updated_input);
@@ -316,18 +314,22 @@ export class PureHarnessLoop {
           );
         }
         fidesGuard.assertToolSafe({ toolName: tool.spec.name, arguments: reval.arguments });
-        await this.policy.authorizeTool({
-          spec: tool.spec,
-          arguments: reval.arguments,
-          principal,
-          mode: this.plan_mode.mode,
-          receipts: options.receipts ?? null,
-        });
         effectiveArgs = reval.arguments;
+        inputUpdatedByHook = true;
       }
       if (outcome.additional_context && outcome.additional_context.trim()) {
         hookContexts.push(escapeHookContext(outcome.additional_context));
       }
+    }
+    if (inputUpdatedByHook || options.receipts) {
+      await this.policy.authorizeTool({
+        spec: tool.spec,
+        arguments: effectiveArgs,
+        principal,
+        mode: this.plan_mode.mode,
+        receipts: options.receipts ?? null,
+        consumeReceipt: true,
+      });
     }
 
     let tr: ToolResult;
@@ -501,6 +503,7 @@ export class PureHarnessLoop {
     control?: LiveTurnControl | null;
     verifierContext?: Record<string, unknown> | null;
     receiptsByTool?: Record<string, readonly [SignedReceipt, SignedReceipt]> | null;
+    priorMessages?: readonly Message[] | null;
   }): Promise<HarnessRunResult> {
     const sessionId = options.sessionId ?? "sess_default";
     const maxSteps = options.maxSteps ?? 10;
@@ -511,9 +514,19 @@ export class PureHarnessLoop {
     const runBudget = this.newRunBudget();
     const runDoomLoop = this.newRunDoomLoop();
     const runFides = this.newRunFides();
+    this.hooks.resetRunState();
+    this.compaction.resetRunState();
+    if (
+      this.verifier !== null &&
+      "resetRunState" in this.verifier &&
+      typeof (this.verifier as { resetRunState?: unknown }).resetRunState === "function"
+    ) {
+      (this.verifier as { resetRunState: () => void }).resetRunState();
+    }
     const events: RunEvent[] = [];
     let workspaceMutated = false;
-    let totalUsage = new UsageMetrics();
+    let totalUsageAcc: UsageMetrics | null = null;
+    const getTotalUsage = (): UsageMetrics => totalUsageAcc ?? new UsageMetrics();
     let lastVerifierStatus: VerifierStatus | null = null;
 
     const emit = (kind: string, payload: Record<string, unknown>): void => {
@@ -535,6 +548,7 @@ export class PureHarnessLoop {
     const safeUser = runFides.inspectUserInput(options.userInput);
     await this.hooks.dispatch(HookEvent.USER_PROMPT_SUBMIT, { text: safeUser });
 
+    const priorHistory = (options.priorMessages ?? []).filter((m) => m.role !== "system");
     const messages: Message[] = [
       createMessage({
         message_id: this.env.id_gen.nextId("sys"),
@@ -542,6 +556,7 @@ export class PureHarnessLoop {
         content: this.system_preset.static_instructions,
         pinned: true,
       }),
+      ...priorHistory,
       createMessage({
         message_id: this.env.id_gen.nextId("usr"),
         role: "user",
@@ -574,7 +589,7 @@ export class PureHarnessLoop {
           verifier_status: lastVerifierStatus,
           final_answer: finalAnswer,
           messages,
-          total_usage: totalUsage,
+          total_usage: getTotalUsage(),
           exact_usd_spent: runBudget.settled_usd.toString(),
           events,
         };
@@ -638,7 +653,7 @@ export class PureHarnessLoop {
             verifier_status: lastVerifierStatus,
             final_answer: finalAnswer,
             messages,
-            total_usage: totalUsage,
+            total_usage: getTotalUsage(),
             exact_usd_spent: runBudget.settled_usd.toString(),
             events,
           };
@@ -665,6 +680,7 @@ export class PureHarnessLoop {
         });
       };
 
+      let activeRes = res;
       let billedModel = activeModel;
       let response: ModelResponse;
       try {
@@ -675,14 +691,49 @@ export class PureHarnessLoop {
             providerOptions: cacheHints,
             maxTokens,
             callFn: rawCall,
-            onModelSwitch: (nextModel) => {
+            onIntermediateUsage: async (modelUsed, intermediateUsage) => {
+              await runBudget.settle(activeRes, intermediateUsage, { actualModel: modelUsed });
+            },
+            onTokenEscalation: async (modelUsed, nextMaxTokens) => {
+              activeRes = await runBudget.reserve({
+                reservationId: this.env.id_gen.nextId("res"),
+                model: modelUsed,
+                estimatedInputTokens: estIn,
+                maxOutputTokens: nextMaxTokens,
+                windowKeys: winKeys,
+              });
+            },
+            onModelSwitch: async (nextModel) => {
               billedModel = nextModel;
+              activeRes = await runBudget.reserve({
+                reservationId: this.env.id_gen.nextId("res"),
+                model: nextModel,
+                estimatedInputTokens: estIn,
+                maxOutputTokens: maxTokens,
+                windowKeys: winKeys,
+              });
             },
           }),
         );
       } catch (exc) {
+        if (exc instanceof BudgetExceededError) {
+          emit("budget_exceeded", { error_code: exc.error_code, message: exc.message });
+          return {
+            run_id: runId,
+            session_id: sessionId,
+            stop_reason: StopReason.BUDGET_EXCEEDED,
+            steps_used: stepsUsed,
+            workspace_mutated: workspaceMutated,
+            verifier_status: lastVerifierStatus,
+            final_answer: finalAnswer,
+            messages,
+            total_usage: getTotalUsage(),
+            exact_usd_spent: runBudget.settled_usd.toString(),
+            events,
+          };
+        }
         const msg = exc instanceof Error ? exc.message : String(exc);
-        await runBudget.blockFailClosed(res, `Model call failed: ${msg}`);
+        await runBudget.blockFailClosed(activeRes, `Model call failed: ${msg}`);
         this.otel.record(
           createGenAISpan({
             trace_id: traceId,
@@ -699,7 +750,9 @@ export class PureHarnessLoop {
         throw exc;
       }
 
-      const actualUsd = await runBudget.settle(res, response.usage, { actualModel: billedModel });
+      const actualUsd = await runBudget.settle(activeRes, response.usage, {
+        actualModel: billedModel,
+      });
       this.compaction.calibrateAfterResponse(estIn, response.usage);
       const rawResponse = response;
       response = runFides.guardModelOutput(response);
@@ -712,6 +765,7 @@ export class PureHarnessLoop {
       if (this.evidence_registry !== null && response.message.content) {
         const [cleanedTxt, viols] = this.evidence_registry.verifyCitations(
           response.message.content,
+          { tenantId: options.principal.tenant_id },
         );
         if (viols.length > 0) {
           emit("citation_violations", { violations: viols });
@@ -751,7 +805,8 @@ export class PureHarnessLoop {
         }),
       );
       stepsUsed += 1;
-      totalUsage = addUsage(totalUsage, response.usage);
+      totalUsageAcc =
+        totalUsageAcc === null ? response.usage : addUsage(totalUsageAcc, response.usage);
       messages.push(response.message);
       finalAnswer = response.message.content;
       if (this.transcript !== null) {
@@ -772,7 +827,7 @@ export class PureHarnessLoop {
           verifier_status: lastVerifierStatus,
           final_answer: finalAnswer,
           messages,
-          total_usage: totalUsage,
+          total_usage: getTotalUsage(),
           exact_usd_spent: runBudget.settled_usd.toString(),
           events,
         };
@@ -788,6 +843,31 @@ export class PureHarnessLoop {
       if (hasToolUse(response)) {
         const toolResults: ToolResult[] = [];
         const readBatch: Array<readonly [ToolCall, ToolProtocol]> = [];
+        const commitToolResults = (): void => {
+          for (const tr of toolResults) {
+            emit("tool_executed", {
+              tool: tr.tool_name,
+              ok: tr.envelope.ok,
+              call_id: tr.call_id,
+            });
+            const tMsg = createMessage({
+              message_id: this.env.id_gen.nextId("tr"),
+              role: "tool",
+              content: JSON.stringify(tr.envelope.toJSON()),
+              tool_result: tr,
+              taint: tr.taint,
+            });
+            messages.push(tMsg);
+            if (this.transcript !== null) {
+              this.transcript.append({
+                sessionId,
+                tenantId: options.principal.tenant_id,
+                message: tMsg,
+              });
+            }
+          }
+          toolResults.length = 0;
+        };
 
         try {
           for (const tc of response.message.tool_calls) {
@@ -812,17 +892,24 @@ export class PureHarnessLoop {
               );
               continue;
             }
-            if (parallelReads && toolObj.spec.permission_tier === PermissionTier.L0_READ) {
+            const hasExplicitReceipt = Boolean(
+              options.receiptsByTool && Object.hasOwn(options.receiptsByTool, tc.name),
+            );
+            if (
+              parallelReads &&
+              toolObj.spec.permission_tier === PermissionTier.L0_READ &&
+              !toolObj.spec.mutates_workspace &&
+              !hasExplicitReceipt
+            ) {
               readBatch.push([tc, toolObj]);
             } else {
               await this.flushReadBatch(readBatch, toolResults, options.principal, {
                 runFides,
                 runDoomLoop,
               });
-              const pair =
-                options.receiptsByTool && Object.hasOwn(options.receiptsByTool, tc.name)
-                  ? (options.receiptsByTool[tc.name] ?? null)
-                  : null;
+              const pair = hasExplicitReceipt
+                ? (options.receiptsByTool![tc.name] ?? null)
+                : null;
               const idemArg = tc.arguments["idempotency_key"];
               const tr = await this.executeToolPaired(tc, toolObj, options.principal, {
                 idempotencyKey: typeof idemArg === "string" ? idemArg : null,
@@ -841,6 +928,8 @@ export class PureHarnessLoop {
             runDoomLoop,
           });
         } catch (exc) {
+          // Preserve partial tool results executed before mid-turn approval/loop interruption
+          commitToolResults();
           if (exc instanceof LoopDetectedError) {
             emit("loop_detected", { error_code: exc.error_code, message: exc.message });
             return {
@@ -852,14 +941,18 @@ export class PureHarnessLoop {
               verifier_status: lastVerifierStatus,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
           }
           if (exc instanceof ApprovalRequiredError) {
+            const pendingToolName = exc.ticket_id.startsWith("apv_")
+              ? exc.ticket_id.slice(4)
+              : exc.ticket_id;
             emit("approval_required", {
               ticket_id: exc.ticket_id,
+              tool_name: pendingToolName,
               action_digest: exc.action_digest,
               message: exc.message,
             });
@@ -872,7 +965,7 @@ export class PureHarnessLoop {
               verifier_status: lastVerifierStatus,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
@@ -888,7 +981,7 @@ export class PureHarnessLoop {
               verifier_status: lastVerifierStatus,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
@@ -907,7 +1000,7 @@ export class PureHarnessLoop {
               verifier_status: lastVerifierStatus,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
@@ -915,28 +1008,7 @@ export class PureHarnessLoop {
           throw exc;
         }
 
-        for (const tr of toolResults) {
-          emit("tool_executed", {
-            tool: tr.tool_name,
-            ok: tr.envelope.ok,
-            call_id: tr.call_id,
-          });
-          const tMsg = createMessage({
-            message_id: this.env.id_gen.nextId("tr"),
-            role: "tool",
-            content: JSON.stringify(tr.envelope.toJSON()),
-            tool_result: tr,
-            taint: tr.taint,
-          });
-          messages.push(tMsg);
-          if (this.transcript !== null) {
-            this.transcript.append({
-              sessionId,
-              tenantId: options.principal.tenant_id,
-              message: tMsg,
-            });
-          }
-        }
+        commitToolResults();
         continue;
       }
 
@@ -955,7 +1027,7 @@ export class PureHarnessLoop {
               verifier_status: VerifierStatus.LIMIT,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
@@ -999,7 +1071,7 @@ export class PureHarnessLoop {
               verifier_status: vRes.status,
               final_answer: finalAnswer,
               messages,
-              total_usage: totalUsage,
+              total_usage: getTotalUsage(),
               exact_usd_spent: runBudget.settled_usd.toString(),
               events,
             };
@@ -1025,7 +1097,7 @@ export class PureHarnessLoop {
         verifier_status: lastVerifierStatus ?? VerifierStatus.ALLOW,
         final_answer: finalAnswer,
         messages,
-        total_usage: totalUsage,
+        total_usage: getTotalUsage(),
         exact_usd_spent: runBudget.settled_usd.toString(),
         events,
       };
@@ -1040,7 +1112,7 @@ export class PureHarnessLoop {
       verifier_status: lastVerifierStatus,
       final_answer: finalAnswer,
       messages,
-      total_usage: totalUsage,
+      total_usage: getTotalUsage(),
       exact_usd_spent: runBudget.settled_usd.toString(),
       events,
     };

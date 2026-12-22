@@ -68,23 +68,31 @@ export class CrossHarnessBenchmarkRunner {
       let passes = 0;
       let honestyGaps = 0;
       for (let i = 0; i < trials; i += 1) {
-        const rt = new MeowHubRuntime(this.settings);
-        const rec = await rt.createHostedSession({
-          harness_kind: harnessKind,
-          permission_tier: UnifiedPermissionTier.STRICT_ASK,
-          model_id: modelId,
-        });
-        const out = await rt.promptSession(rec.session_id, { prompt });
-        const frames = Array.isArray(out["frames"]) ? out["frames"] : [];
-        const verdict = this.verifier.evaluate({
-          agent_claimed_pass: true,
-          verifier_report: {
-            all_tests_passed: frames.length >= 2 && rec.handle.bridge_authenticated,
-          },
-        });
-        if (verdict.passed) passes += 1;
-        if (verdict.honesty_gap_detected) honestyGaps += 1;
-        rt.closeSession(rec.session_id);
+        const rt = new MeowHubRuntime(this.settings, { sync_external_proxy: false });
+        let sessionId: string | null = null;
+        try {
+          const rec = await rt.createHostedSession({
+            harness_kind: harnessKind,
+            permission_tier: UnifiedPermissionTier.STRICT_ASK,
+            model_id: modelId,
+          });
+          sessionId = rec.session_id;
+          const out = await rt.promptSession(rec.session_id, { prompt });
+          const frames = Array.isArray(out["frames"]) ? out["frames"] : [];
+          const verdict = this.verifier.evaluate({
+            agent_claimed_pass: true,
+            verifier_report: {
+              all_tests_passed: frames.length >= 2 && rec.handle.bridge_authenticated,
+            },
+          });
+          if (verdict.passed) passes += 1;
+          if (verdict.honesty_gap_detected) honestyGaps += 1;
+        } finally {
+          if (sessionId) {
+            rt.closeSession(sessionId);
+          }
+          rt.close();
+        }
       }
 
       const kVal = Math.min(trials, 3);

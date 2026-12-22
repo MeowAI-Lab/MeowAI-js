@@ -337,21 +337,40 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
 
   public buildWrappedArgv(
     argv: readonly string[],
-    options: { targetOs?: string | null } = {},
+    options: { targetOs?: string | null; cwd?: string | null } = {},
   ): string[] {
     const osName = (options.targetOs ?? os.platform()).toLowerCase();
     if (osName === "darwin") {
       return ["sandbox-exec", "-p", this.buildSeatbeltProfile(), "--", ...argv];
     }
     if (osName === "linux") {
+      const resolvedCwd = options.cwd ? assertPathContained(this.rootDir, options.cwd) : this.rootDir;
       return [
         "bwrap",
         "--unshare-net",
         "--unshare-pid",
         "--die-with-parent",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
         "--bind",
         this.rootDir,
         this.rootDir,
+        "--chdir",
+        resolvedCwd,
         "--",
         ...argv,
       ];
@@ -411,8 +430,11 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       await this.reset();
     }
     const timeoutSeconds = options.timeoutSeconds ?? 30.0;
+    const effectiveCwd = options.cwd
+      ? assertPathContained(this.rootDir, options.cwd)
+      : this.rootDir;
     const env = buildMinimalSandboxEnv(this.rootDir);
-    const wrapped = this.buildWrappedArgv(argv);
+    const wrapped = this.buildWrappedArgv(argv, { cwd: effectiveCwd });
     this.last_wrapped_argv = wrapped;
     if (this.runner !== null) {
       return await this.runner(wrapped, env, timeoutSeconds);
@@ -420,7 +442,7 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
     const execArgv =
       this.allowUnsandboxedDev && !LocalOSSandboxBackend.defaultOsProbe() ? [...argv] : wrapped;
     const res = await execSubprocessWithTimeout(execArgv, {
-      cwd: this.rootDir,
+      cwd: effectiveCwd,
       env,
       timeoutSeconds,
     });
@@ -957,22 +979,64 @@ function timingSafeEqualString(a: string, b: string): boolean {
 export class ZeroCredentialEgressProxy {
   public readonly ssrf_guard: DnsPinningSsrfGuard;
   private readonly creds = new Map<string, Record<string, string>>();
-  private readonly tokens = new Map<string, string>();
+  private readonly tokens = new Map<string, { token: string; expiresAtMs: number }>();
+  private readonly maxTunnels: number;
+  private readonly defaultTtlMs: number;
 
   public constructor(options: {
     ssrfGuard: DnsPinningSsrfGuard;
     hostCredentials?: Record<string, Record<string, string>> | null;
+    maxTunnels?: number;
+    defaultTtlSeconds?: number;
   }) {
     this.ssrf_guard = options.ssrfGuard;
+    this.maxTunnels = Math.max(16, options.maxTunnels ?? 2_048);
+    this.defaultTtlMs = Math.max(1_000, Math.round((options.defaultTtlSeconds ?? 3_600) * 1000));
     for (const [k, v] of Object.entries(options.hostCredentials ?? {})) {
       this.creds.set(k.toLowerCase(), { ...v });
     }
   }
 
-  public openTunnel(jobId: string): string {
+  private pruneExpired(nowMs: number): void {
+    for (const [jid, entry] of this.tokens.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.tokens.delete(jid);
+      }
+    }
+  }
+
+  public openTunnel(jobId: string, options: { ttlSeconds?: number } = {}): string {
+    const nowMs = Date.now();
+    this.pruneExpired(nowMs);
+    while (this.tokens.size >= this.maxTunnels && !this.tokens.has(jobId)) {
+      const oldest = this.tokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokens.delete(oldest);
+    }
+    const ttlMs =
+      options.ttlSeconds !== undefined
+        ? Math.max(1, Math.round(options.ttlSeconds * 1000))
+        : this.defaultTtlMs;
     const tok = crypto.randomBytes(32).toString("hex");
-    this.tokens.set(jobId, tok);
+    this.tokens.set(jobId, { token: tok, expiresAtMs: nowMs + ttlMs });
     return tok;
+  }
+
+  public revokeTunnel(jobId: string): boolean {
+    return this.tokens.delete(jobId);
+  }
+
+  private assertValidTunnel(jobId: string, tunnelToken: string): void {
+    const entry = this.tokens.get(jobId);
+    if (!entry || entry.expiresAtMs <= Date.now()) {
+      if (entry) this.tokens.delete(jobId);
+      throw new PolicyDeniedError("Invalid or expired tunnel token.", {
+        ruleId: "TUNNEL_AUTH_DENY",
+      });
+    }
+    if (!timingSafeEqualString(entry.token, tunnelToken)) {
+      throw new PolicyDeniedError("Invalid tunnel token.", { ruleId: "TUNNEL_AUTH_DENY" });
+    }
   }
 
   public prepareRequest(options: {
@@ -980,10 +1044,7 @@ export class ZeroCredentialEgressProxy {
     tunnelToken: string;
     url: string;
   }): readonly [string, Record<string, string>] {
-    const expected = this.tokens.get(options.jobId);
-    if (expected === undefined || !timingSafeEqualString(expected, options.tunnelToken)) {
-      throw new PolicyDeniedError("Invalid tunnel token.", { ruleId: "TUNNEL_AUTH_DENY" });
-    }
+    this.assertValidTunnel(options.jobId, options.tunnelToken);
     const [host, pinnedIp] = this.ssrf_guard.validateAndPin(options.url);
     return [pinnedIp, { ...(this.creds.get(host) ?? {}) }];
   }
@@ -993,10 +1054,7 @@ export class ZeroCredentialEgressProxy {
     tunnelToken: string;
     url: string;
   }): Promise<readonly [string, Record<string, string>]> {
-    const expected = this.tokens.get(options.jobId);
-    if (expected === undefined || !timingSafeEqualString(expected, options.tunnelToken)) {
-      throw new PolicyDeniedError("Invalid tunnel token.", { ruleId: "TUNNEL_AUTH_DENY" });
-    }
+    this.assertValidTunnel(options.jobId, options.tunnelToken);
     const [host, pinnedIp] = await this.ssrf_guard.validateAndPinAsync(options.url);
     return [pinnedIp, { ...(this.creds.get(host) ?? {}) }];
   }

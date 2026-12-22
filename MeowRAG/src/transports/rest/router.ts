@@ -11,7 +11,11 @@ import { z } from "zod";
 import type { RequestContext } from "../../domain/context.js";
 import { MeowRAGError, TenantAccessDeniedError } from "../../domain/errors.js";
 import { QueryRequestSchema, type Citation } from "../../domain/models.js";
+import { chunkMarkdownDocument } from "../../ingestion/chunking.js";
 import { createIngestionJob } from "../../ingestion/worker.js";
+import { RemoteWikiHotBrainClient } from "../../integrations/wiki-client.js";
+import { parseFilterGroup } from "../../retrieval/query-intelligence.js";
+import { LightweightGraphRAGRetriever } from "../../storage/adapters/graph-rag.js";
 import {
   BearerAuthVerifier,
   buildProtectedResourceMetadata,
@@ -36,7 +40,7 @@ const DocumentUploadPayloadSchema = z
     content: z.string().min(1),
     filename: z.string().min(1).max(256).nullable().optional().default(null),
     category: z.string().default("general"),
-    acl_roles: z.array(z.string()).default(["public"]),
+    acl_roles: z.array(z.string().min(1)).min(1).default(["public"]),
   })
   .strict();
 
@@ -65,6 +69,20 @@ const KillSwitchPayloadSchema = z
     active: z.boolean().nullable().optional().default(null),
     level: z.string().nullable().optional().default(null),
     reason: z.string().default(""),
+    updated_by: z.string().max(128).nullable().optional().default(null),
+    shed_lanes: z.array(z.string().min(1).max(64)).max(64).nullable().optional().default(null),
+  })
+  .strict();
+
+const DocumentsQuerySchema = z
+  .object({
+    category: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+const MemoriesQuerySchema = z
+  .object({
+    query: z.string().max(500).optional(),
   })
   .strict();
 
@@ -224,6 +242,9 @@ export function registerRestRoutes(
   app.post("/v1/query", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = getAuthCtx(request);
     const body = RESTQueryPayloadSchema.parse(request.body ?? {});
+    if (body.metadata_filter != null) {
+      parseFilterGroup(body.metadata_filter);
+    }
     reply.header("Cache-Control", "private, no-store");
     const req = QueryRequestSchema.parse({
       question: body.question,
@@ -260,6 +281,9 @@ export function registerRestRoutes(
     const ctx = getAuthCtx(request);
     container.control_plane.assertServiceAvailable();
     const body = RESTQueryPayloadSchema.parse(request.body ?? {});
+    if (body.metadata_filter != null) {
+      parseFilterGroup(body.metadata_filter);
+    }
     const req = QueryRequestSchema.parse({
       question: body.question,
       mode: body.mode,
@@ -432,7 +456,7 @@ export function registerRestRoutes(
   app.get("/v1/documents", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
     container.control_plane.assertServiceAvailable();
-    const q = (request.query as { category?: string } | undefined) ?? {};
+    const q = DocumentsQuerySchema.parse(request.query ?? {});
     const docs = await container.doc_store.listDocuments(ctx, {
       category: q.category ?? null,
     });
@@ -463,7 +487,24 @@ export function registerRestRoutes(
       caller_ctx: ctx,
     });
     container.ingestion_queue.enqueue(job);
-    const result = await container.ingestion_worker.processJob(job.job_id);
+    const result = await container.ingestion_worker.processJob(job.job_id, {
+      discardOnFailure: true,
+    });
+    if (
+      result &&
+      result["action"] === "indexed" &&
+      container.plugins.graph_or_tree_retriever !== null &&
+      !(container.plugins.graph_or_tree_retriever instanceof RemoteWikiHotBrainClient)
+    ) {
+      const storedDoc = await container.doc_store.getDocument(ctx, body.doc_id);
+      if (storedDoc) {
+        await container.plugins.graph_or_tree_retriever.indexDocument(
+          ctx,
+          storedDoc,
+          chunkMarkdownDocument(storedDoc),
+        );
+      }
+    }
     return reply.code(202).send({ job_id: job.job_id, result });
   });
 
@@ -474,6 +515,9 @@ export function registerRestRoutes(
     const deleted = await container.doc_store.deleteDocument(ctx, doc_id);
     if (!deleted) {
       return reply.code(404).send({ detail: "Document not found or access denied." });
+    }
+    if (container.plugins.graph_or_tree_retriever instanceof LightweightGraphRAGRetriever) {
+      await container.plugins.graph_or_tree_retriever.removeDocument(ctx, doc_id);
     }
     return { doc_id, deleted: true };
   });
@@ -512,7 +556,7 @@ export function registerRestRoutes(
   app.get("/v1/memories", async (request: FastifyRequest) => {
     const ctx = getAuthCtx(request);
     container.control_plane.assertServiceAvailable();
-    const q = (request.query as { query?: string } | undefined) ?? {};
+    const q = MemoriesQuerySchema.parse(request.query ?? {});
     const recs = await container.memory_store.queryMemories(ctx, { query: q.query ?? "" });
     return { memories: recs };
   });
@@ -551,12 +595,15 @@ export function registerRestRoutes(
     } catch (err) {
       return reply.code(400).send({ detail: err instanceof Error ? err.message : String(err) });
     }
-    container.control_plane.setKillSwitchLevel(resolved, body.reason || resolved);
+    container.control_plane.setKillSwitchLevel(resolved, body.reason || resolved, {
+      shedLanes: body.shed_lanes,
+    });
     return {
       level: resolved,
       active: resolved !== StandardKillSwitchLevel.NORMAL,
       kill_switch_active: container.control_plane.kill_switch_active,
       reason: container.control_plane.kill_switch_reason,
+      shedded_tools: [...container.control_plane.shedded_tools].sort(),
     };
   });
 

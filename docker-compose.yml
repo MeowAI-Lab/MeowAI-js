@@ -437,7 +437,6 @@ services:
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
-      MEOWGATE_ADMIN_TOKEN: ${MEOWGATE_ADMIN_TOKEN:-meowgate-dev-admin-token}
       MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
       MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN:-dev-admin-token}
@@ -473,6 +472,7 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:3001:3001"
     environment:
+      MEOWCONSOLE_PROCESS_ROLE: sandbox-proxy
       SANDBOX_PROXY_HOST: 0.0.0.0
       SANDBOX_PROXY_PORT: "3001"
       SANDBOX_ALLOWED_ANCESTORS: ${SANDBOX_ALLOWED_ANCESTORS:-http://127.0.0.1:3000 http://localhost:3000}

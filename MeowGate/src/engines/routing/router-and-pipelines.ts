@@ -184,10 +184,11 @@ export class SevenStagePreRouter {
     principal: Principal;
     mimeType?: string;
     allowedCategories?: readonly string[];
+    traceparent?: string | null;
   }): Promise<RouteDecision> {
     this.metrics.total_routed += 1;
     const stripped = options.text.trim();
-    const mimeType = (options.mimeType ?? "text/plain").toLowerCase();
+    const mimeType = ((options.mimeType ?? "text/plain").split(";")[0] ?? "").trim().toLowerCase();
 
     // Stage 0: Deterministic MIME & Regex Rule Pre-Router
     if (mimeType.startsWith("image/") || mimeType === "application/pdf") {
@@ -255,6 +256,7 @@ export class SevenStagePreRouter {
       const wikiDecision = await this.wikiProbe.evaluateRoute({
         principal: options.principal,
         query: stripped,
+        traceparent: options.traceparent ?? null,
       });
       if (wikiDecision !== null) {
         this.metrics.zero_llm_hits += 1;
@@ -552,14 +554,29 @@ export async function runSingleShotRagLookup(options: {
   }
   const ans = await options.generatorFn(options.query, hits);
   const validChunks = new Map(hits.map((h) => [String(h["chunk_id"]), String(h["text"])]));
-  const citations = Array.isArray(ans["citations"])
-    ? (ans["citations"] as Array<Record<string, unknown>>)
-    : [];
-  for (const cite of citations) {
+  const citations = Array.isArray(ans["citations"]) ? (ans["citations"] as unknown[]) : [];
+  if (citations.length === 0) {
+    return {
+      answered: false,
+      refusal_reason: "missing_citations",
+      llm_calls: 1,
+      citations: [],
+    };
+  }
+  for (const rawCite of citations) {
+    if (!rawCite || typeof rawCite !== "object" || Array.isArray(rawCite)) {
+      return {
+        answered: false,
+        refusal_reason: "citation_grounding_failed:invalid_citation_element",
+        llm_calls: 1,
+        citations: [],
+      };
+    }
+    const cite = rawCite as Record<string, unknown>;
     const cid = String(cite["chunk_id"] ?? "");
-    const quote = String(cite["quote"] ?? "");
+    const quote = typeof cite["quote"] === "string" ? cite["quote"] : "";
     const chunkText = validChunks.get(cid);
-    if (chunkText === undefined || (quote && !chunkText.includes(quote))) {
+    if (chunkText === undefined || !quote.trim() || !chunkText.includes(quote)) {
       return {
         answered: false,
         refusal_reason: `citation_grounding_failed:${cid}`,

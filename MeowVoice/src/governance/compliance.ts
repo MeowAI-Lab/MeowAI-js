@@ -127,9 +127,11 @@ export interface VoiceCloneConsentRecord {
 export class TwoStepVoiceCloneConsentManager {
   private readonly _secret: string;
   private readonly _consents = new Map<string, VoiceCloneConsentRecord>();
+  private readonly _max_consents: number;
 
-  public constructor(secret: string) {
+  public constructor(secret: string, maxConsents = 5_000) {
     this._secret = secret;
+    this._max_consents = Math.max(16, maxConsents);
   }
 
   public createConsent(input: {
@@ -155,6 +157,11 @@ export class TwoStepVoiceCloneConsentManager {
       signed_token: token,
       verified: true,
     });
+    while (this._consents.size >= this._max_consents) {
+      const oldest = this._consents.keys().next().value;
+      if (oldest === undefined) break;
+      this._consents.delete(oldest);
+    }
     this._consents.set(cid, rec);
     return rec;
   }
@@ -187,18 +194,20 @@ export function buildAiTransparencyMetadata(input: {
   session_id: string;
   disclosure_enabled?: boolean;
   watermark_enabled?: boolean;
+  watermark_label?: string | null;
   inference_geo?: string;
   zero_data_retention?: boolean;
 }): AiTransparencyMetadata {
   const disclosureEnabled = input.disclosure_enabled ?? true;
   const watermarkEnabled = input.watermark_enabled ?? true;
+  const watermarkLabel = input.watermark_label?.trim() || "AI生成语音/MeowVoice";
   const inferenceGeo = input.inference_geo ?? "cn-shanghai";
   const zdr = input.zero_data_retention ?? true;
 
   return {
     session_id: input.session_id,
     eu_ai_act_ai_voice_disclosed: disclosureEnabled,
-    explicit_watermark_label: watermarkEnabled ? "AI生成语音/MeowVoice" : null,
+    explicit_watermark_label: watermarkEnabled ? watermarkLabel : null,
     implicit_watermark_payload: watermarkEnabled
       ? crypto
           .createHash("sha256")

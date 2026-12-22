@@ -33,6 +33,7 @@ export interface ModelGatewayInvokeParams {
 
 export interface ModelGatewayProtocol {
   invoke(params: ModelGatewayInvokeParams): Promise<RawModelResponse>;
+  resolveTargetModel?(logicalModel: string): string;
   aclose?(): Promise<void>;
 }
 

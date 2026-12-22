@@ -246,9 +246,17 @@ export class ZeroCredentialBroker {
     if (Buffer.byteLength(input.real_secret, "utf8") > 64 * 1024) {
       throw new CredentialBrokerError("SECRET_EXCEEDS_64KIB_LIMIT");
     }
-    const isSigv4Binding = Boolean(
+    const hasAnySigv4 = Boolean(
       input.aws_region || input.aws_service || input.aws_access_key_id,
     );
+    const isSigv4Binding = Boolean(
+      input.aws_region && input.aws_service && input.aws_access_key_id,
+    );
+    if (hasAnySigv4 && !isSigv4Binding) {
+      throw new CredentialBrokerError(
+        `AWS_SIGV4_PARTIAL_CONFIG_FORBIDDEN:binding=${input.binding_id}`,
+      );
+    }
     if (isSigv4Binding && input.allow_body_substitution) {
       throw new CredentialBrokerError(
         `AWS_SIGV4_BODY_SUBSTITUTION_FORBIDDEN:binding=${input.binding_id}`,
@@ -375,9 +383,17 @@ export class ZeroCredentialBroker {
         );
       }
 
+      const hasAnySigv4 = Boolean(
+        binding.aws_region || binding.aws_service || binding.aws_access_key_id,
+      );
       const isSigv4Binding = Boolean(
         binding.aws_region && binding.aws_service && binding.aws_access_key_id,
       );
+      if (hasAnySigv4 && !isSigv4Binding) {
+        throw new CredentialBrokerError(
+          `AWS_SIGV4_PARTIAL_CONFIG_FORBIDDEN:binding=${binding.binding_id}`,
+        );
+      }
 
       if (inBody) {
         if (isSigv4Binding) {
@@ -401,7 +417,11 @@ export class ZeroCredentialBroker {
             throw new CredentialBrokerError(`BODY_SUB_REJECTED_SIGNED_DIGEST:${hname}`);
           }
         }
+        const prevLen = outBody.byteLength;
         outBody = replaceBufferAll(outBody, phBytes, Buffer.from(binding.real_secret, "utf8"));
+        if (outBody.byteLength !== prevLen) {
+          normalizedHeaders.delete("content-length");
+        }
         if (!injectedIds.includes(binding.binding_id)) {
           injectedIds.push(binding.binding_id);
         }

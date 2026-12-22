@@ -158,8 +158,10 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
       const out: RetrievedEvidence[] = [];
       for (const hit of rawHits) {
         const slug = String(hit["slug"] ?? "unknown");
-        const version = Math.trunc(Number(hit["version"] ?? 1));
-        const rawScore = Number(hit["score"] ?? 0.0);
+        const versionRaw = Number(hit["version"] ?? 1);
+        const version = Number.isFinite(versionRaw) ? Math.trunc(versionRaw) : 1;
+        const rawScoreRaw = Number(hit["score"] ?? 0.0);
+        const rawScore = Number.isFinite(rawScoreRaw) ? Math.max(0.0, rawScoreRaw) : 0.0;
         const boosted = Number(Math.min(1.0, rawScore * this.boost).toFixed(6));
         const ch = createChunk({
           chunk_id: `wiki::${slug}::v${version}`,
@@ -186,7 +188,10 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
         );
       }
       return out;
-    } catch {
+    } catch (err) {
+      if (err instanceof TenantAccessDeniedError) {
+        throw err;
+      }
       this.degraded_calls += 1;
       this.consecutiveFailures += 1;
       if (this.consecutiveFailures >= this.circuitFailureThreshold) {

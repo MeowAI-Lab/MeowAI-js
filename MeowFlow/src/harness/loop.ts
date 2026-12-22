@@ -174,6 +174,9 @@ export class BoundedAgentLoop {
     if (!ctx.options.parallel_tool_calls || toolCalls.length <= 1) {
       const results: ToolResult[] = [];
       for (const tc of toolCalls) {
+        if (ctx.scope.isAborted()) {
+          break;
+        }
         results.push(await this.executeSingleTool(ctx, tc));
       }
       return results;
@@ -192,15 +195,23 @@ export class BoundedAgentLoop {
     };
 
     for (const tc of toolCalls) {
+      if (ctx.scope.isAborted()) {
+        break;
+      }
       const tool = this.toolMap.get(tc.name);
       if (tool !== undefined && tool.spec.permission_tier === PermissionTier.L0_READ) {
         readBatch.push(tc);
       } else {
         await flushReads();
+        if (ctx.scope.isAborted()) {
+          break;
+        }
         results.push(await this.executeSingleTool(ctx, tc));
       }
     }
-    await flushReads();
+    if (!ctx.scope.isAborted()) {
+      await flushReads();
+    }
     return results;
   }
 
@@ -232,7 +243,7 @@ export class BoundedAgentLoop {
     messages = await this._bus.runStart(ctx, messages);
     messages = await this._bus.runInput(ctx, messages);
 
-    let totalUsage = new UsageMetrics();
+    let totalUsage: UsageMetrics | null = null;
     let lastResponse: ModelResponse | null = null;
     let stepsUsed = 0;
     let pauseTurns = 0;
@@ -247,7 +258,7 @@ export class BoundedAgentLoop {
           steps_used: stepsUsed,
           final_message: lastResponse ? lastResponse.message : null,
           messages,
-          total_usage: totalUsage,
+          total_usage: totalUsage ?? new UsageMetrics(),
           events: [...ctx.scope.events],
           metadata: { ...ctx.metadata },
           last_response: lastResponse,
@@ -281,7 +292,7 @@ export class BoundedAgentLoop {
       );
       stepsUsed += 1;
       lastResponse = response;
-      totalUsage = sumUsage(totalUsage, response.usage);
+      totalUsage = totalUsage === null ? response.usage : sumUsage(totalUsage, response.usage);
       messages.push(response.message);
 
       if (response.stop_reason === StopReason.REFUSAL) {
@@ -350,6 +361,20 @@ export class BoundedAgentLoop {
       }
 
       const gateDecision = await this._bus.evaluateStopGates(ctx, messages, response);
+      if (gateDecision.action === "limit") {
+        return {
+          run_id: ctx.run_id,
+          thread_id: ctx.thread_id,
+          stop_reason: StopReason.LOOP_DETECTED,
+          steps_used: stepsUsed,
+          final_message: response.message,
+          messages,
+          total_usage: totalUsage,
+          events: [...ctx.scope.events],
+          metadata: { ...ctx.metadata, stop_gate_status: "limit" },
+          last_response: response,
+        };
+      }
       if (gateDecision.action === "continue") {
         stopGateBlocks += 1;
         if (stopGateBlocks > ctx.options.stop_hook_block_cap) {
@@ -399,7 +424,7 @@ export class BoundedAgentLoop {
         steps_used: stepsUsed,
         final_message: lastResponse ? lastResponse.message : null,
         messages,
-        total_usage: totalUsage,
+        total_usage: totalUsage ?? new UsageMetrics(),
         events: [...ctx.scope.events],
         metadata: { ...ctx.metadata },
         last_response: lastResponse,
@@ -428,7 +453,7 @@ export class BoundedAgentLoop {
       const wrapResp = await this._bus.executeModelCall(ctx, wrapReq, (c, r) =>
         this.terminalModelCall(c, r),
       );
-      totalUsage = sumUsage(totalUsage, wrapResp.usage);
+      totalUsage = totalUsage === null ? wrapResp.usage : sumUsage(totalUsage, wrapResp.usage);
       messages.push(wrapResp.message);
       lastResponse = wrapResp;
     }
@@ -440,7 +465,7 @@ export class BoundedAgentLoop {
       steps_used: stepsUsed,
       final_message: lastResponse ? lastResponse.message : null,
       messages,
-      total_usage: totalUsage,
+      total_usage: totalUsage ?? new UsageMetrics(),
       events: [...ctx.scope.events],
       metadata: { ...ctx.metadata, wrapped_up_at_limit: ctx.options.wrap_up_on_limit },
       last_response: lastResponse,

@@ -11,6 +11,7 @@
  */
 
 import dns from "node:dns";
+import { issueSignedBearerToken } from "@meowai/core";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -504,6 +505,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
   private readonly backend: WikiSearchBackendFn | null;
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
+  private readonly hmacSecret: string | null;
   private readonly timeoutSeconds: number;
   private readonly maxResponseBytes: number;
   private readonly allowedHosts: Iterable<string> | null;
@@ -518,6 +520,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     backend?: WikiSearchBackendFn | null;
     wikiBaseUrl?: string | null;
     serviceToken?: string | null;
+    hmacSecret?: string | null;
     timeoutSeconds?: number;
     maxResponseBytes?: number;
     allowedHosts?: Iterable<string> | null;
@@ -529,6 +532,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     this.backend = options.backend ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
+    this.hmacSecret = options.hmacSecret ?? null;
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
     this.allowedHosts = options.allowedHosts ?? null;
@@ -618,8 +622,23 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
       const headers: Record<string, string> = {
         Accept: "application/json",
         "Content-Type": "application/json",
+        "X-Tenant-Id": principal.tenant_id,
+        "X-User-Id": principal.user_id,
       };
-      if (this.serviceToken) {
+      if (principal.roles.length > 0) {
+        headers["X-Principal-Roles"] = principal.roles.join(",");
+      }
+      if (this.hmacSecret) {
+        const jwt = issueSignedBearerToken({
+          secret: this.hmacSecret,
+          tenantId: principal.tenant_id,
+          userId: principal.user_id,
+          roles: [...principal.roles],
+          scopes: [...principal.scopes],
+          audience: "meowwiki",
+        });
+        headers["Authorization"] = `Bearer ${jwt}`;
+      } else if (this.serviceToken) {
         headers["Authorization"] = `Bearer ${this.serviceToken}`;
       }
       const resp = await wikiSsrfPost({
@@ -644,11 +663,18 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
           const obj = h as Record<string, unknown>;
           const slug = String(obj["slug"]);
           const version = Number(obj["version"] ?? 1);
+          const remoteTenantId =
+            typeof obj["tenant_id"] === "string" && obj["tenant_id"].trim()
+              ? obj["tenant_id"].trim()
+              : principal.tenant_id;
+          const remoteAclRoles = Array.isArray(obj["acl_roles"])
+            ? obj["acl_roles"].map((r) => String(r))
+            : ["public"];
           out.push(
             createEvidenceItem({
               evidence_id: `wiki::${slug}::v${version}`,
-              tenant_id: principal.tenant_id,
-              acl_roles: principal.roles.length > 0 ? principal.roles : ["public"],
+              tenant_id: remoteTenantId,
+              acl_roles: remoteAclRoles,
               source_uri: `wiki://${slug}`,
               locator: `slug=${slug}@v${version}`,
               verbatim_text: String(obj["snippet"] || obj["title"] || ""),

@@ -344,6 +344,11 @@ export class ContextCompactionEngine {
     this.sawtooth_stale_bytes = options.sawtoothStaleBytes ?? 65_536;
   }
 
+  public resetRunState(): void {
+    this.lastFullTokens = 0;
+    this.staleBytes = 0;
+  }
+
   public estimateTokens(messages: readonly Message[]): number {
     return estimateMessagesTokensCjk(messages, {
       underestimateFactor: this.underestimate_factor,
@@ -369,14 +374,26 @@ export class ContextCompactionEngine {
     }
     const spilled = this.spill_store.spill(raw, { previewChars: 2000 });
     this.staleBytes += Buffer.byteLength(raw, "utf8");
+    const envelope =
+      !result.envelope.ok || result.is_error
+        ? new ToolResultEnvelope({
+            status: result.envelope.status,
+            ok: false,
+            data: spilled,
+            error_code: result.envelope.error_code ?? "OVERSIZED_TOOL_ERROR",
+            hint: result.envelope.hint,
+            truncated: true,
+            idempotency_key: result.envelope.idempotency_key,
+          })
+        : ToolResultEnvelope.success(spilled, {
+            truncated: true,
+            idempotencyKey: result.envelope.idempotency_key,
+          });
     return createToolResult({
       call_id: result.call_id,
       tool_name: result.tool_name,
-      envelope: ToolResultEnvelope.success(spilled, {
-        truncated: true,
-        idempotencyKey: result.envelope.idempotency_key,
-      }),
-      is_error: result.is_error,
+      envelope,
+      is_error: result.is_error || !result.envelope.ok,
       taint: result.taint,
     });
   }
@@ -434,7 +451,36 @@ export class ContextCompactionEngine {
     }
     const sidecar = this.sidecars[fp]!;
     const sysPrefix = messages.filter((m) => m.role === "system");
-    const pinnedKeep = messages.filter((m) => m.pinned && m.role !== "system");
+    // Preserve atomic tool-call pairs: never retain a pinned assistant tool_calls or tool result without its mate
+    const pinnedSet = new Set<number>();
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (m.pinned && m.role !== "system") {
+        pinnedSet.add(i);
+      }
+    }
+    const callOwner = new Map<string, number>();
+    for (let i = 0; i < messages.length; i += 1) {
+      for (const tc of messages[i]!.tool_calls) {
+        callOwner.set(tc.call_id, i);
+      }
+    }
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (pinnedSet.has(i) && m.tool_result !== null) {
+        const ownerIdx = callOwner.get(m.tool_result.call_id);
+        if (ownerIdx !== undefined) pinnedSet.add(ownerIdx);
+      }
+      if (m.tool_result !== null) {
+        const ownerIdx = callOwner.get(m.tool_result.call_id);
+        if (ownerIdx !== undefined && pinnedSet.has(ownerIdx)) {
+          pinnedSet.add(i);
+        }
+      }
+    }
+    const pinnedKeep = [...pinnedSet]
+      .sort((a, b) => a - b)
+      .map((idx) => messages[idx]!);
     const tailUser = messages.slice(-2).filter((m) => m.role === "user" && !m.pinned);
     return [...sysPrefix, ...pinnedKeep, sidecar.summary_message, ...tailUser];
   }
