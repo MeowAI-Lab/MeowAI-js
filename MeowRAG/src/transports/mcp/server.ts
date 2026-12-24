@@ -521,6 +521,116 @@ export function buildMcpServer(
   );
 
   // ------------------------------------------------------------------
+  // Conditional Specialized Tools (Phase 9B: SQL Track & GraphRAG Global)
+  // ------------------------------------------------------------------
+  if (container.plugins.sql_track !== null) {
+    mcp.registerTool(
+      "kb_sql_query",
+      {
+        description:
+          "Execute a single tenant-isolated read-only SELECT query with explicit columns and LIMIT <= 100.",
+        inputSchema: {
+          sql: z.string().min(1).max(4000),
+          params: z.record(z.string(), z.unknown()).nullable().optional(),
+        },
+        annotations: READONLY_ANNOTATIONS,
+      },
+      async ({ sql, params }) => {
+        try {
+          container.control_plane.assertToolAvailable("kb_sql_query");
+          const ctx = activeCtx();
+          if (!container.plugins.sql_track) {
+            throw new McpError(ErrorCode.InvalidRequest, "Structured SQL track is not enabled.");
+          }
+          const rows = await container.plugins.sql_track.executeReadonly(ctx, sql, params ?? null);
+          const safeRows: Array<Record<string, unknown>> = [];
+          for (const row of rows) {
+            const clean: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(row)) {
+              clean[k] =
+                typeof v === "string"
+                  ? (await container.pii_gateway.redactForHumanUi(v)).redacted_text
+                  : v;
+            }
+            safeRows.push(clean);
+          }
+          return toolJsonResult({ row_count: safeRows.length, rows: safeRows });
+        } catch (err) {
+          if (err instanceof McpError) throw err;
+          if (err instanceof MeowRAGError) {
+            throw new McpError(ErrorCode.InvalidRequest, err.safePublicMessage);
+          }
+          throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
+        }
+      },
+    );
+  }
+
+  const hasGraphGlobal = getAllAuxRetrievers(container.plugins).some(
+    (r) => typeof (r as { globalSearch?: unknown }).globalSearch === "function",
+  );
+  if (hasGraphGlobal) {
+    mcp.registerTool(
+      "kb_graph_global",
+      {
+        description:
+          "Query hierarchical GraphRAG community summaries for cross-document global synthesis.",
+        inputSchema: {
+          query: z.string().min(1).max(4000),
+          top_k: z.number().int().min(1).max(10).default(4),
+        },
+        annotations: READONLY_ANNOTATIONS,
+      },
+      async ({ query, top_k }) => {
+        try {
+          container.control_plane.assertToolAvailable("kb_graph_global");
+          const ctx = activeCtx();
+          const graphRet = getAllAuxRetrievers(container.plugins).find(
+            (r) => typeof (r as { globalSearch?: unknown }).globalSearch === "function",
+          ) as
+            | {
+                globalSearch: (
+                  c: RequestContext,
+                  q: string,
+                  opts?: { topK?: number },
+                ) => Promise<
+                  Array<{
+                    community_id: string;
+                    doc_ids: readonly string[];
+                    entities: readonly string[];
+                    summary: string;
+                  }>
+                >;
+              }
+            | undefined;
+          if (!graphRet) {
+            throw new McpError(
+              ErrorCode.InvalidRequest,
+              "GraphRAG globalSearch retriever is not enabled.",
+            );
+          }
+          const summaries = await graphRet.globalSearch(ctx, query, { topK: top_k });
+          const communities = await Promise.all(
+            summaries.map(async (c) => ({
+              community_id: c.community_id,
+              doc_ids: [...c.doc_ids],
+              entities: [...c.entities],
+              summary: (await container.pii_gateway.redactForHumanUi(c.summary)).redacted_text,
+            })),
+          );
+          return toolJsonResult({ query, count: communities.length, communities });
+        } catch (err) {
+          if (err instanceof McpError) throw err;
+          if (err instanceof MeowRAGError) {
+            throw new McpError(ErrorCode.InvalidRequest, err.safePublicMessage);
+          }
+          throw new McpError(ErrorCode.InternalError, "Tool execution failed.");
+        }
+      },
+    );
+  }
+
+  // ------------------------------------------------------------------
   // MCP Resources & Prompts
   // ------------------------------------------------------------------
   mcp.registerResource(

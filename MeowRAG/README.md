@@ -1,6 +1,6 @@
 # MeowRAG
 
-企业级知识检索 / Agentic RAG 通用服务模板（Node.js 24+ / TypeScript Strict / Fastify v5 / `@modelcontextprotocol/sdk`）：通过同一套零重型框架领域内核，覆盖 **Stages 1–8 全链路生产级 RAG 工程能力**，同时对外提供 **REST API（+ SSE/AG-UI）** 与 **标准 MCP Server（Stateless Streamable HTTP `/mcp` + `Stdio`）**。
+企业级知识检索 / Agentic RAG 通用服务模板（Node.js 24+ / TypeScript Strict / Fastify v5 / `@modelcontextprotocol/sdk`）：通过同一套零重型框架领域内核，覆盖 **Stages 1–9 全链路生产级 RAG 工程能力与原子中台 API**，同时对外提供 **REST API（+ SSE/AG-UI）**、**标准 MCP Server（Stateless Streamable HTTP `/mcp` + `Stdio`）** 与 **离线运维 CLI**。
 
 > [!NOTE]
 > - 独立企业级 LLM Wiki 位于同级仓库 **[MeowWiki](../MeowWiki)**（端口 `:8020`），通过轻量解耦的 [wiki-client.ts](src/integrations/wiki-client.ts)（`RemoteWikiHotBrainClient`）按需调用（保留 WeKnora `pre_boost_score` 拒答底线不变量，故障自动降级）。
@@ -18,6 +18,7 @@
 | **阶段 6 · 上下文编排、接地生成与护栏** | `Production-Ready` | 固定前置 System Prompt + 静态工具数组保证 Prompt Cache 命中、[injection.ts](src/security/injection.ts)（FIDES 128-bit 幂等 Nonce 围栏）、前置零 LLM 拒答门、[citation-gate.ts](src/retrieval/citation-gate.ts)（逐字引用 + PII 占位等价 + 外链防外泄）、[nli-gate.ts](src/retrieval/nli-gate.ts)（轻量化 NLI 数值/极性核验）与 [synthesizer.ts](src/harness/synthesizer.ts)（Stuff / Refine / Compact / Tree Summarize）。 |
 | **阶段 7 · 量化评测、排障与运营飞轮** | `Production-Ready` | [metrics.ts](src/evals/metrics.ts)（Recall@K / Precision@K / MRR / NDCG@K / RAG Triad / RGB 抗噪拒答）、[diagnostics.ts](src/evals/diagnostics.ts)（三步低召回排障漏斗 + P01–P12 故障矩阵）、[flywheel.ts](src/observability/flywheel.ts)（反馈与盲区聚类）与 [runner.ts](src/evals/runner.ts)（黄金集批量跑分 + RAGAS 导出 + Keep/Revert 棘轮 + `meowrag eval` CLI）。 |
 | **阶段 8 · 高阶范式、GraphRAG、Text2SQL 与本体对接** | `Production-Ready` | [graph-rag.ts](src/storage/adapters/graph-rag.ts)（路径剪枝 + 社区摘要 + `kb_graph_global` 工具）、[text2sql-rag.ts](src/retrieval/text2sql-rag.ts) & [sql-track.ts](src/retrieval/sql-track.ts)（ER/公式库 RAG + 零 `eval` Chain-of-Table + 多表 8 项静态 SQL 守卫）、[agentic-paradigms.ts](src/harness/agentic-paradigms.ts)（CRAG / Self-RAG / 双触发 FLARE / TC-RAG 异常出栈）、[ontology-client.ts](src/integrations/ontology-client.ts) 与 [training-export.ts](src/evals/training-export.ts)（RAFT / Search-R1 离线数据集构造器）。 |
+| **阶段 9 · 跨进程原子中台 API、条件 MCP 与运维 CLI** | `Production-Ready` | [router.ts](src/transports/rest/router.ts)（纯检索 `POST /v1/retrieval` + External Knowledge `POST /retrieval`、文档探索 `GET /v1/documents/:id`/`/outline`/`/content`、`POST /v1/documents/grep`、`POST /v1/tabular/ingest`、可开关原子 API `/v1/parse`·`/chunk`·`/rerank`·`/verify`·`/sql/query`·`/graph/global-search`）、[mcp/server.ts](src/transports/mcp/server.ts)（条件注册 `kb_sql_query`/`kb_graph_global`）与 [cli.ts](src/cli.ts)（`ingest`/`query`/`doctor`/`reindex`/`eval`/`export-training` + `--ontology-url`/`--aux-retriever`）。 |
 
 ## 核心设计红线
 
@@ -28,16 +29,20 @@
 ## 快速开始
 
 ```bash
-# 1. 安装依赖并运行完整 CI（typecheck + lint + 35 套 / 153 项离线 vitest + build）
+# 1. 安装依赖并运行完整 CI（typecheck + lint + 36 套 / 156 项离线 vitest + build）
 npm install
 npm run ci
 
-# 2. 启动 HTTP 服务（可按需连接独立 MeowWiki :8020 与 MeowOntology :8050）
+# 2. 启动 HTTP 服务（可按需连接独立 MeowWiki :8020、MeowOntology :8050 或挂载 GraphRAG）
 node dist/cli.js serve 127.0.0.1 8000
-MEOWONTOLOGY_URL=http://127.0.0.1:8050 node dist/cli.js serve --wiki-url http://127.0.0.1:8020 127.0.0.1 8000
+node dist/cli.js serve --wiki-url http://127.0.0.1:8020 --ontology-url http://127.0.0.1:8050 --aux-retriever graph_rag 127.0.0.1 8000
 
-# 3. 运行离线黄金集评测 CLI 或以标准 MCP Stdio 模式接入外部 Agent（日志纯走 stderr）
-node dist/cli.js eval --help
+# 3. 离线运维 CLI（批量入库 / 纯检索排障 / 一键体检 / 黄金集评测 / 训练数据导出）与 MCP Stdio
+node dist/cli.js doctor
+node dist/cli.js ingest --path ./docs --sqlite-path .meowrag_state.db
+node dist/cli.js query "故障码排查" --search-only --sqlite-path .meowrag_state.db
+node dist/cli.js eval --dataset ./golden.jsonl
+node dist/cli.js export-training --mode search_r1 --sqlite-path .meowrag_state.db --output ./sr1.jsonl
 node dist/cli.js mcp-stdio
 ```
 

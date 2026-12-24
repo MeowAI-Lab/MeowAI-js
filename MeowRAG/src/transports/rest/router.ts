@@ -11,10 +11,31 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import type { RequestContext } from "../../domain/context.js";
-import { MeowRAGError, TenantAccessDeniedError } from "../../domain/errors.js";
-import { QueryRequestSchema, type Citation } from "../../domain/models.js";
+import {
+  CitationVerificationError,
+  MeowRAGError,
+  PromptInjectionBlockedError,
+  TenantAccessDeniedError,
+} from "../../domain/errors.js";
+import {
+  QueryRequestSchema,
+  createChunk,
+  createDocument,
+  createRetrievedEvidence,
+  type Citation,
+  type RetrievedEvidence,
+} from "../../domain/models.js";
 import { classifyFailureP01P12, diagnoseLowRecallFunnel } from "../../evals/diagnostics.js";
+import { SelfRAGReflector } from "../../harness/agentic-paradigms.js";
+import { chunkMarkdownDocument } from "../../ingestion/chunking.js";
+import { chunkParentChild, chunkSentenceWindow } from "../../ingestion/hierarchical-chunker.js";
 import { safeExtractZipBytes } from "../../ingestion/security.js";
+import { SemanticChunker } from "../../ingestion/semantic-chunker.js";
+import {
+  ingestCatalogRows,
+  ingestFaqRows,
+  parseCsvDictRows,
+} from "../../ingestion/tabular-ingestor.js";
 import { createIngestionJob } from "../../ingestion/worker.js";
 import { runTwoStageSecurityAudit } from "../../observability/audit.js";
 import {
@@ -22,7 +43,12 @@ import {
   createFeedbackSignal,
 } from "../../observability/flywheel.js";
 import { getAllAuxRetrievers } from "../../plugins.js";
+import { VerbatimCitationGate } from "../../retrieval/citation-gate.js";
+import { HeuristicNLIGate } from "../../retrieval/nli-gate.js";
 import { parseFilterGroup } from "../../retrieval/query-intelligence.js";
+import { SixStepRerankPipeline } from "../../retrieval/rerank.js";
+import { SQLGuardViolationError } from "../../retrieval/sql-track.js";
+import { stripInvisibleControls } from "../../security/injection.js";
 import {
   BearerAuthVerifier,
   buildProtectedResourceMetadata,
@@ -75,6 +101,137 @@ const FeedbackPayloadSchema = z
       "human_escalation",
     ]),
     comment: z.string().max(2000).default(""),
+  })
+  .strict();
+
+const RetrievalPayloadSchema = z
+  .object({
+    query: z.string().min(1).max(8000),
+    top_k: z.number().int().min(1).max(50).default(6),
+    category: z.string().nullable().optional().default(null),
+    metadata_filter: z.record(z.string(), z.unknown()).nullable().optional().default(null),
+    use_rerank: z.boolean().default(true),
+    score_threshold: z.number().min(0).max(1).nullable().optional().default(null),
+    include_ledger: z.boolean().default(false),
+  })
+  .strict();
+
+const ExternalKnowledgeRetrievalSchema = z.object({
+  knowledge_id: z.string().min(1).max(128).default("default"),
+  query: z.string().min(1).max(8000),
+  retrieval_setting: z
+    .object({
+      top_k: z.number().int().min(1).max(50).default(6),
+      score_threshold: z.number().min(0).max(1).default(0.0),
+    })
+    .default({ top_k: 6, score_threshold: 0.0 }),
+  metadata_condition: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+const DocumentGrepPayloadSchema = z
+  .object({
+    pattern: z.string().min(1).max(512),
+    doc_ids: z.array(z.string()).nullable().optional().default(null),
+    limit: z.number().int().min(1).max(100).default(20),
+  })
+  .strict();
+
+const TabularIngestPayloadSchema = z
+  .object({
+    doc_id: z.string().min(1).max(128),
+    title: z.string().min(1).max(256),
+    mode: z.enum(["faq", "catalog"]).default("faq"),
+    csv_text: z.string().nullable().optional().default(null),
+    rows: z.array(z.record(z.string(), z.unknown())).nullable().optional().default(null),
+    question_col: z.string().default("question"),
+    answer_col: z.string().default("answer"),
+    index_cols: z.array(z.string()).default([]),
+    scalar_cols: z.array(z.string()).default([]),
+    category: z.string().nullable().optional().default(null),
+    acl_roles: z.array(z.string()).default(["public"]),
+    sql_table_name: z.string().max(64).nullable().optional().default(null),
+  })
+  .strict();
+
+const ChunkAtomicPayloadSchema = z
+  .object({
+    doc_id: z.string().min(1).max(128).default("atomic_doc"),
+    title: z.string().min(1).max(256).default("Untitled"),
+    content: z.string().min(1),
+    strategy: z.enum(["recursive", "parent_child", "sentence_window", "semantic"]).default("recursive"),
+    max_tokens: z.number().int().min(32).max(4096).default(512),
+    overlap_tokens: z.number().int().min(0).max(512).default(64),
+  })
+  .strict();
+
+const RerankAtomicPayloadSchema = z
+  .object({
+    query: z.string().min(1).max(8000),
+    documents: z
+      .array(
+        z
+          .object({
+            id: z.string().nullable().optional().default(null),
+            doc_id: z.string().default("external_doc"),
+            title: z.string().default("Candidate"),
+            content: z.string().min(1),
+            score: z.number().min(0).max(1).default(0.5),
+            metadata: z.record(z.string(), z.unknown()).default({}),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(100),
+    top_k: z.number().int().min(1).max(50).default(6),
+    refinement_mode: z.enum(["mmr", "rse"]).default("mmr"),
+    apply_time_decay: z.boolean().default(false),
+  })
+  .strict();
+
+const VerifyAtomicPayloadSchema = z
+  .object({
+    question: z.string().max(8000).default(""),
+    answer: z.string().min(1).max(32000),
+    citations: z
+      .array(
+        z
+          .object({
+            doc_id: z.string().min(1),
+            chunk_id: z.string().min(1),
+            verbatim_quote: z.string().min(1),
+          })
+          .strict(),
+      )
+      .default([]),
+    evidence: z
+      .array(
+        z
+          .object({
+            doc_id: z.string().min(1),
+            chunk_id: z.string().min(1),
+            content: z.string().min(1),
+            score: z.number().min(0).max(1).default(0.9),
+            metadata: z.record(z.string(), z.unknown()).default({}),
+          })
+          .strict(),
+      )
+      .default([]),
+    run_nli: z.boolean().default(true),
+    run_self_rag: z.boolean().default(false),
+  })
+  .strict();
+
+const SQLQueryAtomicPayloadSchema = z
+  .object({
+    sql: z.string().min(1).max(4000),
+    params: z.record(z.string(), z.unknown()).nullable().optional().default(null),
+  })
+  .strict();
+
+const GraphGlobalAtomicPayloadSchema = z
+  .object({
+    query: z.string().min(1).max(4000),
+    top_k: z.number().int().min(1).max(20).default(4),
   })
   .strict();
 
@@ -209,11 +366,13 @@ export function registerRestRoutes(
     authVerifier: BearerAuthVerifier;
     resourceUrl?: string;
     maxUploadBytes?: number;
+    enableAtomicApis?: boolean;
   },
 ): void {
   const { container, authVerifier } = options;
   const resourceUrl = options.resourceUrl ?? "https://meowrag.local/api";
   const maxUploadBytes = Math.max(256, Math.trunc(options.maxUploadBytes ?? 20 * 1024 * 1024));
+  const enableAtomicApis = options.enableAtomicApis ?? true;
 
   const getAuthCtx = (request: FastifyRequest): RequestContext => {
     const raw = request.headers["authorization"];
@@ -945,4 +1104,582 @@ export function registerRestRoutes(
       findings: report.findings,
     };
   });
+
+  // ------------------------------------------------------------------
+  // Phase 9A: Pure Retrieval, External Knowledge API, Doc Exploration & Tabular Ingest
+  // ------------------------------------------------------------------
+  const redactStr = async (text: string): Promise<string> =>
+    (await container.pii_gateway.redactForHumanUi(text)).redacted_text;
+
+  app.post("/v1/retrieval", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const body = RetrievalPayloadSchema.parse(request.body);
+    let ranked: RetrievedEvidence[];
+    let ledger: Record<string, unknown>;
+    try {
+      [ranked, ledger] = await container.retrieveEvidence(ctx, {
+        query: body.query,
+        topK: body.top_k,
+        category: body.category,
+        metadataFilter: body.metadata_filter,
+        useRerank: body.use_rerank,
+        scoreThreshold: body.score_threshold,
+      });
+    } catch (err) {
+      if (err instanceof MeowRAGError) throw err;
+      return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
+    }
+    const items = await Promise.all(
+      ranked.map(async (ev) => {
+        const ch = ev.chunk;
+        const cleanMeta: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(ch.metadata)) {
+          if (k !== "images" && k !== "pre_boost_score") cleanMeta[k] = v;
+        }
+        return {
+          doc_id: ch.doc_id,
+          chunk_id: ch.chunk_id,
+          title: await redactStr(ch.title),
+          section_path: await redactStr(ch.section_path),
+          content: await redactStr(ch.content),
+          score: ev.score,
+          pre_boost_score: Number(ch.metadata["pre_boost_score"] ?? ev.score),
+          page_no: ch.page_no,
+          line_range: `${ch.start_line}-${ch.end_line}`,
+          source_engine: ev.source_engine,
+          image_assets: Array.isArray(ch.metadata["images"]) ? ch.metadata["images"] : [],
+          metadata: cleanMeta,
+        };
+      }),
+    );
+    const out: Record<string, unknown> = { query: body.query, count: items.length, items };
+    if (body.include_ledger) {
+      out["retrieval_ledger"] = ledger;
+    }
+    return out;
+  });
+
+  app.post("/retrieval", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const body = ExternalKnowledgeRetrievalSchema.parse(request.body);
+    const category =
+      body.knowledge_id === "default" || body.knowledge_id === "all" || body.knowledge_id === "*"
+        ? null
+        : body.knowledge_id;
+    const [ranked] = await container.retrieveEvidence(ctx, {
+      query: body.query,
+      topK: body.retrieval_setting.top_k,
+      category,
+      useRerank: true,
+      scoreThreshold: body.retrieval_setting.score_threshold,
+    });
+    const records = await Promise.all(
+      ranked.map(async (ev) => ({
+        content: await redactStr(ev.chunk.content),
+        score: ev.score,
+        title: await redactStr(ev.chunk.title),
+        metadata: {
+          doc_id: ev.chunk.doc_id,
+          chunk_id: ev.chunk.chunk_id,
+          section_path: ev.chunk.section_path,
+          page_no: ev.chunk.page_no,
+          line_range: `${ev.chunk.start_line}-${ev.chunk.end_line}`,
+          pre_boost_score: Number(ev.chunk.metadata["pre_boost_score"] ?? ev.score),
+          source_engine: ev.source_engine,
+        },
+      })),
+    );
+    return { records };
+  });
+
+  app.post("/v1/documents/grep", async (request: FastifyRequest) => {
+    const ctx = getAuthCtx(request);
+    const body = DocumentGrepPayloadSchema.parse(request.body);
+    const matches = await container.explorer.grepDocs(ctx, body.pattern, {
+      docIds: body.doc_ids,
+      limit: body.limit,
+    });
+    const items = await Promise.all(
+      matches.map(async (m) => ({
+        doc_id: m.doc_id,
+        title: await redactStr(m.title),
+        line_no: m.line_no,
+        line_text: await redactStr(m.line_text),
+      })),
+    );
+    return { pattern: body.pattern, count: items.length, matches: items };
+  });
+
+  app.get("/v1/documents/:doc_id", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { doc_id } = request.params as { doc_id: string };
+    const doc = await container.doc_store.getDocument(ctx, doc_id);
+    if (!doc) {
+      return reply.code(404).send({ detail: "Document not found or access denied." });
+    }
+    const safeContent = await redactStr(doc.content);
+    return {
+      doc_id: doc.doc_id,
+      title: await redactStr(doc.title),
+      category: doc.category,
+      version: doc.version,
+      status: doc.status,
+      acl_roles: [...doc.acl_roles].sort(),
+      line_count: doc.content.split(/\r?\n/).length,
+      updated_at: doc.updated_at.toISOString(),
+      preview: safeContent.slice(0, 600),
+      metadata: doc.metadata,
+    };
+  });
+
+  app.get("/v1/documents/:doc_id/outline", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { doc_id } = request.params as { doc_id: string };
+    const doc = await container.doc_store.getDocument(ctx, doc_id);
+    if (!doc) {
+      return reply.code(404).send({ detail: "Document not found or access denied." });
+    }
+    const outline = await container.explorer.getOutline(ctx, doc_id);
+    const headings = await Promise.all(
+      outline.map(async (o) => ({
+        ...o,
+        heading: await redactStr(o.heading),
+      })),
+    );
+    return { doc_id, headings };
+  });
+
+  app.get("/v1/documents/:doc_id/content", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const { doc_id } = request.params as { doc_id: string };
+    const q = (request.query ?? {}) as {
+      start_line?: string;
+      end_line?: string;
+      max_bytes?: string;
+    };
+    const startLine = Math.max(1, Number.parseInt(q.start_line ?? "1", 10) || 1);
+    const endLine =
+      q.end_line !== undefined && q.end_line !== ""
+        ? Math.max(1, Number.parseInt(q.end_line, 10) || startLine)
+        : null;
+    const maxBytes = Math.max(
+      256,
+      Math.min(65536, Number.parseInt(q.max_bytes ?? "30720", 10) || 30720),
+    );
+    const doc = await container.doc_store.getDocument(ctx, doc_id);
+    if (!doc) {
+      return reply.code(404).send({ detail: "Document not found or access denied." });
+    }
+    const [text, nextCursor] = await container.explorer.readSection(ctx, doc_id, {
+      startLine,
+      endLine,
+      maxBytes,
+    });
+    return {
+      doc_id,
+      start_line: startLine,
+      content: await redactStr(text),
+      next_cursor: nextCursor,
+    };
+  });
+
+  app.post("/v1/tabular/ingest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = requireDocumentWriter(request);
+    container.control_plane.assertWriteAllowed();
+    const body = TabularIngestPayloadSchema.parse(request.body);
+    const requestedRoles = body.acl_roles.map((r) => r.trim()).filter(Boolean);
+    if (requestedRoles.length === 0) {
+      return reply.code(400).send({ detail: "acl_roles must not be empty." });
+    }
+    if (!ctx.acl_roles.has("admin") && !requestedRoles.every((r) => ctx.acl_roles.has(r))) {
+      throw new TenantAccessDeniedError("Cannot assign ACL roles not held by caller.");
+    }
+    if (body.sql_table_name && !ctx.acl_roles.has("admin")) {
+      throw new TenantAccessDeniedError("Admin role required to register SQL catalog tables.");
+    }
+
+    let rowsData: Array<Record<string, unknown>>;
+    if (body.csv_text) {
+      rowsData = parseCsvDictRows(body.csv_text);
+    } else if (body.rows) {
+      rowsData = body.rows;
+    } else {
+      return reply.code(400).send({ detail: "Either csv_text or rows must be provided." });
+    }
+
+    let res;
+    try {
+      if (body.mode === "faq") {
+        res = await ingestFaqRows({
+          ctx,
+          docId: body.doc_id,
+          title: body.title,
+          rows: rowsData,
+          docStore: container.doc_store,
+          vectorIndex: container.vector_index,
+          embedding: container.embedding,
+          questionCol: body.question_col,
+          answerCol: body.answer_col,
+          scalarCols: body.scalar_cols,
+          category: body.category ?? "faq",
+          aclRoles: requestedRoles,
+          router: container.router,
+          corpusVersion: container.corpus_version,
+        });
+      } else {
+        res = await ingestCatalogRows({
+          ctx,
+          docId: body.doc_id,
+          title: body.title,
+          rows: rowsData,
+          docStore: container.doc_store,
+          vectorIndex: container.vector_index,
+          embedding: container.embedding,
+          indexCols: body.index_cols,
+          scalarCols: body.scalar_cols,
+          category: body.category ?? "catalog",
+          aclRoles: requestedRoles,
+        });
+      }
+    } catch (err) {
+      return reply.code(400).send({ detail: err instanceof Error ? err.message : String(err) });
+    }
+
+    let sqlRegistered = false;
+    if (body.mode === "catalog" && body.sql_table_name) {
+      const colTypes: Record<string, string> = {};
+      for (const r of rowsData) {
+        for (const [k, v] of Object.entries(r)) {
+          const cleanK = k.trim().toLowerCase();
+          if (!cleanK || cleanK === "tenant_id" || cleanK in colTypes) continue;
+          if (typeof v === "number") {
+            colTypes[cleanK] = Number.isInteger(v) ? "INTEGER" : "REAL";
+          } else {
+            colTypes[cleanK] = "TEXT";
+          }
+        }
+      }
+      const scopedRows = rowsData.map((r) => {
+        const out: Record<string, unknown> = { tenant_id: ctx.tenant_id };
+        for (const [k, v] of Object.entries(r)) {
+          const cleanK = k.trim().toLowerCase();
+          if (cleanK && cleanK !== "tenant_id") out[cleanK] = v;
+        }
+        return out;
+      });
+      container.sql_track.registerReadonlyTable(body.sql_table_name, colTypes, scopedRows);
+      sqlRegistered = true;
+    }
+
+    await container.router.invalidateTenantAsync(ctx.tenant_id);
+    return reply.code(202).send({
+      doc_id: res.doc_id,
+      mode: res.mode,
+      row_count: res.row_count,
+      chunk_count: res.chunk_count,
+      faq_cached_count: res.faq_cached_count,
+      sql_table_registered: sqlRegistered,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Phase 9B: Optional Atomic RAG Capability APIs
+  // ------------------------------------------------------------------
+  if (enableAtomicApis) {
+    app.post("/v1/parse", async (request: FastifyRequest, reply: FastifyReply) => {
+      getAuthCtx(request);
+      const contentType = request.headers["content-type"];
+      if (
+        typeof contentType !== "string" ||
+        !contentType.toLowerCase().includes("multipart/form-data")
+      ) {
+        return reply.code(400).send({ detail: "Expected multipart/form-data upload." });
+      }
+      const rawBody = Buffer.isBuffer(request.body)
+        ? request.body
+        : Buffer.from(typeof request.body === "string" ? request.body : "");
+      let formData: FormData;
+      try {
+        formData = await new Response(new Uint8Array(rawBody), {
+          headers: { "content-type": contentType },
+        }).formData();
+      } catch {
+        return reply.code(400).send({ detail: "Invalid multipart/form-data payload." });
+      }
+      const fileEntry = formData.get("file");
+      if (!fileEntry || typeof fileEntry === "string") {
+        return reply.code(400).send({ detail: "Missing file field." });
+      }
+      const safeName = path.posix.basename((fileEntry.name || "upload.bin").replace(/\\/g, "/"));
+      if (!safeName || safeName === "." || safeName === "..") {
+        return reply.code(400).send({ detail: "Invalid filename." });
+      }
+      const fileBytes = Buffer.from(await fileEntry.arrayBuffer());
+      if (fileBytes.length === 0) {
+        return reply.code(400).send({ detail: "Uploaded file is empty." });
+      }
+      if (fileBytes.length > maxUploadBytes) {
+        return reply.code(413).send({
+          detail: `File exceeds maximum allowed size (${maxUploadBytes} bytes).`,
+        });
+      }
+      const cleanFlag = String(formData.get("clean") ?? "true").toLowerCase() !== "false";
+      const stripMeta = String(formData.get("strip_metadata") ?? "true").toLowerCase() !== "false";
+
+      const parser = container.ingestion_worker.parser;
+      const [parsedText, meta] = await parser.parseBytes(fileBytes, {
+        filename: safeName,
+        stripMetadata: stripMeta,
+      });
+      const finalText = cleanFlag ? stripInvisibleControls(parsedText) : parsedText;
+      return {
+        filename: safeName,
+        parser: parser.parser_name,
+        markdown: finalText,
+        char_count: finalText.length,
+        metadata: meta,
+      };
+    });
+
+    app.post("/v1/chunk", async (request: FastifyRequest) => {
+      const ctx = getAuthCtx(request);
+      const body = ChunkAtomicPayloadSchema.parse(request.body);
+      const doc = createDocument({
+        doc_id: body.doc_id,
+        tenant_id: ctx.tenant_id,
+        title: body.title,
+        content: body.content,
+        acl_roles: ctx.acl_roles,
+      });
+      let chunks;
+      if (body.strategy === "parent_child") {
+        chunks = chunkParentChild(doc, {
+          parentMaxTokens: Math.max(body.max_tokens, 256),
+          childMaxTokens: Math.max(64, Math.floor(body.max_tokens / 4)),
+          childOverlapTokens: Math.min(body.overlap_tokens, 64),
+        });
+      } else if (body.strategy === "sentence_window") {
+        chunks = chunkSentenceWindow(doc);
+      } else if (body.strategy === "semantic") {
+        chunks = await new SemanticChunker(container.embedding, {
+          maxTokens: body.max_tokens,
+        }).chunkDocument(doc);
+      } else {
+        chunks = chunkMarkdownDocument(doc, {
+          maxTokens: body.max_tokens,
+          overlapTokens: body.overlap_tokens,
+        });
+      }
+      return {
+        strategy: body.strategy,
+        count: chunks.length,
+        chunks: chunks.map((c) => ({
+          chunk_id: c.chunk_id,
+          section_path: c.section_path,
+          content: c.content,
+          index_text: c.index_text,
+          start_line: c.start_line,
+          end_line: c.end_line,
+          page_no: c.page_no,
+          metadata: c.metadata,
+        })),
+      };
+    });
+
+    app.post("/v1/rerank", async (request: FastifyRequest) => {
+      const ctx = getAuthCtx(request);
+      const body = RerankAtomicPayloadSchema.parse(request.body);
+      const candidates: RetrievedEvidence[] = body.documents.map((item, idx) => {
+        const cid = item.id ?? `${item.doc_id}::cand_${idx + 1}`;
+        return createRetrievedEvidence({
+          chunk: createChunk({
+            chunk_id: cid,
+            doc_id: item.doc_id,
+            tenant_id: ctx.tenant_id,
+            title: item.title,
+            content: item.content,
+            start_line: 1,
+            end_line: Math.max(1, item.content.split(/\r?\n/).length),
+            acl_roles: ctx.acl_roles,
+            metadata: { ...item.metadata, pre_boost_score: item.score },
+          }),
+          score: item.score,
+          source_engine: "caller_candidate",
+        });
+      });
+
+      const pipe = new SixStepRerankPipeline(container.reranker, {
+        enableRecencyDecay: body.apply_time_decay,
+        refinementMode: body.refinement_mode,
+        scoreFloor: 0.0,
+      });
+      const ranked = await pipe.execute(body.query, [[1.0, candidates]], {
+        topK: Math.min(body.top_k, candidates.length),
+      });
+      return {
+        query: body.query,
+        count: ranked.length,
+        results: ranked.map((ev) => ({
+          id: ev.chunk.chunk_id,
+          doc_id: ev.chunk.doc_id,
+          chunk_id: ev.chunk.chunk_id,
+          score: ev.score,
+          pre_boost_score: Number(ev.chunk.metadata["pre_boost_score"] ?? ev.score),
+          content: ev.chunk.content,
+          metadata: ev.chunk.metadata,
+        })),
+      };
+    });
+
+    app.post("/v1/verify", async (request: FastifyRequest) => {
+      const ctx = getAuthCtx(request);
+      const body = VerifyAtomicPayloadSchema.parse(request.body);
+      const evList: RetrievedEvidence[] = [];
+      const evPool = new Map<string, RetrievedEvidence>();
+      for (const item of body.evidence) {
+        const ev = createRetrievedEvidence({
+          chunk: createChunk({
+            chunk_id: item.chunk_id,
+            doc_id: item.doc_id,
+            tenant_id: ctx.tenant_id,
+            title: item.doc_id,
+            content: item.content,
+            acl_roles: ctx.acl_roles,
+            metadata: item.metadata,
+          }),
+          score: item.score,
+          source_engine: "caller_evidence",
+        });
+        evList.push(ev);
+        evPool.set(item.chunk_id, ev);
+      }
+
+      const citGate = new VerbatimCitationGate();
+      const nliGate = new HeuristicNLIGate();
+      let verified: Citation[];
+      try {
+        verified = citGate.verify({
+          answer: body.answer,
+          citations: body.citations,
+          evidencePool: evPool,
+          requireCitations: evPool.size > 0,
+        });
+      } catch (err) {
+        if (err instanceof CitationVerificationError || err instanceof PromptInjectionBlockedError) {
+          return {
+            verified: false,
+            citation_count: 0,
+            error_code: err.code,
+            reason: err.safePublicMessage,
+          };
+        }
+        throw err;
+      }
+
+      let nliDict: Record<string, unknown> | null = null;
+      if (body.run_nli && verified.length > 0) {
+        const verdict = await nliGate.verify({
+          answer: body.answer,
+          citations: verified,
+          evidencePool: evPool,
+        });
+        nliDict = {
+          label: verdict.label,
+          confidence: verdict.confidence,
+          reason: verdict.reason,
+        };
+        if (verdict.label === "contradiction") {
+          return {
+            verified: false,
+            citation_count: verified.length,
+            nli_verdict: nliDict,
+            error_code: "NLI_CONTRADICTION",
+            reason: verdict.reason,
+          };
+        }
+      }
+
+      let selfRagDict: Record<string, unknown> | null = null;
+      if (body.run_self_rag) {
+        const refl = await new SelfRAGReflector({ citationGate: citGate, nliGate }).reflect({
+          question: body.question || body.answer.slice(0, 120),
+          answer: body.answer,
+          citations: verified,
+          evidence: evList,
+        });
+        selfRagDict = { ...refl };
+      }
+
+      return {
+        verified: true,
+        citation_count: verified.length,
+        citations: verified,
+        nli_verdict: nliDict,
+        self_rag: selfRagDict,
+      };
+    });
+
+    app.post("/v1/sql/query", async (request: FastifyRequest, reply: FastifyReply) => {
+      const ctx = getAuthCtx(request);
+      const body = SQLQueryAtomicPayloadSchema.parse(request.body);
+      if (!container.plugins.sql_track) {
+        return reply.code(503).send({ detail: "Structured SQL track is not enabled." });
+      }
+      let rows: Array<Record<string, unknown>>;
+      try {
+        rows = await container.plugins.sql_track.executeReadonly(ctx, body.sql, body.params);
+      } catch (err) {
+        if (err instanceof SQLGuardViolationError) {
+          return reply.code(400).send({ detail: err.safePublicMessage });
+        }
+        throw err;
+      }
+      const safeRows = await Promise.all(
+        rows.map(async (row) => {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) {
+            out[k] = typeof v === "string" ? await redactStr(v) : v;
+          }
+          return out;
+        }),
+      );
+      return { row_count: safeRows.length, rows: safeRows };
+    });
+
+    app.post("/v1/graph/global-search", async (request: FastifyRequest, reply: FastifyReply) => {
+      const ctx = getAuthCtx(request);
+      const body = GraphGlobalAtomicPayloadSchema.parse(request.body);
+      const graphRet = getAllAuxRetrievers(container.plugins).find(
+        (r) => typeof (r as { globalSearch?: unknown }).globalSearch === "function",
+      ) as
+        | {
+            globalSearch: (
+              c: RequestContext,
+              q: string,
+              opts?: { topK?: number },
+            ) => Promise<
+              Array<{
+                community_id: string;
+                doc_ids: readonly string[];
+                entities: readonly string[];
+                summary: string;
+              }>
+            >;
+          }
+        | undefined;
+      if (!graphRet) {
+        return reply.code(503).send({ detail: "GraphRAG globalSearch retriever is not enabled." });
+      }
+      const summaries = await graphRet.globalSearch(ctx, body.query, { topK: body.top_k });
+      const communities = await Promise.all(
+        summaries.map(async (c) => ({
+          community_id: c.community_id,
+          doc_ids: [...c.doc_ids],
+          entities: [...c.entities],
+          summary: await redactStr(c.summary),
+        })),
+      );
+      return { query: body.query, count: communities.length, communities };
+    });
+  }
 }

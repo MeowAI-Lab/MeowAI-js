@@ -77,6 +77,7 @@ export interface CreateAppOptions {
   environment?: string | null;
   metricsBearerToken?: string | null;
   maxUploadBytes?: number;
+  enableAtomicApis?: boolean;
 }
 
 export interface MeowRAGApp extends FastifyInstance {
@@ -218,6 +219,7 @@ export function createApp(
     authVerifier: verifier,
     resourceUrl,
     maxUploadBytes,
+    enableAtomicApis: options.enableAtomicApis ?? true,
   });
 
   // 6. Stateless Streamable HTTP `/mcp` & `/mcp/`

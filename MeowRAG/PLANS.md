@@ -53,3 +53,7 @@
   - Phase 8C：新增 `src/harness/agentic-paradigms.ts`（`CRAGController`、`SelfRAGReflector`、双触发 `ActiveFLARERetriever`、`TCRAGExecutionStack` 接入 `AgenticRAGHarness`）。
   - Phase 8D：新增 `src/integrations/ontology-client.ts`（`RemoteOntologyClient`）、`OntologyClientProtocol` 与 `OptionalPluginRegistry.ontology_client` 槽位。
   - Phase 8E：新增 `src/evals/training-export.ts`（RAFT 抗噪开卷 SFT 与 Search-R1 RL 轨迹离线构造器）。
+- [x] **阶段 9：跨进程原子 REST API、条件 MCP 扩展与运维 CLI 补全（Phase 9A–9C 双端对齐落地）**：
+  - Phase 9A：新增 `ServiceContainer.retrieveEvidence()` 与 REST 纯检索（`POST /v1/retrieval` + External Knowledge 兼容 `POST /retrieval`）、文档只读探索（`GET /v1/documents/:doc_id`、`/outline`、`/content`、`POST /v1/documents/grep`）及表格/FAQ 专用入库（`POST /v1/tabular/ingest`）。
+  - Phase 9B：新增可开关原子能力 API（`POST /v1/parse`、`/v1/chunk`、`/v1/rerank`、`/v1/verify`、`/v1/sql/query`、`/v1/graph/global-search`，由 `enable_atomic_apis` 控制）与条件注册 MCP 工具（`kb_sql_query`、`kb_graph_global`）。
+  - Phase 9C：升级 `src/cli.ts`（补齐 `eval` 子命令；为 `serve`/`mcp-stdio` 增补 `--ontology-url` 与 `--aux-retriever`；新增 `ingest`、`query`、`doctor`、`export-training` 离线运维子命令）。

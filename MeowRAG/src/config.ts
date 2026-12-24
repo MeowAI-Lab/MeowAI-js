@@ -48,6 +48,7 @@ export interface RAGSettingsInput extends MeowBaseSettingsInput {
   meowwiki_url?: string | null;
   meowontology_url?: string | null;
   enable_tc_rag_stack?: boolean;
+  enable_atomic_apis?: boolean;
 }
 
 export class RAGSettings extends MeowBaseSettings {
@@ -84,6 +85,7 @@ export class RAGSettings extends MeowBaseSettings {
   public readonly meowwiki_url: string | null;
   public readonly meowontology_url: string | null;
   public readonly enable_tc_rag_stack: boolean;
+  public readonly enable_atomic_apis: boolean;
 
   public constructor(input: RAGSettingsInput = {}) {
     super({
@@ -138,6 +140,7 @@ export class RAGSettings extends MeowBaseSettings {
     this.meowwiki_url = input.meowwiki_url ?? null;
     this.meowontology_url = input.meowontology_url ?? null;
     this.enable_tc_rag_stack = input.enable_tc_rag_stack ?? false;
+    this.enable_atomic_apis = input.enable_atomic_apis ?? true;
   }
 
   public withUpdates(updates: Partial<RAGSettingsInput>): RAGSettings {
@@ -196,6 +199,7 @@ export class RAGSettings extends MeowBaseSettings {
       meowontology_url:
         updates.meowontology_url !== undefined ? updates.meowontology_url : this.meowontology_url,
       enable_tc_rag_stack: updates.enable_tc_rag_stack ?? this.enable_tc_rag_stack,
+      enable_atomic_apis: updates.enable_atomic_apis ?? this.enable_atomic_apis,
     });
   }
 
@@ -219,6 +223,8 @@ export class RAGSettings extends MeowBaseSettings {
       meowontology_url: env["MEOWRAG_MEOWONTOLOGY_URL"] || env["MEOWONTOLOGY_URL"] || null,
       enable_tc_rag_stack:
         (env["MEOWRAG_ENABLE_TC_RAG_STACK"] ?? "").toLowerCase() === "true",
+      enable_atomic_apis:
+        (env["MEOWRAG_ENABLE_ATOMIC_APIS"] ?? "true").toLowerCase() !== "false",
     });
   }
 }

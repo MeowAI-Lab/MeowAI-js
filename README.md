@@ -56,7 +56,7 @@ flowchart TB
     end
 
     subgraph L4["Layer 4 · 独立知识与本体层（Knowledge & Ontology Plane · REST + Stateless MCP）"]
-        RAG["MeowRAG (:8000)<br/>企业级混合检索 / Agentic RAG（Stages 1-8 完整闭环）"]
+        RAG["MeowRAG (:8000)<br/>企业级混合检索 / Agentic RAG（Stages 1-9 完整闭环 + 原子中台 API）"]
         Wiki["MeowWiki (:8020)<br/>零 RAG 依赖企业 LLM Wiki（Obsidian Vault + SKILL.md 导出）"]
         Ontology["MeowOntology (:8050)<br/>独立企业业务本体底座（对象/有向关系/因果规则/L1-L2 动作门禁）"]
     end
@@ -87,7 +87,7 @@ flowchart TB
 | --- | --- | --- | --- | --- | --- |
 | [`MeowCore`](./MeowCore) | `@meowai/core` | —（库） | 跨仓加密/SSRF/DLP/FinOps/OTel/OPA/协议/Eval 底座 | — | 提供 `StandardKillSwitchController` |
 | [`MeowConsole`](./MeowConsole) | `meowconsole` | `:3000` / `:3001` | 统一流式交互壳 + 加密 HITL 审批台 + Ops 熔断控制面 | `/api/ops/health` | 统一向后端下发 `{level, reason}` |
-| [`MeowRAG`](./MeowRAG) | `@meowai/rag` | `:8000` | 企业级文档解析、混合检索（BM25+向量+精排+GraphRAG+Text2SQL）与 Agentic RAG + MCP（Stages 1–8 全量对齐） | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
+| [`MeowRAG`](./MeowRAG) | `@meowai/rag` | `:8000` | 企业级文档解析、混合检索（BM25+向量+精排+GraphRAG+Text2SQL）、原子中台 API、Agentic RAG + MCP + 9 命令 CLI（Stages 1–9 全量对齐） | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
 | [`MeowWiki`](./MeowWiki) | `@meowai/wiki` | `:8020` | 独立零 RAG 企业 LLM Wiki + Obsidian Vault + `SKILL.md` | `GET /healthz` | `POST /v1/admin/kill-switch` |
 | [`MeowOntology`](./MeowOntology) | `@meowai/ontology` | `:8050` | 独立企业业务本体底座：对象类型/实例、有向关系遍历、确定性因果规则、L1/L2 动作校验与 Text2SQL Schema 导出 | `GET /healthz` | 动作层 Fail-Closed HITL 预检门禁 |
 | [`MeowFlow`](./MeowFlow) | `@meowai/flow` | `:8010` | 确定性状态图编排 + 持久化检查点 + 可插拔 Harness | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |

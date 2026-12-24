@@ -28,6 +28,7 @@ import type {
   Document,
   QueryRequest,
   QueryResponse,
+  RetrievedEvidence,
 } from "../domain/models.js";
 import type {
   BlobSpillStore,
@@ -52,6 +53,7 @@ import {
 import { AgenticRAGHarness } from "../harness/loop.js";
 import { System1Router } from "../harness/router.js";
 import { chunkMarkdownDocument } from "../ingestion/chunking.js";
+import { expandRetrievedContext } from "../ingestion/hierarchical-chunker.js";
 import { buildDocumentParserFromEnv } from "../ingestion/parsers/external-parsers.js";
 import { IngestionWorker, TenantIsolatedTaskQueue } from "../ingestion/worker.js";
 import { RemoteOntologyClient } from "../integrations/ontology-client.js";
@@ -66,9 +68,20 @@ import {
 } from "../plugins.js";
 import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
 import { SafeDocumentExplorer } from "../retrieval/explorer.js";
-import { QueryPlanner } from "../retrieval/query-intelligence.js";
-import { QueryRewriter, SelfQueryExtractor } from "../retrieval/query-transform.js";
-import { SixStepRerankPipeline } from "../retrieval/rerank.js";
+import {
+  ChunkHandleRegistry,
+  QueryPlanner,
+  RetrievalLedger,
+  buildRetrievalQueries,
+  evaluateFilterAst,
+  parseFilterGroup,
+} from "../retrieval/query-intelligence.js";
+import {
+  QueryRewriter,
+  SelfQueryExtractor,
+  mergeFilterGroups,
+} from "../retrieval/query-transform.js";
+import { SixStepRerankPipeline, rrfFuse } from "../retrieval/rerank.js";
 import { SafeReadOnlySQLTrack } from "../retrieval/sql-track.js";
 import { ApprovalManager, RAGPinnedKeyRegistry } from "../security/approval.js";
 import { assertNoDirectInjection, scrubRevokedEvidence } from "../security/injection.js";
@@ -741,6 +754,7 @@ export class ServiceContainer {
       wikiBaseUrl?: string | null;
       wikiServiceToken?: string | null;
       wikiJwtSecret?: string | null;
+      ontologyBaseUrl?: string | null;
     } = {},
   ): Promise<ServiceContainer> {
     const envSqlite = (process.env["MEOWRAG_SQLITE_PATH"] ?? "").trim();
@@ -832,6 +846,7 @@ export class ServiceContainer {
     }
 
     const ontoUrl = (
+      options.ontologyBaseUrl ??
       process.env["MEOWONTOLOGY_URL"] ??
       process.env["MEOWRAG_MEOWONTOLOGY_URL"] ??
       ""
@@ -1051,6 +1066,7 @@ export class ServiceContainer {
       sqlitePath: cfg.sqlite_path || ":memory:",
       auxRetriever: effectiveAux,
       wikiBaseUrl: cfg.meowwiki_url,
+      ontologyBaseUrl: cfg.meowontology_url,
     });
   }
 
@@ -1193,6 +1209,112 @@ export class ServiceContainer {
       created_at: new Date().toISOString(),
     });
     return resp;
+  }
+
+  public async retrieveEvidence(
+    ctx: RequestContext,
+    options: {
+      query: string;
+      topK?: number;
+      category?: string | null;
+      metadataFilter?: Record<string, unknown> | null;
+      useRerank?: boolean;
+      scoreThreshold?: number | null;
+    },
+  ): Promise<[RetrievedEvidence[], Record<string, unknown>]> {
+    this.control_plane.assertServiceAvailable();
+    const safeK = Math.max(1, Math.min(50, Math.trunc(options.topK ?? 6)));
+    const explicitFilter =
+      options.metadataFilter != null ? parseFilterGroup(options.metadataFilter) : null;
+    const plan = await this.harness.queryPlanner.plan(options.query);
+    const extractedFilter =
+      plan.extracted_filter != null ? parseFilterGroup(plan.extracted_filter) : null;
+    const effectiveFilter = mergeFilterGroups(explicitFilter, extractedFilter);
+    const effectiveCategory = options.category ?? plan.extracted_category ?? null;
+
+    const ledger = new RetrievalLedger();
+    ledger.plan = { ...plan } as Record<string, unknown>;
+    ledger.recordPromptDigest(options.query);
+    const registry = new ChunkHandleRegistry();
+
+    const retrievalQueries = buildRetrievalQueries(plan);
+    const qVecs = await this.embedding.embed(retrievalQueries, { role: "query" });
+    const perBranchK = Math.max(safeK * 3, 15);
+
+    const branchResults = await Promise.all(
+      retrievalQueries.map((sq, idx) =>
+        this.vector_index.searchHybrid(ctx, sq, qVecs[idx] ?? null, {
+          topK: perBranchK,
+          category: effectiveCategory,
+          metadataFilter: effectiveFilter,
+        }),
+      ),
+    );
+    const channels: Array<[number, RetrievedEvidence[]]> = [];
+    for (let idx = 0; idx < branchResults.length; idx += 1) {
+      let cands = branchResults[idx]!;
+      if (effectiveFilter !== null) {
+        cands = cands.filter((e) => evaluateFilterAst(e, effectiveFilter));
+      }
+      if (cands.length > 0) {
+        cands = expandRetrievedContext(cands);
+        ledger.recordCandidates(cands, { channel: `hybrid_sq${idx}` });
+        channels.push([idx === 0 ? 1.0 : 0.8, cands]);
+      }
+    }
+
+    const auxRetrievers = getAllAuxRetrievers(this.plugins);
+    if (auxRetrievers.length > 0) {
+      const primaryQ = retrievalQueries[0] ?? options.query;
+      const auxSettled = await Promise.allSettled(
+        auxRetrievers.map((r) =>
+          r.retrieve(ctx, primaryQ, {
+            topK: safeK,
+            category: effectiveCategory,
+            metadataFilter: effectiveFilter,
+          }),
+        ),
+      );
+      for (let i = 0; i < auxRetrievers.length; i += 1) {
+        const res = auxSettled[i]!;
+        if (res.status !== "fulfilled") continue;
+        let filteredAux = [...res.value];
+        if (effectiveCategory !== null) {
+          filteredAux = filteredAux.filter(
+            (e) => String(e.chunk.metadata["category"] ?? "") === effectiveCategory,
+          );
+        }
+        if (effectiveFilter !== null) {
+          filteredAux = filteredAux.filter((e) => evaluateFilterAst(e, effectiveFilter));
+        }
+        if (filteredAux.length > 0) {
+          const r = auxRetrievers[i]!;
+          const weight = Number((r as { channel_weight?: unknown }).channel_weight ?? 0.7);
+          ledger.recordCandidates(filteredAux, { channel: `aux:${r.engine_name}` });
+          channels.push([weight, filteredAux]);
+        }
+      }
+    }
+
+    if (channels.length === 0) {
+      return [[], ledger.toJSON()];
+    }
+
+    let ranked: RetrievedEvidence[];
+    if (options.useRerank ?? true) {
+      ranked = await this.rerank_pipeline.execute(options.query, channels, { topK: safeK });
+    } else {
+      ranked = rrfFuse(channels, { rrfK: 60 }).slice(0, safeK);
+    }
+
+    if (options.scoreThreshold != null && options.scoreThreshold > 0) {
+      ranked = ranked.filter(
+        (e) => Number(e.chunk.metadata["pre_boost_score"] ?? e.score) >= options.scoreThreshold!,
+      );
+    }
+
+    ledger.recordReranked(ranked, { registry });
+    return [ranked, ledger.toJSON()];
   }
 
   public async shutdown(): Promise<void> {

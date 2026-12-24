@@ -206,7 +206,7 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 
 export class IngestionWorker {
   private readonly queue: TenantIsolatedTaskQueue;
-  private readonly parser: DocumentParserProtocol;
+  public readonly parser: DocumentParserProtocol;
   private readonly embedding: EmbeddingProvider;
   private readonly docStore: DocumentStore;
   private readonly vectorIndex: VectorIndex;
