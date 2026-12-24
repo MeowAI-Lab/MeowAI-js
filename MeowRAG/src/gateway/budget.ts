@@ -81,13 +81,34 @@ export interface BudgetReservation {
   readonly model_id: string;
 }
 
-export function estimateRequestInputTokens(request: LLMRequest): number {
-  let totalChars = 0;
-  for (const m of request.messages) totalChars += m.content.length;
-  for (const t of request.tools) {
-    totalChars += t.description.length + JSON.stringify(t.input_schema).length;
+function estimateCjkAwareTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  for (const ch of text) {
+    if (ch >= "\u4e00" && ch <= "\u9fff") cjk += 1;
   }
-  return Math.max(16, Math.trunc(totalChars * 1.2) + 64);
+  const other = text.length - cjk;
+  return Math.max(1, Math.trunc(cjk * 1.5 + other * 0.35));
+}
+
+export function estimateRequestInputTokens(request: LLMRequest): number {
+  let total = 64;
+  for (const m of request.messages) {
+    total += estimateCjkAwareTokens(m.content) + 4;
+    for (const tc of m.tool_calls) {
+      total +=
+        estimateCjkAwareTokens(tc.name) + estimateCjkAwareTokens(JSON.stringify(tc.arguments));
+    }
+    for (const tb of m.thinking_blocks) {
+      total += estimateCjkAwareTokens(JSON.stringify(tb));
+    }
+  }
+  for (const t of request.tools) {
+    total +=
+      estimateCjkAwareTokens(t.description) +
+      estimateCjkAwareTokens(JSON.stringify(t.input_schema));
+  }
+  return Math.max(16, total);
 }
 
 class AsyncMutex {

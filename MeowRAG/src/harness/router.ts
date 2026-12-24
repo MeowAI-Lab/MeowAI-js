@@ -1,5 +1,6 @@
 /**
- * System-1 Fast Router with Entity-Guarded FAQ Short-Circuit, Conflict Gate & Rejection Gate.
+ * System-1 Fast Router with Entity-Guarded FAQ Short-Circuit, Semantic Cache Redlines,
+ * Conflict Gate, Rejection Gate & Redis 8 Bidirectional FAQ Sync (Stage 4).
  */
 
 import type { RequestContext } from "../domain/context.js";
@@ -18,6 +19,32 @@ const ENTITY_CODE_RE = /[A-Z]{2,}(?:-[A-Z0-9]+)+/g;
 const ERROR_CODE_RE = /(?<![A-Za-z0-9_])ERR-[A-Z0-9]+-\d+(?![A-Za-z0-9_])/;
 const SQL_KEYWORDS_RE = /(?:价格|多少钱|标价|库存|现货|剩余数量|有货吗|单价|list_price|stock)/;
 
+// Stage 4 Semantic Cache Redlines — requests matching ANY of these MUST bypass semantic FAQ cache!
+const CACHE_NEGATION_OR_WRITE_RE =
+  /(?:取消|撤销|退订|退款|不要|别查|别用|关闭|删除|禁用|停用|修改|变更|下单|提交|审批|\b(?:cancel|refund|delete|remove|disable|revoke|modify|update|submit|order|not|never|don't|dont)\b)/i;
+const CACHE_ORDER_OR_ID_RE =
+  /(?:\b(?:ORD|ORDER|SO|PO|TK|TICKET|INV)[-_]?[A-Z0-9]{3,}\b|#\d{4,}|(?<!\d)\d{6,}(?!\d))/i;
+const CACHE_REALTIME_RE =
+  /(?:实时|当前库存|目前库存|现在库存|现货|剩余数量|有货吗|今天价格|最新报价|real-?time\s+(?:stock|inventory|price))/i;
+
+function cosineSim(a: readonly number[], b: readonly number[]): number {
+  if (a.length !== b.length || a.length === 0) return 0.0;
+  let dot = 0.0;
+  let naSq = 0.0;
+  let nbSq = 0.0;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    dot += x * y;
+    naSq += x * x;
+    nbSq += y * y;
+  }
+  const na = Math.sqrt(naSq);
+  const nb = Math.sqrt(nbSq);
+  if (na === 0.0 || nb === 0.0) return 0.0;
+  return dot / (na * nb);
+}
+
 export interface FAQCacheEntry {
   readonly tenant_id: string;
   readonly corpus_version: string;
@@ -25,6 +52,8 @@ export interface FAQCacheEntry {
   readonly answer: string;
   readonly citations: readonly Citation[];
   readonly entities: ReadonlySet<string>;
+  readonly expires_at?: number | null;
+  readonly question_embedding?: readonly number[] | null;
 }
 
 export interface RouteDecision {
@@ -33,6 +62,7 @@ export interface RouteDecision {
   readonly reason: string;
   readonly matched_faq: FAQCacheEntry | null;
   readonly intent_scores: Record<string, number>;
+  readonly cache_bypass_reason?: string | null;
 }
 
 const INTENT_LEXICONS: Readonly<Record<string, readonly string[]>> = {
@@ -50,22 +80,145 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
+export interface RedisFaqClientLike {
+  hset(key: string, field: string, value: string): Promise<unknown>;
+  hgetall?(key: string): Promise<Record<string, string | Buffer> | null>;
+  expire?(key: string, seconds: number): Promise<unknown>;
+  del(key: string): Promise<unknown>;
+}
+
 export class System1Router {
   private readonly faqThreshold: number;
   private readonly conflictGap: number;
   private readonly rejectionFloor: number;
   private readonly faqCache: FAQCacheEntry[] = [];
+  private readonly redisClient: RedisFaqClientLike | null;
+  private readonly redisKeyPrefix: string;
+  private readonly redisTtlSeconds: number;
+  private readonly localTtlSeconds: number;
 
   public constructor(
     options: {
       faqThreshold?: number;
       conflictGapThreshold?: number;
       rejectionFloor?: number;
+      redisClient?: RedisFaqClientLike | null;
+      redisKeyPrefix?: string;
+      redisTtlSeconds?: number;
+      localTtlSeconds?: number;
     } = {},
   ) {
     this.faqThreshold = options.faqThreshold ?? 0.93;
     this.conflictGap = options.conflictGapThreshold ?? 0.15;
     this.rejectionFloor = options.rejectionFloor ?? 0.4;
+    this.redisClient = options.redisClient ?? null;
+    this.redisKeyPrefix = options.redisKeyPrefix ?? "meowrag:faq:";
+    this.redisTtlSeconds = Math.max(60, Math.trunc(options.redisTtlSeconds ?? 3600));
+    this.localTtlSeconds = Math.max(1, Math.trunc(options.localTtlSeconds ?? 3600));
+  }
+
+  public static isFaqCacheEligible(
+    question: string,
+    options: {
+      isPersonalized?: boolean;
+      categoryFilter?: string | null;
+      metadataFilter?: unknown;
+    } = {},
+  ): [boolean, string | null] {
+    if (options.isPersonalized) {
+      return [false, "personalized_session"];
+    }
+    if (options.categoryFilter != null || options.metadataFilter != null) {
+      return [false, "filtered_query"];
+    }
+    if (CACHE_NEGATION_OR_WRITE_RE.test(question)) {
+      return [false, "negation_or_write_intent"];
+    }
+    if (CACHE_ORDER_OR_ID_RE.test(question)) {
+      return [false, "order_or_instance_identifier"];
+    }
+    if (CACHE_REALTIME_RE.test(question)) {
+      return [false, "realtime_state_query"];
+    }
+    return [true, null];
+  }
+
+  public async syncFaqToRedis(entry: FAQCacheEntry): Promise<boolean> {
+    if (!this.redisClient) return false;
+    const key = `${this.redisKeyPrefix}${entry.tenant_id}`;
+    const field = `${entry.corpus_version}:${entry.canonical_question}`;
+    await this.redisClient.hset(
+      key,
+      field,
+      JSON.stringify({
+        tenant_id: entry.tenant_id,
+        corpus_version: entry.corpus_version,
+        canonical_question: entry.canonical_question,
+        answer: entry.answer,
+        citations: entry.citations,
+        entities: [...entry.entities].sort(),
+        expires_at: entry.expires_at ?? null,
+        question_embedding: entry.question_embedding ? [...entry.question_embedding] : null,
+      }),
+    );
+    if (typeof this.redisClient.expire === "function") {
+      await this.redisClient.expire(key, this.redisTtlSeconds);
+    }
+    return true;
+  }
+
+  private async loadTenantFaqsFromRedis(tenantId: string): Promise<FAQCacheEntry[]> {
+    if (!this.redisClient || typeof this.redisClient.hgetall !== "function") {
+      return [];
+    }
+    const rawMap = await this.redisClient.hgetall(`${this.redisKeyPrefix}${tenantId}`);
+    if (!rawMap || typeof rawMap !== "object") {
+      return [];
+    }
+    const nowSec = Date.now() / 1000;
+    const out: FAQCacheEntry[] = [];
+    for (const rawVal of Object.values(rawMap)) {
+      try {
+        const text = Buffer.isBuffer(rawVal) ? rawVal.toString("utf8") : String(rawVal);
+        const obj = JSON.parse(text) as Record<string, unknown>;
+        const exp = obj["expires_at"];
+        if (exp != null && nowSec > Number(exp)) {
+          continue;
+        }
+        const embRaw = obj["question_embedding"];
+        const emb =
+          Array.isArray(embRaw) && embRaw.length > 0 ? embRaw.map((x) => Number(x)) : null;
+        const entitiesRaw = Array.isArray(obj["entities"])
+          ? obj["entities"].map((e) => String(e))
+          : [];
+        const citationsRaw = Array.isArray(obj["citations"])
+          ? (obj["citations"] as Citation[])
+          : [];
+        out.push(
+          Object.freeze({
+            tenant_id: tenantId,
+            corpus_version: String(obj["corpus_version"] ?? "v1"),
+            canonical_question: String(obj["canonical_question"] ?? ""),
+            answer: String(obj["answer"] ?? ""),
+            citations: Object.freeze([...citationsRaw]),
+            entities: new Set(entitiesRaw),
+            expires_at: exp != null ? Number(exp) : null,
+            question_embedding: emb,
+          }),
+        );
+      } catch {
+        continue;
+      }
+    }
+    return out;
+  }
+
+  public async invalidateTenantAsync(tenantId: string): Promise<number> {
+    const removed = this.invalidateTenant(tenantId);
+    if (this.redisClient) {
+      await this.redisClient.del(`${this.redisKeyPrefix}${tenantId}`);
+    }
+    return removed;
   }
 
   public registerPublicFaq(options: {
@@ -74,60 +227,124 @@ export class System1Router {
     canonicalQuestion: string;
     answer: string;
     citations: readonly Citation[];
-  }): void {
+    ttlSeconds?: number | null;
+    questionEmbedding?: readonly number[] | null;
+  }): FAQCacheEntry {
     const entities = new Set(options.canonicalQuestion.match(ENTITY_CODE_RE) ?? []);
-    this.faqCache.push(
-      Object.freeze({
-        tenant_id: options.tenantId,
-        corpus_version: options.corpusVersion,
-        canonical_question: options.canonicalQuestion,
-        answer: options.answer,
-        citations: Object.freeze([...options.citations]),
-        entities,
-      }),
-    );
+    const ttl =
+      options.ttlSeconds === undefined || options.ttlSeconds === null
+        ? this.localTtlSeconds
+        : Math.max(0, Math.trunc(options.ttlSeconds));
+    const nowSec = Date.now() / 1000;
+    const expiresAt = ttl > 0 ? nowSec + ttl : nowSec - 1;
+    const entry: FAQCacheEntry = Object.freeze({
+      tenant_id: options.tenantId,
+      corpus_version: options.corpusVersion,
+      canonical_question: options.canonicalQuestion,
+      answer: options.answer,
+      citations: Object.freeze([...options.citations]),
+      entities,
+      expires_at: expiresAt,
+      question_embedding: options.questionEmbedding ? [...options.questionEmbedding] : null,
+    });
+    this.faqCache.push(entry);
+    return entry;
+  }
+
+  public invalidateTenant(tenantId: string): number {
+    let removed = 0;
+    for (let i = this.faqCache.length - 1; i >= 0; i -= 1) {
+      if (this.faqCache[i]!.tenant_id === tenantId) {
+        this.faqCache.splice(i, 1);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  private matchFaqEntries(
+    entries: readonly FAQCacheEntry[],
+    params: {
+      tenantId: string;
+      corpusVersion: string;
+      qEntities: ReadonlySet<string>;
+      qTokens: ReadonlySet<string>;
+      queryEmbedding: readonly number[] | null;
+    },
+  ): [FAQCacheEntry | null, number] {
+    const nowSec = Date.now() / 1000;
+    let bestEntry: FAQCacheEntry | null = null;
+    let bestSim = 0.0;
+    for (const entry of entries) {
+      if (entry.tenant_id !== params.tenantId || entry.corpus_version !== params.corpusVersion) {
+        continue;
+      }
+      if (entry.expires_at != null && nowSec > entry.expires_at) {
+        continue;
+      }
+      if (!setsEqual(entry.entities, params.qEntities)) {
+        continue;
+      }
+      let sim: number;
+      if (params.queryEmbedding && entry.question_embedding) {
+        sim = cosineSim(params.queryEmbedding, entry.question_embedding);
+      } else {
+        const eTokens = new Set(tokenizeCjkAndWords(entry.canonical_question));
+        let inter = 0;
+        for (const t of params.qTokens) {
+          if (eTokens.has(t)) inter += 1;
+        }
+        const union = params.qTokens.size + eTokens.size - inter;
+        sim = union > 0 ? inter / union : 0.0;
+      }
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestEntry = entry;
+      }
+    }
+    if (bestEntry && bestSim >= this.faqThreshold) {
+      return [bestEntry, bestSim];
+    }
+    return [null, 0.0];
   }
 
   public route(
     ctx: RequestContext,
     question: string,
-    options: { corpusVersion?: string; isPersonalized?: boolean } = {},
+    options: {
+      corpusVersion?: string;
+      isPersonalized?: boolean;
+      categoryFilter?: string | null;
+      metadataFilter?: unknown;
+      queryEmbedding?: readonly number[] | null;
+    } = {},
   ): RouteDecision {
     const corpusVersion = options.corpusVersion ?? "v1";
-    const isPersonalized = options.isPersonalized ?? false;
     const qEntities = new Set(question.match(ENTITY_CODE_RE) ?? []);
     const qTokens = new Set(tokenizeCjkAndWords(question));
+    const [eligible, bypassReason] = System1Router.isFaqCacheEligible(question, {
+      isPersonalized: options.isPersonalized ?? false,
+      categoryFilter: options.categoryFilter ?? null,
+      metadataFilter: options.metadataFilter ?? null,
+    });
 
-    // Layer 0: Entity-guarded, tenant-isolated, version-pinned public FAQ short-circuit
-    if (!isPersonalized && this.faqCache.length > 0) {
-      let bestEntry: FAQCacheEntry | null = null;
-      let bestSim = 0.0;
-      for (const entry of this.faqCache) {
-        if (entry.tenant_id !== ctx.tenant_id || entry.corpus_version !== corpusVersion) {
-          continue;
-        }
-        if (!setsEqual(entry.entities, qEntities)) {
-          continue;
-        }
-        const eTokens = new Set(tokenizeCjkAndWords(entry.canonical_question));
-        let inter = 0;
-        for (const t of qTokens) {
-          if (eTokens.has(t)) inter += 1;
-        }
-        const union = qTokens.size + eTokens.size - inter;
-        const sim = union > 0 ? inter / union : 0.0;
-        if (sim > bestSim) {
-          bestSim = sim;
-          bestEntry = entry;
-        }
-      }
-      if (bestEntry && bestSim >= this.faqThreshold) {
+    // Layer 0: Entity-guarded, tenant-isolated, version-pinned, TTL-bounded public FAQ short-circuit
+    if (eligible && this.faqCache.length > 0) {
+      const [matched, bestSim] = this.matchFaqEntries(this.faqCache, {
+        tenantId: ctx.tenant_id,
+        corpusVersion,
+        qEntities,
+        qTokens,
+        queryEmbedding: options.queryEmbedding ?? null,
+      });
+      if (matched) {
         return {
           route: "faq_cache_hit",
           confidence: Number(bestSim.toFixed(4)),
           reason: "entity_guarded_public_faq_short_circuit",
-          matched_faq: bestEntry,
+          matched_faq: matched,
           intent_scores: {},
+          cache_bypass_reason: null,
         };
       }
     }
@@ -142,6 +359,7 @@ export class System1Router {
         reason: "exact_error_code_rule",
         matched_faq: null,
         intent_scores: {},
+        cache_bypass_reason: bypassReason,
       };
     }
     if (
@@ -156,6 +374,7 @@ export class System1Router {
         reason: "structured_price_stock_rule",
         matched_faq: null,
         intent_scores: {},
+        cache_bypass_reason: bypassReason,
       };
     }
 
@@ -181,6 +400,7 @@ export class System1Router {
         reason: "below_rejection_floor_escalate_to_agentic",
         matched_faq: null,
         intent_scores: scores,
+        cache_bypass_reason: bypassReason,
       };
     }
 
@@ -191,6 +411,7 @@ export class System1Router {
         reason: `top1_top2_conflict_gap_${(top1Score - top2Score).toFixed(2)}`,
         matched_faq: null,
         intent_scores: scores,
+        cache_bypass_reason: bypassReason,
       };
     }
 
@@ -200,6 +421,55 @@ export class System1Router {
       reason: "system1_lightweight_intent_match",
       matched_faq: null,
       intent_scores: scores,
+      cache_bypass_reason: bypassReason,
     };
+  }
+
+  public async routeAsync(
+    ctx: RequestContext,
+    question: string,
+    options: {
+      corpusVersion?: string;
+      isPersonalized?: boolean;
+      categoryFilter?: string | null;
+      metadataFilter?: unknown;
+      queryEmbedding?: readonly number[] | null;
+    } = {},
+  ): Promise<RouteDecision> {
+    const local = this.route(ctx, question, options);
+    if (local.route === "faq_cache_hit") {
+      return local;
+    }
+    const [eligible] = System1Router.isFaqCacheEligible(question, {
+      isPersonalized: options.isPersonalized ?? false,
+      categoryFilter: options.categoryFilter ?? null,
+      metadataFilter: options.metadataFilter ?? null,
+    });
+    if (eligible && this.redisClient) {
+      const redisEntries = await this.loadTenantFaqsFromRedis(ctx.tenant_id);
+      if (redisEntries.length > 0) {
+        const corpusVersion = options.corpusVersion ?? "v1";
+        const qEntities = new Set(question.match(ENTITY_CODE_RE) ?? []);
+        const qTokens = new Set(tokenizeCjkAndWords(question));
+        const [matched, bestSim] = this.matchFaqEntries(redisEntries, {
+          tenantId: ctx.tenant_id,
+          corpusVersion,
+          qEntities,
+          qTokens,
+          queryEmbedding: options.queryEmbedding ?? null,
+        });
+        if (matched) {
+          return {
+            route: "faq_cache_hit",
+            confidence: Number(bestSim.toFixed(4)),
+            reason: "redis_entity_guarded_public_faq_short_circuit",
+            matched_faq: matched,
+            intent_scores: {},
+            cache_bypass_reason: null,
+          };
+        }
+      }
+    }
+    return local;
   }
 }

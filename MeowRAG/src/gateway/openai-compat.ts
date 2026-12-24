@@ -326,11 +326,25 @@ export class OpenAICompatibleRAGEmbedding implements EmbeddingProvider {
   public readonly model_id: string;
   public readonly dimension: number;
   private readonly cfg: OpenAICompatibleConfig;
+  private readonly queryInstruction: string;
+  private readonly documentInstruction: string;
+  private readonly taskTypeMode: "prefix" | "gemini_task_type" | "input_type";
+  private readonly batchSize: number;
+  private readonly maxInputChars: number;
+  private readonly transport: HttpTransportHandler | null;
   private readonly adapter: OpenAICompatibleEmbeddingAdapter;
 
   public constructor(
     config?: OpenAICompatibleConfig,
-    options: { dimension?: number; transport?: HttpTransportHandler | null } = {},
+    options: {
+      dimension?: number;
+      queryInstruction?: string;
+      documentInstruction?: string;
+      taskTypeMode?: "prefix" | "gemini_task_type" | "input_type";
+      batchSize?: number;
+      maxInputChars?: number;
+      transport?: HttpTransportHandler | null;
+    } = {},
   ) {
     this.cfg = config ?? OpenAICompatibleConfig.fromEnv();
     this.model_id = this.cfg.embeddingModel;
@@ -348,35 +362,89 @@ export class OpenAICompatibleRAGEmbedding implements EmbeddingProvider {
       );
     }
     this.dimension = rawDim;
+    this.queryInstruction = options.queryInstruction ?? "";
+    this.documentInstruction = options.documentInstruction ?? "";
+    this.taskTypeMode = options.taskTypeMode ?? "prefix";
+    this.batchSize = Math.max(1, Math.trunc(options.batchSize ?? 64));
+    this.maxInputChars = Math.max(64, Math.trunc(options.maxInputChars ?? 8192));
+    this.transport = options.transport ?? null;
     this.adapter = new OpenAICompatibleEmbeddingAdapter(this.cfg, {
       transport: options.transport,
     });
   }
 
+  private async embedBatchWithExtra(
+    batch: readonly string[],
+    extraFields: Record<string, unknown>,
+  ): Promise<number[][]> {
+    if (Object.keys(extraFields).length === 0) {
+      return this.adapter.embed(batch, { model: this.model_id });
+    }
+    const url = `${this.cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
+    const body = JSON.stringify({
+      model: this.model_id,
+      input: batch,
+      ...extraFields,
+    });
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...(this.cfg.apiKey ? { authorization: `Bearer ${this.cfg.apiKey}` } : {}),
+    };
+    const resp = this.transport
+      ? await this.transport({ url, path: "/embeddings", method: "POST", headers, body })
+      : await fetch(url, { method: "POST", headers, body });
+    if (!resp.ok) {
+      throw new Error(`Embedding HTTP ${resp.status}`);
+    }
+    const parsed = (await resp.json()) as {
+      data?: Array<{ index?: number; embedding?: number[] }>;
+    };
+    const sorted = [...(parsed.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    return sorted.map((it) => (it.embedding ?? []).map((v) => Number(v)));
+  }
+
   public async embed(
     texts: readonly string[],
-    _options: { role: "document" | "query" },
+    options: { role: "document" | "query" },
   ): Promise<number[][]> {
-    const vecs = await this.adapter.embed(texts, { model: this.model_id });
-    if (vecs.length !== texts.length) {
-      throw new EmbeddingDimensionMismatchError(
-        `Embedding provider '${this.model_id}' returned ${vecs.length} vectors for ${texts.length} texts.`,
-      );
+    if (texts.length === 0) return [];
+    const extraFields: Record<string, unknown> = {};
+    let prepared: string[];
+    if (this.taskTypeMode === "gemini_task_type") {
+      extraFields["task_type"] = options.role === "query" ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT";
+      prepared = texts.map((t) => t.slice(0, this.maxInputChars));
+    } else if (this.taskTypeMode === "input_type") {
+      extraFields["input_type"] = options.role === "query" ? "search_query" : "search_document";
+      prepared = texts.map((t) => t.slice(0, this.maxInputChars));
+    } else {
+      const prefix = options.role === "query" ? this.queryInstruction : this.documentInstruction;
+      prepared = texts.map((t) => (prefix ? `${prefix}${t}` : t).slice(0, this.maxInputChars));
     }
-    for (let i = 0; i < vecs.length; i += 1) {
-      const vec = vecs[i];
-      if (!vec || vec.length !== this.dimension) {
+    const allVecs: number[][] = [];
+    for (let start = 0; start < prepared.length; start += this.batchSize) {
+      const batch = prepared.slice(start, start + this.batchSize);
+      const vecs = await this.embedBatchWithExtra(batch, extraFields);
+      if (vecs.length !== batch.length) {
         throw new EmbeddingDimensionMismatchError(
-          `Embedding provider '${this.model_id}' returned dimension ${vec?.length ?? 0} at index ${i}, expected immutable dimension ${this.dimension}.`,
+          `Embedding provider '${this.model_id}' returned ${vecs.length} vectors for ${batch.length} texts.`,
         );
       }
-      if (!vec.every((v) => Number.isFinite(v))) {
-        throw new EmbeddingDimensionMismatchError(
-          `Embedding provider '${this.model_id}' returned non-finite vector value at index ${i}.`,
-        );
+      for (let i = 0; i < vecs.length; i += 1) {
+        const vec = vecs[i];
+        if (!vec || vec.length !== this.dimension) {
+          throw new EmbeddingDimensionMismatchError(
+            `Embedding provider '${this.model_id}' returned dimension ${vec?.length ?? 0} at index ${start + i}, expected immutable dimension ${this.dimension}.`,
+          );
+        }
+        if (!vec.every((v) => Number.isFinite(v))) {
+          throw new EmbeddingDimensionMismatchError(
+            `Embedding provider '${this.model_id}' returned non-finite vector value at index ${start + i}.`,
+          );
+        }
       }
+      allVecs.push(...vecs);
     }
-    return vecs;
+    return allVecs;
   }
 
   public async close(): Promise<void> {
@@ -396,14 +464,45 @@ export class HttpRAGReranker implements RerankerProvider {
   public readonly model_id: string;
   private readonly cfg: OpenAICompatibleConfig;
   private readonly adapter: HttpRerankAdapter;
+  private readonly useIndexText: boolean;
+  private readonly maxDocChars: number;
+  private readonly normalizeLogits: boolean;
 
   public constructor(
     config?: OpenAICompatibleConfig,
-    options: { transport?: HttpTransportHandler | null } = {},
+    options: {
+      transport?: HttpTransportHandler | null;
+      useIndexText?: boolean;
+      maxDocChars?: number;
+      normalizeLogits?: boolean;
+    } = {},
   ) {
     this.cfg = config ?? OpenAICompatibleConfig.fromEnv();
     this.model_id = this.cfg.rerankModel;
     this.adapter = new HttpRerankAdapter(this.cfg, { transport: options.transport });
+    this.useIndexText = options.useIndexText ?? false;
+    this.maxDocChars = Math.max(128, Math.trunc(options.maxDocChars ?? 2048));
+    this.normalizeLogits = options.normalizeLogits ?? true;
+  }
+
+  private formatDocForRerank(ev: RetrievedEvidence): string {
+    const ch = ev.chunk;
+    if (this.useIndexText && ch.index_text) {
+      return ch.index_text.slice(0, this.maxDocChars);
+    }
+    const headerParts = [...new Set([ch.title.trim(), ch.section_path.trim()].filter(Boolean))];
+    const header = headerParts.join(" | ");
+    const body = header ? `${header}\n${ch.content}` : ch.content;
+    return body.slice(0, this.maxDocChars);
+  }
+
+  private static sigmoid(x: number): number {
+    if (x >= 0) {
+      const z = Math.exp(-Math.min(x, 60));
+      return 1 / (1 + z);
+    }
+    const z = Math.exp(Math.max(x, -60));
+    return z / (1 + z);
   }
 
   public async rerank(
@@ -412,19 +511,30 @@ export class HttpRAGReranker implements RerankerProvider {
     options: { topK: number },
   ): Promise<RetrievedEvidence[]> {
     if (items.length === 0) return [];
-    const docs = items.map((it) => it.chunk.index_text || it.chunk.content);
+    const docs = items.map((it) => this.formatDocForRerank(it));
     const ranked = await this.adapter.rerank(query, docs, {
       topN: options.topK,
       model: this.model_id,
     });
+    const finiteScores = ranked.map(([, s]) => Number(s)).filter((s) => Number.isFinite(s));
+    const needsSigmoid =
+      this.normalizeLogits && finiteScores.some((s) => s < 0.0 || s > 1.0);
+
     const out: RetrievedEvidence[] = [];
-    for (const [idx, score] of ranked.slice(0, options.topK)) {
+    for (const [idx, rawScore] of ranked.slice(0, options.topK)) {
       const target = items[idx];
       if (target) {
+        let val = Number(rawScore);
+        if (!Number.isFinite(val)) {
+          val = 0.0;
+        } else if (needsSigmoid) {
+          val = HttpRAGReranker.sigmoid(val);
+        }
+        val = Number(Math.max(0.0, Math.min(1.0, val)).toFixed(6));
         out.push(
           createRetrievedEvidence({
             chunk: target.chunk,
-            score,
+            score: val,
             source_engine: target.source_engine,
             artifact_hash: target.artifact_hash,
           }),

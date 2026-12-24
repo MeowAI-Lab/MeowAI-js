@@ -15,8 +15,10 @@ import {
   type Document,
   type RetrievedEvidence,
 } from "../../domain/models.js";
-import type { GraphOrTreeRetrieverProtocol } from "../../domain/protocols.js";
+import type { DocumentStore, GraphOrTreeRetrieverProtocol } from "../../domain/protocols.js";
 import { tokenizeCjkAndWords } from "../../gateway/mock-provider.js";
+import { chunkMarkdownDocument } from "../../ingestion/chunking.js";
+import { evaluateFilterAst, type FilterGroup } from "../../retrieval/query-intelligence.js";
 
 export type LLMBranchSelector = (
   query: string,
@@ -30,6 +32,7 @@ export interface TreeNode {
   tenant_id: string;
   doc_id: string;
   acl_roles: ReadonlySet<string>;
+  category: string;
   depth: number;
   chunk: Chunk | null;
   children: TreeNode[];
@@ -67,6 +70,26 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
     return `${tenantId}\u0000${docId}`;
   }
 
+  public async rebuildFromStore(docStore: DocumentStore, ctx: RequestContext): Promise<number> {
+    const docs = await docStore.listDocuments(ctx);
+    let rebuilt = 0;
+    const storeLike = docStore as unknown as {
+      getDocumentChunks?: (c: RequestContext, docId: string) => Promise<Chunk[]>;
+    };
+    for (const doc of docs) {
+      let chunks: Chunk[] = [];
+      if (typeof storeLike.getDocumentChunks === "function") {
+        chunks = await storeLike.getDocumentChunks(ctx, doc.doc_id);
+      }
+      if (chunks.length === 0) {
+        chunks = chunkMarkdownDocument(doc);
+      }
+      await this.indexDocument(ctx, doc, chunks);
+      rebuilt += 1;
+    }
+    return rebuilt;
+  }
+
   public async indexDocument(
     ctx: RequestContext,
     doc: Document,
@@ -83,6 +106,7 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
       tenant_id: doc.tenant_id,
       doc_id: doc.doc_id,
       acl_roles: doc.acl_roles,
+      category: doc.category,
       depth: 0,
       chunk: null,
       children: [],
@@ -90,7 +114,11 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
     const nodeIndex = new Map<string, TreeNode>([[doc.title, root]]);
     let counter = 0;
 
-    for (const ch of chunks) {
+    for (const rawCh of chunks) {
+      const ch =
+        rawCh.metadata["category"] === undefined
+          ? { ...rawCh, metadata: { ...rawCh.metadata, category: doc.category } }
+          : rawCh;
       const rawPath = ch.section_path || doc.title;
       const segments = rawPath
         .split(" › ")
@@ -119,12 +147,15 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
             tenant_id: doc.tenant_id,
             doc_id: doc.doc_id,
             acl_roles: ch.acl_roles,
+            category: doc.category,
             depth: depthIdx,
             chunk: null,
             children: [],
           };
           nodeIndex.set(key, existing);
           parent.children.push(existing);
+        } else {
+          existing.acl_roles = new Set([...existing.acl_roles, ...ch.acl_roles]);
         }
         parent = existing;
       }
@@ -136,6 +167,7 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
         tenant_id: ch.tenant_id,
         doc_id: ch.doc_id,
         acl_roles: ch.acl_roles,
+        category: doc.category,
         depth: parent.depth + 1,
         chunk: ch,
         children: [],
@@ -183,9 +215,16 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
   public async retrieve(
     ctx: RequestContext,
     query: string,
-    options: { topK?: number } = {},
+    options: { topK?: number; category?: string | null; metadataFilter?: unknown } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 6;
+    const category = options.category ?? null;
+    const activeFilter =
+      options.metadataFilter &&
+      typeof options.metadataFilter === "object" &&
+      "predicates" in options.metadataFilter
+        ? (options.metadataFilter as FilterGroup)
+        : null;
     const qTokens = new Set(tokenizeCjkAndWords(query));
     if (qTokens.size === 0) {
       return [];
@@ -194,6 +233,9 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
     const scoredLeaves: RetrievedEvidence[] = [];
     for (const root of this.roots.values()) {
       if (root.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(root.acl_roles)) {
+        continue;
+      }
+      if (category !== null && root.category !== category) {
         continue;
       }
 
@@ -252,6 +294,16 @@ export class PageIndexTreeRetriever implements GraphOrTreeRetrieverProtocol {
       for (const [branchScore, leaf] of candidateLeaves) {
         if (!leaf.chunk) {
           continue;
+        }
+        if (activeFilter !== null) {
+          const probe = createRetrievedEvidence({
+            chunk: leaf.chunk,
+            score: 0,
+            source_engine: this.engine_name,
+          });
+          if (!evaluateFilterAst(probe, activeFilter)) {
+            continue;
+          }
         }
         const leafTokens = new Set(tokenizeCjkAndWords(leaf.chunk.content));
         const leafOverlap = intersectionSize(qTokens, leafTokens) / qTokens.size;

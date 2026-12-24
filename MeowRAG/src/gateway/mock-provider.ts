@@ -78,6 +78,13 @@ export class MockEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
+const MOCK_EXACT_SYMBOL_RE =
+  /(?:\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b|\b(?:ORD|ERR|SKU|ITEM|TK)[-_]?[A-Z0-9]{2,}\b|\bv\d+(?:\.\d+){1,2}\b)/gi;
+const MOCK_NEGATION_RE =
+  /(?:不能|不可|禁止|切勿|严禁|危害|风险|缺点|\b(?:cannot|can't|avoid|prohibit|never|not|risk|harm)\b)/i;
+const MOCK_POSITIVE_ONLY_RE =
+  /(?:好处|优点|推荐|益处|最佳|\b(?:benefit|advantage|recommend|great\s+for)\b)/i;
+
 export class MockRerankerProvider implements RerankerProvider {
   public readonly model_id: string;
 
@@ -91,17 +98,31 @@ export class MockRerankerProvider implements RerankerProvider {
     options: { topK: number },
   ): Promise<RetrievedEvidence[]> {
     const qTokens = new Set(tokenizeCjkAndWords(query));
-    const exactCodes = query.match(/[A-Z]{2,}(?:-[A-Z0-9]+)+/g) ?? [];
+    const exactCodes = [...query.matchAll(MOCK_EXACT_SYMBOL_RE)].map((m) => m[0].toLowerCase());
+    const queryHasNegation = MOCK_NEGATION_RE.test(query);
     const scored: RetrievedEvidence[] = [];
     for (const item of items) {
-      const cTokens = new Set(tokenizeCjkAndWords(`${item.chunk.title} ${item.chunk.content}`));
+      const fullText = `${item.chunk.title} ${item.chunk.content}`;
+      const fullLower = fullText.toLowerCase();
+      const cTokens = new Set(tokenizeCjkAndWords(fullText));
       let shared = 0;
       for (const t of qTokens) {
         if (cTokens.has(t)) shared += 1;
       }
       const overlap = shared / Math.max(1, qTokens.size);
-      const codeBoost = exactCodes.some((code) => item.chunk.content.includes(code)) ? 0.35 : 0.0;
-      const combined = Math.min(1.0, 0.45 * item.score + 0.55 * overlap + codeBoost);
+      const codeBoost = exactCodes.some((code) => fullLower.includes(code)) ? 0.35 : 0.0;
+      let polarityPenalty = 0.0;
+      if (
+        queryHasNegation &&
+        MOCK_POSITIVE_ONLY_RE.test(fullText) &&
+        !MOCK_NEGATION_RE.test(fullText)
+      ) {
+        polarityPenalty = 0.25;
+      }
+      const combined = Math.max(
+        0.0,
+        Math.min(1.0, 0.45 * item.score + 0.55 * overlap + codeBoost - polarityPenalty),
+      );
       scored.push(
         createRetrievedEvidence({
           chunk: item.chunk,
@@ -185,9 +206,16 @@ export class MockLLMProvider implements ModelProvider {
     const citations: Citation[] = [];
     const snippets: string[] = [];
     for (const tm of [...toolMessages].reverse()) {
+      let rawBody = tm.content.trim();
+      if (rawBody.startsWith("<untrusted_")) {
+        const innerLines = rawBody.split(/\r?\n/);
+        if (innerLines.length >= 3) {
+          rawBody = innerLines.slice(1, -1).join("\n").trim();
+        }
+      }
       let payload: Record<string, unknown>;
       try {
-        payload = JSON.parse(tm.content) as Record<string, unknown>;
+        payload = JSON.parse(rawBody) as Record<string, unknown>;
       } catch {
         continue;
       }

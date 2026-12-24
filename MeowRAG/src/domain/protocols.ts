@@ -10,6 +10,7 @@ import type {
   LLMRequest,
   LLMResponse,
   OutlineItem,
+  ParsedPage,
   RetrievedEvidence,
   RunEvent,
 } from "./models.js";
@@ -69,13 +70,31 @@ export interface VectorIndex {
     ctx: RequestContext,
     query: string,
     queryEmbedding: readonly number[] | null,
-    options?: { topK?: number; category?: string | null },
+    options?: { topK?: number; category?: string | null; metadataFilter?: unknown },
   ): Promise<RetrievedEvidence[]>;
 }
 
 export interface BlobSpillStore {
   putSpill(key: string, content: string, options?: { ttlSeconds?: number }): Promise<string>;
   getSpill(spillUri: string): Promise<string | null>;
+}
+
+export interface MediaAssetStore {
+  putAsset(
+    tenantId: string,
+    assetId: string,
+    data: Buffer | Uint8Array,
+    options?: { mimeType?: string; metadata?: Record<string, unknown> },
+  ): Promise<[string, string | null]>;
+  getAsset(tenantId: string, assetId: string): Promise<[Buffer, string] | null>;
+  deleteAsset(tenantId: string, assetId: string): Promise<boolean>;
+}
+
+export interface MultimodalEmbeddingProvider {
+  model_id: string;
+  dimension: number;
+  embedText(texts: readonly string[]): Promise<number[][]>;
+  embedImage(images: ReadonlyArray<Buffer | Uint8Array>): Promise<number[][]>;
 }
 
 export interface EventStore {
@@ -95,7 +114,7 @@ export interface GraphOrTreeRetrieverProtocol {
   retrieve(
     ctx: RequestContext,
     query: string,
-    options?: { topK?: number },
+    options?: { topK?: number; category?: string | null; metadataFilter?: unknown },
   ): Promise<RetrievedEvidence[]>;
 }
 
@@ -107,6 +126,14 @@ export interface DocumentParserProtocol {
   ): Promise<[string, Record<string, unknown>]>;
 }
 
+export interface StreamingDocumentParserProtocol {
+  parser_name: string;
+  iterParsePages(
+    rawBytes: Buffer | Uint8Array,
+    options: { filename: string; stripMetadata?: boolean },
+  ): AsyncIterable<ParsedPage>;
+}
+
 export interface StructuredSQLTrackProtocol {
   validateSql(sql: string): Promise<void>;
   executeReadonly(
@@ -114,4 +141,28 @@ export interface StructuredSQLTrackProtocol {
     sql: string,
     params?: Record<string, unknown> | null,
   ): Promise<Array<Record<string, unknown>>>;
+}
+
+export interface OntologyClientProtocol {
+  engine_name: string;
+  searchObjects(
+    ctx: RequestContext,
+    query: string,
+    options?: { topK?: number },
+  ): Promise<Array<Record<string, unknown>>>;
+  traverse(
+    ctx: RequestContext,
+    startObjectId: string,
+    options?: { maxHops?: number; linkNames?: readonly string[] | null },
+  ): Promise<Record<string, unknown>>;
+  evaluateRules(ctx: RequestContext, objectId: string): Promise<Array<Record<string, unknown>>>;
+  validateAction(
+    ctx: RequestContext,
+    input: {
+      actionName: string;
+      targetObjectId: string;
+      params?: Record<string, unknown> | null;
+    },
+  ): Promise<Record<string, unknown>>;
+  getSqlSchemaHints(ctx: RequestContext): Promise<Record<string, unknown>>;
 }

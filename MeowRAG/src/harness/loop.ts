@@ -52,26 +52,47 @@ import type {
   VectorIndex,
 } from "../domain/protocols.js";
 import { RunBudgetController } from "../gateway/budget.js";
-import { createOptionalPluginRegistry, type OptionalPluginRegistry } from "../plugins.js";
-import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
+import { expandRetrievedContext } from "../ingestion/hierarchical-chunker.js";
+import {
+  createOptionalPluginRegistry,
+  getAllAuxRetrievers,
+  type OptionalPluginRegistry,
+} from "../plugins.js";
+import {
+  VerbatimCitationGate,
+  resolveNumberedCitations,
+} from "../retrieval/citation-gate.js";
 import { SafeDocumentExplorer } from "../retrieval/explorer.js";
+import { HeuristicNLIGate } from "../retrieval/nli-gate.js";
 import {
   ChunkHandleRegistry,
   QueryPlanner,
   RetrievalLedger,
+  buildRetrievalQueries,
   evaluateFilterAst,
   parseFilterGroup,
   type FilterGroup,
+  type QueryPlan,
 } from "../retrieval/query-intelligence.js";
+import { mergeFilterGroups } from "../retrieval/query-transform.js";
 import { SixStepRerankPipeline } from "../retrieval/rerank.js";
+import { fenceContextBlock } from "../security/injection.js";
 import { RuntimeControlPlane } from "../security/kill-switch.js";
-import { sawtoothSnipCompact, spillLargeToolOutput } from "./compaction.js";
+import type { CommunitySummary } from "../storage/adapters/graph-rag.js";
+import { TCRAGExecutionStack } from "./agentic-paradigms.js";
+import {
+  microCompactToolHistory,
+  sawtoothSnipCompact,
+  spillLargeToolOutput,
+} from "./compaction.js";
 import {
   FailClosedPIIProcessor,
   ProcessorPipeline,
   ProviderHistoryCompatProcessor,
   UnicodeAndInjectionProcessor,
 } from "./processors.js";
+import type { RouteDecision } from "./router.js";
+import { ResponseSynthesizer, type SynthesisMode } from "./synthesizer.js";
 
 export const STATIC_KB_TOOLS: readonly ToolDefinition[] = Object.freeze([
   createToolDefinition({
@@ -134,6 +155,38 @@ export const STATIC_KB_TOOLS: readonly ToolDefinition[] = Object.freeze([
     permission_level: PermissionLevel.L1_READONLY,
     read_only: true,
   }),
+  createToolDefinition({
+    name: "kb_sql_query",
+    description:
+      "Execute a single read-only SELECT query with explicit columns and LIMIT <= 100 over authorized structured catalog tables.",
+    input_schema: {
+      type: "object",
+      properties: {
+        sql: { type: "string" },
+        params: { type: "object" },
+      },
+      required: ["sql"],
+      additionalProperties: false,
+    },
+    permission_level: PermissionLevel.L1_READONLY,
+    read_only: true,
+  }),
+  createToolDefinition({
+    name: "kb_graph_global",
+    description:
+      "Query hierarchical GraphRAG community summaries for cross-document global synthesis.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        top_k: { type: "integer", minimum: 1, maximum: 10 },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    permission_level: PermissionLevel.L1_READONLY,
+    read_only: true,
+  }),
 ]);
 
 export const DEFAULT_SYSTEM_PROMPT =
@@ -168,9 +221,18 @@ export interface AgenticRAGHarnessOptions {
   spillStore: BlobSpillStore;
   eventStore: EventStore;
   citationGate?: VerbatimCitationGate | null;
+  nliGate?: HeuristicNLIGate | null;
+  enableNliGate?: boolean;
+  enablePreLlmRefusalGate?: boolean;
+  enableTcRagStack?: boolean;
+  synthesisMode?: SynthesisMode;
+  strictXmlFenceAllTools?: boolean;
+  maxHistoryTurns?: number;
   plugins?: OptionalPluginRegistry | null;
   processorPipeline?: ProcessorPipeline | null;
   controlPlane?: RuntimeControlPlane | null;
+  queryPlanner?: QueryPlanner | null;
+  rerankPipeline?: SixStepRerankPipeline | null;
   systemPrompt?: string;
   maxTurns?: number;
   toolStrikeLimit?: number;
@@ -188,12 +250,18 @@ export class AgenticRAGHarness {
   private readonly spillStore: BlobSpillStore;
   private readonly eventStore: EventStore;
   private readonly citationGate: VerbatimCitationGate;
+  private readonly nliGate: HeuristicNLIGate | null;
+  private readonly enablePreLlmRefusalGate: boolean;
+  private readonly enableTcRagStack: boolean;
+  private readonly synthesisMode: SynthesisMode;
+  private readonly maxHistoryTurns: number;
+  private readonly scoreFloor: number;
   private readonly plugins: OptionalPluginRegistry;
   private readonly processors: ProcessorPipeline;
   private readonly controlPlane: RuntimeControlPlane;
   private readonly rerankPipeline: SixStepRerankPipeline;
   private readonly explorer: SafeDocumentExplorer;
-  private readonly queryPlanner: QueryPlanner;
+  public readonly queryPlanner: QueryPlanner;
   private readonly systemPrompt: string;
   private readonly maxTurns: number;
   private readonly toolStrikeLimit: number;
@@ -209,22 +277,32 @@ export class AgenticRAGHarness {
     this.spillStore = options.spillStore;
     this.eventStore = options.eventStore;
     this.citationGate = options.citationGate ?? new VerbatimCitationGate();
+    const enableNli = options.enableNliGate ?? true;
+    this.nliGate = options.nliGate ?? (enableNli ? new HeuristicNLIGate() : null);
+    this.enablePreLlmRefusalGate = options.enablePreLlmRefusalGate ?? false;
+    this.enableTcRagStack = options.enableTcRagStack ?? false;
+    this.synthesisMode = options.synthesisMode ?? "stuff";
+    this.maxHistoryTurns = Math.max(0, Math.trunc(options.maxHistoryTurns ?? 3));
     this.plugins = options.plugins ?? createOptionalPluginRegistry();
     this.processors =
       options.processorPipeline ??
       new ProcessorPipeline([
-        new UnicodeAndInjectionProcessor(),
+        new UnicodeAndInjectionProcessor({
+          strictXmlFenceAllTools: options.strictXmlFenceAllTools ?? false,
+        }),
         new FailClosedPIIProcessor(),
         new ProviderHistoryCompatProcessor(),
       ]);
     this.controlPlane = options.controlPlane ?? new RuntimeControlPlane();
     const scoreFloor = options.scoreFloor ?? 0.12;
-    this.rerankPipeline = new SixStepRerankPipeline(options.reranker, { scoreFloor });
+    this.scoreFloor = scoreFloor;
+    this.rerankPipeline =
+      options.rerankPipeline ?? new SixStepRerankPipeline(options.reranker, { scoreFloor });
     this.spillThresholdBytes = options.spillThresholdBytes ?? 30720;
     this.explorer = new SafeDocumentExplorer(options.docStore, {
       defaultMaxSectionBytes: this.spillThresholdBytes,
     });
-    this.queryPlanner = new QueryPlanner();
+    this.queryPlanner = options.queryPlanner ?? new QueryPlanner();
     this.systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxTurns = options.maxTurns ?? 5;
     this.toolStrikeLimit = options.toolStrikeLimit ?? 3;
@@ -252,10 +330,38 @@ export class AgenticRAGHarness {
       signal?: AbortSignal | null;
       disallowedTools?: ReadonlySet<string> | Iterable<string> | null;
       drainSteers?: (() => string[]) | null;
+      routeDecision?: RouteDecision | null;
+      conversationHistory?: ReadonlyArray<readonly [string, string]>;
     } = {},
   ): Promise<QueryResponse> {
     const ctx = requireRequestContext();
     this.controlPlane.assertServiceAvailable();
+    if (this.controlPlane.force_human_escalation) {
+      await this.eventStore.append(ctx.run_id, "human_escalation_required", {
+        tenant_id: ctx.tenant_id,
+      });
+      if (options.emitCompleted ?? true) {
+        await this.eventStore.append(ctx.run_id, "completed", {
+          turns_used: 0,
+          refused: true,
+          cost_usd_exact: "0",
+        });
+      }
+      const events = await this.eventStore.replaySince(ctx.run_id, 0);
+      return {
+        run_id: ctx.run_id,
+        answer: "当前已启用强制人工接管模式，该问题将转交人工坐席处理。",
+        citations: [],
+        refused: true,
+        refusal_reason: "HUMAN_ESCALATION_REQUIRED",
+        route: options.routeDecision?.route ?? "agentic_rag",
+        turns_used: 0,
+        cost_usd_exact: "0",
+        evidence_count: 0,
+        events,
+        retrieval_ledger: {},
+      };
+    }
 
     const emitCompleted = options.emitCompleted ?? true;
     const runDisallowedTools = new Set<string>(options.disallowedTools ?? []);
@@ -267,26 +373,175 @@ export class AgenticRAGHarness {
     let citationRetryUsed = false;
     const processorState: Record<string, unknown> = {};
     const chunkHandles = new ChunkHandleRegistry({ previewChars: this.chunkPreviewChars });
-    const filterAst: FilterGroup | null =
+    const tcStack = this.enableTcRagStack ? new TCRAGExecutionStack() : null;
+
+    const routeDecision = options.routeDecision ?? null;
+    const effectiveRoute = routeDecision?.route ?? "agentic_rag";
+    let effectiveMode: "auto" | "fast" | "deep" = request.mode;
+    if (request.mode === "auto") {
+      if (effectiveRoute === "clarify_or_deep") {
+        effectiveMode = "deep";
+      } else if (
+        effectiveRoute === "fast_grep_rag" ||
+        effectiveRoute === "direct_rag" ||
+        effectiveRoute === "track0_sql"
+      ) {
+        effectiveMode = "fast";
+      }
+    }
+    const effectiveMaxTurns =
+      effectiveRoute === "fast_grep_rag" ||
+      effectiveRoute === "direct_rag" ||
+      effectiveRoute === "track0_sql"
+        ? Math.min(this.maxTurns, 3)
+        : this.maxTurns;
+
+    const explicitFilterAst: FilterGroup | null =
       request.metadata_filter != null ? parseFilterGroup(request.metadata_filter) : null;
-    const initialPlan = await this.queryPlanner.plan(request.question, { mode: request.mode });
+    const initialPlan = await this.queryPlanner.plan(request.question, {
+      mode: effectiveMode,
+      conversationHistory: options.conversationHistory ?? [],
+    });
+    const extractedFilterAst = initialPlan.extracted_filter ?? null;
+    // Monotonic AND tightening: Self-Query can ONLY tighten explicit caller filters, NEVER relax!
+    const filterAst = mergeFilterGroups(explicitFilterAst, extractedFilterAst);
+    const effectiveCategory =
+      request.category_filter !== null
+        ? request.category_filter
+        : (initialPlan.extracted_category ?? null);
+
     const ledger = new RetrievalLedger();
     ledger.plan = {
       ...initialPlan,
-      category_filter: request.category_filter,
+      route: effectiveRoute,
+      route_reason: routeDecision?.reason ?? null,
+      route_confidence: routeDecision?.confidence ?? null,
+      cache_bypass_reason: routeDecision?.cache_bypass_reason ?? null,
+      effective_mode: effectiveMode,
+      category_filter: effectiveCategory,
       metadata_filter_applied: filterAst !== null,
+      self_query_applied:
+        extractedFilterAst !== null || initialPlan.extracted_category != null,
     };
 
     await this.eventStore.append(ctx.run_id, "run_started", {
       tenant_id: ctx.tenant_id,
-      mode: request.mode,
+      mode: effectiveMode,
+      route: effectiveRoute,
     });
+
+    const effectiveQuestion = initialPlan.rewritten_query || request.question;
+    ledger.recordPromptDigest(effectiveQuestion);
+
+    // Phase 6B.1: Optional Pre-LLM Zero-Cost Refusal Gate (0 LLM calls when top score < scoreFloor)
+    if (this.enablePreLlmRefusalGate && effectiveRoute !== "track0_sql") {
+      const preItems = await this.preRetrieveEvidence({
+        ctx,
+        query: effectiveQuestion,
+        plan: initialPlan,
+        topK: request.top_k,
+        category: effectiveCategory,
+        metadataFilter: filterAst,
+        chunkHandles,
+        ledger,
+      });
+      if (preItems.length === 0) {
+        await this.eventStore.append(ctx.run_id, "pre_llm_refused", {
+          reason: "PRE_LLM_LOW_CONFIDENCE_SCORE",
+          score_floor: this.scoreFloor,
+        });
+        if (emitCompleted) {
+          await this.eventStore.append(ctx.run_id, "completed", {
+            turns_used: 0,
+            refused: true,
+            cost_usd_exact: "0",
+          });
+        }
+        const events = await this.eventStore.replaySince(ctx.run_id, 0);
+        return {
+          run_id: ctx.run_id,
+          answer: "知识库中未检索到高于置信度阈值的已授权依据，无法回答该问题。",
+          citations: [],
+          refused: true,
+          refusal_reason: "PRE_LLM_LOW_CONFIDENCE_SCORE",
+          route: effectiveRoute,
+          turns_used: 0,
+          cost_usd_exact: "0",
+          evidence_count: 0,
+          events,
+          retrieval_ledger: ledger.toJSON(),
+        };
+      }
+      for (const ev of preItems) {
+        evidencePool.set(ev.chunk.chunk_id, ev);
+      }
+      if (this.synthesisMode !== "stuff") {
+        const synthesizer = new ResponseSynthesizer(this.llm, {
+          citationGate: this.citationGate,
+          nliGate: this.nliGate,
+          processorPipeline: this.processors,
+        });
+        const syn = await synthesizer.synthesize({
+          question: effectiveQuestion,
+          evidence: preItems,
+          mode: this.synthesisMode,
+          budget: runBudget,
+          promptCacheKey: `meowrag:v1:${ctx.tenant_id}`,
+        });
+        if (!syn.refused) {
+          ledger.recordCited(syn.citations.map((c) => c.chunk_id));
+        }
+        if (emitCompleted) {
+          await this.eventStore.append(ctx.run_id, "completed", {
+            turns_used: syn.llmCalls,
+            refused: syn.refused,
+            cost_usd_exact: runBudget.spent.toString(),
+            synthesis_mode: syn.modeUsed,
+          });
+        }
+        const events = await this.eventStore.replaySince(ctx.run_id, 0);
+        return {
+          run_id: ctx.run_id,
+          answer: syn.answer,
+          citations: syn.citations,
+          refused: syn.refused,
+          refusal_reason: syn.refusalReason,
+          route: effectiveRoute,
+          turns_used: syn.llmCalls,
+          cost_usd_exact: runBudget.spent.toString(),
+          evidence_count: evidencePool.size,
+          events,
+          retrieval_ledger: ledger.toJSON(),
+        };
+      }
+    }
 
     // Static L1 pinned system message (NEVER inject timestamps/UUIDs/RAG snippets here!)
     let messages: Message[] = [
       createMessage({ role: "system", content: this.systemPrompt, pinned: true }),
-      createMessage({ role: "user", content: request.question }),
     ];
+    // Controlled multi-turn history injection (after pinned system prompt, before current query)
+    const convHistory = options.conversationHistory ?? [];
+    if (convHistory.length > 0 && this.maxHistoryTurns > 0) {
+      for (const [prevQ, prevA] of convHistory.slice(-this.maxHistoryTurns)) {
+        if (prevQ.trim()) messages.push(createMessage({ role: "user", content: prevQ.trim() }));
+        if (prevA.trim()) messages.push(createMessage({ role: "assistant", content: prevA.trim() }));
+      }
+    }
+    messages.push(createMessage({ role: "user", content: effectiveQuestion }));
+    if (evidencePool.size > 0) {
+      const preBlock = JSON.stringify({
+        items: [...evidencePool.values()].map((e) => chunkHandles.formatSearchItem(e)),
+      });
+      const { fenced } = fenceContextBlock(preBlock, { sourceLabel: "pre_retrieved_evidence" });
+      messages.push(
+        createMessage({
+          role: "user",
+          content: fenced,
+          metadata: { fenced: true, source_label: "pre_retrieved_evidence" },
+        }),
+      );
+    }
 
     let turnsUsed = 0;
     let finalAnswer = "";
@@ -297,7 +552,7 @@ export class AgenticRAGHarness {
     const steerInjectionProc = new UnicodeAndInjectionProcessor();
     const steerPiiProc = new FailClosedPIIProcessor();
 
-    for (let turn = 1; turn <= this.maxTurns; turn += 1) {
+    for (let turn = 1; turn <= effectiveMaxTurns; turn += 1) {
       this.controlPlane.assertServiceAvailable();
       if (options.signal?.aborted) {
         refused = true;
@@ -334,22 +589,31 @@ export class AgenticRAGHarness {
         });
       }
 
-      // 4-Step Deterministic-First Compaction (Step 2 Sawtooth)
+      // 4-Step Deterministic-First Compaction (Step 3 Micro-compact -> Step 2 Sawtooth)
+      messages = microCompactToolHistory(messages, {
+        contextLimitTokens: this.contextLimitTokens,
+        observedContextTokens: lastObservedCtxTokens,
+      });
       messages = sawtoothSnipCompact(messages, {
         contextLimitTokens: this.contextLimitTokens,
         observedContextTokens: lastObservedCtxTokens,
       });
 
       // Determine active allowed_tools WITHOUT mutating STATIC_KB_TOOLS (Prompt Cache!)
+      const hasGraphGlobal = getAllAuxRetrievers(this.plugins).some(
+        (r) => typeof (r as { globalSearch?: unknown }).globalSearch === "function",
+      );
       const activeAllowed = STATIC_KB_TOOLS.filter(
         (t) =>
+          (t.name !== "kb_sql_query" || this.plugins.sql_track !== null) &&
+          (t.name !== "kb_graph_global" || hasGraphGlobal) &&
           !this.sheddedTools.has(t.name) &&
           !runDisallowedTools.has(t.name) &&
           (toolStrikes.get(t.name) ?? 0) < this.toolStrikeLimit,
       ).map((t) => t.name);
 
-      const isFinalTurn = turn === this.maxTurns;
-      const nearBudget = runBudget.isSoftWarning || turn / this.maxTurns >= 0.9;
+      const isFinalTurn = turn === effectiveMaxTurns;
+      const nearBudget = runBudget.isSoftWarning || turn / effectiveMaxTurns >= 0.9;
       if (nearBudget && !isFinalTurn) {
         messages.push(
           createMessage({
@@ -360,8 +624,13 @@ export class AgenticRAGHarness {
         );
       }
 
+      const effectiveModelId = this.controlPlane.forced_fallback_model || this.llm.model_id;
+      if (this.controlPlane.forced_fallback_model) {
+        processorState["provider_switched"] = true;
+      }
+
       let llmReq = createLLMRequest({
-        model_id: this.llm.model_id,
+        model_id: effectiveModelId,
         messages,
         tools: [...STATIC_KB_TOOLS],
         allowed_tools: activeAllowed,
@@ -384,17 +653,38 @@ export class AgenticRAGHarness {
 
       // Primary loop-continuation predicate: hasToolUse (NOT stop_reason === "tool_use")
       if (response.hasToolUse && !isFinalTurn) {
+        const frameId = `turn_${turn}`;
+        if (tcStack !== null) {
+          tcStack.pushFrame(messages.slice(0, -1), {
+            frameId,
+            goal: response.tool_calls.map((tc) => tc.name).join(","),
+          });
+        }
         const results = await this.executeToolsParallel({
           calls: response.tool_calls,
           seenCalls,
           toolStrikes,
-          enforcedCategory: request.category_filter,
+          enforcedCategory: effectiveCategory,
           metadataFilter: filterAst,
+          queryMode: effectiveMode,
           defaultTopK: request.top_k,
           chunkHandles,
           ledger,
           disallowedTools: runDisallowedTools,
+          initialPlan,
         });
+        const allFailed = results.length > 0 && results.every((r) => r.is_error);
+        if (tcStack !== null && allFailed) {
+          const [cleaned] = tcStack.popDirtyFrame(messages, {
+            reason: "all_tool_calls_failed",
+            frameId,
+          });
+          messages.splice(0, messages.length, ...cleaned);
+          continue;
+        }
+        if (tcStack !== null) {
+          tcStack.commitFrame(frameId);
+        }
         for (const res of results) {
           for (const ev of res.evidence_items) {
             evidencePool.set(ev.chunk.chunk_id, ev);
@@ -413,7 +703,7 @@ export class AgenticRAGHarness {
       }
 
       // No more tool calls: ALWAYS run anti-exfiltration gate even on zero-evidence answers!
-      this.citationGate.assertSafeOutput(response.content);
+      this.citationGate.assertSafeOutput(response.content, evidencePool.values());
 
       if (evidencePool.size === 0 && response.citations.length === 0) {
         refused = true;
@@ -423,17 +713,34 @@ export class AgenticRAGHarness {
       }
 
       try {
+        const piiMap = processorState["pii_map"] as Record<string, string> | undefined;
+        let candidateCitations = [...response.citations];
+        if (candidateCitations.length === 0 && evidencePool.size > 0) {
+          candidateCitations = resolveNumberedCitations(response.content, [
+            ...evidencePool.values(),
+          ]);
+        }
         const verified = this.citationGate.verify({
           answer: response.content,
-          citations: response.citations,
+          citations: candidateCitations,
           evidencePool,
           requireCitations: evidencePool.size > 0,
+          piiPlaceholderMap: piiMap ?? null,
         });
+        if (this.nliGate !== null && verified.length > 0) {
+          await this.nliGate.assertFaithful({
+            answer: response.content,
+            citations: verified,
+            evidencePool,
+            piiPlaceholderMap: piiMap ?? null,
+          });
+        }
         finalAnswer = response.content;
         finalCitations = verified;
         ledger.recordCited(verified.map((c) => c.chunk_id));
         await this.eventStore.append(ctx.run_id, "citation_verified", {
           citation_count: verified.length,
+          nli_verified: this.nliGate !== null,
         });
         break;
       } catch (err) {
@@ -443,7 +750,7 @@ export class AgenticRAGHarness {
         await this.eventStore.append(ctx.run_id, "citation_verification_failed", {
           reason: err.message,
         });
-        if (!citationRetryUsed && turn < this.maxTurns) {
+        if (!citationRetryUsed && turn < effectiveMaxTurns) {
           citationRetryUsed = true;
           messages.push(
             createMessage({
@@ -478,7 +785,7 @@ export class AgenticRAGHarness {
       citations: finalCitations,
       refused,
       refusal_reason: refusalReason,
-      route: "agentic_rag",
+      route: effectiveRoute,
       turns_used: turnsUsed,
       cost_usd_exact: runBudget.spent.toString(),
       evidence_count: evidencePool.size,
@@ -487,16 +794,106 @@ export class AgenticRAGHarness {
     };
   }
 
+  private async preRetrieveEvidence(options: {
+    ctx: ReturnType<typeof requireRequestContext>;
+    query: string;
+    plan: QueryPlan;
+    topK: number;
+    category: string | null;
+    metadataFilter: FilterGroup | null;
+    chunkHandles: ChunkHandleRegistry;
+    ledger: RetrievalLedger;
+  }): Promise<RetrievedEvidence[]> {
+    const retrievalQueries = buildRetrievalQueries(options.plan);
+    const qVecs = await this.embedding.embed(retrievalQueries, { role: "query" });
+    const perBranchK = Math.max(options.topK * 3, 15);
+    const branchResults = await Promise.all(
+      retrievalQueries.map((sq, idx) =>
+        this.vectorIndex.searchHybrid(options.ctx, sq, qVecs[idx] ?? null, {
+          topK: perBranchK,
+          category: options.category,
+          metadataFilter: options.metadataFilter,
+        }),
+      ),
+    );
+    const channels: Array<[number, RetrievedEvidence[]]> = [];
+    for (let idx = 0; idx < branchResults.length; idx += 1) {
+      let cands = branchResults[idx] ?? [];
+      if (options.metadataFilter !== null) {
+        const before = cands.length;
+        cands = cands.filter((e) => evaluateFilterAst(e, options.metadataFilter!));
+        options.ledger.recordDropped("dropped_by_filter", before - cands.length);
+      }
+      if (cands.length > 0) {
+        cands = expandRetrievedContext(cands);
+      }
+      options.ledger.recordCandidates(cands, { channel: `pre_hybrid_sq${idx}` });
+      if (cands.length > 0) {
+        channels.push([idx === 0 ? 1.0 : 0.8, cands]);
+      }
+    }
+
+    const auxRetrievers = getAllAuxRetrievers(this.plugins);
+    if (auxRetrievers.length > 0) {
+      const auxResults = await Promise.all(
+        auxRetrievers.map(async (r) => {
+          try {
+            return await r.retrieve(options.ctx, retrievalQueries[0] ?? options.query, {
+              topK: options.topK,
+              category: options.category,
+              metadataFilter: options.metadataFilter,
+            });
+          } catch {
+            return [] as RetrievedEvidence[];
+          }
+        }),
+      );
+      for (let i = 0; i < auxRetrievers.length; i += 1) {
+        const retriever = auxRetrievers[i]!;
+        let filteredAux = auxResults[i] ?? [];
+        if (options.category !== null) {
+          filteredAux = filteredAux.filter(
+            (e) => String(e.chunk.metadata["category"] ?? "") === options.category,
+          );
+        }
+        if (options.metadataFilter !== null) {
+          filteredAux = filteredAux.filter((e) => evaluateFilterAst(e, options.metadataFilter!));
+        }
+        if (filteredAux.length > 0) {
+          const chWeight = Number(
+            (retriever as { channel_weight?: number }).channel_weight ?? 0.7,
+          );
+          options.ledger.recordCandidates(filteredAux, {
+            channel: `pre_aux:${retriever.engine_name}`,
+          });
+          channels.push([chWeight, filteredAux]);
+        }
+      }
+    }
+
+    const ranked = await this.rerankPipeline.execute(options.query, channels, {
+      topK: options.topK,
+    });
+    if (channels.length > 0 && ranked.length === 0) {
+      const totalCands = channels.reduce((acc, [, list]) => acc + list.length, 0);
+      options.ledger.recordDropped("dropped_below_floor", totalCands);
+    }
+    options.ledger.recordReranked(ranked, { registry: options.chunkHandles });
+    return ranked;
+  }
+
   private async executeToolsParallel(params: {
     calls: readonly ToolCall[];
     seenCalls: Set<string>;
     toolStrikes: Map<string, number>;
     enforcedCategory: string | null;
     metadataFilter: FilterGroup | null;
+    queryMode: "auto" | "fast" | "deep";
     defaultTopK: number;
     chunkHandles: ChunkHandleRegistry;
     ledger: RetrievalLedger;
     disallowedTools?: ReadonlySet<string>;
+    initialPlan?: QueryPlan | null;
   }): Promise<ToolResult[]> {
     return Promise.all(
       params.calls.map((call) =>
@@ -506,10 +903,12 @@ export class AgenticRAGHarness {
           toolStrikes: params.toolStrikes,
           enforcedCategory: params.enforcedCategory,
           metadataFilter: params.metadataFilter,
+          queryMode: params.queryMode,
           defaultTopK: params.defaultTopK,
           chunkHandles: params.chunkHandles,
           ledger: params.ledger,
           disallowedTools: params.disallowedTools,
+          initialPlan: params.initialPlan,
         }),
       ),
     );
@@ -521,10 +920,12 @@ export class AgenticRAGHarness {
     toolStrikes: Map<string, number>;
     enforcedCategory?: string | null;
     metadataFilter?: FilterGroup | null;
+    queryMode?: "auto" | "fast" | "deep";
     defaultTopK?: number;
     chunkHandles?: ChunkHandleRegistry;
     ledger?: RetrievalLedger | null;
     disallowedTools?: ReadonlySet<string> | null;
+    initialPlan?: QueryPlan | null;
   }): Promise<ToolResult> {
     const {
       call,
@@ -532,10 +933,12 @@ export class AgenticRAGHarness {
       toolStrikes,
       enforcedCategory = null,
       metadataFilter = null,
+      queryMode = "auto",
       defaultTopK = 6,
       chunkHandles = new ChunkHandleRegistry({ previewChars: this.chunkPreviewChars }),
       ledger = null,
       disallowedTools = null,
+      initialPlan = null,
     } = params;
     const ctx = requireRequestContext();
     await this.eventStore.append(ctx.run_id, "tool_call", {
@@ -627,42 +1030,110 @@ export class AgenticRAGHarness {
         const topK = Math.max(1, Math.min(rawTopK, defaultTopK));
         // A-06: Caller-supplied category_filter is authoritative and CANNOT be bypassed by LLM tool args!
         const argCat = call.arguments["category"];
-        const category =
+        let category =
           enforcedCategory !== null
             ? enforcedCategory
             : typeof argCat === "string"
               ? argCat
               : null;
-        const plan = this.queryPlanner.planZeroLlm(query);
-        const subQueries = plan.sub_queries.length > 0 ? plan.sub_queries : [query];
-        const qVecs = await this.embedding.embed(subQueries, { role: "query" });
+
+        const reuseInitial =
+          initialPlan !== null &&
+          (query === initialPlan.original_query.trim() ||
+            query === initialPlan.normalized_query ||
+            query === (initialPlan.rewritten_query ?? ""));
+        const plan = reuseInitial
+          ? initialPlan
+          : await this.queryPlanner.plan(query, { mode: queryMode });
+
+        let effectiveToolFilter = metadataFilter;
+        if (!reuseInitial && plan.extracted_filter) {
+          effectiveToolFilter = mergeFilterGroups(metadataFilter, plan.extracted_filter);
+        }
+        if (category === null && plan.extracted_category) {
+          category = plan.extracted_category;
+        }
+
+        const retrievalQueries = buildRetrievalQueries(plan);
+        const qVecs = await this.embedding.embed(retrievalQueries, { role: "query" });
+        const perBranchK = Math.max(topK * 3, 15);
+
+        // Parallel RAG-Fusion across original anchor query + sub-queries / expansions
+        const branchResults = await Promise.all(
+          retrievalQueries.map((sq, idx) =>
+            this.vectorIndex.searchHybrid(ctx, sq, qVecs[idx] ?? null, {
+              topK: perBranchK,
+              category,
+              metadataFilter: effectiveToolFilter,
+            }),
+          ),
+        );
+
         const channels: Array<[number, RetrievedEvidence[]]> = [];
-        for (let idx = 0; idx < subQueries.length; idx += 1) {
-          const sq = subQueries[idx]!;
-          const qVec = qVecs[idx] ?? null;
-          let candidates = await this.vectorIndex.searchHybrid(ctx, sq, qVec, {
-            topK: Math.max(topK * 3, 15),
-            category,
-          });
-          if (metadataFilter !== null) {
-            candidates = candidates.filter((e) => evaluateFilterAst(e, metadataFilter));
+        for (let idx = 0; idx < branchResults.length; idx += 1) {
+          let candidates = branchResults[idx] ?? [];
+          if (effectiveToolFilter !== null) {
+            candidates = candidates.filter((e) => evaluateFilterAst(e, effectiveToolFilter));
+          }
+          if (candidates.length > 0) {
+            candidates = expandRetrievedContext(candidates);
           }
           if (ledger) ledger.recordCandidates(candidates, { channel: `hybrid_sq${idx}` });
           if (candidates.length > 0) {
             channels.push([idx === 0 ? 1.0 : 0.8, candidates]);
           }
         }
-        if (this.plugins.graph_or_tree_retriever !== null) {
-          let aux = await this.plugins.graph_or_tree_retriever.retrieve(ctx, query, { topK });
-          if (enforcedCategory !== null) {
-            aux = aux.filter((e) => String(e.chunk.metadata["category"] ?? "") === enforcedCategory);
+
+        // Optional guarded HyDE branch (kept secondary to original anchor query!)
+        if (plan.hyde_document) {
+          const hydeVecs = await this.embedding.embed([plan.hyde_document], { role: "document" });
+          const hydeVec = hydeVecs[0] ?? null;
+          if (hydeVec) {
+            let hydeCands = await this.vectorIndex.searchHybrid(ctx, query, hydeVec, {
+              topK: perBranchK,
+              category,
+              metadataFilter: effectiveToolFilter,
+            });
+            if (effectiveToolFilter !== null) {
+              hydeCands = hydeCands.filter((e) => evaluateFilterAst(e, effectiveToolFilter));
+            }
+            if (hydeCands.length > 0) {
+              hydeCands = expandRetrievedContext(hydeCands);
+              if (ledger) ledger.recordCandidates(hydeCands, { channel: "hybrid_hyde" });
+              channels.push([0.65, hydeCands]);
+            }
           }
-          if (metadataFilter !== null) {
-            aux = aux.filter((e) => evaluateFilterAst(e, metadataFilter));
-          }
-          if (aux.length > 0) {
-            if (ledger) ledger.recordCandidates(aux, { channel: "aux_graph_or_tree" });
-            channels.push([0.7, aux]);
+        }
+
+        const auxRetrievers = getAllAuxRetrievers(this.plugins);
+        if (auxRetrievers.length > 0) {
+          const settled = await Promise.allSettled(
+            auxRetrievers.map((r) =>
+              r.retrieve(ctx, retrievalQueries[0] ?? query, {
+                topK,
+                category,
+                metadataFilter: effectiveToolFilter,
+              }),
+            ),
+          );
+          for (let i = 0; i < auxRetrievers.length; i += 1) {
+            const outcome = settled[i];
+            if (!outcome || outcome.status !== "fulfilled") continue;
+            const retriever = auxRetrievers[i]!;
+            let aux = outcome.value;
+            if (category !== null) {
+              aux = aux.filter((e) => String(e.chunk.metadata["category"] ?? "") === category);
+            }
+            if (effectiveToolFilter !== null) {
+              aux = aux.filter((e) => evaluateFilterAst(e, effectiveToolFilter));
+            }
+            if (aux.length > 0) {
+              const chWeight = Number(
+                (retriever as { channel_weight?: unknown }).channel_weight ?? 0.7,
+              );
+              if (ledger) ledger.recordCandidates(aux, { channel: `aux:${retriever.engine_name}` });
+              channels.push([Number.isFinite(chWeight) ? chWeight : 0.7, aux]);
+            }
           }
         }
         const rerankRes = await this.rerankPipeline.executeWithMeta(query, channels, { topK });
@@ -670,7 +1141,8 @@ export class AgenticRAGHarness {
         if (ledger) ledger.recordReranked(evidenceItems, { registry: chunkHandles });
         rawPayload = JSON.stringify({
           query_intent: plan.intent,
-          sub_queries: subQueries,
+          sub_queries: retrievalQueries,
+          hyde_applied: Boolean(plan.hyde_document),
           items: evidenceItems.map((e) => chunkHandles.formatSearchItem(e)),
         });
       } else if (call.name === "kb_outline") {
@@ -814,6 +1286,95 @@ export class AgenticRAGHarness {
             line_no: e.chunk.start_line,
             line_range: `${e.chunk.start_line}-${e.chunk.end_line}`,
             line_text: e.chunk.content,
+          })),
+        });
+      } else if (call.name === "kb_sql_query") {
+        if (!this.plugins.sql_track) {
+          throw new Error("Structured SQL track is not enabled.");
+        }
+        const sqlStmt = String(call.arguments["sql"] ?? "").trim();
+        const rawParams = call.arguments["params"];
+        const paramsObj =
+          rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+            ? (rawParams as Record<string, unknown>)
+            : null;
+        const rows = await this.plugins.sql_track.executeReadonly(ctx, sqlStmt, paramsObj);
+        const sqlHash = crypto.createHash("sha256").update(sqlStmt, "utf8").digest("hex").slice(0, 8);
+        for (let idx = 0; idx < rows.length; idx += 1) {
+          const row = rows[idx]!;
+          const rowText = canonicalizeJcs(row);
+          const ch = createChunk({
+            chunk_id: `track0_sql::${sqlHash}::r${idx + 1}`,
+            doc_id: "track0_sql_catalog",
+            tenant_id: ctx.tenant_id,
+            title: "Structured SQL Catalog",
+            section_path: "Track 0 › Read-Only SQL",
+            content: rowText,
+            start_line: idx + 1,
+            end_line: idx + 1,
+            acl_roles: ctx.acl_roles,
+            metadata: { category: "catalog", source_sql: sqlStmt },
+          });
+          evidenceItems.push(
+            createRetrievedEvidence({ chunk: ch, score: 1.0, source_engine: "track0_sql" }),
+          );
+        }
+        rawPayload = JSON.stringify({
+          row_count: rows.length,
+          rows: evidenceItems.map((e, i) => ({
+            doc_id: e.chunk.doc_id,
+            chunk_id: e.chunk.chunk_id,
+            row: rows[i]!,
+          })),
+        });
+      } else if (call.name === "kb_graph_global") {
+        const query = String(call.arguments["query"] ?? "").trim();
+        const topK = Math.max(
+          1,
+          Math.min(10, requireFiniteIntArg(call.arguments["top_k"], 4, "top_k")),
+        );
+        const graphRet = getAllAuxRetrievers(this.plugins).find(
+          (r) => typeof (r as { globalSearch?: unknown }).globalSearch === "function",
+        ) as
+          | {
+              globalSearch: (
+                c: typeof ctx,
+                q: string,
+                opts?: { topK?: number },
+              ) => Promise<CommunitySummary[]>;
+            }
+          | undefined;
+        if (!graphRet) {
+          throw new Error("GraphRAG globalSearch retriever is not enabled.");
+        }
+        const summaries = await graphRet.globalSearch(ctx, query, { topK });
+        for (const comm of summaries) {
+          const ch = createChunk({
+            chunk_id: `graph_comm::${comm.community_id}`,
+            doc_id: comm.doc_ids[0] ?? comm.community_id,
+            tenant_id: ctx.tenant_id,
+            title: `GraphRAG Community ${comm.community_id}`,
+            section_path: "GraphRAG › Global Community Summary",
+            content: comm.summary,
+            start_line: 1,
+            end_line: 1,
+            acl_roles: comm.acl_roles,
+            metadata: {
+              community_id: comm.community_id,
+              entities: [...comm.entities],
+              member_chunk_ids: [...comm.member_chunk_ids],
+            },
+          });
+          evidenceItems.push(
+            createRetrievedEvidence({ chunk: ch, score: 0.85, source_engine: "graph_rag_global" }),
+          );
+        }
+        rawPayload = JSON.stringify({
+          communities: evidenceItems.map((e) => ({
+            community_id: e.chunk.metadata["community_id"],
+            doc_id: e.chunk.doc_id,
+            chunk_id: e.chunk.chunk_id,
+            summary: e.chunk.content,
           })),
         });
       } else {

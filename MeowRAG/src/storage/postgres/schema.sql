@@ -206,3 +206,11 @@ DROP POLICY IF EXISTS run_events_tenant_policy ON run_events;
 CREATE POLICY run_events_tenant_policy ON run_events
     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
     WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+
+-- ---------------------------------------------------------------------------
+-- 7. Store Metadata KV (e.g., 8-Probe Vector-Space Provenance Baseline)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS store_metadata (
+    meta_key   TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);

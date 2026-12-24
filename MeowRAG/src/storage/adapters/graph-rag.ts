@@ -15,7 +15,9 @@ import {
   type Document,
   type RetrievedEvidence,
 } from "../../domain/models.js";
-import type { GraphOrTreeRetrieverProtocol } from "../../domain/protocols.js";
+import type { DocumentStore, GraphOrTreeRetrieverProtocol } from "../../domain/protocols.js";
+import { chunkMarkdownDocument } from "../../ingestion/chunking.js";
+import { evaluateFilterAst, type FilterGroup } from "../../retrieval/query-intelligence.js";
 
 export type LLMEntityExtractor = (text: string) => Promise<Set<string> | string[]>;
 export type LLMCommunitySummarizer = (
@@ -60,11 +62,41 @@ export interface CommunitySummary {
   readonly member_chunk_ids: readonly string[];
 }
 
+export interface GraphPathPrunerProtocol {
+  scoreEdge(params: {
+    query: string;
+    sourceEntity: string;
+    targetEntity: string;
+    coCount: number;
+    targetDegree: number;
+  }): number;
+}
+
+export class DefaultGraphPathPruner implements GraphPathPrunerProtocol {
+  public scoreEdge(params: {
+    query: string;
+    sourceEntity: string;
+    targetEntity: string;
+    coCount: number;
+    targetDegree: number;
+  }): number {
+    const base = Math.min(0.75, 0.35 + 0.08 * params.coCount);
+    const hubDamping = 1.0 / (1.0 + Math.log1p(Math.max(0, params.targetDegree)));
+    const qBoost = params.query.toLowerCase().includes(params.targetEntity.toLowerCase())
+      ? 0.25
+      : 0.0;
+    return Number(Math.min(1.0, base * (0.45 + 0.55 * hubDamping) + qBoost).toFixed(6));
+  }
+}
+
 export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtocol {
   public readonly engine_name: string;
   private readonly extraPatterns: readonly RegExp[];
   private readonly llmEntityExtractor: LLMEntityExtractor | null;
   private readonly llmSummarizer: LLMCommunitySummarizer | null;
+  private readonly pathPruner: GraphPathPrunerProtocol;
+  private readonly maxNeighborsPerHop: number;
+  private readonly minPrunedEdgeScore: number;
   private readonly edges = new Map<string, Map<string, Map<string, number>>>();
   private readonly entityChunks = new Map<string, Map<string, Chunk[]>>();
   private readonly docIndex = new Map<
@@ -79,12 +111,18 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
       extraPatterns?: readonly RegExp[];
       llmEntityExtractor?: LLMEntityExtractor | null;
       llmSummarizer?: LLMCommunitySummarizer | null;
+      pathPruner?: GraphPathPrunerProtocol | null;
+      maxNeighborsPerHop?: number;
+      minPrunedEdgeScore?: number;
     } = {},
   ) {
     this.engine_name = options.engineName ?? "graph_rag";
     this.extraPatterns = options.extraPatterns ?? [];
     this.llmEntityExtractor = options.llmEntityExtractor ?? null;
     this.llmSummarizer = options.llmSummarizer ?? null;
+    this.pathPruner = options.pathPruner ?? new DefaultGraphPathPruner();
+    this.maxNeighborsPerHop = Math.max(1, Math.trunc(options.maxNeighborsPerHop ?? 12));
+    this.minPrunedEdgeScore = Math.max(0.0, options.minPrunedEdgeScore ?? 0.15);
   }
 
   private getTenantEdges(tenantId: string): Map<string, Map<string, number>> {
@@ -158,7 +196,11 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
     }
 
     const entries: Array<{ chunk: Chunk; entities: string[] }> = [];
-    for (const ch of chunks) {
+    for (const rawCh of chunks) {
+      const ch =
+        rawCh.metadata["category"] === undefined
+          ? { ...rawCh, metadata: { ...rawCh.metadata, category: doc.category } }
+          : rawCh;
       const entSet = extractDomainEntities(`${ch.title} ${ch.content}`, this.extraPatterns);
       if (this.llmEntityExtractor) {
         const llmEnts = await this.llmEntityExtractor(`${ch.title}\n${ch.content}`);
@@ -184,6 +226,26 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
     this.rebuildTenantGraph(ctx.tenant_id);
     await this.rebuildCommunities(ctx.tenant_id);
     return true;
+  }
+
+  public async rebuildFromStore(docStore: DocumentStore, ctx: RequestContext): Promise<number> {
+    const docs = await docStore.listDocuments(ctx);
+    let rebuilt = 0;
+    const storeLike = docStore as unknown as {
+      getDocumentChunks?: (c: RequestContext, docId: string) => Promise<Chunk[]>;
+    };
+    for (const doc of docs) {
+      let chunks: Chunk[] = [];
+      if (typeof storeLike.getDocumentChunks === "function") {
+        chunks = await storeLike.getDocumentChunks(ctx, doc.doc_id);
+      }
+      if (chunks.length === 0) {
+        chunks = chunkMarkdownDocument(doc);
+      }
+      await this.indexDocument(ctx, doc, chunks);
+      rebuilt += 1;
+    }
+    return rebuilt;
   }
 
   private clusterEntities(tenantId: string): string[][] {
@@ -241,7 +303,8 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
         continue;
       }
       const chunkList = [...memberChunks.values()];
-      // Fail-closed community ACL: intersection of authorized role sets when non-empty, else {"admin"}
+      // Fail-closed community ACL: if all chunks share common role(s), build one summary;
+      // otherwise partition by role so each role gets a safe summary of ONLY its authorized chunks.
       let commonRoles: Set<string> | null = null;
       for (const ch of chunkList) {
         if (commonRoles === null) {
@@ -254,32 +317,50 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
           }
         }
       }
-      const effectiveRoles: ReadonlySet<string> =
-        commonRoles && commonRoles.size > 0 ? commonRoles : new Set(["admin"]);
-
-      const snippets = chunkList.slice(0, 5).map((c) => c.content.slice(0, 240));
-      let summaryText: string;
-      if (this.llmSummarizer) {
-        summaryText = await this.llmSummarizer(entities, snippets);
+      let roleBuckets: Array<{ roles: ReadonlySet<string>; chunks: Chunk[] }>;
+      if (commonRoles && commonRoles.size > 0) {
+        roleBuckets = [{ roles: commonRoles, chunks: chunkList }];
       } else {
-        summaryText =
-          `Community #${idx} (${entities.slice(0, 6).join(", ")}): ` +
-          snippets
-            .slice(0, 3)
-            .map((s) => s.replaceAll("\n", " ").slice(0, 120))
-            .join(" | ");
+        const allRoles = [...new Set(chunkList.flatMap((c) => [...c.acl_roles]))].sort();
+        roleBuckets = [];
+        for (const role of allRoles) {
+          const scoped = chunkList.filter((c) => c.acl_roles.has(role) || c.acl_roles.has("public"));
+          if (scoped.length > 0) {
+            roleBuckets.push({ roles: new Set([role]), chunks: scoped });
+          }
+        }
+        if (roleBuckets.length === 0) {
+          roleBuckets = [{ roles: new Set(["admin"]), chunks: chunkList }];
+        }
       }
-      summaries.push(
-        Object.freeze({
-          community_id: `comm_${tenantId}_${String(idx).padStart(3, "0")}`,
-          tenant_id: tenantId,
-          entities: Object.freeze([...entities]),
-          doc_ids: Object.freeze([...new Set(chunkList.map((c) => c.doc_id))].sort()),
-          acl_roles: effectiveRoles,
-          summary: summaryText,
-          member_chunk_ids: Object.freeze([...memberChunks.keys()].sort()),
-        }),
-      );
+
+      for (let bIdx = 0; bIdx < roleBuckets.length; bIdx += 1) {
+        const bucket = roleBuckets[bIdx]!;
+        const snippets = bucket.chunks.slice(0, 5).map((c) => c.content.slice(0, 240));
+        let summaryText: string;
+        if (this.llmSummarizer) {
+          summaryText = await this.llmSummarizer(entities, snippets);
+        } else {
+          summaryText =
+            `Community #${idx} (${entities.slice(0, 6).join(", ")}): ` +
+            snippets
+              .slice(0, 3)
+              .map((s) => s.replaceAll("\n", " ").slice(0, 120))
+              .join(" | ");
+        }
+        const suffix = roleBuckets.length > 1 ? `_r${bIdx + 1}` : "";
+        summaries.push(
+          Object.freeze({
+            community_id: `comm_${tenantId}_${String(idx).padStart(3, "0")}${suffix}`,
+            tenant_id: tenantId,
+            entities: Object.freeze([...entities]),
+            doc_ids: Object.freeze([...new Set(bucket.chunks.map((c) => c.doc_id))].sort()),
+            acl_roles: bucket.roles,
+            summary: summaryText,
+            member_chunk_ids: Object.freeze(bucket.chunks.map((c) => c.chunk_id).sort()),
+          }),
+        );
+      }
     }
 
     this.communities.set(tenantId, summaries);
@@ -327,9 +408,16 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
   public async retrieve(
     ctx: RequestContext,
     query: string,
-    options: { topK?: number } = {},
+    options: { topK?: number; category?: string | null; metadataFilter?: unknown } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 6;
+    const category = options.category ?? null;
+    const activeFilter =
+      options.metadataFilter &&
+      typeof options.metadataFilter === "object" &&
+      "predicates" in options.metadataFilter
+        ? (options.metadataFilter as FilterGroup)
+        : null;
     const seedEntities = extractDomainEntities(query, this.extraPatterns);
     if (seedEntities.size === 0) {
       return [];
@@ -341,12 +429,31 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
       return [];
     }
 
-    // Build ACL-filtered neighbor edges ONLY from chunks authorized for this caller
-    // so restricted documents can NEVER bridge public entities via cross-ACL edges.
+    const chunkAllowed = (chunk: Chunk): boolean => {
+      if (chunk.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(chunk.acl_roles)) {
+        return false;
+      }
+      if (category !== null && String(chunk.metadata["category"] ?? "") !== category) {
+        return false;
+      }
+      if (activeFilter !== null) {
+        const probe = createRetrievedEvidence({
+          chunk,
+          score: 0,
+          source_engine: this.engine_name,
+        });
+        if (!evaluateFilterAst(probe, activeFilter)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // Build Pre-Filtered neighbor edges ONLY from chunks authorized & matching filters
     const allowedEdges = new Map<string, Map<string, number>>();
     for (const entries of docsMap.values()) {
       for (const { chunk, entities } of entries) {
-        if (chunk.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(chunk.acl_roles)) {
+        if (!chunkAllowed(chunk)) {
           continue;
         }
         for (let i = 0; i < entities.length; i += 1) {
@@ -375,8 +482,22 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
       entityWeights.set(ent, Math.max(entityWeights.get(ent) ?? 0.0, 1.0));
       const nbrs = allowedEdges.get(ent);
       if (nbrs) {
+        const scoredNbrs: Array<[number, string]> = [];
         for (const [neighbor, coCount] of nbrs.entries()) {
-          const hopScore = Math.min(0.65, 0.4 + 0.05 * coCount);
+          const targetDegree = allowedEdges.get(neighbor)?.size ?? 0;
+          const prunedScore = this.pathPruner.scoreEdge({
+            query,
+            sourceEntity: ent,
+            targetEntity: neighbor,
+            coCount,
+            targetDegree,
+          });
+          if (prunedScore >= this.minPrunedEdgeScore) {
+            scoredNbrs.push([prunedScore, neighbor]);
+          }
+        }
+        scoredNbrs.sort((a, b) => b[0] - a[0]);
+        for (const [hopScore, neighbor] of scoredNbrs.slice(0, this.maxNeighborsPerHop)) {
           entityWeights.set(neighbor, Math.max(entityWeights.get(neighbor) ?? 0.0, hopScore));
         }
       }
@@ -387,7 +508,7 @@ export class LightweightGraphRAGRetriever implements GraphOrTreeRetrieverProtoco
 
     for (const [ent, weight] of entityWeights.entries()) {
       for (const ch of tenantChunks.get(ent) ?? []) {
-        if (ch.tenant_id !== ctx.tenant_id || !ctx.canAccessRoles(ch.acl_roles)) {
+        if (!chunkAllowed(ch)) {
           continue;
         }
         chunkScores.set(ch.chunk_id, (chunkScores.get(ch.chunk_id) ?? 0.0) + weight);

@@ -19,7 +19,15 @@ import { z } from "zod";
 
 import { getRequestContext, type RequestContext } from "../../domain/context.js";
 import { MeowRAGError } from "../../domain/errors.js";
-import { QueryRequestSchema } from "../../domain/models.js";
+import { QueryRequestSchema, type RetrievedEvidence } from "../../domain/models.js";
+import { getAllAuxRetrievers } from "../../plugins.js";
+import {
+  buildRetrievalQueries,
+  evaluateFilterAst,
+  parseFilterGroup,
+  type FilterGroup,
+} from "../../retrieval/query-intelligence.js";
+import { mergeFilterGroups } from "../../retrieval/query-transform.js";
 import { MEOWRAG_VERSION } from "../../version.js";
 import type { ServiceContainer } from "../container.js";
 
@@ -95,30 +103,94 @@ export function buildMcpServer(
     "kb_search",
     {
       description:
-        "Hybrid search (BM25 + Dense + 6-Step Rerank) over authorized enterprise knowledge base.",
+        "Hybrid search (BM25 + Dense + Multi-Query RAG-Fusion + 6-Step Rerank) over authorized enterprise KB.",
       inputSchema: {
         query: z.string().min(1),
         top_k: z.number().int().min(1).max(20).optional().default(6),
         category: z.string().nullable().optional().default(null),
+        metadata_filter: z.record(z.string(), z.unknown()).nullable().optional().default(null),
         response_format: z.enum(["concise", "detailed"]).optional().default("concise"),
       },
       annotations: READONLY_ANNOTATIONS,
     },
-    async ({ query, top_k, category, response_format }) => {
+    async ({ query, top_k, category, metadata_filter, response_format }) => {
       try {
         container.control_plane.assertToolAvailable("kb_search");
         const ctx = activeCtx();
         const safeK = Math.max(1, Math.min(top_k, 12));
-        const qVecs = await container.embedding.embed([query], { role: "query" });
-        const candidates = await container.vector_index.searchHybrid(ctx, query, qVecs[0] ?? null, {
-          topK: Math.max(safeK * 3, 15),
-          category,
-        });
-        const rerankRes = await container.rerank_pipeline.executeWithMeta(
-          query,
-          [[1.0, candidates]],
-          { topK: safeK },
+        let explicitFilter: FilterGroup | null = null;
+        if (metadata_filter != null) {
+          try {
+            explicitFilter = parseFilterGroup(metadata_filter);
+          } catch (err) {
+            throw new McpError(
+              ErrorCode.InvalidParams,
+              `Invalid metadata_filter: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+
+        const plan = await container.harness.queryPlanner.plan(query);
+        const effectiveFilter = mergeFilterGroups(explicitFilter, plan.extracted_filter ?? null);
+        const effectiveCategory = category ?? plan.extracted_category ?? null;
+
+        const retrievalQueries = buildRetrievalQueries(plan);
+        const qVecs = await container.embedding.embed(retrievalQueries, { role: "query" });
+        const perBranchK = Math.max(safeK * 3, 15);
+        const branchResults = await Promise.all(
+          retrievalQueries.map((sq, idx) =>
+            container.vector_index.searchHybrid(ctx, sq, qVecs[idx] ?? null, {
+              topK: perBranchK,
+              category: effectiveCategory,
+              metadataFilter: effectiveFilter,
+            }),
+          ),
         );
+        const channels: Array<[number, RetrievedEvidence[]]> = [];
+        for (let idx = 0; idx < branchResults.length; idx += 1) {
+          let cands = branchResults[idx] ?? [];
+          if (effectiveFilter !== null) {
+            cands = cands.filter((e) => evaluateFilterAst(e, effectiveFilter));
+          }
+          if (cands.length > 0) {
+            channels.push([idx === 0 ? 1.0 : 0.8, cands]);
+          }
+        }
+
+        const auxRetrievers = getAllAuxRetrievers(container.plugins);
+        if (auxRetrievers.length > 0) {
+          const settled = await Promise.allSettled(
+            auxRetrievers.map((r) =>
+              r.retrieve(ctx, retrievalQueries[0] ?? query, {
+                topK: safeK,
+                category: effectiveCategory,
+                metadataFilter: effectiveFilter,
+              }),
+            ),
+          );
+          for (let i = 0; i < auxRetrievers.length; i += 1) {
+            const outcome = settled[i];
+            if (!outcome || outcome.status !== "fulfilled") continue;
+            const retriever = auxRetrievers[i]!;
+            let aux = outcome.value;
+            if (effectiveCategory !== null) {
+              aux = aux.filter((e) => String(e.chunk.metadata["category"] ?? "") === effectiveCategory);
+            }
+            if (effectiveFilter !== null) {
+              aux = aux.filter((e) => evaluateFilterAst(e, effectiveFilter));
+            }
+            if (aux.length > 0) {
+              const chWeight = Number(
+                (retriever as { channel_weight?: unknown }).channel_weight ?? 0.7,
+              );
+              channels.push([Number.isFinite(chWeight) ? chWeight : 0.7, aux]);
+            }
+          }
+        }
+
+        const rerankRes = await container.rerank_pipeline.executeWithMeta(query, channels, {
+          topK: safeK,
+        });
         const ranked = rerankRes.items;
         const items: Array<Record<string, unknown>> = [];
         let truncated = false;
@@ -169,6 +241,9 @@ export function buildMcpServer(
           items,
         });
       } catch (err) {
+        if (err instanceof McpError) {
+          throw err;
+        }
         if (err instanceof MeowRAGError) {
           throw new McpError(ErrorCode.InvalidRequest, err.safePublicMessage);
         }
@@ -318,11 +393,13 @@ export function buildMcpServer(
       inputSchema: {
         question: z.string().min(1),
         mode: z.enum(["auto", "fast", "deep"]).optional().default("auto"),
+        category_filter: z.string().nullable().optional().default(null),
+        metadata_filter: z.record(z.string(), z.unknown()).nullable().optional().default(null),
         continuation_token: z.string().nullable().optional().default(null),
       },
       annotations: READONLY_ANNOTATIONS,
     },
-    async ({ question, mode, continuation_token }) => {
+    async ({ question, mode, category_filter, metadata_filter, continuation_token }) => {
       try {
         container.control_plane.assertToolAvailable("kb_ask");
         const ctx = activeCtx();
@@ -342,7 +419,12 @@ export function buildMcpServer(
           task = existing;
         } else {
           token = `cont_${crypto.randomBytes(16).toString("base64url")}`;
-          const req = QueryRequestSchema.parse({ question, mode });
+          const req = QueryRequestSchema.parse({
+            question,
+            mode,
+            category_filter,
+            metadata_filter,
+          });
           task = container.executeQuery(ctx, req);
           task.catch(() => undefined);
           container.active_runs.registerTask(token, task, {

@@ -22,7 +22,7 @@ const COMPARISON_HINTS = [
   "差异",
 ] as const;
 
-const POSTGRES_COLUMN_MAP: Record<FilterField, string> = {
+const POSTGRES_COLUMN_MAP: Record<string, string> = {
   category: "d.category",
   doc_id: "c.doc_id",
   title: "c.title",
@@ -31,7 +31,7 @@ const POSTGRES_COLUMN_MAP: Record<FilterField, string> = {
   updated_at: "c.updated_at",
 };
 
-const SQLITE_COLUMN_MAP: Record<FilterField, string> = {
+const SQLITE_COLUMN_MAP: Record<string, string> = {
   category: "d.category",
   doc_id: "c.doc_id",
   title: "c.title",
@@ -40,13 +40,19 @@ const SQLITE_COLUMN_MAP: Record<FilterField, string> = {
   updated_at: "c.updated_at",
 };
 
-export type FilterField =
+const CORE_FILTER_FIELDS = new Set<string>(Object.keys(POSTGRES_COLUMN_MAP));
+const ATTR_FIELD_RE = /^attr\.([a-zA-Z_][a-zA-Z0-9_]{0,47})$/;
+
+export type CoreFilterField =
   | "category"
   | "doc_id"
   | "title"
   | "section_path"
   | "taint_level"
   | "updated_at";
+
+export type FilterField = CoreFilterField | `attr.${string}`;
+export type FilterScalar = string | number;
 
 export type FilterOp = "eq" | "neq" | "in" | "contains" | "gte" | "lte";
 
@@ -59,24 +65,98 @@ export type QueryIntent = "exact_code" | "comparison" | "multi_hop" | "factual";
 export interface QueryPlan {
   original_query: string;
   normalized_query: string;
+  rewritten_query?: string | null;
   sub_queries: string[];
+  expanded_queries?: string[];
   exact_codes: string[];
   intent: QueryIntent;
   llm_rewritten: boolean;
+  extracted_filter?: FilterGroup | null;
+  extracted_category?: string | null;
+  hyde_document?: string | null;
+}
+
+export function buildRetrievalQueries(
+  plan: QueryPlan,
+  options: { maxQueries?: number } = {},
+): string[] {
+  const maxQueries = Math.max(1, Math.trunc(options.maxQueries ?? 5));
+  const anchor = (plan.rewritten_query || plan.normalized_query || plan.original_query).trim();
+  const ordered: string[] = [];
+  if (anchor) {
+    ordered.push(anchor);
+  }
+  if (plan.normalized_query && !ordered.includes(plan.normalized_query)) {
+    ordered.push(plan.normalized_query);
+  }
+  for (const sq of plan.sub_queries) {
+    const cleaned = sq.trim();
+    if (cleaned && !ordered.includes(cleaned)) {
+      ordered.push(cleaned);
+    }
+  }
+  for (const eq of plan.expanded_queries ?? []) {
+    const cleaned = eq.trim();
+    if (cleaned && !ordered.includes(cleaned)) {
+      ordered.push(cleaned);
+    }
+  }
+  return ordered.slice(0, maxQueries);
+}
+
+export interface QueryRewriterLike {
+  rewrite(
+    query: string,
+    options?: { conversationHistory?: ReadonlyArray<readonly [string, string]> },
+  ): Promise<string>;
+}
+
+export interface QueryExpanderLike {
+  expand(query: string): string[];
+}
+
+export interface SelfQueryExtractorLike {
+  extractZeroLlm(query: string): {
+    extracted_filter: FilterGroup | null;
+    extracted_category: string | null;
+  };
+  extract(query: string): Promise<{
+    extracted_filter: FilterGroup | null;
+    extracted_category: string | null;
+  }>;
+}
+
+export interface HyDEGeneratorLike {
+  generate(query: string, options?: { exactCodes?: readonly string[] }): Promise<string | null>;
 }
 
 export class QueryPlanner {
   private readonly maxSubQueries: number;
   private readonly llmExpander: ((query: string) => Promise<string[]>) | null;
+  private readonly rewriter: QueryRewriterLike | null;
+  private readonly expander: QueryExpanderLike | null;
+  private readonly selfQuery: SelfQueryExtractorLike | null;
+  private readonly hyde: HyDEGeneratorLike | null;
+  private readonly enableSelfQuery: boolean;
 
   public constructor(
     options: {
       maxSubQueries?: number;
       llmExpander?: ((query: string) => Promise<string[]>) | null;
+      rewriter?: QueryRewriterLike | null;
+      expander?: QueryExpanderLike | null;
+      selfQueryExtractor?: SelfQueryExtractorLike | null;
+      hydeGenerator?: HyDEGeneratorLike | null;
+      enableSelfQuery?: boolean;
     } = {},
   ) {
     this.maxSubQueries = Math.max(1, Math.trunc(options.maxSubQueries ?? 3));
     this.llmExpander = options.llmExpander ?? null;
+    this.rewriter = options.rewriter ?? null;
+    this.expander = options.expander ?? null;
+    this.selfQuery = options.selfQueryExtractor ?? null;
+    this.hyde = options.hydeGenerator ?? null;
+    this.enableSelfQuery = options.enableSelfQuery ?? false;
   }
 
   public planZeroLlm(query: string): QueryPlan {
@@ -122,38 +202,88 @@ export class QueryPlanner {
       intent = "factual";
     }
 
+    const expanded = this.expander ? this.expander.expand(normalized) : [];
+    let extractedFilter: FilterGroup | null = null;
+    let extractedCategory: string | null = null;
+    if (this.selfQuery && this.enableSelfQuery) {
+      const sqRes = this.selfQuery.extractZeroLlm(normalized);
+      extractedFilter = sqRes.extracted_filter;
+      extractedCategory = sqRes.extracted_category;
+    }
+
     return {
       original_query: query,
       normalized_query: normalized,
+      rewritten_query: null,
       sub_queries: subQueries.slice(0, this.maxSubQueries),
+      expanded_queries: expanded,
       exact_codes: exactCodes,
       intent,
       llm_rewritten: false,
+      extracted_filter: extractedFilter,
+      extracted_category: extractedCategory,
+      hyde_document: null,
     };
   }
 
   public async plan(
     query: string,
-    options: { mode?: "auto" | "fast" | "deep" } = {},
+    options: {
+      mode?: "auto" | "fast" | "deep";
+      conversationHistory?: ReadonlyArray<readonly [string, string]>;
+    } = {},
   ): Promise<QueryPlan> {
     const mode = options.mode ?? "auto";
-    const base = this.planZeroLlm(query);
+    const history = options.conversationHistory ?? [];
+    let workingQuery = query;
+    let rewritten: string | null = null;
+    if (this.rewriter) {
+      const candidate = await this.rewriter.rewrite(query, { conversationHistory: history });
+      const origNorm = query.trim().split(/\s+/).filter(Boolean).join(" ");
+      if (candidate && candidate !== origNorm) {
+        rewritten = candidate;
+        workingQuery = candidate;
+      }
+    }
+
+    const base = this.planZeroLlm(workingQuery);
+    const subQueries = [...base.sub_queries];
+    let llmRewritten = false;
+    let extractedFilter = base.extracted_filter ?? null;
+    let extractedCategory = base.extracted_category ?? null;
+    let hydeDoc: string | null = null;
+
+    if (this.selfQuery && this.enableSelfQuery) {
+      const sqRes = await this.selfQuery.extract(workingQuery);
+      extractedFilter = sqRes.extracted_filter;
+      extractedCategory = sqRes.extracted_category;
+    }
+
     if (mode === "deep" && this.llmExpander) {
       const expanded = await this.llmExpander(base.normalized_query);
-      const merged = [...base.sub_queries];
       for (const item of expanded) {
         const cleaned = item.trim().split(/\s+/).filter(Boolean).join(" ");
-        if (cleaned && !merged.includes(cleaned) && merged.length < this.maxSubQueries) {
-          merged.push(cleaned);
+        if (cleaned && !subQueries.includes(cleaned) && subQueries.length < this.maxSubQueries) {
+          subQueries.push(cleaned);
         }
       }
-      return {
-        ...base,
-        sub_queries: merged,
-        llm_rewritten: true,
-      };
+      llmRewritten = true;
     }
-    return base;
+
+    if (this.hyde) {
+      hydeDoc = await this.hyde.generate(workingQuery, { exactCodes: base.exact_codes });
+    }
+
+    return {
+      ...base,
+      original_query: query,
+      rewritten_query: rewritten,
+      sub_queries: subQueries,
+      llm_rewritten: llmRewritten,
+      extracted_filter: extractedFilter,
+      extracted_category: extractedCategory,
+      hyde_document: hydeDoc,
+    };
   }
 }
 
@@ -161,13 +291,33 @@ export class QueryPlanner {
 // 2. Parameterized Metadata Filter AST (R-02)
 // ---------------------------------------------------------------------------
 
+const FilterScalarSchema = z.union([z.string(), z.number().finite()]);
+
 export const FilterPredicateSchema = z
   .object({
-    field: z.enum(["category", "doc_id", "title", "section_path", "taint_level", "updated_at"]),
+    field: z.string().refine(
+      (val) => CORE_FILTER_FIELDS.has(val) || ATTR_FIELD_RE.test(val),
+      { message: "FILTER_FIELD_FORBIDDEN: field is not an allowed core field or safe `attr.<name>`." },
+    ),
     op: z.enum(["eq", "neq", "in", "contains", "gte", "lte"]),
-    value: z.union([z.string(), z.array(z.string())]),
+    value: z.union([FilterScalarSchema, z.array(FilterScalarSchema)]),
   })
-  .strict();
+  .strict()
+  .superRefine((pred, ctx) => {
+    if (
+      pred.field === "updated_at" &&
+      (pred.op === "eq" || pred.op === "neq" || pred.op === "gte" || pred.op === "lte")
+    ) {
+      const raw = String(pred.value).trim();
+      if (!/^\d{4}-\d{2}-\d{2}/.test(raw) || Number.isNaN(Date.parse(raw))) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["value"],
+          message: `FILTER_INVALID_TIMESTAMP: updated_at value ${JSON.stringify(pred.value)} must be valid ISO-8601.`,
+        });
+      }
+    }
+  });
 
 export type FilterPredicate = z.infer<typeof FilterPredicateSchema>;
 
@@ -222,7 +372,7 @@ export function escapeSqlLikeWildcards(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
-function extractEvidenceField(ev: RetrievedEvidence, fieldName: FilterField): string {
+function extractEvidenceField(ev: RetrievedEvidence, fieldName: string): unknown {
   const chunk = ev.chunk;
   switch (fieldName) {
     case "category": {
@@ -239,23 +389,51 @@ function extractEvidenceField(ev: RetrievedEvidence, fieldName: FilterField): st
       return chunk.taint_level;
     case "updated_at":
       return chunk.updated_at.toISOString();
+    default: {
+      const m = ATTR_FIELD_RE.exec(fieldName);
+      if (m) {
+        const key = m[1]!;
+        const attrs = chunk.metadata["attrs"];
+        if (attrs && typeof attrs === "object" && !Array.isArray(attrs) && Object.hasOwn(attrs, key)) {
+          return (attrs as Record<string, unknown>)[key];
+        }
+        return chunk.metadata[key];
+      }
+      return "";
+    }
   }
+}
+
+function toFiniteNumber(val: unknown): number | null {
+  if (typeof val === "boolean" || val === null || val === undefined) return null;
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  const n = Number(String(val).trim());
+  return Number.isFinite(n) ? n : null;
 }
 
 function matchPredicate(ev: RetrievedEvidence, pred: FilterPredicate): boolean {
   const actual = extractEvidenceField(ev, pred.field);
-  if (pred.op === "eq") {
-    return actual === String(pred.value);
-  }
-  if (pred.op === "neq") {
-    return actual !== String(pred.value);
+  if (actual === null || actual === undefined) return false;
+
+  if (pred.op === "eq" || pred.op === "neq") {
+    let eqRes: boolean;
+    if (typeof pred.value === "number") {
+      const aNum = toFiniteNumber(actual);
+      eqRes = aNum !== null && aNum === pred.value;
+    } else {
+      eqRes = String(actual) === String(pred.value);
+    }
+    return pred.op === "eq" ? eqRes : !eqRes;
   }
   if (pred.op === "in") {
-    const allowed = Array.isArray(pred.value) ? pred.value : [String(pred.value)];
-    return allowed.includes(actual);
+    const allowed = Array.isArray(pred.value) ? pred.value : [pred.value];
+    const aNum = toFiniteNumber(actual);
+    return allowed.some((item) =>
+      typeof item === "number" ? aNum !== null && aNum === item : String(actual) === String(item),
+    );
   }
   if (pred.op === "contains") {
-    return actual.toLowerCase().includes(String(pred.value).toLowerCase());
+    return String(actual).toLowerCase().includes(String(pred.value).toLowerCase());
   }
   if (pred.op === "gte" || pred.op === "lte") {
     if (pred.field === "updated_at") {
@@ -266,7 +444,14 @@ function matchPredicate(ev: RetrievedEvidence, pred: FilterPredicate): boolean {
       }
       return pred.op === "gte" ? lhs >= rhs : lhs <= rhs;
     }
-    return pred.op === "gte" ? actual >= String(pred.value) : actual <= String(pred.value);
+    if (typeof pred.value === "number") {
+      const aNum = toFiniteNumber(actual);
+      if (aNum === null) return false;
+      return pred.op === "gte" ? aNum >= pred.value : aNum <= pred.value;
+    }
+    return pred.op === "gte"
+      ? String(actual) >= String(pred.value)
+      : String(actual) <= String(pred.value);
   }
   return false;
 }
@@ -299,25 +484,43 @@ export function compileFilterAstSql(
     return "?";
   };
 
+  const resolveCol = (fieldName: string, numeric: boolean): string => {
+    const core = colMap[fieldName];
+    if (core) return core;
+    const m = ATTR_FIELD_RE.exec(fieldName);
+    if (!m) {
+      throw new Error(`Unsupported filter field: '${fieldName}'`);
+    }
+    const key = m[1]!;
+    if (dialect === "postgres") {
+      const expr = `c.metadata->'attrs'->>'${key}'`;
+      return numeric ? `(${expr})::double precision` : expr;
+    }
+    const expr = `json_extract(c.metadata, '$.attrs.${key}')`;
+    return numeric ? `CAST(${expr} AS REAL)` : expr;
+  };
+
   const compileGroup = (group: FilterGroup): string => {
     const clauses: string[] = [];
     for (const pred of group.predicates) {
-      const col = colMap[pred.field];
+      const isNum = typeof pred.value === "number";
+      const col = resolveCol(pred.field, isNum);
       if (pred.op === "eq") {
-        params.push(String(pred.value));
+        params.push(isNum ? pred.value : String(pred.value));
         clauses.push(`${col} = ${nextPlaceholder()}`);
       } else if (pred.op === "neq") {
-        params.push(String(pred.value));
+        params.push(isNum ? pred.value : String(pred.value));
         clauses.push(`${col} <> ${nextPlaceholder()}`);
       } else if (pred.op === "contains") {
+        const strCol = resolveCol(pred.field, false);
         params.push(`%${escapeSqlLikeWildcards(String(pred.value))}%`);
         if (dialect === "postgres") {
-          clauses.push(`${col} ILIKE ${nextPlaceholder()} ESCAPE '\\'`);
+          clauses.push(`${strCol} ILIKE ${nextPlaceholder()} ESCAPE '\\'`);
         } else {
-          clauses.push(`LOWER(${col}) LIKE LOWER(${nextPlaceholder()}) ESCAPE '\\'`);
+          clauses.push(`LOWER(${strCol}) LIKE LOWER(${nextPlaceholder()}) ESCAPE '\\'`);
         }
       } else if (pred.op === "in") {
-        const vals = Array.isArray(pred.value) ? pred.value : [String(pred.value)];
+        const vals = Array.isArray(pred.value) ? pred.value : [pred.value];
         if (vals.length === 0) {
           clauses.push("1 = 0");
         } else if (dialect === "postgres") {
@@ -332,10 +535,10 @@ export function compileFilterAstSql(
           clauses.push(`${col} IN (${phs.join(", ")})`);
         }
       } else if (pred.op === "gte") {
-        params.push(String(pred.value));
+        params.push(isNum ? pred.value : String(pred.value));
         clauses.push(`${col} >= ${nextPlaceholder()}`);
       } else if (pred.op === "lte") {
-        params.push(String(pred.value));
+        params.push(isNum ? pred.value : String(pred.value));
         clauses.push(`${col} <= ${nextPlaceholder()}`);
       }
     }
@@ -387,8 +590,11 @@ export class ChunkHandleRegistry {
   public formatSearchItem(ev: RetrievedEvidence): Record<string, unknown> {
     const handle = this.register(ev);
     const full = ev.chunk.content;
-    const truncated = full.length > this.previewChars;
-    const preview = truncated ? full.slice(0, this.previewChars) : full;
+    const compressedRaw = ev.chunk.metadata["compressed_content"];
+    const isCompressed = typeof compressedRaw === "string" && compressedRaw.trim().length > 0;
+    const displaySource = isCompressed ? compressedRaw : full;
+    const truncated = displaySource.length > this.previewChars;
+    const preview = truncated ? displaySource.slice(0, this.previewChars) : displaySource;
     const item: Record<string, unknown> = {
       handle,
       doc_id: ev.chunk.doc_id,
@@ -399,10 +605,16 @@ export class ChunkHandleRegistry {
       artifact_hash: ev.artifact_hash,
       line_range: `${ev.chunk.start_line}-${ev.chunk.end_line}`,
       content: preview,
-      truncated_preview: truncated,
+      truncated_preview: truncated || isCompressed,
       full_chars: full.length,
     };
-    if (truncated) {
+    if (isCompressed) {
+      item["context_compressed"] = true;
+    }
+    if (ev.chunk.metadata["rse_stitched"]) {
+      item["rse_stitched"] = true;
+    }
+    if (truncated || isCompressed) {
       item["fetch_hint"] =
         `Call kb_fetch(doc_id='${handle}') to inspect all ${full.length} chars.`;
     }
@@ -410,23 +622,49 @@ export class ChunkHandleRegistry {
   }
 }
 
+import crypto from "node:crypto";
+
 export class RetrievalLedger {
   public plan: Record<string, unknown> = {};
   public readonly candidates: Array<Record<string, unknown>> = [];
   public readonly reranked: Array<Record<string, unknown>> = [];
   public readonly cited_chunk_ids: string[] = [];
+  public readonly dropped_summary: Record<string, number> = {};
+  public prompt_digest: Record<string, unknown> = {};
+
+  public recordPromptDigest(question: string): void {
+    this.prompt_digest = {
+      question_chars: question.length,
+      question_sha256: crypto.createHash("sha256").update(question, "utf8").digest("hex").slice(0, 16),
+    };
+  }
+
+  public recordDropped(reason: string, count: number): void {
+    if (count > 0) {
+      this.dropped_summary[reason] = (this.dropped_summary[reason] ?? 0) + Math.trunc(count);
+    }
+  }
 
   public recordCandidates(
     items: readonly RetrievedEvidence[],
     options: { channel: string },
   ): void {
     for (const ev of items) {
-      this.candidates.push({
+      const meta = ev.chunk.metadata;
+      const entry: Record<string, unknown> = {
         chunk_id: ev.chunk.chunk_id,
         doc_id: ev.chunk.doc_id,
         channel: options.channel,
         raw_score: Number(ev.score.toFixed(6)),
-      });
+      };
+      for (const key of ["raw_dense_cosine", "raw_lexical_score", "pre_boost_score"]) {
+        const v = meta[key];
+        if (v !== undefined && v !== null) {
+          const num = Number(v);
+          if (Number.isFinite(num)) entry[key] = Number(num.toFixed(6));
+        }
+      }
+      this.candidates.push(entry);
     }
   }
 
@@ -441,6 +679,8 @@ export class RetrievalLedger {
         doc_id: ev.chunk.doc_id,
         score: Number(ev.score.toFixed(6)),
         rerank_degraded: Boolean(ev.chunk.metadata["rerank_degraded"]),
+        rse_stitched: Boolean(ev.chunk.metadata["rse_stitched"]),
+        context_compressed: Boolean(ev.chunk.metadata["context_compressed"]),
       });
     }
   }
@@ -459,6 +699,8 @@ export class RetrievalLedger {
       candidates: this.candidates,
       reranked: this.reranked,
       cited_chunk_ids: this.cited_chunk_ids,
+      dropped_summary: this.dropped_summary,
+      prompt_digest: this.prompt_digest,
     };
   }
 }

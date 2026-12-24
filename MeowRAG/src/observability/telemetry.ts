@@ -18,6 +18,8 @@ export const REGISTERED_TOOL_LABELS: ReadonlySet<string> = new Set([
   "kb_fetch",
   "kb_grep",
   "kb_ask",
+  "kb_sql_query",
+  "kb_graph_global",
   "track0_sql",
   "wiki_map",
   "wiki_search",
@@ -251,8 +253,42 @@ export class GenAITelemetryRecorder {
     return {
       p50_ttlt_ms: pct(ttlts, 0.5),
       p90_ttlt_ms: pct(ttlts, 0.9),
+      p95_ttlt_ms: pct(ttlts, 0.95),
+      p99_ttlt_ms: pct(ttlts, 0.99),
       p50_ttft_ms: pct(ttfts, 0.5),
       p90_ttft_ms: pct(ttfts, 0.9),
+      p95_ttft_ms: pct(ttfts, 0.95),
+      p99_ttft_ms: pct(ttfts, 0.99),
+    };
+  }
+
+  public summary(options: { tenantId?: string | null } = {}): Record<string, unknown> {
+    const tenantId = options.tenantId ?? null;
+    const serverSpans = this._spans.filter(
+      (s) => s.span_kind === "SERVER" && (tenantId === null || s.tenant_id === tenantId),
+    );
+    const total = serverSpans.length;
+    const refusedCnt = serverSpans.filter((s) => s.refused).length;
+    const citFailCnt = serverSpans.filter((s) => s.citation_failed).length;
+    const faqHits = serverSpans.filter(
+      (s) => s.attributes["meowrag.route"] === "faq_cache_hit",
+    ).length;
+    const tailSampled = serverSpans.filter((s) => this.shouldTailSample(s)).length;
+    const completed = serverSpans.filter((s) => s.completed_task).length;
+    let billed = Rational.ZERO;
+    for (const s of serverSpans) billed = billed.add(s.cost_usd);
+    const costPerTask = completed > 0 ? billed.div(Rational.of(completed)) : Rational.ZERO;
+    return {
+      tenant_id: tenantId ?? "all",
+      total_server_spans: total,
+      completed_tasks: completed,
+      refusal_rate: total > 0 ? Number((refusedCnt / total).toFixed(4)) : 0.0,
+      citation_failure_rate: total > 0 ? Number((citFailCnt / total).toFixed(4)) : 0.0,
+      faq_cache_hit_rate: total > 0 ? Number((faqHits / total).toFixed(4)) : 0.0,
+      tail_sampled_count: tailSampled,
+      total_billed_usd: billed.toString(),
+      cost_per_completed_task: costPerTask.toString(),
+      latency_percentiles: this.latencyPercentiles(),
     };
   }
 

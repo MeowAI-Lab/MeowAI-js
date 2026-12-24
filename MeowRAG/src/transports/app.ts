@@ -28,6 +28,7 @@ import {
   TenantAccessDeniedError,
   ToolSheddedError,
 } from "../domain/errors.js";
+import { IngestionSecurityError } from "../ingestion/security.js";
 import { ReceiptVerificationError } from "../security/approval.js";
 import {
   BearerAuthVerifier,
@@ -40,6 +41,9 @@ import { buildMcpServer } from "./mcp/server.js";
 import { registerRestRoutes } from "./rest/router.js";
 
 function statusCodeForError(exc: MeowRAGError): number {
+  if (exc instanceof IngestionSecurityError) {
+    return 400;
+  }
   if (exc instanceof AuthContextError) {
     return 401;
   }
@@ -72,6 +76,7 @@ export interface CreateAppOptions {
   rateLimitRpm?: number | null;
   environment?: string | null;
   metricsBearerToken?: string | null;
+  maxUploadBytes?: number;
 }
 
 export interface MeowRAGApp extends FastifyInstance {
@@ -140,8 +145,16 @@ export function createApp(
       environment: resolvedEnv,
     });
   const requireMcpAuth = options.requireMcpAuth ?? true;
+  const maxUploadBytes = Math.max(256, Math.trunc(options.maxUploadBytes ?? 20 * 1024 * 1024));
 
   const baseApp = Fastify({ logger: false });
+  baseApp.addContentTypeParser(
+    "multipart/form-data",
+    { parseAs: "buffer", bodyLimit: maxUploadBytes + 262_144 },
+    (_req, body, done) => {
+      done(null, body);
+    },
+  );
   const mcpServer = buildMcpServer(container);
   baseApp.decorate("container", container);
   baseApp.decorate("mcpServer", mcpServer);
@@ -204,6 +217,7 @@ export function createApp(
     container,
     authVerifier: verifier,
     resourceUrl,
+    maxUploadBytes,
   });
 
   // 6. Stateless Streamable HTTP `/mcp` & `/mcp/`

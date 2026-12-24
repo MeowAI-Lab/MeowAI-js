@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   OpenAICompatibleConfig,
+  Rational,
   isDevEnvironment,
   resolveLlmProviderMode,
 } from "@meowai/core";
@@ -21,6 +22,7 @@ import { DEFAULT_TENANT_ID, seedDocuments } from "../data/seeding.js";
 import { RequestContext, runWithRequestContext } from "../domain/context.js";
 import { TenantAccessDeniedError } from "../domain/errors.js";
 import { resolveJwtSecret, resolveRuntimeEnvironment } from "./auth.js";
+import { createMessage } from "../domain/models.js";
 import type {
   Citation,
   Document,
@@ -52,13 +54,24 @@ import { System1Router } from "../harness/router.js";
 import { chunkMarkdownDocument } from "../ingestion/chunking.js";
 import { buildDocumentParserFromEnv } from "../ingestion/parsers/external-parsers.js";
 import { IngestionWorker, TenantIsolatedTaskQueue } from "../ingestion/worker.js";
+import { RemoteOntologyClient } from "../integrations/ontology-client.js";
 import { RemoteWikiHotBrainClient } from "../integrations/wiki-client.js";
 import { PersistentMemoryStore } from "../memory/store.js";
-import { createOptionalPluginRegistry, type OptionalPluginRegistry } from "../plugins.js";
+import { FeedbackStore } from "../observability/flywheel.js";
+import { GenAITelemetryRecorder } from "../observability/telemetry.js";
+import {
+  createOptionalPluginRegistry,
+  getAllAuxRetrievers,
+  type OptionalPluginRegistry,
+} from "../plugins.js";
+import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
 import { SafeDocumentExplorer } from "../retrieval/explorer.js";
+import { QueryPlanner } from "../retrieval/query-intelligence.js";
+import { QueryRewriter, SelfQueryExtractor } from "../retrieval/query-transform.js";
 import { SixStepRerankPipeline } from "../retrieval/rerank.js";
 import { SafeReadOnlySQLTrack } from "../retrieval/sql-track.js";
 import { ApprovalManager, RAGPinnedKeyRegistry } from "../security/approval.js";
+import { assertNoDirectInjection, scrubRevokedEvidence } from "../security/injection.js";
 import { RuntimeControlPlane } from "../security/kill-switch.js";
 import { DualEndPIIGateway } from "../security/pii.js";
 import { LightweightGraphRAGRetriever } from "../storage/adapters/graph-rag.js";
@@ -272,6 +285,52 @@ export class SessionStore {
       return null;
     }
     return rec;
+  }
+
+  public async getAuthorizedHistory(
+    ctx: RequestContext,
+    sessionId: string,
+    docStore: DocumentStore,
+    options: { maxTurns?: number } = {},
+  ): Promise<Array<[string, string]>> {
+    const rec = this.getSession(ctx, sessionId);
+    if (!rec || rec.turns.length === 0) {
+      return [];
+    }
+    const maxTurns = Math.max(1, Math.trunc(options.maxTurns ?? 4));
+    const recent = rec.turns.slice(-maxTurns);
+    const referencedDocIds = new Set<string>();
+    for (const turn of recent) {
+      for (const cit of turn.citations) {
+        if (cit.doc_id) referencedDocIds.add(cit.doc_id);
+      }
+    }
+    const revoked = new Set<string>();
+    for (const docId of referencedDocIds) {
+      if ((await docStore.getDocument(ctx, docId)) === null) {
+        revoked.add(docId);
+      }
+    }
+    if (revoked.size === 0) {
+      return recent.map((t) => [t.question, t.answer]);
+    }
+    const history: Array<[string, string]> = [];
+    for (const turn of recent) {
+      const turnRevoked = turn.citations.some((c) => revoked.has(c.doc_id));
+      const scrubbed = scrubRevokedEvidence(
+        [
+          createMessage({ role: "user", content: turn.question }),
+          createMessage({ role: "assistant", content: turn.answer }),
+        ],
+        { revokedDocIds: revoked },
+      );
+      let ansText = scrubbed[1]!.content;
+      if (turnRevoked && ansText === turn.answer) {
+        ansText = "[EVIDENCE_SCRUBBED: Access to referenced document was revoked.]";
+      }
+      history.push([scrubbed[0]!.content, ansText]);
+    }
+    return history;
   }
 
   public forkSession(
@@ -519,6 +578,18 @@ export interface ServiceContainerOptions {
   defaultMcpCtx?: RequestContext | null;
   mcpChunkTimeoutSeconds?: number;
   sessionStore?: SessionStore | null;
+  feedbackStore?: FeedbackStore | null;
+  telemetryRecorder?: GenAITelemetryRecorder | null;
+  queryPlanner?: QueryPlanner | null;
+  rerankPipeline?: SixStepRerankPipeline | null;
+  faqCacheThreshold?: number;
+  faqCacheTtlSeconds?: number;
+  enablePreLlmRefusalGate?: boolean;
+  enableTcRagStack?: boolean;
+  enableNliGate?: boolean;
+  synthesisMode?: "stuff" | "refine" | "compact" | "tree_summarize" | "auto";
+  strictXmlFenceAllTools?: boolean;
+  allowedEgressDomains?: readonly string[];
 }
 
 export class ServiceContainer {
@@ -539,6 +610,8 @@ export class ServiceContainer {
   public readonly explorer: SafeDocumentExplorer;
   public readonly rerank_pipeline: SixStepRerankPipeline;
   public readonly sessions: SessionStore;
+  public readonly telemetry: GenAITelemetryRecorder;
+  public readonly flywheel: FeedbackStore;
   public readonly active_runs: ActiveRunRegistry;
   public readonly ingestion_queue: TenantIsolatedTaskQueue;
   public readonly ingestion_worker: IngestionWorker;
@@ -547,6 +620,43 @@ export class ServiceContainer {
   public readonly mcp_chunk_timeout_seconds: number;
   public ready = true;
   public corpus_version = "v1";
+  private started = false;
+
+  public async verifyVectorProvenance(): Promise<number | null> {
+    const storeLike = this.doc_store as unknown as {
+      getMetaKv?: (key: string) => Promise<string | null>;
+      setMetaKv?: (key: string, value: string) => Promise<void>;
+    };
+    if (typeof storeLike.getMetaKv !== "function" || typeof storeLike.setMetaKv !== "function") {
+      return null;
+    }
+    const {
+      VectorSpaceProvenanceGate,
+      deserializeVectorSpaceFingerprint,
+      serializeVectorSpaceFingerprint,
+    } = await import("../ingestion/embedding-guard.js");
+
+    const key = "vector_space_provenance_v1";
+    const gate = new VectorSpaceProvenanceGate();
+    const raw = await storeLike.getMetaKv(key);
+    if (raw === null) {
+      const fp = await gate.captureFingerprint(this.embedding);
+      await storeLike.setMetaKv(key, serializeVectorSpaceFingerprint(fp));
+      return 1.0;
+    }
+    const baseline = deserializeVectorSpaceFingerprint(raw);
+    return await gate.verifyCompatible(this.embedding, baseline);
+  }
+
+  public async startup(): Promise<void> {
+    if (this.started) {
+      return;
+    }
+    const { validateEmbeddingProvider } = await import("../ingestion/embedding-guard.js");
+    await validateEmbeddingProvider(this.embedding);
+    await this.verifyVectorProvenance();
+    this.started = true;
+  }
 
   public constructor(options: ServiceContainerOptions) {
     this.doc_store = options.docStore;
@@ -562,18 +672,28 @@ export class ServiceContainer {
     this.sql_track = options.sqlTrack;
     this.plugins = options.plugins;
     this.pii_gateway = new DualEndPIIGateway();
-    this.router = new System1Router();
+    this.router = new System1Router({
+      faqThreshold: options.faqCacheThreshold ?? 0.93,
+      localTtlSeconds: options.faqCacheTtlSeconds ?? 3600,
+      redisTtlSeconds: options.faqCacheTtlSeconds ?? 3600,
+    });
     this.explorer = new SafeDocumentExplorer(options.docStore);
-    this.rerank_pipeline = new SixStepRerankPipeline(options.reranker);
+    this.rerank_pipeline = options.rerankPipeline ?? new SixStepRerankPipeline(options.reranker);
     this.sessions = options.sessionStore ?? new SessionStore();
+    this.telemetry = options.telemetryRecorder ?? new GenAITelemetryRecorder();
+    this.flywheel = options.feedbackStore ?? new FeedbackStore();
     this.active_runs = new ActiveRunRegistry();
     this.ingestion_queue = new TenantIsolatedTaskQueue();
+    const localAuxIndexers = getAllAuxRetrievers(options.plugins).filter(
+      (r) => !(r instanceof RemoteWikiHotBrainClient),
+    );
     this.ingestion_worker = new IngestionWorker({
       queue: this.ingestion_queue,
       parser: options.plugins.heavy_document_parser ?? buildDocumentParserFromEnv(),
       embedding: options.embedding,
       docStore: options.docStore,
       vectorIndex: options.vectorIndex,
+      auxIndexers: localAuxIndexers,
     });
     this.harness = new AgenticRAGHarness({
       llm: options.llm,
@@ -583,8 +703,18 @@ export class ServiceContainer {
       vectorIndex: options.vectorIndex,
       spillStore: options.spillStore,
       eventStore: options.eventStore,
+      citationGate: new VerbatimCitationGate({
+        allowedEgressDomains: options.allowedEgressDomains ?? [],
+      }),
+      enablePreLlmRefusalGate: options.enablePreLlmRefusalGate ?? false,
+      enableTcRagStack: options.enableTcRagStack ?? false,
+      enableNliGate: options.enableNliGate ?? true,
+      synthesisMode: options.synthesisMode ?? "stuff",
+      strictXmlFenceAllTools: options.strictXmlFenceAllTools ?? false,
       plugins: options.plugins,
       controlPlane: options.controlPlane,
+      queryPlanner: options.queryPlanner ?? null,
+      rerankPipeline: this.rerank_pipeline,
     });
     this.default_mcp_ctx =
       options.defaultMcpCtx ??
@@ -603,6 +733,8 @@ export class ServiceContainer {
       initialDocuments?: readonly Document[] | null;
       initialSkuRows?: ReadonlyArray<Record<string, unknown>> | null;
       llm?: ModelProvider | null;
+      embedding?: EmbeddingProvider | null;
+      federatedRetrievers?: GraphOrTreeRetrieverProtocol[] | null;
       mcpChunkTimeoutSeconds?: number;
       auxRetriever?: AuxRetrieverKind;
       remoteWikiClient?: RemoteWikiHotBrainClient | null;
@@ -653,16 +785,16 @@ export class ServiceContainer {
 
     if (options.llm) {
       model = options.llm;
-      embedding = new MockEmbeddingProvider();
+      embedding = options.embedding ?? new MockEmbeddingProvider();
       reranker = new MockRerankerProvider();
     } else if (resolveLlmProviderMode() === "openai_compat") {
       const cfg = OpenAICompatibleConfig.fromEnv();
       model = new OpenAICompatibleRAGModel(cfg);
-      embedding = new OpenAICompatibleRAGEmbedding(cfg);
+      embedding = options.embedding ?? new OpenAICompatibleRAGEmbedding(cfg);
       reranker = cfg.rerankBaseUrl ? new HttpRAGReranker(cfg) : new MockRerankerProvider();
     } else {
       model = new MockLLMProvider();
-      embedding = new MockEmbeddingProvider();
+      embedding = options.embedding ?? new MockEmbeddingProvider();
       reranker = new MockRerankerProvider();
     }
 
@@ -699,9 +831,23 @@ export class ServiceContainer {
         });
     }
 
+    const ontoUrl = (
+      process.env["MEOWONTOLOGY_URL"] ??
+      process.env["MEOWRAG_MEOWONTOLOGY_URL"] ??
+      ""
+    ).trim();
+    const ontoClient = ontoUrl
+      ? new RemoteOntologyClient({
+          ontologyBaseUrl: ontoUrl,
+          ontologyJwtSecret: process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() || null,
+        })
+      : null;
+
     const plugins = createOptionalPluginRegistry({
       wiki_compiler: null,
       graph_or_tree_retriever: aux,
+      federated_retrievers: options.federatedRetrievers ?? [],
+      ontology_client: ontoClient,
       heavy_document_parser: buildDocumentParserFromEnv(),
       sql_track: sqlTrack,
     });
@@ -767,12 +913,14 @@ export class ServiceContainer {
       options.auxRetriever ?? (cfg.meowwiki_url ? "wiki_hot_brain" : "none");
 
     if (cfg.database_url) {
-      const pg = new PostgresKnowledgeStore(cfg.database_url);
+      const pg = new PostgresKnowledgeStore(cfg.database_url, {
+        embeddingDimension: cfg.embedding_dimension,
+      });
       let eventStore: EventStore | null = null;
       try {
         await pg.open();
         if (options.ensurePgSchema) {
-          await pg.ensureSchema();
+          await pg.ensureSchema({ embeddingDimension: cfg.embedding_dimension });
         }
 
         eventStore = cfg.redis_url
@@ -785,7 +933,11 @@ export class ServiceContainer {
         if (resolveLlmProviderMode() === "openai_compat") {
           const llmCfg = OpenAICompatibleConfig.fromEnv();
           model = new OpenAICompatibleRAGModel(llmCfg);
-          embedding = new OpenAICompatibleRAGEmbedding(llmCfg);
+          embedding = new OpenAICompatibleRAGEmbedding(llmCfg, {
+            queryInstruction: cfg.embedding_query_instruction,
+            documentInstruction: cfg.embedding_document_instruction,
+            taskTypeMode: cfg.embedding_task_type_mode,
+          });
           reranker = llmCfg.rerankBaseUrl
             ? new HttpRAGReranker(llmCfg)
             : new MockRerankerProvider();
@@ -813,9 +965,17 @@ export class ServiceContainer {
           });
         }
 
+        const ontoClient = cfg.meowontology_url
+          ? new RemoteOntologyClient({
+              ontologyBaseUrl: cfg.meowontology_url,
+              ontologyJwtSecret: process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() || null,
+            })
+          : null;
+
         const plugins = createOptionalPluginRegistry({
           wiki_compiler: null,
           graph_or_tree_retriever: aux,
+          ontology_client: ontoClient,
           heavy_document_parser: buildDocumentParserFromEnv(),
           sql_track: sqlTrack,
         });
@@ -823,6 +983,7 @@ export class ServiceContainer {
         const durableSqlitePath =
           cfg.sqlite_path && cfg.sqlite_path !== ":memory:" ? cfg.sqlite_path : null;
         const spillDir =
+          cfg.spill_dir ||
           process.env["MEOWRAG_SPILL_DIR"]?.trim() ||
           (durableSqlitePath ? path.join(path.dirname(durableSqlitePath), ".meowrag_spills") : null);
         const spillStore: BlobSpillStore = spillDir
@@ -830,6 +991,20 @@ export class ServiceContainer {
           : new InMemoryBlobSpillStore();
         const memoryStore = new PersistentMemoryStore(durableSqlitePath ?? ":memory:");
         const sessions = new SessionStore({ sqlitePath: durableSqlitePath });
+
+        const planner = new QueryPlanner({
+          rewriter: new QueryRewriter(),
+          selfQueryExtractor: cfg.enable_self_query ? new SelfQueryExtractor() : null,
+          enableSelfQuery: cfg.enable_self_query,
+        });
+        const rerankPipe = new SixStepRerankPipeline(reranker, {
+          rerankCandidatePool: cfg.rerank_candidate_pool,
+          enablePreRerankDedup: cfg.enable_pre_rerank_dedup,
+          refinementMode: cfg.post_retrieval_refinement,
+          maxChunksPerDoc: cfg.max_chunks_per_doc,
+          enableContextualCompression: cfg.enable_contextual_compression,
+          compressionTriggerTokens: cfg.compression_trigger_tokens,
+        });
 
         return new ServiceContainer({
           docStore: pg,
@@ -848,6 +1023,19 @@ export class ServiceContainer {
           }),
           sqlTrack,
           plugins,
+          queryPlanner: planner,
+          rerankPipeline: rerankPipe,
+          faqCacheThreshold: cfg.faq_cache_threshold,
+          faqCacheTtlSeconds: cfg.faq_cache_ttl_seconds,
+          enablePreLlmRefusalGate: cfg.enable_pre_llm_refusal_gate,
+          enableTcRagStack: cfg.enable_tc_rag_stack,
+          enableNliGate: cfg.enable_nli_faithfulness_gate,
+          synthesisMode: cfg.synthesis_mode,
+          strictXmlFenceAllTools: cfg.strict_xml_fence_all_tools,
+          allowedEgressDomains: cfg.allowed_egress_domains
+            .split(",")
+            .map((d) => d.trim())
+            .filter(Boolean),
         });
       } catch (err) {
         if (eventStore && "close" in eventStore && typeof eventStore.close === "function") {
@@ -869,23 +1057,39 @@ export class ServiceContainer {
   public async executeQuery(
     ctx: RequestContext,
     req: QueryRequest,
-    options: { emitCompleted?: boolean } = {},
+    options: {
+      emitCompleted?: boolean;
+      sessionId?: string | null;
+      isPersonalized?: boolean;
+      conversationHistory?: ReadonlyArray<readonly [string, string]>;
+    } = {},
   ): Promise<QueryResponse> {
     const emitCompleted = options.emitCompleted ?? true;
     this.control_plane.assertServiceAvailable();
+    // Stage 4: Always run direct injection / BiDi guard BEFORE FAQ cache short-circuit!
+    assertNoDirectInjection(req.question);
     const signal = this.active_runs.registerOwner(ctx.run_id, {
       tenantId: ctx.tenant_id,
       userId: ctx.user_id,
     });
-    const route = this.router.route(ctx, req.question, { corpusVersion: this.corpus_version });
+    const t0 = performance.now();
 
-    // 0-Token Entity-Guarded Public FAQ Short-Circuit (skip when caller supplied category or metadata filters)
-    if (
-      route.route === "faq_cache_hit" &&
-      route.matched_faq !== null &&
-      req.category_filter === null &&
-      req.metadata_filter === null
-    ) {
+    let history: Array<readonly [string, string]> = [...(options.conversationHistory ?? [])];
+    if (options.sessionId && history.length === 0) {
+      history = await this.sessions.getAuthorizedHistory(ctx, options.sessionId, this.doc_store);
+    }
+    const effectivePersonalized =
+      Boolean(options.isPersonalized) || Boolean(options.sessionId) || history.length > 0;
+
+    const route = await this.router.routeAsync(ctx, req.question, {
+      corpusVersion: this.corpus_version,
+      isPersonalized: effectivePersonalized,
+      categoryFilter: req.category_filter,
+      metadataFilter: req.metadata_filter,
+    });
+
+    // 0-Token Entity-Guarded Public FAQ Short-Circuit
+    if (route.route === "faq_cache_hit" && route.matched_faq !== null) {
       await this.event_store.append(ctx.run_id, "plan_updated", { route: "faq_cache_hit" });
       if (emitCompleted) {
         await this.event_store.append(ctx.run_id, "completed", {
@@ -894,7 +1098,8 @@ export class ServiceContainer {
         });
       }
       const events = await this.event_store.replaySince(ctx.run_id, 0);
-      return {
+      const elapsedMs = performance.now() - t0;
+      const faqResp: QueryResponse = {
         run_id: ctx.run_id,
         answer: route.matched_faq.answer,
         citations: [...route.matched_faq.citations],
@@ -905,22 +1110,95 @@ export class ServiceContainer {
         cost_usd_exact: "0",
         evidence_count: route.matched_faq.citations.length,
         events,
-        retrieval_ledger: {},
+        retrieval_ledger: {
+          plan: { route: "faq_cache_hit", route_reason: route.reason },
+        },
       };
+      this.telemetry.recordSpan({
+        traceId: ctx.run_id,
+        runId: ctx.run_id,
+        tenantId: ctx.tenant_id,
+        operationName: "query.faq_short_circuit",
+        spanKind: "SERVER",
+        route: "faq_cache_hit",
+        costUsd: Rational.ZERO,
+        ttltMs: elapsedMs,
+        completedTask: true,
+        refused: false,
+      });
+      const safeQ = (await this.pii_gateway.redactForHumanUi(req.question)).redacted_text;
+      this.flywheel.recordRunTrace({
+        run_id: ctx.run_id,
+        tenant_id: ctx.tenant_id,
+        user_id: ctx.user_id,
+        question: safeQ,
+        route: "faq_cache_hit",
+        refused: false,
+        refusal_reason: null,
+        turns_used: 0,
+        cost_usd_exact: "0",
+        ttlt_ms: Number(elapsedMs.toFixed(2)),
+        citation_count: faqResp.citations.length,
+        citation_verified: true,
+        cited_tenant_ids: [ctx.tenant_id],
+        retrieval_ledger: faqResp.retrieval_ledger,
+        created_at: new Date().toISOString(),
+      });
+      return faqResp;
     }
 
-    return runWithRequestContext(ctx, () =>
+    const resp = await runWithRequestContext(ctx, () =>
       this.harness.run(req, {
         emitCompleted,
         signal,
         drainSteers: () => this.active_runs.drainSteers(ctx.run_id),
+        routeDecision: route,
+        conversationHistory: history,
       }),
     );
+    const elapsedMs = performance.now() - t0;
+    const citFailed =
+      resp.refusal_reason === "CITATION_VERIFICATION_FAILED" ||
+      resp.refusal_reason === "NLI_ENTAILMENT_FAILED";
+    this.telemetry.recordSpan({
+      traceId: ctx.run_id,
+      runId: ctx.run_id,
+      tenantId: ctx.tenant_id,
+      operationName: "query.harness",
+      spanKind: "SERVER",
+      modelId: this.llm.model_id,
+      route: resp.route,
+      costUsd: Rational.fromString(resp.cost_usd_exact),
+      ttltMs: elapsedMs,
+      completedTask: !resp.refused,
+      refused: resp.refused,
+      citationFailed: citFailed,
+    });
+    const safeQ = (await this.pii_gateway.redactForHumanUi(req.question)).redacted_text;
+    this.flywheel.recordRunTrace({
+      run_id: ctx.run_id,
+      tenant_id: ctx.tenant_id,
+      user_id: ctx.user_id,
+      question: safeQ,
+      route: resp.route,
+      refused: resp.refused,
+      refusal_reason: resp.refusal_reason,
+      turns_used: resp.turns_used,
+      cost_usd_exact: resp.cost_usd_exact,
+      ttlt_ms: Number(elapsedMs.toFixed(2)),
+      citation_count: resp.citations.length,
+      citation_verified: !citFailed,
+      cited_tenant_ids: resp.citations.length > 0 ? [ctx.tenant_id] : [],
+      retrieval_ledger: resp.retrieval_ledger,
+      created_at: new Date().toISOString(),
+    });
+    return resp;
   }
 
   public async shutdown(): Promise<void> {
     this.ready = false;
     this.sessions.close();
+    this.flywheel.close();
     this.memory_store.close();
     this.sql_track.close();
     if (this.doc_store instanceof SQLiteKnowledgeStore) {

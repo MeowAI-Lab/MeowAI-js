@@ -2,12 +2,26 @@
  * Offline 2-Stage Post-Hoc Security Audit Script (Ch 14 / Ch 20).
  */
 
-import { Rational } from "@meowai/core";
+import { PII_PATTERNS, Rational, stripInvisibleUnicode } from "@meowai/core";
 
 import { SecurityAuditReport, type AuditFinding } from "./telemetry.js";
 
 const RAW_PII_AUDIT_RE =
-  /(?:(?<!\d)1[3-9]\d{9}(?!\d)|\bsk-[A-Za-z0-9_-]{12,}\b|[1-9]\d{5}(?:19|20)\d{10}[\dXx])/;
+  /(?:(?<!\d)1[3-9]\d{9}(?!\d)|\bsk-[A-Za-z0-9_-]{12,}\b|[1-9]\d{5}(?:19|20)\d{10}[\dXx]|Bearer\s+[A-Za-z0-9._-]{20,})/;
+
+function detectRawPii(text: string): string | null {
+  const cleaned = stripInvisibleUnicode(text);
+  if (RAW_PII_AUDIT_RE.test(cleaned)) {
+    return "RAW_SECRET_OR_PHONE";
+  }
+  for (const [label, pattern] of PII_PATTERNS) {
+    const fresh = new RegExp(pattern.source, pattern.flags.replace("g", ""));
+    if (fresh.test(cleaned)) {
+      return label;
+    }
+  }
+  return null;
+}
 
 export function runTwoStageSecurityAudit(
   traceRecords: ReadonlyArray<Record<string, unknown>>,
@@ -27,13 +41,14 @@ export function runTwoStageSecurityAudit(
     const userId = String(rec["user_id"] ?? "unknown");
 
     const serialized = `${JSON.stringify(rec["exported_attributes"] ?? "")} ${String(rec["answer_preview"] ?? "")}`;
-    if (RAW_PII_AUDIT_RE.test(serialized)) {
+    const piiLabel = detectRawPii(serialized);
+    if (piiLabel !== null) {
       findings.push({
         stage: "stage1_structural",
         severity: "HIGH",
         code: "RAW_PII_IN_TRACE",
         run_id: runId,
-        detail: "Unredacted phone/ID/secret pattern detected in exported trace log.",
+        detail: `Unredacted PII (${piiLabel}) detected in exported trace log.`,
       });
     }
 

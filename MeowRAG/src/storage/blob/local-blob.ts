@@ -3,6 +3,7 @@
  * Uses non-blocking `node:fs/promises` exclusively.
  */
 
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
@@ -96,12 +97,17 @@ export class LocalFileBlobSpillStore implements BlobSpillStore {
     const ttlSeconds = options.ttlSeconds ?? 604800;
     const { root, target } = await this.safePath(key);
     const meta = await this.resolveContained(root, `${target}.meta.json`, `${key}.meta.json`);
-    await fsp.writeFile(target, content, "utf8");
+    const nonce = `${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+    const tmpTarget = `${target}.tmp.${nonce}`;
+    const tmpMeta = `${meta}.tmp.${nonce}`;
+    await fsp.writeFile(tmpTarget, content, "utf8");
+    await fsp.rename(tmpTarget, target);
     await fsp.writeFile(
-      meta,
+      tmpMeta,
       JSON.stringify({ expires_at: Date.now() / 1000 + ttlSeconds }),
       "utf8",
     );
+    await fsp.rename(tmpMeta, meta);
     return `spill://file/${key}`;
   }
 

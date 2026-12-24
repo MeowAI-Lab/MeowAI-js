@@ -237,6 +237,67 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     this.conn.close();
   }
 
+  public registerReadonlyTable(
+    tableName: string,
+    columns: Readonly<Record<string, string>>,
+    rows: ReadonlyArray<Record<string, unknown>>,
+  ): void {
+    const cleanName = tableName.trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_]{0,62}$/.test(cleanName)) {
+      throw new SQLGuardViolationError(`Invalid read-only table name: ${JSON.stringify(tableName)}`);
+    }
+    const rawName = `_raw_${cleanName}`;
+    const colEntries = Object.entries(columns);
+    if (colEntries.length === 0) {
+      throw new SQLGuardViolationError("At least one column must be specified.");
+    }
+    const colNames: string[] = [];
+    const colDefs: string[] = [];
+    for (const [rawCol, rawType] of colEntries) {
+      const col = rawCol.trim().toLowerCase();
+      if (!/^[a-z][a-z0-9_]{0,62}$/.test(col)) {
+        throw new SQLGuardViolationError(`Invalid column identifier: ${JSON.stringify(rawCol)}`);
+      }
+      const sqlType = rawType.trim().toUpperCase();
+      if (!["TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"].includes(sqlType)) {
+        throw new SQLGuardViolationError(`Unsupported SQL column type: ${JSON.stringify(rawType)}`);
+      }
+      colNames.push(col);
+      colDefs.push(`${col} ${sqlType}`);
+    }
+    if (!colNames.includes("tenant_id")) {
+      colNames.unshift("tenant_id");
+      colDefs.unshift("tenant_id TEXT NOT NULL");
+    }
+
+    this.conn.exec("PRAGMA query_only = OFF;");
+    try {
+      this.conn.exec(`DROP VIEW IF EXISTS ${cleanName}; DROP TABLE IF EXISTS ${rawName};`);
+      this.conn.exec(`CREATE TABLE ${rawName} (${colDefs.join(", ")});`);
+      this.conn.exec(
+        `CREATE VIEW ${cleanName} AS SELECT ${colNames.join(", ")} FROM ${rawName} WHERE tenant_id = meow_active_tenant_id();`,
+      );
+      const placeholders = colNames.map(() => "?").join(", ");
+      const insert = this.conn.prepare(
+        `INSERT INTO ${rawName} (${colNames.join(", ")}) VALUES (${placeholders})`,
+      );
+      for (const row of rows) {
+        const vals: SQLInputValue[] = colNames.map((c) => {
+          const v = row[c];
+          if (v === undefined || v === null) return null;
+          if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") return v;
+          if (typeof v === "boolean") return v ? 1 : 0;
+          if (v instanceof Uint8Array) return v;
+          return String(v);
+        });
+        insert.run(...vals);
+      }
+      this.allowedTables.add(cleanName);
+    } finally {
+      this.conn.exec("PRAGMA query_only = ON;");
+    }
+  }
+
   public [Symbol.dispose](): void {
     this.close();
   }

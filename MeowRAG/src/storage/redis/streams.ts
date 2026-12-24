@@ -196,3 +196,216 @@ export class RedisEventStore implements EventStore {
     return out;
   }
 }
+
+export interface RedisIngestionQueueClientLike {
+  xgroup(...args: unknown[]): Promise<unknown>;
+  xadd(key: string, ...args: unknown[]): Promise<unknown>;
+  xreadgroup(...args: unknown[]): Promise<unknown>;
+  xautoclaim(...args: unknown[]): Promise<unknown>;
+  xack(key: string, group: string, ...ids: string[]): Promise<unknown>;
+  xrange(key: string, min: string, max: string, ...args: unknown[]): Promise<unknown[]>;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  quit?: () => Promise<unknown>;
+  disconnect?: () => void;
+  close?: () => Promise<unknown> | unknown;
+  aclose?: () => Promise<unknown>;
+}
+
+export interface LeasedStreamMessage {
+  readonly message_id: string;
+  readonly payload: Record<string, unknown>;
+}
+
+/**
+ * Production Redis 8 Streams async ingestion queue with Consumer Groups (`XREADGROUP`),
+ * stale message recovery (`XAUTOCLAIM`), and Dead-Letter Queue (DLQ) stream.
+ */
+export class RedisStreamIngestionQueue {
+  private readonly redis: RedisIngestionQueueClientLike;
+  public readonly stream_key: string;
+  public readonly dlq_stream_key: string;
+  public readonly group_name: string;
+  public readonly max_stream_length: number;
+
+  public constructor(
+    redisClient: RedisIngestionQueueClientLike,
+    options: {
+      streamKey?: string;
+      dlqStreamKey?: string;
+      groupName?: string;
+      maxStreamLength?: number;
+    } = {},
+  ) {
+    this.redis = redisClient;
+    this.redis.on?.("error", () => undefined);
+    this.stream_key = options.streamKey ?? "meowrag:ingestion:jobs";
+    this.dlq_stream_key = options.dlqStreamKey ?? "meowrag:ingestion:dlq";
+    this.group_name = options.groupName ?? "meowrag-workers";
+    this.max_stream_length = Math.max(100, Math.trunc(options.maxStreamLength ?? 50_000));
+  }
+
+  public async ensureGroup(): Promise<void> {
+    try {
+      await this.redis.xgroup("CREATE", this.stream_key, this.group_name, "0", "MKSTREAM");
+    } catch (err) {
+      const msg = String(err);
+      if (!msg.includes("BUSYGROUP")) {
+        throw err;
+      }
+    }
+  }
+
+  public async enqueue(payload: Record<string, unknown>): Promise<string> {
+    const id = await this.redis.xadd(
+      this.stream_key,
+      "MAXLEN",
+      "~",
+      String(this.max_stream_length),
+      "*",
+      "payload",
+      JSON.stringify(payload),
+      "enqueued_at",
+      new Date().toISOString(),
+    );
+    return Buffer.isBuffer(id) ? id.toString("utf8") : String(id);
+  }
+
+  public async leaseBatch(
+    consumerName: string,
+    options: { count?: number; blockMs?: number } = {},
+  ): Promise<LeasedStreamMessage[]> {
+    const count = Math.max(1, Math.trunc(options.count ?? 8));
+    const blockMs = Math.max(0, Math.trunc(options.blockMs ?? 100));
+    const raw = await this.redis.xreadgroup(
+      "GROUP",
+      this.group_name,
+      consumerName,
+      "COUNT",
+      String(count),
+      "BLOCK",
+      String(blockMs),
+      "STREAMS",
+      this.stream_key,
+      ">",
+    );
+    const out: LeasedStreamMessage[] = [];
+    if (!Array.isArray(raw)) {
+      return out;
+    }
+    for (const streamBlock of raw) {
+      if (!Array.isArray(streamBlock) || streamBlock.length < 2 || !Array.isArray(streamBlock[1])) {
+        continue;
+      }
+      for (const entry of streamBlock[1] as unknown[]) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const msgId = Buffer.isBuffer(entry[0]) ? entry[0].toString("utf8") : String(entry[0]);
+        const fields = parseStreamFields(entry[1]);
+        const parsed = fields["payload"] ? (JSON.parse(fields["payload"]) as Record<string, unknown>) : {};
+        out.push({ message_id: msgId, payload: parsed });
+      }
+    }
+    return out;
+  }
+
+  public async claimStale(
+    consumerName: string,
+    options: { minIdleMs?: number; count?: number } = {},
+  ): Promise<LeasedStreamMessage[]> {
+    const minIdleMs = Math.max(1000, Math.trunc(options.minIdleMs ?? 60_000));
+    const count = Math.max(1, Math.trunc(options.count ?? 8));
+    const raw = await this.redis.xautoclaim(
+      this.stream_key,
+      this.group_name,
+      consumerName,
+      String(minIdleMs),
+      "0-0",
+      "COUNT",
+      String(count),
+    );
+    const out: LeasedStreamMessage[] = [];
+    if (!Array.isArray(raw) || raw.length < 2 || !Array.isArray(raw[1])) {
+      return out;
+    }
+    for (const entry of raw[1] as unknown[]) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const msgId = Buffer.isBuffer(entry[0]) ? entry[0].toString("utf8") : String(entry[0]);
+      const fields = parseStreamFields(entry[1]);
+      const parsed = fields["payload"] ? (JSON.parse(fields["payload"]) as Record<string, unknown>) : {};
+      out.push({ message_id: msgId, payload: parsed });
+    }
+    return out;
+  }
+
+  public async ack(messageId: string): Promise<number> {
+    const res = await this.redis.xack(this.stream_key, this.group_name, messageId);
+    return Number(res ?? 0);
+  }
+
+  public async moveToDlq(
+    messageId: string,
+    payload: Record<string, unknown>,
+    error: string,
+  ): Promise<string> {
+    const dlqId = await this.redis.xadd(
+      this.dlq_stream_key,
+      "MAXLEN",
+      "~",
+      String(this.max_stream_length),
+      "*",
+      "original_message_id",
+      messageId,
+      "error",
+      error,
+      "payload",
+      JSON.stringify(payload),
+      "failed_at",
+      new Date().toISOString(),
+    );
+    await this.ack(messageId);
+    return Buffer.isBuffer(dlqId) ? dlqId.toString("utf8") : String(dlqId);
+  }
+
+  public async listDlq(limit = 50): Promise<Array<Record<string, unknown>>> {
+    const entries = await this.redis.xrange(
+      this.dlq_stream_key,
+      "-",
+      "+",
+      "COUNT",
+      String(Math.max(1, Math.trunc(limit))),
+    );
+    const out: Array<Record<string, unknown>> = [];
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const dlqId = Buffer.isBuffer(entry[0]) ? entry[0].toString("utf8") : String(entry[0]);
+      const fields = parseStreamFields(entry[1]);
+      let payload: Record<string, unknown> = {};
+      if (fields["payload"]) {
+        try {
+          payload = JSON.parse(fields["payload"]) as Record<string, unknown>;
+        } catch {
+          payload = {};
+        }
+      }
+      out.push({
+        dlq_id: dlqId,
+        original_message_id: fields["original_message_id"] ?? "",
+        error: fields["error"] ?? "",
+        failed_at: fields["failed_at"] ?? "",
+        payload,
+      });
+    }
+    return out;
+  }
+
+  public async close(): Promise<void> {
+    if (typeof this.redis.aclose === "function") {
+      await this.redis.aclose();
+    } else if (typeof this.redis.quit === "function") {
+      await this.redis.quit();
+    } else if (typeof this.redis.close === "function") {
+      await this.redis.close();
+    } else if (typeof this.redis.disconnect === "function") {
+      this.redis.disconnect();
+    }
+  }
+}

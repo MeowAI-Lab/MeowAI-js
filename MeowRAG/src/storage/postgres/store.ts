@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildCjkSearchTokens,
   ensurePostgresSchemaVersion,
+  extractCjkQueryTokens,
 } from "@meowai/core";
 
 import { RequestContext } from "../../domain/context.js";
@@ -35,7 +36,11 @@ import {
 } from "../../domain/models.js";
 import type { DocumentStore, VectorIndex } from "../../domain/protocols.js";
 import { validateSafeRegex } from "../../retrieval/explorer.js";
-import { escapeSqlLikeWildcards } from "../../retrieval/query-intelligence.js";
+import {
+  compileFilterAstSql,
+  escapeSqlLikeWildcards,
+  type FilterGroup,
+} from "../../retrieval/query-intelligence.js";
 import { splitLines, utf8TruncateLines } from "../memory-store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +57,14 @@ export interface PgClientLike {
 export interface PgPoolLike {
   connect(): Promise<PgClientLike>;
   end(): Promise<void>;
+}
+
+const PG_TS_SAFE_RE = /^[a-z0-9_\u4e00-\u9fff]+$/;
+
+export function buildPgOrTsquery(query: string, options: { maxTokens?: number } = {}): string {
+  const tokens = extractCjkQueryTokens(query, { maxTokens: options.maxTokens ?? 48 });
+  const safe = tokens.filter((tok) => PG_TS_SAFE_RE.test(tok));
+  return safe.length > 0 ? safe.join(" | ") : "";
 }
 
 function advisoryLockKey(tenantId: string, docId: string): bigint {
@@ -107,6 +120,8 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   private readonly poolMinSize: number;
   private readonly poolMaxSize: number;
   private readonly embeddingDimension: number | null;
+  private readonly hnswEfSearch: number | null;
+  private readonly hnswIterativeScan: "off" | "relaxed_order" | "strict_order" | null;
   private pool: PgPoolLike | null = null;
 
   public constructor(
@@ -116,6 +131,8 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       poolMinSize?: number;
       poolMaxSize?: number;
       embeddingDimension?: number | null;
+      hnswEfSearch?: number | null;
+      hnswIterativeScan?: "off" | "relaxed_order" | "strict_order" | null;
       pool?: PgPoolLike;
     } = {},
   ) {
@@ -127,6 +144,11 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       options.embeddingDimension != null && Number.isSafeInteger(options.embeddingDimension) && options.embeddingDimension > 0
         ? options.embeddingDimension
         : null;
+    this.hnswEfSearch =
+      options.hnswEfSearch != null && Number.isSafeInteger(options.hnswEfSearch) && options.hnswEfSearch >= 1
+        ? Math.min(1000, options.hnswEfSearch)
+        : null;
+    this.hnswIterativeScan = options.hnswIterativeScan ?? null;
     if (options.pool) {
       this.pool = options.pool;
     }
@@ -366,7 +388,11 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
             ch.content_hash,
             vecLit,
             ch.taint_level,
-            JSON.stringify(ch.metadata),
+            JSON.stringify(
+              ch.parent_chunk_id && ch.metadata["parent_chunk_id"] === undefined
+                ? { ...ch.metadata, parent_chunk_id: ch.parent_chunk_id }
+                : ch.metadata,
+            ),
           ],
         );
       }
@@ -511,7 +537,11 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
             ch.content_hash,
             vecLit,
             ch.taint_level,
-            JSON.stringify(ch.metadata),
+            JSON.stringify(
+              ch.parent_chunk_id && ch.metadata["parent_chunk_id"] === undefined
+                ? { ...ch.metadata, parent_chunk_id: ch.parent_chunk_id }
+                : ch.metadata,
+            ),
           ],
         );
       }
@@ -521,6 +551,16 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   public async deleteDocument(ctx: RequestContext, docId: string): Promise<boolean> {
     return this.withTransaction(async (client) => {
       await PostgresKnowledgeStore.bindRls(client, ctx);
+      if (this.hnswEfSearch != null) {
+        await client.query("SELECT set_config('hnsw.ef_search', $1, true)", [
+          String(this.hnswEfSearch),
+        ]);
+      }
+      if (this.hnswIterativeScan != null) {
+        await client.query("SELECT set_config('hnsw.iterative_scan', $1, true)", [
+          this.hnswIterativeScan,
+        ]);
+      }
       const res = await client.query(
         `
         DELETE FROM documents
@@ -536,6 +576,16 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   public async deleteDocumentChunks(ctx: RequestContext, docId: string): Promise<number> {
     return this.withTransaction(async (client) => {
       await PostgresKnowledgeStore.bindRls(client, ctx);
+      if (this.hnswEfSearch != null) {
+        await client.query("SELECT set_config('hnsw.ef_search', $1, true)", [
+          String(this.hnswEfSearch),
+        ]);
+      }
+      if (this.hnswIterativeScan != null) {
+        await client.query("SELECT set_config('hnsw.iterative_scan', $1, true)", [
+          this.hnswIterativeScan,
+        ]);
+      }
       const res = await client.query(
         `
         DELETE FROM chunks
@@ -551,6 +601,16 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   public async getDocument(ctx: RequestContext, docId: string): Promise<Document | null> {
     return this.withTransaction(async (client) => {
       await PostgresKnowledgeStore.bindRls(client, ctx);
+      if (this.hnswEfSearch != null) {
+        await client.query("SELECT set_config('hnsw.ef_search', $1, true)", [
+          String(this.hnswEfSearch),
+        ]);
+      }
+      if (this.hnswIterativeScan != null) {
+        await client.query("SELECT set_config('hnsw.iterative_scan', $1, true)", [
+          this.hnswIterativeScan,
+        ]);
+      }
       const res = await client.query(
         `
         SELECT tenant_id, doc_id, title, category, content, acl_roles, version,
@@ -563,6 +623,83 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
       );
       const row = res.rows[0];
       return row ? PostgresKnowledgeStore.rowToDoc(row) : null;
+    });
+  }
+
+  public async getDocumentChunks(ctx: RequestContext, docId: string): Promise<Chunk[]> {
+    const doc = await this.getDocument(ctx, docId);
+    if (!doc) return [];
+    return this.withTransaction(async (client) => {
+      await PostgresKnowledgeStore.bindRls(client, ctx);
+      if (this.hnswEfSearch != null) {
+        await client.query("SELECT set_config('hnsw.ef_search', $1, true)", [
+          String(this.hnswEfSearch),
+        ]);
+      }
+      if (this.hnswIterativeScan != null) {
+        await client.query("SELECT set_config('hnsw.iterative_scan', $1, true)", [
+          this.hnswIterativeScan,
+        ]);
+      }
+      const res = await client.query(
+        "SELECT tenant_id, chunk_id, doc_id, title, section_path, content, index_text, " +
+          "start_line, end_line, page_no, acl_roles, updated_at, content_hash, " +
+          "embedding::text AS embedding_text, taint_level, metadata " +
+          "FROM chunks WHERE tenant_id = $1 AND doc_id = $2 " +
+          "ORDER BY start_line ASC, chunk_id ASC",
+        [ctx.tenant_id, docId],
+      );
+      return res.rows.map((r) => {
+        let emb: number[] | null = null;
+        const rawEmb = r["embedding_text"];
+        if (typeof rawEmb === "string" && rawEmb.startsWith("[") && rawEmb.endsWith("]")) {
+          const parsed = rawEmb
+            .slice(1, -1)
+            .split(",")
+            .map((s) => Number(s.trim()))
+            .filter((n) => Number.isFinite(n));
+          if (parsed.length > 0) emb = parsed;
+        }
+        return createChunk({
+          chunk_id: String(r["chunk_id"]),
+          doc_id: String(r["doc_id"]),
+          tenant_id: String(r["tenant_id"]),
+          title: String(r["title"] ?? ""),
+          section_path: String(r["section_path"] ?? ""),
+          content: String(r["content"] ?? ""),
+          index_text: String(r["index_text"] ?? ""),
+          start_line: Number(r["start_line"] ?? 1),
+          end_line: Number(r["end_line"] ?? 1),
+          page_no: r["page_no"] != null ? Number(r["page_no"]) : null,
+          acl_roles: toStringArray(r["acl_roles"]),
+          updated_at: toDate(r["updated_at"]),
+          content_hash: String(r["content_hash"] ?? ""),
+          embedding: emb,
+          taint_level: (String(r["taint_level"] ?? "TRUSTED") as TaintLevel) ?? TaintLevel.TRUSTED,
+          metadata: toRecord(r["metadata"]),
+        });
+      });
+    });
+  }
+
+  public async getMetaKv(key: string): Promise<string | null> {
+    return this.withTransaction(async (client) => {
+      const res = await client.query(
+        "SELECT meta_value FROM store_metadata WHERE meta_key = $1",
+        [key],
+      );
+      const val = res.rows[0]?.["meta_value"];
+      return typeof val === "string" ? val : null;
+    });
+  }
+
+  public async setMetaKv(key: string, value: string): Promise<void> {
+    await this.withTransaction(async (client) => {
+      await client.query(
+        "INSERT INTO store_metadata (meta_key, meta_value) VALUES ($1, $2) " +
+          "ON CONFLICT (meta_key) DO UPDATE SET meta_value = EXCLUDED.meta_value",
+        [key, value],
+      );
     });
   }
 
@@ -700,20 +837,83 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
     return matches;
   }
 
+  public async ensureHnswIndex(
+    dimension: number,
+    options: { m?: number; efConstruction?: number } = {},
+  ): Promise<void> {
+    const dim = Math.trunc(dimension);
+    if (!Number.isSafeInteger(dim) || dim < 1 || dim > 16000) {
+      throw new Error(`Invalid HNSW vector dimension: ${String(dimension)}`);
+    }
+    const safeM = Math.max(4, Math.min(64, Math.trunc(options.m ?? 16)));
+    const safeEf = Math.max(16, Math.min(512, Math.trunc(options.efConstruction ?? 64)));
+    await this.withTransaction(async (client) => {
+      await client.query(
+        `CREATE INDEX IF NOT EXISTS idx_chunks_embed_hnsw_${dim} ` +
+          `ON chunks USING hnsw ((embedding::vector(${dim})) vector_cosine_ops) ` +
+          `WITH (m = ${safeM}, ef_construction = ${safeEf})`,
+      );
+    });
+  }
+
   public async searchHybrid(
     ctx: RequestContext,
     query: string,
     queryEmbedding: readonly number[] | null,
-    options: { topK?: number; category?: string | null } = {},
+    options: { topK?: number; category?: string | null; metadataFilter?: unknown } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 10;
     const category = options.category ?? null;
     const vecLit = parseVectorLiteral(queryEmbedding);
     const roles = [...ctx.acl_roles].sort();
-    const pgQuery = buildCjkSearchTokens(query, { includeUnigrams: false }) || query;
+    const pgTsExpr = buildPgOrTsquery(query);
+    const exactCodes = query.match(/[A-Z]{2,}(?:-[A-Z0-9]+)+/g) ?? [];
+
+    const params: unknown[] = [ctx.tenant_id, roles, roles, category, category];
+    let filterClause = "";
+    if (
+      options.metadataFilter &&
+      typeof options.metadataFilter === "object" &&
+      "predicates" in options.metadataFilter
+    ) {
+      const [rawFilterSql, filterParams] = compileFilterAstSql(
+        options.metadataFilter as FilterGroup,
+        { dialect: "postgres" },
+      );
+      if (rawFilterSql) {
+        const offset = params.length;
+        const shiftedSql = rawFilterSql.replace(
+          /\$(\d+)/g,
+          (_m, idxStr: string) => `$${Number.parseInt(idxStr, 10) + offset}`,
+        );
+        filterClause = ` AND (${shiftedSql})`;
+        params.push(...filterParams);
+      }
+    }
+
+    const pTs1 = params.push(pgTsExpr || "meowrag_empty_noop");
+    const pTsFlag = params.push(pgTsExpr);
+    const pTs2 = params.push(pgTsExpr || "meowrag_empty_noop");
+    const pFtsLimit = params.push(topK * 3);
+    const pVec1 = params.push(vecLit);
+    const pVec2 = params.push(vecLit);
+    const pDenseLimit = params.push(topK * 3);
+    const pRrf1 = params.push(this.rrfK);
+    const pRrf2 = params.push(this.rrfK);
+    const pOutLimit = params.push(topK * 2);
 
     return this.withTransaction(async (client) => {
       await PostgresKnowledgeStore.bindRls(client, ctx);
+      if (this.hnswEfSearch != null) {
+        await client.query("SELECT set_config('hnsw.ef_search', $1, true)", [
+          String(this.hnswEfSearch),
+        ]);
+      }
+      if (this.hnswIterativeScan != null) {
+        await client.query("SELECT set_config('hnsw.iterative_scan', $1, true)", [
+          this.hnswIterativeScan,
+        ]);
+      }
       const res = await client.query(
         `
         WITH authorized AS (
@@ -724,82 +924,84 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
               AND ('public' = ANY(c.acl_roles) OR 'admin' = ANY($2::text[]) OR c.acl_roles && $2::text[])
               AND ('public' = ANY(d.acl_roles) OR 'admin' = ANY($3::text[]) OR d.acl_roles && $3::text[])
               AND ($4::text IS NULL OR d.category = $5::text)
+              ${filterClause}
         ),
         fts AS (
             SELECT chunk_id,
-                   ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts_tsv, plainto_tsquery('simple', $6)) DESC) AS r
+                   ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fts_tsv, to_tsquery('simple', $${pTs1})) DESC) AS r
             FROM authorized
-            WHERE fts_tsv @@ plainto_tsquery('simple', $7)
-            LIMIT $8
+            WHERE $${pTsFlag} <> '' AND fts_tsv @@ to_tsquery('simple', $${pTs2})
+            LIMIT $${pFtsLimit}
         ),
         dense AS (
             SELECT chunk_id,
-                   ROW_NUMBER() OVER (ORDER BY embedding <=> $9::vector ASC) AS r
+                   ROW_NUMBER() OVER (ORDER BY embedding <=> $${pVec1}::vector ASC) AS r
             FROM authorized
-            WHERE $10::vector IS NOT NULL AND embedding IS NOT NULL
-            LIMIT $11
+            WHERE $${pVec2}::vector IS NOT NULL AND embedding IS NOT NULL
+            LIMIT $${pDenseLimit}
         ),
         rrf AS (
             SELECT coalesce(f.chunk_id, d.chunk_id) AS chunk_id,
-                   coalesce(1.0 / ($12 + f.r), 0.0) + coalesce(1.0 / ($13 + d.r), 0.0) AS score
+                   coalesce(1.0 / ($${pRrf1} + f.r), 0.0) + coalesce(1.0 / ($${pRrf2} + d.r), 0.0) AS score
             FROM fts f
             FULL OUTER JOIN dense d ON f.chunk_id = d.chunk_id
         )
         SELECT a.tenant_id, a.chunk_id, a.doc_id, a.title, a.section_path, a.content,
-               a.start_line, a.end_line, a.page_no, a.acl_roles, a.updated_at,
+               a.index_text, a.start_line, a.end_line, a.page_no, a.acl_roles, a.updated_at,
                a.content_hash, a.taint_level, a.metadata, a.doc_category, r.score
         FROM rrf r
         JOIN authorized a ON a.chunk_id = r.chunk_id
         ORDER BY r.score DESC
-        LIMIT $14
+        LIMIT $${pOutLimit}
         `,
-        [
-          ctx.tenant_id,
-          roles,
-          roles,
-          category,
-          category,
-          pgQuery,
-          pgQuery,
-          topK * 3,
-          vecLit,
-          vecLit,
-          topK * 3,
-          this.rrfK,
-          this.rrfK,
-          topK,
-        ],
+        params,
       );
       const rows = res.rows;
       const rawMax =
         rows.length > 0 ? Math.max(...rows.map((r) => Number(r["score"] ?? 0))) : 1.0;
       const maxScore = rawMax > 0 ? rawMax : 1.0;
-      return rows.map((r) => {
+      const nowMs = Date.now();
+      const out = rows.map((r) => {
         const meta = toRecord(r["metadata"]);
         if (meta["category"] === undefined && r["doc_category"] != null) {
           meta["category"] = String(r["doc_category"]);
+        }
+        const rawRrfScore = Number(r["score"] ?? 0);
+        meta["raw_rrf_score"] = Number(rawRrfScore.toFixed(6));
+        const parentId = typeof meta["parent_chunk_id"] === "string" ? meta["parent_chunk_id"] : null;
+        const updatedAt = toDate(r["updated_at"]);
+        const ageDays = Math.max(0.0, (nowMs - updatedAt.getTime()) / 86_400_000);
+        const recency = 0.85 + 0.15 * Math.exp((-Math.LN2 * ageDays) / 365.0);
+        let score = (rawRrfScore / maxScore) * recency;
+        const contentStr = String(r["content"]);
+        if (exactCodes.some((code) => contentStr.includes(code))) {
+          score = Math.min(1.0, score + 0.15);
         }
         return createRetrievedEvidence({
           chunk: createChunk({
             tenant_id: String(r["tenant_id"]),
             chunk_id: String(r["chunk_id"]),
             doc_id: String(r["doc_id"]),
+            parent_chunk_id: parentId,
             title: String(r["title"] ?? ""),
             section_path: String(r["section_path"] ?? ""),
-            content: String(r["content"]),
+            content: contentStr,
+            index_text: String(r["index_text"] ?? ""),
             start_line: Number(r["start_line"] ?? 1),
             end_line: Number(r["end_line"] ?? 1),
             page_no: r["page_no"] != null ? Number(r["page_no"]) : null,
             acl_roles: toStringArray(r["acl_roles"]),
-            updated_at: toDate(r["updated_at"]),
+            updated_at: updatedAt,
             content_hash: String(r["content_hash"]),
             taint_level: (String(r["taint_level"]) as TaintLevel) || TaintLevel.TRUSTED,
             metadata: meta,
           }),
-          score: Number((Number(r["score"] ?? 0) / maxScore).toFixed(6)),
+          score: Number(score.toFixed(6)),
           source_engine: "pg_hybrid_rrf",
         });
       });
+      out.sort((a, b) => b.score - a.score);
+      return out.slice(0, topK);
     });
   }
 

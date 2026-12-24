@@ -16,15 +16,23 @@ import {
   computeSha256,
   createDocument,
   type Chunk,
+  type Document,
 } from "../domain/models.js";
 import type {
   DocumentParserProtocol,
   DocumentStore,
   EmbeddingProvider,
+  GraphOrTreeRetrieverProtocol,
+  MediaAssetStore,
   VectorIndex,
 } from "../domain/protocols.js";
+import type { ChunkStrategyKind } from "../config.js";
+import { detectPromptInjection, stripInvisibleControls } from "../security/injection.js";
 import { chunkMarkdownDocument } from "./chunking.js";
 import { validateFiniteVectors } from "./embedding-guard.js";
+import type { ChunkEnricherProtocol } from "./enricher.js";
+import { chunkParentChild, chunkSentenceWindow } from "./hierarchical-chunker.js";
+import { CoherenceSegmentMerger, SemanticChunker } from "./semantic-chunker.js";
 
 export interface IngestionJob {
   tenant_id: string;
@@ -41,6 +49,7 @@ export interface IngestionJob {
   max_attempts: number;
   fencing_token: number;
   last_error: string | null;
+  raw_blob_uri: string | null;
 }
 
 export function createIngestionJob(input: {
@@ -55,6 +64,7 @@ export function createIngestionJob(input: {
   caller_ctx?: RequestContext | null;
   job_id?: string;
   max_attempts?: number;
+  raw_blob_uri?: string | null;
 }): IngestionJob {
   return {
     tenant_id: input.tenant_id,
@@ -71,6 +81,7 @@ export function createIngestionJob(input: {
     max_attempts: input.max_attempts ?? 3,
     fencing_token: 0,
     last_error: null,
+    raw_blob_uri: input.raw_blob_uri ?? null,
   };
 }
 
@@ -166,6 +177,7 @@ export class TenantIsolatedTaskQueue {
     this.inflight.delete(jobId);
     job.last_error = error;
     if (job.attempts >= job.max_attempts) {
+      job.raw_bytes = Buffer.alloc(0);
       this._dlq.push(job);
       while (this._dlq.length > this.maxDlqSize) {
         this._dlq.shift();
@@ -174,6 +186,13 @@ export class TenantIsolatedTaskQueue {
     }
     this.enqueue(job);
     return "requeued";
+  }
+
+  public popDlqJob(jobId: string): IngestionJob | null {
+    const idx = this._dlq.findIndex((j) => j.job_id === jobId);
+    if (idx < 0) return null;
+    const [job] = this._dlq.splice(idx, 1);
+    return job ?? null;
   }
 }
 
@@ -191,6 +210,15 @@ export class IngestionWorker {
   private readonly embedding: EmbeddingProvider;
   private readonly docStore: DocumentStore;
   private readonly vectorIndex: VectorIndex;
+  private readonly chunkStrategy: ChunkStrategyKind;
+  private readonly chunkMaxTokens: number | null;
+  private readonly chunkOverlapTokens: number;
+  private readonly splitOnPageBoundary: boolean;
+  private readonly enricher: ChunkEnricherProtocol | null;
+  private readonly segmentMerger: CoherenceSegmentMerger | null;
+  private readonly auxIndexers: GraphOrTreeRetrieverProtocol[];
+  private readonly dlqBlobStore: MediaAssetStore | null;
+  private readonly onDlqAlert: ((job: IngestionJob) => Promise<void> | void) | null;
   private readonly appliedFencing = new Map<string, number>();
   private readonly maxAppliedFencingEntries: number;
   private readonly maxCachedChunkEmbeddings: number;
@@ -204,14 +232,67 @@ export class IngestionWorker {
     vectorIndex: VectorIndex;
     maxCachedChunkEmbeddings?: number;
     maxAppliedFencingEntries?: number;
+    chunkStrategy?: ChunkStrategyKind;
+    chunkMaxTokens?: number | null;
+    chunkOverlapTokens?: number;
+    splitOnPageBoundary?: boolean;
+    enricher?: ChunkEnricherProtocol | null;
+    segmentMerger?: CoherenceSegmentMerger | null;
+    auxIndexers?: readonly GraphOrTreeRetrieverProtocol[] | null;
+    dlqBlobStore?: MediaAssetStore | null;
+    onDlqAlert?: ((job: IngestionJob) => Promise<void> | void) | null;
   }) {
     this.queue = options.queue;
     this.parser = options.parser;
     this.embedding = options.embedding;
     this.docStore = options.docStore;
     this.vectorIndex = options.vectorIndex;
+    this.chunkStrategy = options.chunkStrategy ?? "recursive";
+    this.chunkMaxTokens = options.chunkMaxTokens ?? null;
+    this.chunkOverlapTokens = Math.max(0, Math.trunc(options.chunkOverlapTokens ?? 0));
+    this.splitOnPageBoundary = options.splitOnPageBoundary ?? true;
+    this.enricher = options.enricher ?? null;
+    this.segmentMerger = options.segmentMerger ?? null;
+    this.auxIndexers = [...(options.auxIndexers ?? [])];
+    this.dlqBlobStore = options.dlqBlobStore ?? null;
+    this.onDlqAlert = options.onDlqAlert ?? null;
     this.maxCachedChunkEmbeddings = Math.max(128, options.maxCachedChunkEmbeddings ?? 50_000);
     this.maxAppliedFencingEntries = Math.max(128, options.maxAppliedFencingEntries ?? 10_000);
+  }
+
+  private async buildChunks(doc: Document): Promise<Chunk[]> {
+    let chunks: Chunk[];
+    if (this.chunkStrategy === "parent_child") {
+      const parentToks = Math.max(256, this.chunkMaxTokens ?? 768);
+      const childToks = Math.max(64, Math.min(160, Math.floor(parentToks / 3)));
+      chunks = chunkParentChild(doc, {
+        parentMaxTokens: parentToks,
+        childMaxTokens: childToks,
+        childOverlapTokens: this.chunkOverlapTokens || 24,
+        splitOnPageBoundary: this.splitOnPageBoundary,
+      });
+    } else if (this.chunkStrategy === "sentence_window") {
+      chunks = chunkSentenceWindow(doc, { windowSentences: 2 });
+    } else if (this.chunkStrategy === "semantic") {
+      const sem = new SemanticChunker(this.embedding, {
+        maxTokens: this.chunkMaxTokens ?? 512,
+      });
+      chunks = await sem.chunkDocument(doc);
+    } else {
+      chunks = chunkMarkdownDocument(doc, {
+        maxTokens: this.chunkMaxTokens,
+        overlapTokens: this.chunkOverlapTokens,
+        splitOnPageBoundary: this.splitOnPageBoundary,
+      });
+    }
+
+    if (this.segmentMerger && chunks.length > 0) {
+      chunks = await this.segmentMerger.mergeChunks(chunks);
+    }
+    if (this.enricher && chunks.length > 0) {
+      chunks = await this.enricher.enrich(doc, chunks);
+    }
+    return chunks;
   }
 
   private cacheGetVector(cacheKey: string): number[] | null {
@@ -252,12 +333,27 @@ export class IngestionWorker {
   ): Promise<Record<string, unknown>> {
     const docKey = `${job.tenant_id}\0${job.doc_id}`;
     try {
-      const [text, parseMeta] = await this.parser.parseBytes(job.raw_bytes, {
+      const [rawText, rawParseMeta] = await this.parser.parseBytes(job.raw_bytes, {
         filename: job.filename,
         stripMetadata: true,
       });
+      const text = stripInvisibleControls(rawText);
       if (!text.trim()) {
         throw new Error(`Parsed document '${job.doc_id}' produced empty text.`);
+      }
+
+      const parseMeta: Record<string, unknown> = {
+        ...rawParseMeta,
+        invisible_controls_stripped: text !== rawText,
+      };
+      let effectiveTaint = job.taint_level;
+      const injHit = detectPromptInjection(text);
+      if (injHit !== null) {
+        effectiveTaint = TaintLevel.UNTRUSTED;
+        parseMeta["indirect_injection_detected"] = true;
+        parseMeta["injection_match"] = injHit.slice(0, 64);
+      } else {
+        parseMeta["indirect_injection_detected"] = false;
       }
 
       const contentHash = computeSha256(text);
@@ -275,13 +371,15 @@ export class IngestionWorker {
         existing.content_hash === contentHash &&
         existing.title === job.title &&
         existing.category === job.category &&
-        setsEqual(existing.acl_roles, job.acl_roles)
+        setsEqual(existing.acl_roles, job.acl_roles) &&
+        existing.taint_level === effectiveTaint
       ) {
         this.queue.ack(job.job_id);
         return {
           job_id: job.job_id,
           doc_id: job.doc_id,
           action: "skipped_unchanged",
+          taint_level: effectiveTaint,
           chunks: 0,
         };
       }
@@ -308,11 +406,30 @@ export class IngestionWorker {
         version: nextVersion,
         content_hash: contentHash,
         status,
-        taint_level: job.taint_level,
+        taint_level: effectiveTaint,
         metadata: { parse_meta: parseMeta },
       });
 
-      const chunks = chunkMarkdownDocument(doc);
+      // B4: Pre-warm persistent chunk embeddings from docStore so restarts still skip unchanged chunks!
+      if (existing) {
+        const storeWithChunks = this.docStore as unknown as {
+          getDocumentChunks?: (ctx: RequestContext, docId: string) => Promise<Chunk[]>;
+        };
+        if (typeof storeWithChunks.getDocumentChunks === "function") {
+          const priorChunks = await storeWithChunks.getDocumentChunks(inspectCtx, job.doc_id);
+          for (const oldCh of priorChunks) {
+            if (oldCh.embedding && oldCh.embedding.length === this.embedding.dimension) {
+              const oldText = oldCh.index_text || oldCh.content;
+              if (oldText) {
+                const oldKey = `${job.tenant_id}\0${this.embedding.model_id}\0${computeSha256(oldText)}`;
+                this.cachePutVector(oldKey, oldCh.embedding);
+              }
+            }
+          }
+        }
+      }
+
+      const chunks = await this.buildChunks(doc);
       const vectorsByIdx: Array<number[] | null> = new Array<number[] | null>(chunks.length).fill(
         null,
       );
@@ -370,6 +487,13 @@ export class IngestionWorker {
       if ((this.vectorIndex as unknown) !== (this.docStore as unknown)) {
         await this.vectorIndex.upsertChunks(embeddedChunks, { callerCtx: job.caller_ctx });
       }
+      for (const aux of this.auxIndexers) {
+        try {
+          await aux.indexDocument(inspectCtx, doc, embeddedChunks);
+        } catch {
+          // Aux indexer failure never blocks authoritative ingestion
+        }
+      }
       this.appliedFencing.delete(docKey);
       this.appliedFencing.set(docKey, job.fencing_token);
       while (this.appliedFencing.size > this.maxAppliedFencingEntries) {
@@ -385,6 +509,7 @@ export class IngestionWorker {
         action: "indexed",
         version: nextVersion,
         status,
+        taint_level: effectiveTaint,
         chunks: embeddedChunks.length,
         reused_chunk_embeddings: reusedCount,
         embedded_chunks: newlyEmbeddedCount,
@@ -406,13 +531,66 @@ export class IngestionWorker {
           error: safeError,
         };
       }
+      if (job.attempts >= job.max_attempts && this.dlqBlobStore && job.raw_bytes.length > 0) {
+        try {
+          const [uri] = await this.dlqBlobStore.putAsset(
+            job.tenant_id,
+            `dlq_${job.job_id}`,
+            job.raw_bytes,
+            {
+              mimeType: "application/octet-stream",
+              metadata: { doc_id: job.doc_id, filename: job.filename },
+            },
+          );
+          job.raw_blob_uri = uri;
+        } catch {
+          // Best-effort spill; still move job to DLQ
+        }
+      }
       const outcome = this.queue.nack(job.job_id, `${name}: ${msg}`);
+      if (outcome === "dlq" && this.onDlqAlert) {
+        try {
+          await this.onDlqAlert(job);
+        } catch {
+          // Alert hook failure must not crash ingestion worker
+        }
+      }
       return {
         job_id: job.job_id,
         doc_id: job.doc_id,
         action: outcome,
         error: safeError,
+        raw_blob_uri: job.raw_blob_uri,
       };
     }
+  }
+
+  public listDlq(): Array<Record<string, unknown>> {
+    return this.queue.dlq.map((job) => ({
+      job_id: job.job_id,
+      tenant_id: job.tenant_id,
+      doc_id: job.doc_id,
+      title: job.title,
+      filename: job.filename,
+      attempts: job.attempts,
+      max_attempts: job.max_attempts,
+      last_error: job.last_error,
+      raw_blob_uri: job.raw_blob_uri,
+    }));
+  }
+
+  public async replayDlqJob(jobId: string): Promise<Record<string, unknown> | null> {
+    const job = this.queue.popDlqJob(jobId);
+    if (!job) return null;
+    if (job.raw_bytes.length === 0 && job.raw_blob_uri && this.dlqBlobStore) {
+      const restored = await this.dlqBlobStore.getAsset(job.tenant_id, `dlq_${job.job_id}`);
+      if (restored) {
+        job.raw_bytes = restored[0];
+      }
+    }
+    job.attempts = 0;
+    job.last_error = null;
+    this.queue.enqueue(job);
+    return await this.processJob(job.job_id);
   }
 }

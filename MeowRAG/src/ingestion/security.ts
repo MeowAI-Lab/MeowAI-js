@@ -240,8 +240,11 @@ export function safeExtractZipBytes(
   return extracted;
 }
 
-const SENSITIVE_PDF_META_RE =
+const SENSITIVE_PDF_META_PAREN_RE =
   /(\/(?:Author|Creator|Producer|Title|Subject|Keywords)\s*\()((?:\\.|[^\\)])*)(\))/gi;
+const SENSITIVE_PDF_META_HEX_RE =
+  /(\/(?:Author|Creator|Producer|Title|Subject|Keywords)\s*<)([0-9A-Fa-f\s]*)(>)/gi;
+const SENSITIVE_PDF_XMP_RE = /<x:xmpmeta\b[\s\S]*?<\/x:xmpmeta>/gi;
 
 export function stripDocumentMetadata(
   rawBytes: Buffer | Uint8Array,
@@ -253,12 +256,21 @@ export function stripDocumentMetadata(
 
   if (lower.endsWith(".pdf")) {
     const latin = buf.toString("latin1");
-    // Space-pad replaced PDF metadata values to preserve exact byte lengths so PDF `xref` offsets remain valid!
-    const cleanedStr = latin.replace(
-      SENSITIVE_PDF_META_RE,
+    // Space-pad replaced PDF metadata & XMP values to preserve exact byte lengths so PDF `xref` offsets remain valid!
+    let cleanedStr = latin.replace(
+      SENSITIVE_PDF_META_PAREN_RE,
       (_full, prefix: string, value: string, suffix: string) =>
         `${prefix}${" ".repeat(value.length)}${suffix}`,
     );
+    cleanedStr = cleanedStr.replace(
+      SENSITIVE_PDF_META_HEX_RE,
+      (_full, prefix: string, hexValue: string, suffix: string) => {
+        const pairs = Math.floor(hexValue.length / 2);
+        const rem = hexValue.length - pairs * 2;
+        return `${prefix}${"20".repeat(pairs)}${" ".repeat(rem)}${suffix}`;
+      },
+    );
+    cleanedStr = cleanedStr.replace(SENSITIVE_PDF_XMP_RE, (full) => " ".repeat(full.length));
     const cleaned = Buffer.from(cleanedStr, "latin1");
     strippedInfo.stripped = !cleaned.equals(buf);
     return [cleaned, strippedInfo];
@@ -273,23 +285,45 @@ export function stripDocumentMetadata(
     const chunks: Buffer[] = [buf.subarray(0, 2)];
     let idx = 2;
     const n = buf.length;
-    while (idx + 4 <= n && buf[idx] === 0xff) {
-      const marker = buf[idx + 1]!;
+    while (idx < n) {
+      if (buf[idx] !== 0xff) {
+        chunks.push(buf.subarray(idx));
+        break;
+      }
+      const markerStart = idx;
+      while (idx < n && buf[idx] === 0xff) {
+        idx += 1;
+      }
+      if (idx >= n) {
+        chunks.push(buf.subarray(markerStart));
+        break;
+      }
+      const marker = buf[idx]!;
+      idx += 1;
       if (marker === 0xda) {
-        chunks.push(buf.subarray(idx));
+        chunks.push(buf.subarray(markerStart));
         break;
       }
-      const segLen = buf.readUInt16BE(idx + 2);
-      if (segLen < 2 || idx + 2 + segLen > n) {
-        chunks.push(buf.subarray(idx));
+      if (marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+        chunks.push(buf.subarray(markerStart, idx));
+        continue;
+      }
+      if (idx + 2 > n) {
+        chunks.push(buf.subarray(markerStart));
         break;
       }
+      const segLen = buf.readUInt16BE(idx);
+      if (segLen < 2 || idx + segLen > n) {
+        chunks.push(buf.subarray(markerStart));
+        break;
+      }
+      const segEnd = idx + segLen;
       if (marker === 0xe1 || marker === 0xfe) {
         strippedInfo.stripped = true;
       } else {
-        chunks.push(buf.subarray(idx, idx + 2 + segLen));
+        chunks.push(Buffer.concat([Buffer.from([0xff, marker]), buf.subarray(idx, segEnd)]));
       }
-      idx += 2 + segLen;
+      idx = segEnd;
     }
     return [Buffer.concat(chunks), strippedInfo];
   }

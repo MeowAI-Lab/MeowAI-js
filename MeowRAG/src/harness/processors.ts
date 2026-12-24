@@ -2,10 +2,13 @@
  * Composable Request Processor Pipeline & Cross-Provider History Compatibility.
  */
 
+import crypto from "node:crypto";
+
 import { TaintLevel, type LLMRequest, type Message } from "../domain/models.js";
 import {
   assertNoDirectInjection,
   fenceUntrustedEvidence,
+  injectJsonDataBoundary,
   stripInvisibleControls,
 } from "../security/injection.js";
 import { DualEndPIIGateway } from "../security/pii.js";
@@ -24,17 +27,34 @@ export interface RequestProcessor {
 
 export class UnicodeAndInjectionProcessor implements RequestProcessor {
   public readonly name = "unicode_and_injection";
+  private readonly strictXmlFenceAllTools: boolean;
+
+  public constructor(options: { strictXmlFenceAllTools?: boolean } = {}) {
+    this.strictXmlFenceAllTools = options.strictXmlFenceAllTools ?? false;
+  }
 
   public async processRequest(
     request: LLMRequest,
-    _state: Record<string, unknown>,
+    state: Record<string, unknown>,
   ): Promise<LLMRequest> {
-    const updated: Message[] = request.messages.map((msg) => {
+    let toolNonces = state["tool_nonces"] as Record<string, string> | undefined;
+    if (!toolNonces) {
+      toolNonces = {};
+      state["tool_nonces"] = toolNonces;
+    }
+
+    const updated: Message[] = request.messages.map((msg, idx) => {
       if (msg.role === "user") {
+        if (msg.metadata["fenced"] === true) {
+          return msg;
+        }
         const safe = assertNoDirectInjection(msg.content);
         return { ...msg, content: safe };
       }
       if (msg.role === "tool") {
+        if (msg.metadata["fenced"] === true) {
+          return msg;
+        }
         const rawTaintMeta = msg.metadata["taint"];
         let taint: TaintLevel;
         if (rawTaintMeta === undefined || rawTaintMeta === null) {
@@ -43,12 +63,43 @@ export class UnicodeAndInjectionProcessor implements RequestProcessor {
           const rawTaint = String(rawTaintMeta);
           taint = rawTaint === TaintLevel.TRUSTED ? TaintLevel.TRUSTED : TaintLevel.UNTRUSTED;
         }
-        const chunkId = String(msg.metadata["chunk_id"] ?? msg.tool_call_id ?? "tool");
-        const fenced = fenceUntrustedEvidence(stripInvisibleControls(msg.content), {
-          chunkId,
-          taintLevel: taint,
-        });
-        return { ...msg, content: fenced };
+        const chunkId = String(msg.metadata["chunk_id"] ?? msg.tool_call_id ?? `tool_${idx}`);
+        const nonceKey = msg.tool_call_id || `tool_pos_${idx}`;
+        let stableNonce = toolNonces[nonceKey];
+        if (!stableNonce) {
+          stableNonce = crypto.randomBytes(16).toString("hex");
+          toolNonces[nonceKey] = stableNonce;
+        }
+
+        const cleaned = stripInvisibleControls(msg.content);
+        let fenced: string;
+        if (taint === TaintLevel.UNTRUSTED || this.strictXmlFenceAllTools) {
+          fenced = fenceUntrustedEvidence(cleaned, {
+            chunkId,
+            taintLevel: taint,
+            nonce: stableNonce,
+            fenceTrusted: this.strictXmlFenceAllTools,
+          });
+        } else {
+          const jsonEnveloped = injectJsonDataBoundary(cleaned, stableNonce);
+          fenced =
+            jsonEnveloped ??
+            fenceUntrustedEvidence(cleaned, {
+              chunkId,
+              taintLevel: taint,
+              nonce: stableNonce,
+              fenceTrusted: true,
+            });
+        }
+        return {
+          ...msg,
+          content: fenced,
+          metadata: {
+            ...msg.metadata,
+            fenced: true,
+            fence_nonce: stableNonce,
+          },
+        };
       }
       return msg;
     });
@@ -73,7 +124,7 @@ export class FailClosedPIIProcessor implements RequestProcessor {
     };
     const updated: Message[] = [];
     for (const msg of request.messages) {
-      if ((msg.role === "user" || msg.role === "tool") && msg.content) {
+      if ((msg.role === "user" || msg.role === "tool" || msg.role === "assistant") && msg.content) {
         const res = await this.pii.redactForLlm(msg.content, { existingMap: placeholderMap });
         placeholderMap = res.placeholder_map;
         updated.push({ ...msg, content: res.redacted_text });
@@ -94,6 +145,12 @@ export class ProviderHistoryCompatProcessor implements RequestProcessor {
     state: Record<string, unknown>,
   ): Promise<LLMRequest> {
     const switched = Boolean(state["provider_switched"]);
+    const answeredCallIds = new Set<string>();
+    for (const msg of request.messages) {
+      if (msg.role === "tool" && msg.tool_call_id) {
+        answeredCallIds.add(msg.tool_call_id);
+      }
+    }
     const cleaned: Message[] = [];
     const validCallIds = new Set<string>();
 
@@ -106,11 +163,12 @@ export class ProviderHistoryCompatProcessor implements RequestProcessor {
       }
 
       if (msg.role === "assistant") {
-        for (const tc of msg.tool_calls) {
+        const matchedCalls = msg.tool_calls.filter((tc) => answeredCallIds.has(tc.call_id));
+        for (const tc of matchedCalls) {
           validCallIds.add(tc.call_id);
         }
         const thinking = switched ? [] : [...msg.thinking_blocks];
-        cleaned.push({ ...msg, thinking_blocks: thinking, metadata: meta });
+        cleaned.push({ ...msg, tool_calls: matchedCalls, thinking_blocks: thinking, metadata: meta });
       } else if (msg.role === "tool") {
         if (msg.tool_call_id && !validCallIds.has(msg.tool_call_id)) {
           continue;

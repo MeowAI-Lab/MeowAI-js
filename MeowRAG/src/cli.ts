@@ -9,24 +9,36 @@
 import { parseArgs } from "node:util";
 
 import {
+  OpenAICompatibleConfig,
   assertSingleWorkerForSqlite,
   configureRuntimeLogging,
   isMainCliEntry,
+  resolveLlmProviderMode,
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
-import { RAGSettings } from "./config.js";
+import { RAGSettings, type ChunkStrategyKind } from "./config.js";
+import type { EmbeddingProvider } from "./domain/protocols.js";
+import { MockEmbeddingProvider } from "./gateway/mock-provider.js";
+import { OpenAICompatibleRAGEmbedding } from "./gateway/openai-compat.js";
+import { reindexCorpus } from "./ingestion/reindex.js";
+import { SQLiteKnowledgeStore } from "./storage/sqlite-store.js";
 import { createApp } from "./transports/app.js";
 import { ServiceContainer } from "./transports/container.js";
 import { buildMcpServer } from "./transports/mcp/server.js";
 import { MEOWRAG_VERSION } from "./version.js";
 
 export interface ParsedCliArgs {
-  command: "version" | "help" | "serve" | "mcp-stdio";
+  command: "version" | "help" | "serve" | "mcp-stdio" | "reindex";
   host: string;
   port: number;
   sqlitePath: string | null;
   wikiUrl: string | null;
+  sourceSqlite?: string | null;
+  targetSqlite?: string | null;
+  tenantIds?: string[];
+  chunkStrategy?: ChunkStrategyKind;
+  dryRun?: boolean;
 }
 
 const CLI_USAGE = [
@@ -35,15 +47,21 @@ const CLI_USAGE = [
   "Commands:",
   "  serve [host] [port]   Run unified HTTP REST + SSE + MCP server",
   "  mcp-stdio             Run standard MCP Stdio server (logs to stderr only)",
+  "  reindex               Blue-green re-index SQLite corpus with active embedding model",
   "  version               Print MeowRAG version",
   "",
   "Options:",
-  "  --host <host>         Bind host for `serve` (default: 127.0.0.1)",
-  "  --port <port>         Bind port for `serve` (default: 8000)",
-  "  --sqlite-path <path>  SQLite WAL persistence path",
-  "  --wiki-url <url>      Optional external MeowWiki base URL",
-  "  -v, --version         Print MeowRAG version",
-  "  -h, --help            Show this help message",
+  "  --host <host>             Bind host for `serve` (default: 127.0.0.1)",
+  "  --port <port>             Bind port for `serve` (default: 8000)",
+  "  --sqlite-path <path>      SQLite WAL persistence path",
+  "  --wiki-url <url>          Optional external MeowWiki base URL",
+  "  --source-sqlite <path>    Source SQLite DB path for `reindex`",
+  "  --target-sqlite <path>    Target SQLite DB path for `reindex`",
+  "  --tenant-id <id>          Tenant ID(s) to reindex (comma-separated, default: tenant_default)",
+  "  --chunk-strategy <name>   Chunking strategy: recursive|parent_child|sentence_window|semantic",
+  "  --dry-run                 Scan & chunk without writing target store",
+  "  -v, --version             Print MeowRAG version",
+  "  -h, --help                Show this help message",
 ].join("\n");
 
 function parsePortValue(raw: string): number {
@@ -73,6 +91,11 @@ export function parseCliArgs(
       port: { type: "string" },
       "sqlite-path": { type: "string" },
       "wiki-url": { type: "string" },
+      "source-sqlite": { type: "string" },
+      "target-sqlite": { type: "string" },
+      "tenant-id": { type: "string" },
+      "chunk-strategy": { type: "string" },
+      "dry-run": { type: "boolean" },
       version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
     },
@@ -99,10 +122,39 @@ export function parseCliArgs(
     };
   }
 
-  if (first !== "serve" && first !== "mcp-stdio") {
+  if (first !== "serve" && first !== "mcp-stdio" && first !== "reindex") {
     throw new Error(
-      `Unknown subcommand: ${JSON.stringify(first)}. Expected one of: serve, mcp-stdio, version.`,
+      `Unknown subcommand: ${JSON.stringify(first)}. Expected one of: serve, mcp-stdio, reindex, version.`,
     );
+  }
+
+  if (first === "reindex") {
+    const rawTenants = (values["tenant-id"] ?? "tenant_default")
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const rawStrategy = (values["chunk-strategy"] ?? "recursive").trim();
+    const validStrategies: readonly ChunkStrategyKind[] = [
+      "recursive",
+      "parent_child",
+      "sentence_window",
+      "semantic",
+    ];
+    if (!validStrategies.includes(rawStrategy as ChunkStrategyKind)) {
+      throw new Error(`Invalid --chunk-strategy: ${JSON.stringify(rawStrategy)}`);
+    }
+    return {
+      command: "reindex",
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: values["sqlite-path"] ?? null,
+      wikiUrl: null,
+      sourceSqlite: values["source-sqlite"] ?? null,
+      targetSqlite: values["target-sqlite"] ?? null,
+      tenantIds: rawTenants.length > 0 ? rawTenants : ["tenant_default"],
+      chunkStrategy: rawStrategy as ChunkStrategyKind,
+      dryRun: Boolean(values["dry-run"]),
+    };
   }
 
   const command: "serve" | "mcp-stdio" = first;
@@ -251,6 +303,37 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
   if (preview.command === "mcp-stdio") {
     await runMcpStdio(preview);
+    return;
+  }
+  if (preview.command === "reindex") {
+    if (!preview.sourceSqlite || !preview.targetSqlite) {
+      throw new Error("`meowrag reindex` requires --source-sqlite and --target-sqlite.");
+    }
+    const cfg = RAGSettings.fromEnv();
+    const embedding: EmbeddingProvider =
+      resolveLlmProviderMode() === "openai_compat"
+        ? new OpenAICompatibleRAGEmbedding(OpenAICompatibleConfig.fromEnv(), {
+            queryInstruction: cfg.embedding_query_instruction,
+            documentInstruction: cfg.embedding_document_instruction,
+            taskTypeMode: cfg.embedding_task_type_mode,
+          })
+        : new MockEmbeddingProvider();
+    const srcStore = new SQLiteKnowledgeStore(preview.sourceSqlite);
+    const dstStore = new SQLiteKnowledgeStore(preview.targetSqlite);
+    try {
+      const report = await reindexCorpus({
+        sourceDocStore: srcStore,
+        targetDocStore: dstStore,
+        newEmbedding: embedding,
+        tenantIds: preview.tenantIds ?? ["tenant_default"],
+        chunkStrategy: preview.chunkStrategy ?? "recursive",
+        dryRun: Boolean(preview.dryRun),
+      });
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } finally {
+      srcStore.close();
+      dstStore.close();
+    }
   }
 }
 

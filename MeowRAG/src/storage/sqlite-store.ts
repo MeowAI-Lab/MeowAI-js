@@ -31,7 +31,11 @@ import {
 } from "../domain/models.js";
 import type { DocumentStore, EventStore, VectorIndex } from "../domain/protocols.js";
 import { validateSafeRegex } from "../retrieval/explorer.js";
-import { escapeSqlLikeWildcards } from "../retrieval/query-intelligence.js";
+import {
+  compileFilterAstSql,
+  escapeSqlLikeWildcards,
+  type FilterGroup,
+} from "../retrieval/query-intelligence.js";
 import { cosineSimilarity, splitLines, utf8TruncateLines } from "./memory-store.js";
 
 const SQLITE_DDL = `
@@ -92,6 +96,11 @@ CREATE TABLE IF NOT EXISTS run_events (
     timestamp  TEXT NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+
+CREATE TABLE IF NOT EXISTS store_metadata (
+    meta_key   TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
 `;
 
 interface RawDocRow {
@@ -123,7 +132,7 @@ interface RawChunkRow {
   acl_roles: string;
   updated_at: string;
   content_hash: string;
-  embedding: string | null;
+  embedding: string | Uint8Array | null;
   taint_level: string;
   metadata: string;
   doc_acl_roles?: string;
@@ -169,9 +178,42 @@ function parseSafeJsonObject(raw: unknown): Record<string, unknown> {
   return {};
 }
 
-function parseSafeEmbedding(raw: string | null): number[] | null {
+function encodeEmbedding(
+  vec: readonly number[] | null,
+  binary: boolean,
+): Buffer | string | null {
+  if (vec === null) {
+    return null;
+  }
+  if (!binary) {
+    return JSON.stringify(vec);
+  }
+  const buf = Buffer.allocUnsafe(vec.length * 4);
+  for (let i = 0; i < vec.length; i += 1) {
+    buf.writeFloatLE(vec[i]!, i * 4);
+  }
+  return buf;
+}
+
+function parseSafeEmbedding(raw: string | Uint8Array | null): number[] | null {
   if (!raw) {
     return null;
+  }
+  if (raw instanceof Uint8Array) {
+    if (raw.byteLength === 0 || raw.byteLength % 4 !== 0) {
+      return null;
+    }
+    const count = raw.byteLength / 4;
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const out = new Array<number>(count);
+    for (let i = 0; i < count; i += 1) {
+      const val = view.getFloat32(i * 4, true);
+      if (!Number.isFinite(val)) {
+        return null;
+      }
+      out[i] = val;
+    }
+    return out;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -207,12 +249,20 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
   private readonly rrfK: number;
   private readonly recencyHalfLifeDays: number;
   private readonly maxDenseScan: number;
+  private readonly denseScanMode: "recent_bounded" | "full_authorized";
+  private readonly binaryEmbeddings: boolean;
   private readonly db: DatabaseSync;
   public readonly schema_info: SchemaVersionInfo;
 
   public constructor(
     dbPath = ":memory:",
-    options: { rrfK?: number; recencyHalfLifeDays?: number; maxDenseScan?: number } = {},
+    options: {
+      rrfK?: number;
+      recencyHalfLifeDays?: number;
+      maxDenseScan?: number;
+      denseScanMode?: "recent_bounded" | "full_authorized";
+      binaryEmbeddings?: boolean;
+    } = {},
   ) {
     this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
@@ -221,6 +271,8 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     this.rrfK = options.rrfK ?? 60;
     this.recencyHalfLifeDays = options.recencyHalfLifeDays ?? 365.0;
     this.maxDenseScan = Math.max(50, options.maxDenseScan ?? 500);
+    this.denseScanMode = options.denseScanMode ?? "recent_bounded";
+    this.binaryEmbeddings = options.binaryEmbeddings ?? true;
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
@@ -313,10 +365,13 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       metadata["category"] = row.doc_category;
     }
     const roles = parseSafeAclRoles(row.acl_roles);
+    const parentChunkId =
+      typeof metadata["parent_chunk_id"] === "string" ? metadata["parent_chunk_id"] : null;
     return createChunk({
       tenant_id: row.tenant_id,
       chunk_id: row.chunk_id,
       doc_id: row.doc_id,
+      parent_chunk_id: parentChunkId,
       title: row.title,
       section_path: row.section_path,
       content: row.content,
@@ -440,9 +495,13 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
           JSON.stringify([...ch.acl_roles].sort()),
           ch.updated_at.toISOString(),
           ch.content_hash,
-          ch.embedding !== null ? JSON.stringify(ch.embedding) : null,
+          encodeEmbedding(ch.embedding, this.binaryEmbeddings),
           ch.taint_level,
-          JSON.stringify(ch.metadata),
+          JSON.stringify(
+            ch.parent_chunk_id && ch.metadata["parent_chunk_id"] === undefined
+              ? { ...ch.metadata, parent_chunk_id: ch.parent_chunk_id }
+              : ch.metadata,
+          ),
         );
         insFts.run(ch.tenant_id, ch.chunk_id, ch.doc_id, toks);
       }
@@ -563,9 +622,13 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
           JSON.stringify([...ch.acl_roles].sort()),
           ch.updated_at.toISOString(),
           ch.content_hash,
-          ch.embedding !== null ? JSON.stringify(ch.embedding) : null,
+          encodeEmbedding(ch.embedding, this.binaryEmbeddings),
           ch.taint_level,
-          JSON.stringify(ch.metadata),
+          JSON.stringify(
+            ch.parent_chunk_id && ch.metadata["parent_chunk_id"] === undefined
+              ? { ...ch.metadata, parent_chunk_id: ch.parent_chunk_id }
+              : ch.metadata,
+          ),
         );
         delFts.run(ch.tenant_id, ch.chunk_id);
         insFts.run(ch.tenant_id, ch.chunk_id, ch.doc_id, toks);
@@ -583,6 +646,33 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       .get(ctx.tenant_id, docId) as RawDocRow | undefined;
     if (!row || !canCtxAccessRawAcl(ctx, row.acl_roles)) return null;
     return SQLiteKnowledgeStore.rowToDoc(row);
+  }
+
+  public async getDocumentChunks(ctx: RequestContext, docId: string): Promise<Chunk[]> {
+    const doc = await this.getDocument(ctx, docId);
+    if (!doc) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM chunks WHERE tenant_id = ? AND doc_id = ? ORDER BY start_line ASC, chunk_id ASC",
+      )
+      .all(ctx.tenant_id, docId) as unknown as RawChunkRow[];
+    return rows.map((r) => SQLiteKnowledgeStore.rowToChunk(r));
+  }
+
+  public async getMetaKv(key: string): Promise<string | null> {
+    const row = this.db
+      .prepare("SELECT meta_value FROM store_metadata WHERE meta_key = ?")
+      .get(key) as { meta_value?: unknown } | undefined;
+    return typeof row?.meta_value === "string" ? row.meta_value : null;
+  }
+
+  public async setMetaKv(key: string, value: string): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO store_metadata (meta_key, meta_value) VALUES (?, ?) " +
+          "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+      )
+      .run(key, value);
   }
 
   public async deleteDocument(ctx: RequestContext, docId: string): Promise<boolean> {
@@ -740,7 +830,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     ctx: RequestContext,
     query: string,
     queryEmbedding: readonly number[] | null,
-    options: { topK?: number; category?: string | null } = {},
+    options: { topK?: number; category?: string | null; metadataFilter?: unknown } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 10;
     const ftsExpr = buildFts5MatchExpr(query);
@@ -750,6 +840,21 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
     const rolesList = [...ctx.acl_roles];
     const chunkAcl = buildSqliteAclPredicate("c.acl_roles", rolesList);
     const docAcl = buildSqliteAclPredicate("d.acl_roles", rolesList);
+
+    let filterSql = "";
+    let filterParams: Array<string | number> = [];
+    if (
+      options.metadataFilter &&
+      typeof options.metadataFilter === "object" &&
+      "predicates" in options.metadataFilter
+    ) {
+      const [compiledSql, compiledParams] = compileFilterAstSql(
+        options.metadataFilter as FilterGroup,
+        { dialect: "sqlite" },
+      );
+      filterSql = compiledSql;
+      filterParams = compiledParams.map((p) => (typeof p === "number" ? p : String(p)));
+    }
 
     if (ftsExpr) {
       let ftsSql =
@@ -767,6 +872,10 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       if (options.category != null) {
         ftsSql += " AND d.category = ?";
         ftsParams.push(options.category);
+      }
+      if (filterSql) {
+        ftsSql += ` AND (${filterSql})`;
+        ftsParams.push(...filterParams);
       }
       ftsSql += " ORDER BY bm25_rank ASC LIMIT ?";
       ftsParams.push(ftsLimit);
@@ -802,8 +911,14 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
         denseSql += " AND d.category = ?";
         denseParams.push(options.category);
       }
-      denseSql += " ORDER BY c.updated_at DESC LIMIT ?";
-      denseParams.push(this.maxDenseScan);
+      if (filterSql) {
+        denseSql += ` AND (${filterSql})`;
+        denseParams.push(...filterParams);
+      }
+      if (this.denseScanMode === "recent_bounded") {
+        denseSql += " ORDER BY c.updated_at DESC LIMIT ?";
+        denseParams.push(this.maxDenseScan);
+      }
 
       const denseRows = this.db.prepare(denseSql).all(...denseParams) as unknown as RawChunkRow[];
       for (const r of denseRows) {
@@ -833,14 +948,18 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
 
     const rrf = new Map<string, number>();
     const byId = new Map<string, Chunk>();
+    const rawLexById = new Map<string, number>();
+    const rawDenseById = new Map<string, number>();
     const candCap = Math.max(topK * 3, 20);
-    lexical.slice(0, candCap).forEach(([ch], idx) => {
+    lexical.slice(0, candCap).forEach(([ch, score], idx) => {
       rrf.set(ch.chunk_id, (rrf.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
       byId.set(ch.chunk_id, ch);
+      rawLexById.set(ch.chunk_id, score);
     });
-    dense.slice(0, candCap).forEach(([ch], idx) => {
+    dense.slice(0, candCap).forEach(([ch, sim], idx) => {
       rrf.set(ch.chunk_id, (rrf.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
       byId.set(ch.chunk_id, ch);
+      rawDenseById.set(ch.chunk_id, sim);
     });
 
     if (rrf.size === 0) return [];
@@ -857,9 +976,18 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
       const ch = byId.get(cid)!;
       const ageDays = Math.max(0.0, (nowMs - ch.updated_at.getTime()) / 86_400_000);
       const recency = 0.85 + 0.15 * Math.exp((-Math.LN2 * ageDays) / this.recencyHalfLifeDays);
+      const enrichedMeta: Record<string, unknown> = { ...ch.metadata };
+      const rawDense = rawDenseById.get(cid);
+      if (rawDense !== undefined) {
+        enrichedMeta["raw_dense_cosine"] = Number(rawDense.toFixed(6));
+      }
+      const rawLex = rawLexById.get(cid);
+      if (rawLex !== undefined) {
+        enrichedMeta["raw_lexical_score"] = Number(rawLex.toFixed(6));
+      }
       out.push(
         createRetrievedEvidence({
-          chunk: ch,
+          chunk: { ...ch, metadata: enrichedMeta },
           score: Math.round(((raw / maxRrf) * recency) * 1_000_000) / 1_000_000,
           source_engine: "sqlite_fts5_hybrid_rrf",
         }),

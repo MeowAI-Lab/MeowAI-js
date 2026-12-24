@@ -23,8 +23,9 @@ import type {
   EventStore,
   VectorIndex,
 } from "../domain/protocols.js";
-import { tokenizeCjkAndWords } from "../gateway/mock-provider.js";
+import { OkapiBM25Index } from "../retrieval/bm25.js";
 import { validateSafeRegex } from "../retrieval/explorer.js";
+import { evaluateFilterAst, type FilterGroup } from "../retrieval/query-intelligence.js";
 
 export { splitLines };
 
@@ -75,6 +76,8 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
   private readonly recencyHalfLifeDays: number;
   private readonly docs = new Map<string, Document>();
   private readonly chunks = new Map<string, Chunk[]>();
+  private readonly bm25 = new OkapiBM25Index();
+  private readonly metaKv = new Map<string, string>();
 
   public constructor(options: { rrfK?: number; recencyHalfLifeDays?: number } = {}) {
     this.rrfK = options.rrfK ?? 60;
@@ -113,6 +116,13 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     }
     this.docs.set(key, doc);
     this.chunks.set(key, [...chunks]);
+    this.bm25.removeDocument(doc.tenant_id, doc.doc_id);
+    const enriched = chunks.map((ch) =>
+      ch.metadata["category"] === undefined
+        ? { ...ch, metadata: { ...ch.metadata, category: doc.category } }
+        : ch,
+    );
+    this.bm25.upsertChunks(enriched);
   }
 
   public async upsertChunks(
@@ -173,6 +183,13 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
         merged.set(incoming.chunk_id, incoming);
       }
       this.chunks.set(key, [...merged.values()]);
+      const doc = this.docs.get(key);
+      const enriched = items.map((ch) =>
+        doc && ch.metadata["category"] === undefined
+          ? { ...ch, metadata: { ...ch.metadata, category: doc.category } }
+          : ch,
+      );
+      this.bm25.upsertChunks(enriched);
     }
   }
 
@@ -182,6 +199,7 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return false;
     this.docs.delete(key);
     this.chunks.delete(key);
+    this.bm25.removeDocument(ctx.tenant_id, docId);
     return true;
   }
 
@@ -191,6 +209,7 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return 0;
     const removed = this.chunks.get(key) ?? [];
     this.chunks.delete(key);
+    this.bm25.removeDocument(ctx.tenant_id, docId);
     return removed.length;
   }
 
@@ -198,6 +217,20 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     const doc = this.docs.get(InMemoryKnowledgeStore.docKey(ctx.tenant_id, docId));
     if (!doc || !ctx.canAccessRoles(doc.acl_roles)) return null;
     return doc;
+  }
+
+  public async getDocumentChunks(ctx: RequestContext, docId: string): Promise<Chunk[]> {
+    const doc = await this.getDocument(ctx, docId);
+    if (!doc) return [];
+    return [...(this.chunks.get(InMemoryKnowledgeStore.docKey(ctx.tenant_id, docId)) ?? [])];
+  }
+
+  public async getMetaKv(key: string): Promise<string | null> {
+    return this.metaKv.get(key) ?? null;
+  }
+
+  public async setMetaKv(key: string, value: string): Promise<void> {
+    this.metaKv.set(key, value);
   }
 
   public async listDocuments(
@@ -307,9 +340,16 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
     ctx: RequestContext,
     query: string,
     queryEmbedding: readonly number[] | null,
-    options: { topK?: number; category?: string | null } = {},
+    options: { topK?: number; category?: string | null; metadataFilter?: unknown } = {},
   ): Promise<RetrievedEvidence[]> {
     const topK = options.topK ?? 10;
+    const activeFilter =
+      options.metadataFilter &&
+      typeof options.metadataFilter === "object" &&
+      "predicates" in options.metadataFilter
+        ? (options.metadataFilter as FilterGroup)
+        : null;
+
     const authorizedChunks: Chunk[] = [];
     for (const [key, chunkList] of this.chunks.entries()) {
       const doc = this.docs.get(key);
@@ -317,38 +357,34 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
       if (!ctx.canAccessRoles(doc.acl_roles)) continue;
       if (options.category != null && doc.category !== options.category) continue;
       for (const ch of chunkList) {
-        if (ctx.canAccessRoles(ch.acl_roles)) {
-          authorizedChunks.push(
-            ch.metadata["category"] === undefined
-              ? { ...ch, metadata: { ...ch.metadata, category: doc.category } }
-              : ch,
-          );
+        if (!ctx.canAccessRoles(ch.acl_roles)) continue;
+        const enrichedChunk =
+          ch.metadata["category"] === undefined
+            ? { ...ch, metadata: { ...ch.metadata, category: doc.category } }
+            : ch;
+        if (
+          activeFilter !== null &&
+          !evaluateFilterAst(
+            createRetrievedEvidence({ chunk: enrichedChunk, score: 0, source_engine: "prefilter" }),
+            activeFilter,
+          )
+        ) {
+          continue;
         }
+        authorizedChunks.push(enrichedChunk);
       }
     }
 
     if (authorizedChunks.length === 0) return [];
 
-    const qSet = new Set(tokenizeCjkAndWords(query));
-    const exactCodes = query.match(/[A-Z]{2,}(?:-[A-Z0-9]+)+/g) ?? [];
-
-    const lexicalScores: Array<[Chunk, number]> = [];
-    for (const ch of authorizedChunks) {
-      const cSet = new Set(tokenizeCjkAndWords(`${ch.title} ${ch.section_path} ${ch.content}`));
-      let lex = 0.0;
-      if (cSet.size > 0 && qSet.size > 0) {
-        let hits = 0;
-        for (const t of qSet) {
-          if (cSet.has(t)) hits += 1;
-        }
-        lex = hits / qSet.size;
-      }
-      if (exactCodes.some((code) => ch.content.includes(code))) {
-        lex += 0.5;
-      }
-      if (lex > 0) lexicalScores.push([ch, lex]);
-    }
-    lexicalScores.sort((a, b) => b[1] - a[1]);
+    const allowedChunkIds = new Set(authorizedChunks.map((c) => c.chunk_id));
+    const bm25Hits = this.bm25.search(ctx, query, {
+      topK: Math.max(topK * 3, 20),
+      category: options.category ?? null,
+      metadataFilter: activeFilter,
+      allowedChunkIds,
+    });
+    const lexicalScores: Array<[Chunk, number]> = bm25Hits.map((ev) => [ev.chunk, ev.score]);
 
     const denseScores: Array<[Chunk, number]> = [];
     if (queryEmbedding !== null) {
@@ -363,14 +399,18 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
 
     const rrfScores = new Map<string, number>();
     const chunkById = new Map<string, Chunk>();
+    const rawLexById = new Map<string, number>();
+    const rawDenseById = new Map<string, number>();
     const candCap = Math.max(topK * 3, 20);
-    lexicalScores.slice(0, candCap).forEach(([ch], idx) => {
+    lexicalScores.slice(0, candCap).forEach(([ch, score], idx) => {
       rrfScores.set(ch.chunk_id, (rrfScores.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
       chunkById.set(ch.chunk_id, ch);
+      rawLexById.set(ch.chunk_id, score);
     });
-    denseScores.slice(0, candCap).forEach(([ch], idx) => {
+    denseScores.slice(0, candCap).forEach(([ch, sim], idx) => {
       rrfScores.set(ch.chunk_id, (rrfScores.get(ch.chunk_id) ?? 0) + 1.0 / (this.rrfK + idx + 1));
       chunkById.set(ch.chunk_id, ch);
+      rawDenseById.set(ch.chunk_id, sim);
     });
 
     if (rrfScores.size === 0) return [];
@@ -389,9 +429,18 @@ export class InMemoryKnowledgeStore implements DocumentStore, VectorIndex {
       const recencyFactor =
         0.85 + 0.15 * Math.exp((-Math.LN2 * ageDays) / this.recencyHalfLifeDays);
       const normalizedScore = (rawRrf / maxRrf) * recencyFactor;
+      const enrichedMeta: Record<string, unknown> = { ...ch.metadata };
+      const rawDense = rawDenseById.get(cid);
+      if (rawDense !== undefined) {
+        enrichedMeta["raw_dense_cosine"] = Number(rawDense.toFixed(6));
+      }
+      const rawLex = rawLexById.get(cid);
+      if (rawLex !== undefined) {
+        enrichedMeta["raw_lexical_score"] = Number(rawLex.toFixed(6));
+      }
       fused.push(
         createRetrievedEvidence({
-          chunk: ch,
+          chunk: { ...ch, metadata: enrichedMeta },
           score: Math.round(normalizedScore * 1_000_000) / 1_000_000,
           source_engine: "hybrid_rrf",
         }),

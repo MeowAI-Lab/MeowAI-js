@@ -86,6 +86,7 @@ export interface ChunkInput {
   chunk_id: string;
   doc_id: string;
   tenant_id: string;
+  parent_chunk_id?: string | null;
   title?: string;
   section_path?: string;
   content: string;
@@ -105,6 +106,7 @@ export interface Chunk {
   chunk_id: string;
   doc_id: string;
   tenant_id: string;
+  parent_chunk_id: string | null;
   title: string;
   section_path: string;
   content: string;
@@ -128,6 +130,7 @@ export function createChunk(input: ChunkInput): Chunk {
     chunk_id: input.chunk_id,
     doc_id: input.doc_id,
     tenant_id: input.tenant_id,
+    parent_chunk_id: input.parent_chunk_id ?? null,
     title: input.title ?? "",
     section_path: input.section_path ?? "",
     content: input.content,
@@ -166,12 +169,23 @@ export function createRetrievedEvidence(input: {
   };
 }
 
+export interface ImageAssetRef {
+  asset_id: string;
+  asset_uri: string;
+  image_url?: string | null;
+  mime_type: string;
+  page_no?: number | null;
+  caption: string;
+  tier: "hot_curated" | "long_tail";
+}
+
 export interface Citation {
   doc_id: string;
   chunk_id: string;
   verbatim_quote: string;
   page_no?: number | null;
   line_range?: string | null;
+  image_assets?: ImageAssetRef[];
 }
 
 export interface ToolDefinition {
@@ -398,6 +412,15 @@ export interface OutlineItem {
   heading: string;
   start_line: number;
   end_line: number;
+}
+
+export interface ParsedPage {
+  page_no: number;
+  text: string;
+  route: string;
+  failed: boolean;
+  image_area_ratio: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface GrepMatch {

@@ -24,7 +24,7 @@ export async function seedDocuments(options: {
       continue;
     }
     const vectors = await options.embedding.embed(
-      chunks.map((c) => c.content),
+      chunks.map((c) => c.index_text || c.content),
       { role: "document" },
     );
     if (vectors.length !== chunks.length) {

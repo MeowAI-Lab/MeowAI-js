@@ -2,6 +2,8 @@
  * Thin REST API + SSE / AG-UI Router backed by shared ServiceContainer (Fastify v5).
  */
 
+import crypto from "node:crypto";
+import path from "node:path";
 import { Readable } from "node:stream";
 
 import { StandardKillSwitchLevel, normalizeKillSwitchLevel } from "@meowai/core";
@@ -11,11 +13,16 @@ import { z } from "zod";
 import type { RequestContext } from "../../domain/context.js";
 import { MeowRAGError, TenantAccessDeniedError } from "../../domain/errors.js";
 import { QueryRequestSchema, type Citation } from "../../domain/models.js";
-import { chunkMarkdownDocument } from "../../ingestion/chunking.js";
+import { classifyFailureP01P12, diagnoseLowRecallFunnel } from "../../evals/diagnostics.js";
+import { safeExtractZipBytes } from "../../ingestion/security.js";
 import { createIngestionJob } from "../../ingestion/worker.js";
-import { RemoteWikiHotBrainClient } from "../../integrations/wiki-client.js";
+import { runTwoStageSecurityAudit } from "../../observability/audit.js";
+import {
+  clusterKnowledgeBlindSpots,
+  createFeedbackSignal,
+} from "../../observability/flywheel.js";
+import { getAllAuxRetrievers } from "../../plugins.js";
 import { parseFilterGroup } from "../../retrieval/query-intelligence.js";
-import { LightweightGraphRAGRetriever } from "../../storage/adapters/graph-rag.js";
 import {
   BearerAuthVerifier,
   buildProtectedResourceMetadata,
@@ -55,6 +62,19 @@ const MemoryWritePayloadSchema = z
 const SteerPayloadSchema = z
   .object({
     instruction: z.string().min(1).max(2000),
+  })
+  .strict();
+
+const FeedbackPayloadSchema = z
+  .object({
+    run_id: z.string().min(1).max(128),
+    signal_type: z.enum([
+      "thumbs_up",
+      "thumbs_down",
+      "low_confidence_refusal",
+      "human_escalation",
+    ]),
+    comment: z.string().max(2000).default(""),
   })
   .strict();
 
@@ -156,16 +176,44 @@ function formatSseFrame(
   return `${lines.join("\n")}\n\n`;
 }
 
+function parseFormAclRoles(raw: string): string[] {
+  const stripped = raw.trim();
+  if (!stripped) return [];
+  if (stripped.startsWith("[")) {
+    const parsed: unknown = JSON.parse(stripped);
+    if (Array.isArray(parsed)) {
+      return parsed.map((r) => String(r).trim()).filter(Boolean);
+    }
+  }
+  return stripped
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+function safeDocIdFromName(rawName: string, prefix?: string | null): string {
+  const base = rawName.replace(/\\/g, "/");
+  const combined = prefix ? `${prefix.trim().replace(/\/+$/, "")}__${base}` : (path.posix.parse(base).name || base);
+  let slug = combined.replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "") || "doc";
+  if (slug.length > 120) {
+    const digest = crypto.createHash("sha256").update(combined, "utf8").digest("hex").slice(0, 10);
+    slug = `${slug.slice(0, 108)}_${digest}`;
+  }
+  return slug;
+}
+
 export function registerRestRoutes(
   app: FastifyInstance,
   options: {
     container: ServiceContainer;
     authVerifier: BearerAuthVerifier;
     resourceUrl?: string;
+    maxUploadBytes?: number;
   },
 ): void {
   const { container, authVerifier } = options;
   const resourceUrl = options.resourceUrl ?? "https://meowrag.local/api";
+  const maxUploadBytes = Math.max(256, Math.trunc(options.maxUploadBytes ?? 20 * 1024 * 1024));
 
   const getAuthCtx = (request: FastifyRequest): RequestContext => {
     const raw = request.headers["authorization"];
@@ -253,7 +301,7 @@ export function registerRestRoutes(
       category_filter: body.category_filter,
       metadata_filter: body.metadata_filter,
     });
-    const rawResult = await container.executeQuery(ctx, req);
+    const rawResult = await container.executeQuery(ctx, req, { sessionId: body.session_id });
     const redactedAnswer = (await container.pii_gateway.redactForHumanUi(rawResult.answer))
       .redacted_text;
     const redactedCitations = await redactCitationsForUi(rawResult.citations);
@@ -327,7 +375,10 @@ export function registerRestRoutes(
           return;
         }
 
-        const result = await container.executeQuery(ctx, req, { emitCompleted: false });
+        const result = await container.executeQuery(ctx, req, {
+          emitCompleted: false,
+          sessionId: body.session_id,
+        });
         if (clientDisconnected || container.active_runs.isAborted(ctx.run_id)) {
           return;
         }
@@ -471,41 +522,185 @@ export function registerRestRoutes(
     };
   });
 
+  const ingestSinglePayload = async (params: {
+    ctx: RequestContext;
+    docId: string;
+    title: string;
+    filename: string;
+    rawBytes: Buffer;
+    category: string;
+    aclRoles: string[];
+    enforceCallerRoleSubset?: boolean;
+    asyncMode?: boolean;
+  }): Promise<{ job_id: string; status?: string; result: Record<string, unknown> | null }> => {
+    const {
+      ctx,
+      docId,
+      title,
+      filename,
+      rawBytes,
+      category,
+      aclRoles,
+      enforceCallerRoleSubset = false,
+      asyncMode = false,
+    } = params;
+    if (aclRoles.length === 0) {
+      throw new TenantAccessDeniedError("acl_roles must not be empty.");
+    }
+    if (
+      enforceCallerRoleSubset &&
+      !ctx.acl_roles.has("admin") &&
+      !aclRoles.every((r) => ctx.acl_roles.has(r))
+    ) {
+      throw new TenantAccessDeniedError("Cannot assign ACL roles not held by caller.");
+    }
+    const job = createIngestionJob({
+      tenant_id: ctx.tenant_id,
+      doc_id: docId,
+      title,
+      filename,
+      raw_bytes: rawBytes,
+      category,
+      acl_roles: aclRoles,
+      caller_ctx: ctx,
+      max_attempts: 3,
+    });
+    container.ingestion_queue.enqueue(job);
+    if (asyncMode) {
+      return { job_id: job.job_id, status: "QUEUED", result: null };
+    }
+    const result = await container.ingestion_worker.processJob(job.job_id, {
+      discardOnFailure: true,
+    });
+    if (result && result["action"] === "indexed") {
+      await container.router.invalidateTenantAsync(ctx.tenant_id);
+    }
+    return { job_id: job.job_id, result };
+  };
+
   app.post("/v1/documents", async (request: FastifyRequest, reply: FastifyReply) => {
     const ctx = requireDocumentWriter(request);
     container.control_plane.assertWriteAllowed();
     const body = DocumentUploadPayloadSchema.parse(request.body ?? {});
+    const rawAsync = (request.query as Record<string, unknown> | undefined)?.["async_mode"];
+    const asyncMode = rawAsync === true || rawAsync === "true" || rawAsync === "1";
     const resolvedFilename = body.filename ?? `${body.doc_id}.md`;
-    const job = createIngestionJob({
-      tenant_id: ctx.tenant_id,
-      doc_id: body.doc_id,
+    const out = await ingestSinglePayload({
+      ctx,
+      docId: body.doc_id,
       title: body.title,
       filename: resolvedFilename,
-      raw_bytes: Buffer.from(body.content, "utf8"),
+      rawBytes: Buffer.from(body.content, "utf8"),
       category: body.category,
-      acl_roles: body.acl_roles,
-      caller_ctx: ctx,
+      aclRoles: body.acl_roles,
+      asyncMode,
     });
-    container.ingestion_queue.enqueue(job);
-    const result = await container.ingestion_worker.processJob(job.job_id, {
-      discardOnFailure: true,
-    });
-    if (
-      result &&
-      result["action"] === "indexed" &&
-      container.plugins.graph_or_tree_retriever !== null &&
-      !(container.plugins.graph_or_tree_retriever instanceof RemoteWikiHotBrainClient)
-    ) {
-      const storedDoc = await container.doc_store.getDocument(ctx, body.doc_id);
-      if (storedDoc) {
-        await container.plugins.graph_or_tree_retriever.indexDocument(
-          ctx,
-          storedDoc,
-          chunkMarkdownDocument(storedDoc),
-        );
-      }
+    return reply.code(202).send(out);
+  });
+
+  app.post("/v1/documents/upload", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = requireDocumentWriter(request);
+    container.control_plane.assertWriteAllowed();
+    const contentType = request.headers["content-type"];
+    if (typeof contentType !== "string" || !contentType.toLowerCase().includes("multipart/form-data")) {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Expected multipart/form-data upload." });
     }
-    return reply.code(202).send({ job_id: job.job_id, result });
+    const rawBody = Buffer.isBuffer(request.body)
+      ? request.body
+      : Buffer.from(typeof request.body === "string" ? request.body : "");
+    let formData: FormData;
+    try {
+      formData = await new Response(new Uint8Array(rawBody), {
+        headers: { "content-type": contentType },
+      }).formData();
+    } catch {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Invalid multipart/form-data payload." });
+    }
+
+    const fileEntry = formData.get("file");
+    if (!fileEntry || typeof fileEntry === "string") {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Missing file field in multipart upload." });
+    }
+    const safeName = path.posix.basename((fileEntry.name || "upload.bin").replace(/\\/g, "/"));
+    if (!safeName || safeName === "." || safeName === "..") {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Invalid upload filename." });
+    }
+
+    const fileBytes = Buffer.from(await fileEntry.arrayBuffer());
+    if (fileBytes.length === 0) {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Uploaded file is empty." });
+    }
+    if (fileBytes.length > maxUploadBytes) {
+      return reply.code(413).send({
+        error: "PAYLOAD_TOO_LARGE",
+        message: `Uploaded file exceeds maximum allowed size (${maxUploadBytes} bytes).`,
+      });
+    }
+
+    const docIdField = formData.get("doc_id");
+    const titleField = formData.get("title");
+    const categoryField = formData.get("category");
+    const aclField = formData.get("acl_roles");
+
+    const docIdPrefix = typeof docIdField === "string" && docIdField.trim() ? docIdField.trim() : null;
+    const explicitTitle = typeof titleField === "string" && titleField.trim() ? titleField.trim() : null;
+    const category = typeof categoryField === "string" && categoryField.trim() ? categoryField.trim() : "general";
+    let requestedRoles: string[];
+    try {
+      requestedRoles = parseFormAclRoles(typeof aclField === "string" ? aclField : "public");
+    } catch {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "Invalid acl_roles form field." });
+    }
+    if (requestedRoles.length === 0) {
+      return reply.code(400).send({ error: "BAD_REQUEST", message: "acl_roles must not be empty." });
+    }
+    if (!ctx.acl_roles.has("admin") && !requestedRoles.every((r) => ctx.acl_roles.has(r))) {
+      throw new TenantAccessDeniedError("Cannot assign ACL roles not held by caller.");
+    }
+
+    if (safeName.toLowerCase().endsWith(".zip")) {
+      const extracted = safeExtractZipBytes(fileBytes, {
+        maxTotalUncompressedBytes: Math.max(maxUploadBytes, 20 * 1024 * 1024),
+      });
+      const entries = Object.entries(extracted).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      const results: Array<{ job_id: string; result: Record<string, unknown> | null }> = [];
+      for (const [relPath, entryBytes] of entries) {
+        const entryName = path.posix.basename(relPath);
+        if (!entryName || entryName.startsWith(".") || entryName === "__MACOSX") continue;
+        if (`/${relPath}/`.includes("/__MACOSX/")) continue;
+        const entryDocId = safeDocIdFromName(relPath, docIdPrefix);
+        const entryTitle = path.posix.parse(entryName).name || entryDocId;
+        const res = await ingestSinglePayload({
+          ctx,
+          docId: entryDocId,
+          title: entryTitle,
+          filename: entryName,
+          rawBytes: entryBytes,
+          category,
+          aclRoles: requestedRoles,
+          enforceCallerRoleSubset: true,
+        });
+        results.push(res);
+      }
+      if (results.length === 0) {
+        return reply.code(400).send({ error: "BAD_REQUEST", message: "ZIP archive contains no ingestible files." });
+      }
+      return reply.code(202).send({ archive: safeName, count: results.length, results });
+    }
+
+    const resolvedDocId = docIdPrefix ?? safeDocIdFromName(safeName);
+    const resolvedTitle = explicitTitle ?? (path.posix.parse(safeName).name || resolvedDocId);
+    const out = await ingestSinglePayload({
+      ctx,
+      docId: resolvedDocId,
+      title: resolvedTitle,
+      filename: safeName,
+      rawBytes: fileBytes,
+      category,
+      aclRoles: requestedRoles,
+      enforceCallerRoleSubset: true,
+    });
+    return reply.code(202).send(out);
   });
 
   app.delete("/v1/documents/:doc_id", async (request: FastifyRequest, reply: FastifyReply) => {
@@ -516,8 +711,21 @@ export function registerRestRoutes(
     if (!deleted) {
       return reply.code(404).send({ detail: "Document not found or access denied." });
     }
-    if (container.plugins.graph_or_tree_retriever instanceof LightweightGraphRAGRetriever) {
-      await container.plugins.graph_or_tree_retriever.removeDocument(ctx, doc_id);
+    if ((container.vector_index as unknown) !== (container.doc_store as unknown)) {
+      await container.vector_index.deleteDocumentChunks(ctx, doc_id);
+    }
+    await container.router.invalidateTenantAsync(ctx.tenant_id);
+    for (const aux of getAllAuxRetrievers(container.plugins)) {
+      const removable = aux as unknown as {
+        removeDocument?: (ctx: RequestContext, docId: string) => Promise<unknown>;
+      };
+      if (typeof removable.removeDocument === "function") {
+        try {
+          await removable.removeDocument(ctx, doc_id);
+        } catch {
+          // Best-effort aux cleanup
+        }
+      }
     }
     return { doc_id, deleted: true };
   });
@@ -616,5 +824,125 @@ export function registerRestRoutes(
       container.control_plane.restoreTool(body.tool_name);
     }
     return { shedded_tools: [...container.control_plane.shedded_tools].sort() };
+  });
+
+  app.get("/v1/admin/ingestion/dlq", async (request: FastifyRequest) => {
+    requireAdmin(request);
+    return { dlq: container.ingestion_worker.listDlq() };
+  });
+
+  app.post(
+    "/v1/admin/ingestion/dlq/:job_id/replay",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      requireAdmin(request);
+      container.control_plane.assertWriteAllowed();
+      const { job_id } = request.params as { job_id: string };
+      const res = await container.ingestion_worker.replayDlqJob(job_id);
+      if (res === null) {
+        return reply.code(404).send({ detail: "DLQ job not found." });
+      }
+      return res;
+    },
+  );
+
+  // ------------------------------------------------------------------
+  // Stage 7: Operational Flywheel, Telemetry, Diagnostics & Security Audit
+  // ------------------------------------------------------------------
+  app.post("/v1/feedback", async (request: FastifyRequest, reply: FastifyReply) => {
+    const ctx = getAuthCtx(request);
+    const body = FeedbackPayloadSchema.parse(request.body ?? {});
+    const trace = container.flywheel.getRunTrace(ctx.tenant_id, body.run_id);
+    if (trace === null || (trace.user_id !== ctx.user_id && !ctx.acl_roles.has("admin"))) {
+      return reply.code(404).send({ detail: "Run not found or access denied." });
+    }
+    const safeComment = (await container.pii_gateway.redactForHumanUi(body.comment)).redacted_text;
+    const diag =
+      body.signal_type !== "thumbs_up"
+        ? classifyFailureP01P12(trace as unknown as Record<string, unknown>)
+        : null;
+    const sig = container.flywheel.recordFeedback(
+      createFeedbackSignal({
+        tenant_id: ctx.tenant_id,
+        user_id: ctx.user_id,
+        run_id: body.run_id,
+        signal_type: body.signal_type,
+        question: trace.question,
+        comment: safeComment,
+        refusal_reason: trace.refusal_reason,
+        fault_code: diag?.code ?? null,
+      }),
+    );
+    return { recorded: true, signal: sig };
+  });
+
+  app.get("/v1/admin/telemetry", async (request: FastifyRequest) => {
+    const ctx = requireAdmin(request);
+    return container.telemetry.summary({ tenantId: ctx.tenant_id });
+  });
+
+  app.get(
+    "/v1/admin/runs/:run_id/diagnose",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const ctx = requireAdmin(request);
+      const { run_id } = request.params as { run_id: string };
+      const trace = container.flywheel.getRunTrace(ctx.tenant_id, run_id);
+      if (trace === null) {
+        return reply.code(404).send({ detail: "Run trace not found for tenant." });
+      }
+      const dlqDocIds = container.ingestion_worker
+        .listDlq()
+        .filter((j) => j.tenant_id === ctx.tenant_id)
+        .map((j) => j.doc_id);
+      const payload: Record<string, unknown> = {
+        ...(trace as unknown as Record<string, unknown>),
+        dlq_doc_ids: dlqDocIds,
+      };
+      const funnel = diagnoseLowRecallFunnel(payload);
+      const fault = classifyFailureP01P12(payload);
+      return {
+        run_id,
+        tenant_id: ctx.tenant_id,
+        funnel,
+        fault_matrix: fault,
+      };
+    },
+  );
+
+  app.get("/v1/admin/flywheel/blind-spots", async (request: FastifyRequest) => {
+    const ctx = requireAdmin(request);
+    const signals = container.flywheel.listFeedback(ctx.tenant_id);
+    const clusters = clusterKnowledgeBlindSpots(signals);
+    return {
+      tenant_id: ctx.tenant_id,
+      total_signals: signals.length,
+      clusters,
+    };
+  });
+
+  app.post("/v1/admin/audit", async (request: FastifyRequest) => {
+    const ctx = requireAdmin(request);
+    const q = (request.query ?? {}) as { limit?: string };
+    const limit = Math.max(1, Math.min(2000, Number.parseInt(q.limit ?? "200", 10) || 200));
+    const traces = container.flywheel.listRunTraces(ctx.tenant_id, { limit });
+    const auditRecords = traces.map((t) => ({
+      run_id: t.run_id,
+      tenant_id: t.tenant_id,
+      user_id: t.user_id,
+      exported_attributes: { route: t.route },
+      answer_preview: "",
+      cited_tenant_ids: t.cited_tenant_ids,
+      spent_usd: t.cost_usd_exact,
+      budget_limit_usd: "0.25",
+      citation_verified: t.citation_verified,
+      refused: t.refused,
+    }));
+    const report = runTwoStageSecurityAudit(auditRecords);
+    return {
+      tenant_id: ctx.tenant_id,
+      total_records_scanned: report.total_records_scanned,
+      passed: report.passed,
+      high_severity_count: report.highSeverityCount,
+      findings: report.findings,
+    };
   });
 }
