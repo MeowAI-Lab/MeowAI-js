@@ -58,9 +58,23 @@ describe("Wave 4 KB Plugins (Parsers, PG Schema, Wiki HTTP Bridge, GraphRAG & Pa
     expect(meta["page_count"]).toBe(3);
 
     const hybrid = new HybridDocumentParser();
-    await expect(
-      hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), { filename: "policy.docx" }),
-    ).rejects.toThrow(/DOCX_PARSER_UNAVAILABLE/);
+    let hasMammoth = false;
+    try {
+      const mammothPkg = "mammoth";
+      await import(mammothPkg);
+      hasMammoth = true;
+    } catch {
+      hasMammoth = false;
+    }
+    if (!hasMammoth) {
+      await expect(
+        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), { filename: "policy.docx" }),
+      ).rejects.toThrow(/DOCX_PARSER_UNAVAILABLE/);
+    } else {
+      await expect(
+        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), { filename: "policy.docx" }),
+      ).rejects.toThrow();
+    }
 
     await expect(
       new DoclingDocumentParser({ sidecarUrl: null }).parseBytes(Buffer.from("%PDF-1.4"), {
