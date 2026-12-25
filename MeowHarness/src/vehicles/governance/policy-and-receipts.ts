@@ -3,7 +3,16 @@
  */
 
 import crypto, { type KeyObject } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import {
+  CoreShellAstGuard,
+  ShellDecision,
+  StandardKillSwitchController,
+  StandardKillSwitchLevel,
+} from "@meowai/core";
 
 import {
   ApprovalRequiredError,
@@ -28,6 +37,7 @@ export enum KillSwitchLevel {
 }
 
 export class RuntimeControlPlane {
+  private readonly controller = new StandardKillSwitchController();
   public level: KillSwitchLevel = KillSwitchLevel.NORMAL;
   public reason = "";
   public readonly shed_tools = new Set<string>();
@@ -35,11 +45,40 @@ export class RuntimeControlPlane {
   public setLevel(level: KillSwitchLevel, options: { reason?: string } = {}): void {
     this.level = level;
     this.reason = options.reason ?? "";
+    const stdLevel =
+      level === KillSwitchLevel.GLOBAL_KILL
+        ? StandardKillSwitchLevel.GLOBAL_KILL
+        : level === KillSwitchLevel.HUMAN_FALLBACK
+          ? StandardKillSwitchLevel.DEGRADED_READ_ONLY
+          : level === KillSwitchLevel.TOOL_SHEDDING
+            ? StandardKillSwitchLevel.TOOL_SHEDDING
+            : StandardKillSwitchLevel.NORMAL;
+    this.controller.update({ level: stdLevel, reason: this.reason });
+  }
+
+  public applyStandard(
+    level: StandardKillSwitchLevel,
+    options: { reason?: string; updatedBy?: string } = {},
+  ): void {
+    this.controller.update({
+      level,
+      reason: options.reason ?? "",
+      updatedBy: options.updatedBy ?? "ops",
+    });
+    const mapped =
+      level === StandardKillSwitchLevel.GLOBAL_KILL
+        ? KillSwitchLevel.GLOBAL_KILL
+        : level === StandardKillSwitchLevel.DEGRADED_READ_ONLY
+          ? KillSwitchLevel.HUMAN_FALLBACK
+          : level === StandardKillSwitchLevel.TOOL_SHEDDING
+            ? KillSwitchLevel.TOOL_SHEDDING
+            : KillSwitchLevel.NORMAL;
+    this.level = mapped;
+    this.reason = this.controller.state.reason;
   }
 
   public restoreAll(): void {
-    this.level = KillSwitchLevel.NORMAL;
-    this.reason = "";
+    this.setLevel(KillSwitchLevel.NORMAL, { reason: "" });
     this.shed_tools.clear();
   }
 
@@ -349,9 +388,14 @@ function tokenTouchesProtectedPath(tok: string): boolean {
  */
 export class ShellAstGuard {
   public readonly allowed_prefixes: readonly string[];
+  private readonly coreGuard: CoreShellAstGuard;
 
   public constructor(options: { allowedPrefixes?: readonly string[] } = {}) {
     this.allowed_prefixes = [...(options.allowedPrefixes ?? [])];
+    this.coreGuard = new CoreShellAstGuard({
+      allowedReadPrefixes: this.allowed_prefixes.length > 0 ? this.allowed_prefixes : undefined,
+      denyNetworkTools: false,
+    });
   }
 
   private splitCompound(cmd: string): string[] {
@@ -428,6 +472,21 @@ export class ShellAstGuard {
         action: PolicyAction.DENY,
         rule_id: "SHELL_REDIRECT_DENY",
         reason: "Redirect forbidden.",
+        bypass_immune: true,
+      });
+    }
+
+    const coreEval = this.coreGuard.evaluate(command);
+    if (
+      coreEval.decision === ShellDecision.DENY &&
+      (coreEval.reason.startsWith("DESTRUCTIVE_GIT_") ||
+        coreEval.reason === "RG_PREPROCESSOR_EXEC" ||
+        coreEval.reason.startsWith("NESTED_SHELL_EXEC_"))
+    ) {
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: coreEval.reason,
+        reason: `CoreShellAstGuard denied destructive command (${coreEval.reason}).`,
         bypass_immune: true,
       });
     }
@@ -1030,15 +1089,73 @@ export class DualAuthorityReceiptVerifier {
   public readonly expected_policy_version: string;
   private readonly clock: ClockPort;
   private readonly consumed = new Set<string>();
+  private db: DatabaseSync | null = null;
 
   public constructor(options: {
     registry: PinnedKeyRegistry;
     expectedPolicyVersion?: string;
     clock?: ClockPort | null;
+    sqlitePath?: string | null;
   }) {
     this.registry = options.registry;
     this.expected_policy_version = options.expectedPolicyVersion ?? "1.0";
     this.clock = options.clock ?? new SystemClock();
+    if (options.sqlitePath) {
+      if (options.sqlitePath !== ":memory:") {
+        fs.mkdirSync(path.dirname(path.resolve(options.sqlitePath)), { recursive: true });
+      }
+      this.db = new DatabaseSync(options.sqlitePath);
+      this.db.exec(`
+        PRAGMA busy_timeout = 5000;
+        CREATE TABLE IF NOT EXISTS consumed_receipt_keys (
+          idempotency_key TEXT PRIMARY KEY,
+          action_digest TEXT NOT NULL,
+          consumed_at_utc TEXT NOT NULL
+        );
+      `);
+    }
+  }
+
+  public close(): void {
+    if (this.db !== null) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  public [Symbol.dispose](): void {
+    this.close();
+  }
+
+  private hasConsumedKey(key: string): boolean {
+    if (this.consumed.has(key)) return true;
+    if (this.db !== null) {
+      const row = this.db
+        .prepare("SELECT 1 FROM consumed_receipt_keys WHERE idempotency_key = ?")
+        .get(key);
+      if (row) {
+        this.consumed.add(key);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private markConsumedKey(key: string, digest: string): void {
+    this.consumed.add(key);
+    if (this.db !== null) {
+      try {
+        this.db
+          .prepare(
+            "INSERT INTO consumed_receipt_keys(idempotency_key, action_digest, consumed_at_utc) VALUES (?, ?, ?)",
+          )
+          .run(key, digest, this.clock.nowUtc().toISOString());
+      } catch {
+        throw new ReceiptVerificationError("Receipt replay blocked (durable ledger)", {
+          errorCode: "REPLAY",
+        });
+      }
+    }
   }
 
   private verifyOne(
@@ -1101,11 +1218,11 @@ export class DualAuthorityReceiptVerifier {
         errorCode: "IDEM_MISMATCH",
       });
     }
-    if (this.consumed.has(options.action.idempotency_key)) {
+    if (this.hasConsumedKey(options.action.idempotency_key)) {
       throw new ReceiptVerificationError("Receipt replay blocked", { errorCode: "REPLAY" });
     }
     if (options.consume !== false) {
-      this.consumed.add(options.action.idempotency_key);
+      this.markConsumedKey(options.action.idempotency_key, digest);
     }
   }
 }

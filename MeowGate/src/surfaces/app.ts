@@ -7,6 +7,7 @@ import {
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   resolveAllowedHosts,
   verifySignedBearerToken,
   writeWebResponseToFastify,
@@ -31,6 +32,7 @@ export interface CreateAppOptions {
   metricsBearerToken?: string | null;
   environment?: string | null;
   rateLimitRpm?: number | null;
+  redisUrl?: string | null;
   maxBodyBytes?: number;
 }
 
@@ -123,7 +125,7 @@ export function createApp(
   app.decorate("sidecar", sc);
   app.decorate("mcpServer", mcpServer);
 
-  // Pre-body Content-Length OOM DoS guard + DNS-Rebinding host check (fail-closed on empty allowlist;
+  // DNS-Rebinding host check (fail-closed on empty allowlist;
   // exempts GET /healthz & GET /readyz for Kubernetes kubelet Pod-IP probes).
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const reqPath = request.url.split("?")[0] ?? "/";
@@ -137,14 +139,11 @@ export function createApp(
           .send({ detail: `Host '${hostHdr ?? "<empty>"}' blocked (DNS rebinding guard).` });
       }
     }
-    const rawLen = request.headers["content-length"];
-    if (typeof rawLen === "string" && /^\d+$/.test(rawLen) && Number(rawLen) > maxBodyBytes) {
-      return reply.code(413).send({
-        detail: `Payload exceeds Pre-Body limit (${maxBodyBytes} bytes).`,
-      });
-    }
     return undefined;
   });
+
+  // Streaming body cap defending against both Content-Length and chunked OOM DoS (HTTP 413).
+  registerStreamingBodyLimitHook(app, { maxBodyBytes });
 
   // Expose Mcp-Method / Mcp-Name echo headers for gateway observability/rate-limiting (2026-07-28 spec)
   app.addHook("onSend", async (request: FastifyRequest, reply: FastifyReply, payload) => {
@@ -164,6 +163,7 @@ export function createApp(
   installStandardHttpGovernance(app, {
     serviceName: "MeowGate",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
+    redisUrl: options.redisUrl ?? process.env["MEOWGATE_REDIS_URL"] ?? null,
     metricsBearerToken: options.metricsBearerToken,
     environment: resolvedEnv,
     killSwitchProvider: () => sc.kill_switch.level,

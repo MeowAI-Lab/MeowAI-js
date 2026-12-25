@@ -60,8 +60,8 @@ export class UnifiedModelRouter {
     frozenToolNames: readonly string[];
     rpmShardBucket?: number;
   }): string {
-    const sortedTools = [...params.frozenToolNames].sort();
-    const canonical = `${params.orgId}|${params.systemPrefix}|${sortedTools.join(",")}`;
+    // Preserve exact tool declaration order so KV-cache prefix order drift is surfaced instead of hidden!
+    const canonical = `${params.orgId}|${params.systemPrefix}|${params.frozenToolNames.join(",")}`;
     const digest = crypto.createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 20);
     const shard = ((params.rpmShardBucket ?? 0) % 4 + 4) % 4;
     return `pck_${digest}_s${shard}`;

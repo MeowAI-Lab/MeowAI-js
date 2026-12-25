@@ -280,6 +280,7 @@ export interface JudgeVerdict {
   readonly prompt_injection_detected: boolean;
   readonly contested: boolean;
   readonly stop_block_cap_reached: boolean;
+  readonly reward_valid?: boolean;
 }
 
 export interface BatchItemRequest {

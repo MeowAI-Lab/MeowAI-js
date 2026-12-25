@@ -12,6 +12,7 @@ import {
   createToolCall,
   createToolResult,
 } from "../domain/models.js";
+import { InterruptSignal } from "../graph/hitl.js";
 import {
   type ModelRequest,
   type RunContext,
@@ -409,7 +410,7 @@ export class CapabilityBus {
     try {
       result = await chain(ctx, req);
     } catch (err) {
-      if (err instanceof MeowFlowError) {
+      if (err instanceof MeowFlowError || err instanceof InterruptSignal) {
         throw err;
       }
       const errName = err instanceof Error ? err.name : "Error";

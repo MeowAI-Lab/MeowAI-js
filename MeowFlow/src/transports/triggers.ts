@@ -343,20 +343,70 @@ export interface StreamMessage {
   readonly event_id: string;
   readonly payload: Record<string, unknown>;
   attempts: number;
+  readonly redis_entry_id?: string;
+}
+
+export interface RedisStreamsClientLike {
+  xadd(stream: string, id: string, ...args: string[]): Promise<string>;
+  xgroup?(...args: string[]): Promise<unknown>;
+  xreadgroup?(...args: unknown[]): Promise<unknown>;
+  xack(stream: string, group: string, ...ids: string[]): Promise<number>;
+  quit?(): Promise<unknown>;
 }
 
 export class DurableStreamQueue {
   public readonly max_delivery_attempts: number;
+  public readonly stream_key: string;
+  public readonly dlq_stream_key: string;
+  public readonly consumer_group: string;
+  public readonly consumer_name: string;
   private readonly maxRetained: number;
   private readonly seenEventIds = new Set<string>();
   private readonly pending: StreamMessage[] = [];
   private readonly inFlight = new Map<string, StreamMessage>();
+  private redisClient: RedisStreamsClientLike | null;
+  private readonly redisUrl: string | null;
   public readonly acked_ids: string[] = [];
   public readonly dlq: StreamMessage[] = [];
 
-  public constructor(options: { maxDeliveryAttempts?: number; maxRetained?: number } = {}) {
+  public constructor(
+    options: {
+      maxDeliveryAttempts?: number;
+      maxRetained?: number;
+      redisClient?: RedisStreamsClientLike | null;
+      redisUrl?: string | null;
+      streamKey?: string;
+      dlqStreamKey?: string;
+      consumerGroup?: string;
+      consumerName?: string;
+    } = {},
+  ) {
     this.max_delivery_attempts = options.maxDeliveryAttempts ?? 3;
     this.maxRetained = Math.max(64, options.maxRetained ?? 10_000);
+    this.redisClient = options.redisClient ?? null;
+    this.redisUrl = options.redisUrl ?? null;
+    this.stream_key = options.streamKey ?? "meowflow:events";
+    this.dlq_stream_key = options.dlqStreamKey ?? `${this.stream_key}:dlq`;
+    this.consumer_group = options.consumerGroup ?? "meowflow_workers";
+    this.consumer_name = options.consumerName ?? "worker_1";
+  }
+
+  private async resolveRedisClient(): Promise<RedisStreamsClientLike | null> {
+    if (this.redisClient !== null) return this.redisClient;
+    if (!this.redisUrl) return null;
+    try {
+      const modName = "ioredis";
+      const mod = (await import(modName)) as {
+        default?: new (url: string) => RedisStreamsClientLike;
+        Redis?: new (url: string) => RedisStreamsClientLike;
+      };
+      const Ctor = mod.default ?? mod.Redis;
+      if (!Ctor) return null;
+      this.redisClient = new Ctor(this.redisUrl);
+      return this.redisClient;
+    } catch {
+      return null;
+    }
   }
 
   public publish(options: { eventId: string; payload: Record<string, unknown> }): boolean {
@@ -374,10 +424,71 @@ export class DurableStreamQueue {
     return true;
   }
 
+  public async publishAsync(options: {
+    eventId: string;
+    payload: Record<string, unknown>;
+  }): Promise<boolean> {
+    const added = this.publish(options);
+    if (!added) return false;
+    const redis = await this.resolveRedisClient();
+    if (redis !== null) {
+      await redis.xadd(
+        this.stream_key,
+        "*",
+        "event_id",
+        options.eventId,
+        "payload",
+        JSON.stringify(options.payload),
+      );
+    }
+    return true;
+  }
+
   public readNext(): StreamMessage | null {
     const msg = this.pending.shift();
     if (!msg) return null;
     msg.attempts += 1;
+    this.inFlight.set(msg.event_id, msg);
+    return msg;
+  }
+
+  public async readNextAsync(): Promise<StreamMessage | null> {
+    const localMsg = this.readNext();
+    if (localMsg !== null) return localMsg;
+    const redis = await this.resolveRedisClient();
+    if (redis === null || typeof redis.xreadgroup !== "function") return null;
+    const res = (await redis.xreadgroup(
+      "GROUP",
+      this.consumer_group,
+      this.consumer_name,
+      "COUNT",
+      1,
+      "STREAMS",
+      this.stream_key,
+      ">",
+    )) as Array<[string, Array<[string, string[]]>]> | null;
+    if (!Array.isArray(res) || res.length === 0) return null;
+    const entries = res[0]?.[1];
+    if (!Array.isArray(entries) || entries.length === 0) return null;
+    const [entryId, fields] = entries[0]!;
+    let eventId = entryId;
+    let payload: Record<string, unknown> = {};
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      if (fields[i] === "event_id") eventId = fields[i + 1]!;
+      if (fields[i] === "payload") {
+        try {
+          payload = JSON.parse(fields[i + 1]!) as Record<string, unknown>;
+        } catch {
+          payload = { raw: fields[i + 1]! };
+        }
+      }
+    }
+    const msg: StreamMessage = {
+      event_id: eventId,
+      payload,
+      attempts: 1,
+      redis_entry_id: entryId,
+    };
     this.inFlight.set(msg.event_id, msg);
     return msg;
   }
@@ -388,6 +499,15 @@ export class DurableStreamQueue {
         this.acked_ids.shift();
       }
       this.acked_ids.push(eventId);
+    }
+  }
+
+  public async ackAsync(eventId: string): Promise<void> {
+    const msg = this.inFlight.get(eventId);
+    this.ack(eventId);
+    const redis = await this.resolveRedisClient();
+    if (redis !== null && msg?.redis_entry_id) {
+      await redis.xack(this.stream_key, this.consumer_group, msg.redis_entry_id);
     }
   }
 
@@ -404,6 +524,30 @@ export class DurableStreamQueue {
     }
     this.pending.push(msg);
     return false;
+  }
+
+  public async nackAsync(eventId: string): Promise<boolean> {
+    const msg = this.inFlight.get(eventId);
+    const movedToDlq = this.nack(eventId);
+    if (movedToDlq && msg) {
+      const redis = await this.resolveRedisClient();
+      if (redis !== null) {
+        await redis.xadd(
+          this.dlq_stream_key,
+          "*",
+          "event_id",
+          msg.event_id,
+          "attempts",
+          String(msg.attempts),
+          "payload",
+          JSON.stringify(msg.payload),
+        );
+        if (msg.redis_entry_id) {
+          await redis.xack(this.stream_key, this.consumer_group, msg.redis_entry_id);
+        }
+      }
+    }
+    return movedToDlq;
   }
 }
 

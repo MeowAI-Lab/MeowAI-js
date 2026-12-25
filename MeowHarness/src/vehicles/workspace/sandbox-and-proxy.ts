@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import vm from "node:vm";
 import zlib from "node:zlib";
 
 import {
@@ -452,6 +453,26 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       stderr: res.stderr,
     };
   }
+
+  public async exportArtifact(
+    relPath: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Uint8Array> {
+    const resolved = assertPathContained(this.rootDir, relPath);
+    const maxBytes = Math.max(1024, options.maxBytes ?? 5 * 1024 * 1024);
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new PolicyDeniedError(`Artifact '${relPath}' must be a regular non-symlink file.`, {
+        ruleId: "ARTIFACT_INVALID_FILE",
+      });
+    }
+    if (st.size > maxBytes) {
+      throw new PolicyDeniedError(`Artifact '${relPath}' exceeds ${maxBytes} bytes.`, {
+        ruleId: "ARTIFACT_TOO_LARGE",
+      });
+    }
+    return new Uint8Array(fs.readFileSync(resolved));
+  }
 }
 
 /**
@@ -851,6 +872,243 @@ export class InProcessPTCSandbox {
       steps_executed: results.length,
       reduced_output: options.reducer(results),
     };
+  }
+}
+
+export type CloudSandboxProviderName = "e2b" | "modal" | "daytona";
+
+/**
+ * L3 Cloud Sandbox Adapter (E2B / Modal / Daytona) supporting SandboxRuntimeProtocol + exportArtifact
+ * + crash-safe PendingStartJournal. Fails closed when neither remote API endpoint nor test runner is configured.
+ */
+export class CloudSandboxAdapter implements SandboxRuntimeProtocol {
+  public readonly provider: CloudSandboxProviderName;
+  public readonly sandbox_id: string;
+  public readonly endpoint: string | null;
+  private readonly apiKey: string | null;
+  private readonly journal: PendingStartJournal | null;
+  private readonly runner: SandboxExecRunner | null;
+  private readonly artifactFetcher:
+    | ((filePath: string, maxBytes: number) => Promise<Uint8Array>)
+    | null;
+  private closed = false;
+  private steps = 0;
+
+  public constructor(options: {
+    provider?: CloudSandboxProviderName;
+    sandboxId?: string;
+    endpoint?: string | null;
+    apiKey?: string | null;
+    journal?: PendingStartJournal | null;
+    runner?: SandboxExecRunner | null;
+    artifactFetcher?: ((filePath: string, maxBytes: number) => Promise<Uint8Array>) | null;
+  } = {}) {
+    this.provider = options.provider ?? "e2b";
+    this.sandbox_id = assertSafeStorageId(
+      options.sandboxId ?? `${this.provider}_${crypto.randomBytes(4).toString("hex")}`,
+      "sandbox_id",
+    );
+    this.endpoint = options.endpoint ?? null;
+    this.apiKey = options.apiKey ?? null;
+    this.journal = options.journal ?? null;
+    this.runner = options.runner ?? null;
+    this.artifactFetcher = options.artifactFetcher ?? null;
+  }
+
+  public get backend_name(): string {
+    return `cloud_${this.provider}`;
+  }
+
+  public async reset(): Promise<Record<string, unknown>> {
+    this.closed = false;
+    this.steps = 0;
+    if (this.journal !== null) {
+      await this.journal.record(this.sandbox_id, { backend: this.backend_name });
+    }
+    return { backend: this.backend_name, sandbox_id: this.sandbox_id, status: "ready" };
+  }
+
+  public async step(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.closed) throw new Error("CloudSandboxAdapter closed");
+    this.steps += 1;
+    return { ok: true, step: this.steps, sandbox_id: this.sandbox_id, action };
+  }
+
+  public async state(): Promise<Record<string, unknown>> {
+    return {
+      backend: this.backend_name,
+      sandbox_id: this.sandbox_id,
+      closed: this.closed,
+      steps: this.steps,
+    };
+  }
+
+  public async close(): Promise<void> {
+    this.closed = true;
+    if (this.journal !== null) {
+      await this.journal.clear(this.sandbox_id);
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  public async execShell(
+    argv: readonly string[],
+    options: { cwd?: string; timeoutSeconds?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    if (this.closed) throw new Error("CloudSandboxAdapter closed");
+    const env = buildMinimalSandboxEnv();
+    const timeoutSeconds = options.timeoutSeconds ?? 30.0;
+    if (this.runner !== null) {
+      return await this.runner(argv, env, timeoutSeconds);
+    }
+    if (this.endpoint && this.apiKey) {
+      const resp = await fetch(`${this.endpoint.replace(/\/+$/, "")}/v1/sandboxes/${this.sandbox_id}/exec`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify({ argv: [...argv], cwd: options.cwd ?? "/workspace", timeout_seconds: timeoutSeconds }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(Math.max(500, Math.round(timeoutSeconds * 1000))),
+      });
+      if (!resp.ok) {
+        throw new PolicyDeniedError(
+          `CloudSandboxAdapter(${this.provider}) HTTP ${resp.status}`,
+          { ruleId: "CLOUD_SANDBOX_HTTP_ERROR" },
+        );
+      }
+      return (await resp.json()) as Record<string, unknown>;
+    }
+    throw new PolicyDeniedError(
+      `CloudSandboxAdapter(${this.provider}) requires configured endpoint+apiKey or runner; refusing simulated execution.`,
+      { ruleId: "CLOUD_SANDBOX_UNCONFIGURED" },
+    );
+  }
+
+  public async exportArtifact(
+    filePath: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Uint8Array> {
+    const maxBytes = Math.max(1024, options.maxBytes ?? 5 * 1024 * 1024);
+    if (this.artifactFetcher !== null) {
+      const bytes = await this.artifactFetcher(filePath, maxBytes);
+      if (bytes.byteLength > maxBytes) {
+        throw new PolicyDeniedError(`Artifact '${filePath}' exceeds ${maxBytes} bytes.`, {
+          ruleId: "ARTIFACT_TOO_LARGE",
+        });
+      }
+      return bytes;
+    }
+    throw new PolicyDeniedError(
+      `CloudSandboxAdapter(${this.provider}) artifact export unavailable without active remote backend.`,
+      { ruleId: "CLOUD_SANDBOX_ARTIFACT_UNAVAILABLE" },
+    );
+  }
+}
+
+const FORBIDDEN_CODEACT_TOKENS_RE =
+  /\b(?:process|require|import|eval|Function|globalThis|global|Buffer|child_process|fs|constructor|__proto__|prototype)\b/;
+
+/**
+ * In-process SDK-ONLY Restricted CodeAct Runner (NEVER exposed via HTTP or MCP).
+ * Executes short JavaScript expressions/async blocks inside a stripped `node:vm` context
+ * where every tool invocation routes 100% through the unified `GovernanceExecFn` spine.
+ */
+export class RestrictedCodeActRunner {
+  private readonly tools = new Map<string, ToolProtocol>();
+  private readonly governedExecutor: GovernanceExecFn;
+  private readonly timeoutMs: number;
+  private readonly maxCalls: number;
+
+  public constructor(options: {
+    tools: readonly ToolProtocol[];
+    governedExecutor: GovernanceExecFn;
+    timeoutMs?: number;
+    maxCalls?: number;
+  }) {
+    for (const t of options.tools) {
+      this.tools.set(t.spec.name, t);
+    }
+    this.governedExecutor = options.governedExecutor;
+    this.timeoutMs = Math.max(50, Math.min(options.timeoutMs ?? 2_000, 10_000));
+    this.maxCalls = Math.max(1, Math.min(options.maxCalls ?? 16, 64));
+  }
+
+  public async execute(options: {
+    code: string;
+    principal: Principal;
+    inputs?: Record<string, unknown>;
+  }): Promise<{ ok: boolean; result: unknown; tool_calls_executed: number }> {
+    if (FORBIDDEN_CODEACT_TOKENS_RE.test(options.code)) {
+      throw new PolicyDeniedError(
+        "RestrictedCodeActRunner blocked forbidden host/reflection identifier.",
+        { ruleId: "CODEACT_FORBIDDEN_TOKEN" },
+      );
+    }
+    let callCount = 0;
+    const callTool = async (
+      toolName: string,
+      args: Record<string, unknown> = {},
+    ): Promise<Record<string, unknown>> => {
+      callCount += 1;
+      if (callCount > this.maxCalls) {
+        throw new PolicyDeniedError(`CodeAct tool call limit (${this.maxCalls}) exceeded.`, {
+          ruleId: "CODEACT_CALL_LIMIT",
+        });
+      }
+      const tool = this.tools.get(toolName);
+      if (!tool) {
+        throw new PolicyDeniedError(`Unknown CodeAct tool '${toolName}'.`, {
+          ruleId: "CODEACT_UNKNOWN_TOOL",
+        });
+      }
+      const res = await this.governedExecutor(
+        createToolCall({ call_id: `codeact_${callCount}`, name: toolName, arguments: { ...args } }),
+        tool,
+        options.principal,
+        "ptc",
+        null,
+      );
+      return res.envelope.toJSON();
+    };
+
+    const sandboxObj = Object.create(null) as Record<string, unknown>;
+    sandboxObj["callTool"] = callTool;
+    sandboxObj["inputs"] = Object.freeze(structuredClone(options.inputs ?? {}));
+    sandboxObj["JSON"] = JSON;
+    sandboxObj["Math"] = Math;
+    sandboxObj["Object"] = Object;
+    sandboxObj["Array"] = Array;
+    sandboxObj["Number"] = Number;
+    sandboxObj["String"] = String;
+    sandboxObj["Boolean"] = Boolean;
+    const ctx = vm.createContext(sandboxObj, {
+      codeGeneration: { strings: false, wasm: false },
+    });
+    const script = new vm.Script(`(async () => {\n${options.code}\n})()`);
+    const executionPromise = script.runInContext(ctx, { timeout: this.timeoutMs }) as Promise<unknown>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const value = await Promise.race([
+        executionPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new PolicyDeniedError(`CodeAct timed out after ${this.timeoutMs}ms.`, {
+                ruleId: "CODEACT_TIMEOUT",
+              }),
+            );
+          }, this.timeoutMs);
+        }),
+      ]);
+      return { ok: true, result: value, tool_calls_executed: callCount };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }
 

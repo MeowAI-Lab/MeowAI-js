@@ -253,6 +253,63 @@ export function parseOrgAndTraceHeaders(
   };
 }
 
+export function sseResponseHeaders(): Record<string, string> {
+  return {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  };
+}
+
+export function formatSseHeartbeat(): string {
+  return ": ping\n\n";
+}
+
+/**
+ * Pure-Fastify streaming request-body byte cap defending against both Content-Length and
+ * Transfer-Encoding: chunked payload DoS with guaranteed HTTP 413 response.
+ */
+export function registerStreamingBodyLimitHook(
+  app: FastifyInstance,
+  options: { maxBodyBytes?: number } = {},
+): void {
+  const maxBodyBytes = Math.max(1024, Math.trunc(options.maxBodyBytes ?? 2 * 1024 * 1024));
+  const payload = {
+    code: "PAYLOAD_TOO_LARGE",
+    message: `Request body exceeded limit (${maxBodyBytes} bytes)`,
+    retryable: false,
+  };
+
+  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const rawLen = request.headers["content-length"];
+    if (typeof rawLen === "string" && /^\d+$/.test(rawLen.trim())) {
+      if (Number.parseInt(rawLen.trim(), 10) > maxBodyBytes) {
+        reply.code(413).send(payload);
+        return reply;
+      }
+    }
+    return undefined;
+  });
+
+  app.addHook("preParsing", async (request: FastifyRequest, reply: FastifyReply, stream) => {
+    let seen = 0;
+    stream.on("data", (chunk: Buffer | string) => {
+      seen += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+      if (seen > maxBodyBytes) {
+        const err = Object.assign(new Error(payload.message), {
+          statusCode: 413,
+          code: "FST_ERR_CTP_BODY_TOO_LARGE",
+        });
+        stream.destroy(err);
+      }
+    });
+    void request;
+    void reply;
+    return stream;
+  });
+}
+
 export function mountStandardOpsRoutes(
   app: FastifyInstance,
   options: {

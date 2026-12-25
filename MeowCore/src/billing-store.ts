@@ -108,6 +108,20 @@ export class SqliteTeamFinOpsStore {
       );
       CREATE INDEX IF NOT EXISTS idx_finops_org_team
           ON finops_ledger_entries(org_id, team_id);
+      CREATE TABLE IF NOT EXISTS finops_reservations (
+          reservation_id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL,
+          team_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          reserved_num TEXT NOT NULL,
+          reserved_den TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'held',
+          reason TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_finops_res_org_team
+          ON finops_reservations(org_id, team_id, status);
     `);
     ensureSqliteSchemaVersion(this.db, {
       component: "meowcore_finops",
@@ -301,6 +315,111 @@ export class SqliteTeamFinOpsStore {
       }
       throw err;
     }
+  }
+
+  public getTeamHeld(orgId: string, teamId: string): Rational {
+    const rows = this.db
+      .prepare(
+        "SELECT reserved_num, reserved_den FROM finops_reservations WHERE org_id = ? AND team_id = ? AND status IN ('held', 'locked_fail_closed')",
+      )
+      .all(orgId, teamId) as Array<{ reserved_num: string; reserved_den: string }>;
+    let sum = Rational.ZERO;
+    for (const r of rows) {
+      sum = sum.add(Rational.of(BigInt(r.reserved_num), BigInt(r.reserved_den)));
+    }
+    return sum;
+  }
+
+  public reserveBudget(params: {
+    orgId: string;
+    teamId: string;
+    modelId: string;
+    worstCaseUsd: Rational;
+    reservationId?: string;
+  }): { reservation_id: string; reserved_usd: Rational; status: "held" } {
+    const rid = params.reservationId || `res_${crypto.randomBytes(6).toString("hex")}`;
+    const now = utcNowIso();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const pol = this.getTeamBudget(params.orgId, params.teamId);
+      if (pol) {
+        const committed = this.getTeamSpend(params.orgId, params.teamId);
+        const held = this.getTeamHeld(params.orgId, params.teamId);
+        const projected = committed.add(held).add(params.worstCaseUsd);
+        if (projected.gt(pol.monthly_hard_cap_usd)) {
+          throw new BudgetExceededError(
+            `TEAM_RESERVATION_BLOCKED:${params.orgId}/${params.teamId} projected=$${projected.toNumber().toFixed(4)} > cap=$${pol.monthly_hard_cap_usd.toNumber().toFixed(4)}`,
+          );
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO finops_reservations (reservation_id, org_id, team_id, model_id, reserved_num, reserved_den, status, reason, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'held', '', ?, ?)`,
+        )
+        .run(
+          rid,
+          params.orgId,
+          params.teamId,
+          params.modelId,
+          params.worstCaseUsd.numerator.toString(),
+          params.worstCaseUsd.denominator.toString(),
+          now,
+          now,
+        );
+      this.db.exec("COMMIT");
+      return { reservation_id: rid, reserved_usd: params.worstCaseUsd, status: "held" };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  public commitReservation(params: {
+    reservationId: string;
+    attribution: BillingAttribution;
+    inputUncachedTokens: number;
+    cacheWriteTokens?: number;
+    cacheReadTokens?: number;
+    outputTokens?: number;
+    reasoningTokens?: number;
+  }): LedgerEntry | null {
+    const row = this.db
+      .prepare("SELECT status FROM finops_reservations WHERE reservation_id = ?")
+      .get(params.reservationId) as { status: string } | undefined;
+    if (!row) {
+      throw new Error(`UNKNOWN_RESERVATION:${params.reservationId}`);
+    }
+    if (row.status !== "held") {
+      return null;
+    }
+    const [entry] = this.recordLlmUsage({
+      attribution: params.attribution,
+      inputUncachedTokens: params.inputUncachedTokens,
+      cacheWriteTokens: params.cacheWriteTokens,
+      cacheReadTokens: params.cacheReadTokens,
+      outputTokens: params.outputTokens,
+      reasoningTokens: params.reasoningTokens,
+      dedupToken: `res_commit_${params.reservationId}`,
+      enforceBudget: false,
+    });
+    this.db
+      .prepare("UPDATE finops_reservations SET status = 'committed', updated_at = ? WHERE reservation_id = ?")
+      .run(utcNowIso(), params.reservationId);
+    return entry;
+  }
+
+  public lockReservationFailClosed(reservationId: string, reason = "upstream_timeout"): boolean {
+    const res = this.db
+      .prepare(
+        "UPDATE finops_reservations SET status = 'locked_fail_closed', reason = ?, updated_at = ? WHERE reservation_id = ? AND status = 'held'",
+      )
+      .run(reason, utcNowIso(), reservationId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   public chargebackReport(options: { orgId?: string | null } = {}): Record<string, unknown> {

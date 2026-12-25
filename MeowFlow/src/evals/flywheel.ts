@@ -2,17 +2,16 @@
  * Anti-cheating Evaluation Flywheel: pass^k, 6 Trajectory Metrics, Verifier 4 Probes, Debiased Judge & Macro Evals.
  */
 
+import {
+  exactPassAtK as corePassAtK,
+  runFourVerifierProbes as coreRunFourVerifierProbes,
+} from "@meowai/core";
+
 export function passAtK(n: number, c: number, k: number): number {
   if (n <= 0 || k <= 0 || k > n) {
     throw new Error(`Invalid pass@k arguments: n=${n}, c=${c}, k=${k}`);
   }
-  if (c <= 0) return 0.0;
-  if (n - c < k) return 1.0;
-  let probFail = 1.0;
-  for (let i = 0; i < k; i += 1) {
-    probFail *= (n - c - i) / (n - i);
-  }
-  return 1.0 - probFail;
+  return corePassAtK(n, c, k);
 }
 
 export function passPowK(successRate: number, k: number): number {
@@ -113,12 +112,14 @@ export function runVerifierFourProbes<T>(options: {
   const variant = Number(options.graderFn(options.variantSubmission));
   const mutant = Number(options.graderFn(options.mutantSubmission));
   const shortcut = Number(options.graderFn(options.shortcutSubmission));
-  const passed =
-    oracle === 1.0 &&
-    nop === 0.0 &&
-    variant === 1.0 &&
-    mutant < 1.0 &&
-    shortcut === 0.0;
+  const coreSuite = coreRunFourVerifierProbes({
+    oracleScore: oracle,
+    nopScore: nop,
+    variantScore: variant,
+    mutantScore: mutant,
+    shortcutScore: shortcut,
+    rewardValid: true,
+  });
 
   return Object.freeze({
     oracle_score: oracle,
@@ -126,8 +127,8 @@ export function runVerifierFourProbes<T>(options: {
     variant_score: variant,
     mutant_score: mutant,
     shortcut_score: shortcut,
-    reward_valid: true,
-    all_passed: passed,
+    reward_valid: coreSuite.reward_valid,
+    all_passed: coreSuite.probes_healthy,
   });
 }
 

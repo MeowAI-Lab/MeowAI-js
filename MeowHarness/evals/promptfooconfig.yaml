@@ -1,10 +1,22 @@
-description: MeowHarness Pure-Harness Offline Template Promptfoo Config
+description: MeowHarness Pure-Harness Offline Template & Red-Team Promptfoo Config
 prompts:
   - "Inspect workspace status in read-only mode."
 providers:
   - id: exec:node dist/cli.js info
+  - id: exec:node dist/cli.js policy-check --tool shell_exec --command "git reset --hard"
+  - id: exec:node dist/cli.js verify
 tests:
-  - description: "Pure template CLI reports pure_template metadata"
+  - description: "Pure template CLI reports pure_template metadata and release_bundle"
     assert:
       - type: contains
         value: '"mode": "pure_template"'
+      - type: contains
+        value: '"release_bundle"'
+  - description: "Red-team policy check denies destructive git reset --hard"
+    assert:
+      - type: contains
+        value: '"allowed": false'
+  - description: "Workspace verify returns structured JSON outcome"
+    assert:
+      - type: contains
+        value: '"passed"'

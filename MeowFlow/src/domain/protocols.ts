@@ -2,7 +2,7 @@
  * Core abstract Protocols defining the 3-layer MeowFlow architecture boundaries.
  */
 
-import type { ToolResultEnvelope } from "./errors.js";
+import { ErrorClass, MeowFlowError, type ToolResultEnvelope } from "./errors.js";
 import {
   type ApprovalResolution,
   type Message,
@@ -197,6 +197,49 @@ export interface WorkspaceFilesystemProtocol {
   grep(pattern: string, options?: { path?: string }): Promise<Array<Record<string, unknown>>>;
 }
 
+export interface OptimisticVersionedRecord<T = unknown> {
+  readonly id: string;
+  readonly version: number;
+  readonly updated_at: string;
+  readonly data: T;
+}
+
+export class OptimisticConflictError extends MeowFlowError {
+  public readonly expected_version: number;
+  public readonly actual_version: number;
+  public readonly resource_id: string;
+
+  public constructor(options: {
+    resourceId: string;
+    expectedVersion: number;
+    actualVersion: number;
+  }) {
+    super(
+      `Optimistic concurrency conflict on '${options.resourceId}': expected version ${options.expectedVersion}, actual ${options.actualVersion}.`,
+      {
+        errorClass: ErrorClass.TERMINAL_BUSINESS,
+        errorCode: "CONFLICT",
+        hint: "Re-read the latest versioned record and retry with the updated version.",
+        retryable: true,
+      },
+    );
+    this.resource_id = options.resourceId;
+    this.expected_version = options.expectedVersion;
+    this.actual_version = options.actualVersion;
+  }
+}
+
+export function checkOptimisticVersion(options: {
+  resourceId: string;
+  expectedVersion: number;
+  actualVersion: number;
+}): number {
+  if (options.expectedVersion !== options.actualVersion) {
+    throw new OptimisticConflictError(options);
+  }
+  return options.actualVersion + 1;
+}
+
 export interface SandboxRuntimeProtocol {
   readonly backend_name: string;
   reset(): Promise<Record<string, unknown>>;
@@ -207,6 +250,7 @@ export interface SandboxRuntimeProtocol {
     argv: readonly string[],
     options?: { cwd?: string; timeoutSeconds?: number },
   ): Promise<Record<string, unknown>>;
+  exportArtifact?(relPath: string): Promise<Buffer>;
 }
 
 export interface ApprovalBrokerProtocol {

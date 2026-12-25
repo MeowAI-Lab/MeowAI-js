@@ -391,6 +391,14 @@ export class BoundedAgentLoop {
             last_response: response,
           };
         }
+        // Prune superseded unverified draft assistant message on verifier-triggered rework
+        if (
+          gateDecision.reason.startsWith("verifier_rework") &&
+          messages.length > 0 &&
+          messages[messages.length - 1]!.role === "assistant"
+        ) {
+          messages.pop();
+        }
         messages.push(
           createMessage({
             message_id: ctx.env.id_gen.nextId("nudge"),

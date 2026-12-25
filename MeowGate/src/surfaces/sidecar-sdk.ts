@@ -11,7 +11,11 @@ import {
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
   Rational,
+  type ReleaseBundle,
+  StandardKillSwitchController,
+  StandardKillSwitchLevel,
   canonicalizeJcs,
+  createReleaseBundle,
   resolveLlmProviderMode,
 } from "@meowai/core";
 
@@ -24,6 +28,7 @@ import {
   type BatchItemRequest,
   type BatchItemResult,
   type BatchJobRecord,
+  type DecisionVerdict,
   FailMode,
   type GuardrailVerdict,
   type JudgeVerdict,
@@ -37,6 +42,7 @@ import {
   createNormalizedUsage,
   createRawModelResponse,
 } from "../domain/models.js";
+import { MEOWGATE_VERSION } from "../version.js";
 import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
 import type { ModelGatewayInvokeParams, ModelGatewayProtocol } from "../domain/protocols.js";
 import {
@@ -77,17 +83,53 @@ import {
 
 export class ThreeTierKillSwitch {
   /**
-   * Zero-redeploy emergency control plane: Global Kill, Per-Lane Shedding, Force Human Fallback.
+   * Zero-redeploy emergency control plane backed by @meowai/core StandardKillSwitchController:
+   * Global Kill, Per-Lane Shedding, Force Human Fallback.
    */
+  public readonly controller = new StandardKillSwitchController();
   public global_kill = false;
   public shed_lanes = new Set<string>();
   public force_human_fallback = false;
 
   public get level(): string {
-    if (this.global_kill) return "global_kill";
-    if (this.force_human_fallback) return "degraded_read_only";
-    if (this.shed_lanes.size > 0) return "tool_shedding";
-    return "normal";
+    if (this.global_kill) return StandardKillSwitchLevel.GLOBAL_KILL;
+    if (this.force_human_fallback) return StandardKillSwitchLevel.DEGRADED_READ_ONLY;
+    if (this.shed_lanes.size > 0) return StandardKillSwitchLevel.TOOL_SHEDDING;
+    return StandardKillSwitchLevel.NORMAL;
+  }
+
+  public applyStandard(params: {
+    level?: string | StandardKillSwitchLevel | null;
+    active?: boolean | null;
+    reason?: string;
+    updatedBy?: string;
+    shedLanes?: readonly string[] | null;
+  }): StandardKillSwitchLevel {
+    const state = this.controller.update({
+      level: params.level,
+      active: params.active,
+      reason: params.reason,
+      updatedBy: params.updatedBy,
+    });
+    const resolved = state.level;
+    if (resolved === StandardKillSwitchLevel.NORMAL) {
+      this.global_kill = false;
+      this.shed_lanes.clear();
+      this.force_human_fallback = false;
+    } else if (resolved === StandardKillSwitchLevel.GLOBAL_KILL) {
+      this.global_kill = true;
+    } else if (resolved === StandardKillSwitchLevel.TOOL_SHEDDING) {
+      this.global_kill = false;
+      this.force_human_fallback = false;
+      this.shed_lanes = new Set(
+        params.shedLanes && params.shedLanes.length > 0 ? params.shedLanes : ["batch", "extraction"],
+      );
+    } else if (resolved === StandardKillSwitchLevel.DEGRADED_READ_ONLY) {
+      this.global_kill = false;
+      this.shed_lanes.clear();
+      this.force_human_fallback = true;
+    }
+    return resolved;
   }
 
   public assertAllowed(lane: string): void {
@@ -106,6 +148,17 @@ export class ThreeTierKillSwitch {
       });
     }
   }
+}
+
+export interface PipelineReport {
+  readonly status: "completed" | "blocked" | "rejected";
+  readonly blocked: boolean;
+  readonly stage_stopped: string | null;
+  readonly ingress: GuardrailVerdict;
+  readonly route: RouteDecision | null;
+  readonly extraction: Record<string, unknown> | null;
+  readonly decision: DecisionVerdict | null;
+  readonly judge: JudgeVerdict | null;
 }
 
 export function isStickyCanaryTenant(tenantId: string, options: { rolloutPct: number }): boolean {
@@ -433,6 +486,179 @@ export class MeowGateSidecar {
       },
     });
     return [verdict, childTp];
+  }
+
+  public releaseBundle(): ReleaseBundle {
+    return createReleaseBundle({
+      service: "MeowGate",
+      codeVersion: MEOWGATE_VERSION,
+      modelSnapshots: {
+        decision_model: this.decision_client.model,
+        judge_model: this.judge.judge_model,
+      },
+      policySha256: sha256Hex({
+        policy_id: this.default_policy.policy_id,
+        version: this.default_policy.version,
+        rules: this.default_policy.rules,
+      }).slice(0, 16),
+      schemaVersion: "v1",
+    });
+  }
+
+  public async decideSystem1(options: {
+    stateText: string;
+    principal: Principal;
+    options?: readonly string[] | null;
+    predicate?: string | null;
+    systemRubric?: string;
+    abstainLabel?: string;
+    minConfidence?: number;
+    minMargin?: number;
+    traceparent?: string | null;
+  }): Promise<[DecisionVerdict, string]> {
+    this.kill_switch.assertAllowed("decide");
+    let verdict: DecisionVerdict;
+    if (options.predicate && options.predicate.trim()) {
+      verdict = await this.decision_client.decideNoul({
+        stateText: options.stateText,
+        predicate: options.predicate,
+        threshold: options.minConfidence ?? 0.7,
+        tenantId: options.principal.tenant_id,
+      });
+    } else {
+      const opts = options.options && options.options.length > 0 ? options.options : ["yes", "no"];
+      verdict = await this.decision_client.decideChoiceViaLogprobs({
+        stateText: options.stateText,
+        options: opts,
+        systemRubric: options.systemRubric,
+        abstainLabel: options.abstainLabel,
+        minConfidence: options.minConfidence,
+        minMargin: options.minMargin,
+        tenantId: options.principal.tenant_id,
+      });
+    }
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.decide_system1",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: verdict.model_used || this.decision_client.model,
+      promptTextForHash: options.stateText,
+      extraAttributes: {
+        "meowgate.decision.label": verdict.label,
+        "meowgate.decision.abstained": verdict.abstained,
+      },
+    });
+    return [verdict, childTp];
+  }
+
+  public async runPipeline(options: {
+    text: string;
+    principal: Principal;
+    mimeType?: string;
+    documentText?: string | null;
+    decisionOptions?: readonly string[] | null;
+    predicate?: string | null;
+    rubric?: string | null;
+    candidateOutput?: string | null;
+    failMode?: FailMode;
+    traceparent?: string | null;
+  }): Promise<[PipelineReport, string]> {
+    let currentTp: string | null = options.traceparent ?? null;
+    const [ingress, tp1] = await this.guardIngress({
+      text: options.text,
+      principal: options.principal,
+      failMode: options.failMode ?? FailMode.CLOSED,
+      traceparent: currentTp,
+    });
+    currentTp = tp1;
+    if (ingress.action !== "allow") {
+      return [
+        Object.freeze({
+          status: "blocked",
+          blocked: true,
+          stage_stopped: "guard_ingress",
+          ingress,
+          route: null,
+          extraction: null,
+          decision: null,
+          judge: null,
+        }),
+        currentTp,
+      ];
+    }
+
+    const [route, tp2] = await this.preRoute({
+      text: options.text,
+      principal: options.principal,
+      mimeType: options.mimeType ?? "text/plain",
+      traceparent: currentTp,
+    });
+    currentTp = tp2;
+
+    let extraction: Record<string, unknown> | null = null;
+    let rejected = false;
+    let stageStopped: string | null = null;
+
+    if (options.documentText && options.documentText.trim()) {
+      const [ext, tp3] = await this.extractAndCheckCompliance({
+        documentText: options.documentText,
+        principal: options.principal,
+        mimeType: options.mimeType ?? "text/plain",
+        traceparent: currentTp,
+      });
+      extraction = ext;
+      currentTp = tp3;
+      if (ext["verdict"] === "reject") {
+        rejected = true;
+        stageStopped = "extract_compliance";
+      }
+    }
+
+    let decision: DecisionVerdict | null = null;
+    if (
+      (options.decisionOptions && options.decisionOptions.length > 0) ||
+      (options.predicate && options.predicate.trim())
+    ) {
+      const [dec, tp4] = await this.decideSystem1({
+        stateText: options.text,
+        principal: options.principal,
+        options: options.decisionOptions ?? null,
+        predicate: options.predicate ?? null,
+        traceparent: currentTp,
+      });
+      decision = dec;
+      currentTp = tp4;
+    }
+
+    let judge: JudgeVerdict | null = null;
+    if (options.rubric && options.rubric.trim()) {
+      const [jv, tp5] = await this.judgeOutput({
+        rubric: options.rubric,
+        candidateOutput: options.candidateOutput ?? options.documentText ?? options.text,
+        principal: options.principal,
+        traceparent: currentTp,
+      });
+      judge = jv;
+      currentTp = tp5;
+      if (!jv.passed) {
+        rejected = true;
+        stageStopped = stageStopped ?? "cheap_judge";
+      }
+    }
+
+    return [
+      Object.freeze({
+        status: rejected ? "rejected" : "completed",
+        blocked: false,
+        stage_stopped: stageStopped,
+        ingress,
+        route,
+        extraction,
+        decision,
+        judge,
+      }),
+      currentTp,
+    ];
   }
 
   public async runOnlineBatch(options: {

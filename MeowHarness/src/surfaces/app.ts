@@ -7,6 +7,7 @@ import {
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   resolveAllowedHosts,
   writeWebResponseToFastify,
 } from "@meowai/core";
@@ -25,6 +26,8 @@ export interface MeowHarnessApp extends FastifyInstance {
 export interface CreateAppOptions {
   allowedHosts?: ReadonlySet<string> | null;
   rateLimitRpm?: number | null;
+  maxBodyBytes?: number;
+  redisUrl?: string | null;
 }
 
 async function handleStatelessHarnessMcp(
@@ -80,6 +83,11 @@ export function createApp(
     killSwitchProvider: () => svc.control_plane.level,
     environment: svc.settings.environment,
     metricsBearerToken,
+    redisUrl: options.redisUrl ?? process.env["REDIS_URL"] ?? null,
+  });
+
+  registerStreamingBodyLimitHook(app, {
+    maxBodyBytes: options.maxBodyBytes ?? 2 * 1024 * 1024,
   });
 
   // DNS Rebinding Guard: reject missing/empty or untrusted Host headers on all REST & MCP endpoints (fail-closed),

@@ -14,6 +14,10 @@ import {
   createPendingWriteRecord,
 } from "./durable/base.js";
 import { SQLiteCheckpointer } from "./durable/sqlite-journal.js";
+import {
+  TemporalDurableRuntime,
+  type TemporalLiveRuntimeBridge,
+} from "./durable/temporal-adapter.js";
 import { EffectLedger, GenerationFence, type ToolEffectRecord } from "./fencing.js";
 import {
   InterruptSignal,
@@ -97,6 +101,20 @@ export type NodeFn = (
 ) => Promise<NodeOutput> | NodeOutput;
 export type RouterFn = (state: Record<string, unknown>) => string | Send | readonly (string | Send)[];
 
+export class RuntimeContext<ContextT = Record<string, unknown>> {
+  public readonly deps: ContextT;
+  public readonly metadata: Readonly<Record<string, unknown>>;
+
+  public constructor(
+    deps: ContextT,
+    options: { metadata?: Record<string, unknown> } = {},
+  ) {
+    this.deps = deps;
+    this.metadata = Object.freeze({ ...(options.metadata ?? {}) });
+    Object.freeze(this);
+  }
+}
+
 export class NodeContext {
   public readonly thread_id: string;
   public readonly run_id: string;
@@ -107,6 +125,7 @@ export class NodeContext {
   public readonly env: DeterministicEnv;
   public readonly runtime: DurableExecutionBackend;
   public readonly effect_ledger: EffectLedger;
+  public readonly runtime_context: RuntimeContext<unknown> | null;
   public resume_command: ResumeCommand | null;
   public readonly send_payload: Record<string, unknown> | null;
   public readonly signal: AbortSignal | null;
@@ -128,6 +147,7 @@ export class NodeContext {
     env: DeterministicEnv;
     runtime: DurableExecutionBackend;
     effectLedger: EffectLedger;
+    runtimeContext?: RuntimeContext<unknown> | null;
     resumeCommand?: ResumeCommand | null;
     sendPayload?: Record<string, unknown> | null;
     signal?: AbortSignal | null;
@@ -143,11 +163,19 @@ export class NodeContext {
     this.env = options.env;
     this.runtime = options.runtime;
     this.effect_ledger = options.effectLedger;
+    this.runtime_context = options.runtimeContext ?? null;
     this.resume_command = options.resumeCommand ?? null;
     this.send_payload = options.sendPayload ?? null;
     this.signal = options.signal ?? null;
     this.steerQueue = options.steerQueue ?? [];
     this.events = options.events;
+  }
+
+  public heartbeat(cursor: string): void {
+    if (this.runtime instanceof TemporalDurableRuntime) {
+      this.runtime.heartbeat_tracker.heartbeat(`${this.thread_id}:${this.task_id}`, cursor);
+    }
+    this.emitEvent("node_heartbeat", { cursor });
   }
 
   public drainSteers(): string[] {
@@ -296,6 +324,7 @@ function extractInterruptToolMeta(
 export class StateGraph {
   private readonly schema: StateSchema;
   private readonly nodes = new Map<string, NodeFn>();
+  private readonly deferredNodes = new Set<string>();
   private readonly edges = new Map<string, string[]>();
   private readonly conditionalEdges = new Map<string, RouterFn>();
 
@@ -303,7 +332,7 @@ export class StateGraph {
     this.schema = schema;
   }
 
-  public addNode(name: string, fn: NodeFn): this {
+  public addNode(name: string, fn: NodeFn, options: { defer?: boolean } = {}): this {
     if (name === START || name === END) {
       throw new Error(`Reserved node name '${name}'`);
     }
@@ -311,6 +340,9 @@ export class StateGraph {
       throw new Error(`Node '${name}' already registered`);
     }
     this.nodes.set(name, fn);
+    if (options.defer) {
+      this.deferredNodes.add(name);
+    }
     return this;
   }
 
@@ -404,6 +436,7 @@ export class StateGraph {
     return new CompiledGraph({
       schema: this.schema,
       nodes: new Map(this.nodes),
+      deferredNodes: new Set(this.deferredNodes),
       edges: edgeCopy,
       conditionalEdges: new Map(this.conditionalEdges),
       runtime: resolvedRuntime,
@@ -419,6 +452,7 @@ export class StateGraph {
 export class CompiledGraph {
   private readonly schema: StateSchema;
   private readonly nodes: Map<string, NodeFn>;
+  private readonly deferredNodes: ReadonlySet<string>;
   private readonly edges: Map<string, string[]>;
   private readonly conditionalEdges: Map<string, RouterFn>;
   public readonly runtime: DurableExecutionBackend;
@@ -434,6 +468,7 @@ export class CompiledGraph {
   public constructor(options: {
     schema: StateSchema;
     nodes: Map<string, NodeFn>;
+    deferredNodes?: ReadonlySet<string>;
     edges: Map<string, string[]>;
     conditionalEdges: Map<string, RouterFn>;
     runtime: DurableExecutionBackend;
@@ -444,6 +479,7 @@ export class CompiledGraph {
   }) {
     this.schema = options.schema;
     this.nodes = options.nodes;
+    this.deferredNodes = new Set(options.deferredNodes ?? []);
     this.edges = options.edges;
     this.conditionalEdges = options.conditionalEdges;
     this.runtime = options.runtime;
@@ -752,6 +788,38 @@ export class CompiledGraph {
     return scheduled;
   }
 
+  public bindTemporalBridge(bridge: TemporalLiveRuntimeBridge): {
+    startWorkflow: (options: {
+      workflowType: unknown;
+      threadId: string;
+      inputState?: Record<string, unknown> | null;
+    }) => Promise<unknown>;
+    signalResume: (options: { threadId: string; resumeCommand: ResumeCommand }) => Promise<void>;
+    activityOptions: () => ReturnType<TemporalLiveRuntimeBridge["buildActivityOptions"]>;
+    topologyHash: string;
+  } {
+    return {
+      startWorkflow: (opts) =>
+        bridge.startWorkflow(
+          opts.workflowType,
+          {
+            thread_id: opts.threadId,
+            input_state: opts.inputState ?? {},
+            topology_hash: this.topology_hash,
+          },
+          { workflowId: opts.threadId },
+        ),
+      signalResume: (opts) =>
+        bridge.signalWorkflow({
+          workflowId: opts.threadId,
+          signalName: "meowflow_hitl_resume",
+          payload: { ...opts.resumeCommand },
+        }),
+      activityOptions: () => bridge.buildActivityOptions(),
+      topologyHash: this.topology_hash,
+    };
+  }
+
   public async ainvoke(
     inputState: Record<string, unknown> | null = null,
     options: {
@@ -761,6 +829,7 @@ export class CompiledGraph {
       doubleTexting?: DoubleTextingStrategy;
       signal?: AbortSignal | null;
       steerQueue?: string[];
+      runtimeContext?: RuntimeContext<unknown> | null;
     },
   ): Promise<GraphRunResult> {
     const ownerId = options.ownerId ?? "worker_1";
@@ -891,6 +960,7 @@ export class CompiledGraph {
             initialBaseSnapshots: this.extractBaseSnapshots(latest),
             signal: options.signal ?? null,
             steerQueue: options.steerQueue,
+            runtimeContext: options.runtimeContext ?? null,
           });
         }
 
@@ -925,6 +995,7 @@ export class CompiledGraph {
           initialBaseSnapshots: latest ? this.extractBaseSnapshots(latest) : undefined,
           signal: options.signal ?? null,
           steerQueue: options.steerQueue,
+          runtimeContext: options.runtimeContext ?? null,
         });
       });
     } catch (err) {
@@ -1177,6 +1248,7 @@ export class CompiledGraph {
     initialBaseSnapshots?: Map<string, [number, unknown[]]>;
     signal?: AbortSignal | null;
     steerQueue?: string[];
+    runtimeContext?: RuntimeContext<unknown> | null;
   }): Promise<GraphRunResult> {
     let active: ActiveThreadRun;
     if (options.preReservedActive) {
@@ -1214,6 +1286,7 @@ export class CompiledGraph {
       structuredClone(item),
     );
     let pendingCarriedDeferredTasks = [...(options.carriedDeferredTasks ?? [])];
+    const deferredFanInQueue = new Map<string, ScheduledTask>();
     let stepsExecuted = 0;
 
     try {
@@ -1339,6 +1412,7 @@ export class CompiledGraph {
             env: this.env,
             runtime: this.runtime,
             effectLedger: this.effect_ledger,
+            runtimeContext: options.runtimeContext ?? null,
             resumeCommand: taskResumeCmd,
             sendPayload: task.send_payload,
             signal: options.signal ?? null,
@@ -1557,12 +1631,31 @@ export class CompiledGraph {
         }
         step += 1;
         stepsExecuted += 1;
-        const nextTasks = this.resolveNextTasks({
+        const resolvedNext = this.resolveNextTasks({
           completedNodes: mergedCompleted,
           explicitGotos: mergedGotos,
           state,
           step,
         });
+        const immediateTasks: ScheduledTask[] = [];
+        for (const t of resolvedNext) {
+          if (this.deferredNodes.has(t.node_name)) {
+            if (!deferredFanInQueue.has(t.node_name)) {
+              deferredFanInQueue.set(t.node_name, t);
+            }
+          } else {
+            immediateTasks.push(t);
+          }
+        }
+        let nextTasks: ScheduledTask[];
+        if (immediateTasks.length > 0) {
+          nextTasks = immediateTasks;
+        } else if (deferredFanInQueue.size > 0) {
+          nextTasks = [...deferredFanInQueue.values()];
+          deferredFanInQueue.clear();
+        } else {
+          nextTasks = [];
+        }
         state = this.schema.finalizeSuperstep(state);
 
         mergeIntoPendingDeltas(deltaWrites);

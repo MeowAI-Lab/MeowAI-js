@@ -10,6 +10,9 @@ import {
   BearerAuthError,
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
+  type ReleaseBundle,
+  canonicalizeJcs,
+  createReleaseBundle,
   isDevEnvironment,
   resolveLlmProviderMode,
   resolveStrictEnvironment,
@@ -26,6 +29,7 @@ import {
   type ConfidentialityLabel,
   type IntegrityLabel,
   type Message,
+  PermissionTier,
   Principal,
   type RunEvent,
   TaintLabels,
@@ -37,9 +41,11 @@ import {
   createToolResult,
 } from "../domain/models.js";
 import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
+import { ToolSpec } from "../domain/protocols.js";
 import { SQLiteCheckpointer } from "../graph/durable/sqlite-journal.js";
 import {
   type CompiledGraph,
+  DoubleTextingStrategy,
   END,
   type NodeContext,
   START,
@@ -47,10 +53,31 @@ import {
 } from "../graph/engine.js";
 import { InterruptSignal, createResumeCommand } from "../graph/hitl.js";
 import { LastValue, StateSchema, Topic } from "../graph/state.js";
+import { CapabilityBus } from "../harness/bus.js";
+import {
+  ExactBudgetAndLoopGuardCapability,
+  ModelPricingRegistry,
+} from "../harness/capabilities/budget-and-loop.js";
+import {
+  ContextCompactionCapability,
+  projectToolPairClosure,
+} from "../harness/capabilities/compaction.js";
+import {
+  type DegradationLevel,
+  ResilienceAndGatewayCapability,
+  type RouteDecision,
+} from "../harness/capabilities/gateway-resilience.js";
+import { ObservabilityCapability } from "../harness/capabilities/observability.js";
 import {
   type KillSwitchLevel,
+  PolicyAuthzCapability,
   RuntimeControlPlane,
 } from "../harness/capabilities/policy-and-authz.js";
+import { SecurityGuardrailCapability } from "../harness/capabilities/security-guardrails.js";
+import { StructuredVerifierCapability } from "../harness/capabilities/verifier-gate.js";
+import { RunContext, createToolExecutionRequest } from "../harness/context.js";
+import { MEOWFLOW_VERSION } from "../version.js";
+import { AlwaysOnCronGuard, DurableStreamQueue, WebhookHmacVerifier } from "./triggers.js";
 
 export class NotFoundError extends Error {
   public constructor(message: string) {
@@ -72,13 +99,48 @@ export interface RunStateRecord {
   run_id: string;
   session_id: string;
   tenant_id: string;
+  workflow_name?: string;
   requester_user_id?: string;
   status: "running" | "completed" | "aborted" | "interrupted" | "failed";
   answer: string;
   steers: string[];
   checkpoint_id: string | null;
   pending_interrupt: Record<string, unknown> | null;
+  interrupted_at_ms?: number | null;
   executed_nodes: string[];
+}
+
+export function isStickyCanaryTenant(tenantId: string, options: { rolloutPct: number }): boolean {
+  const pct = Math.max(0, Math.min(100, options.rolloutPct));
+  if (pct === 0) return false;
+  if (pct === 100) return true;
+  const bucket = Number.parseInt(sha256Hex(tenantId).slice(0, 8), 16) % 100;
+  return bucket < pct;
+}
+
+export async function runReadonlyShadowWorkflow<T>(options: {
+  primaryFn: () => Promise<T>;
+  shadowFn: () => Promise<unknown>;
+  shadowHasWriteSideEffects?: boolean;
+}): Promise<[T, Record<string, unknown>]> {
+  const primary = await options.primaryFn();
+  if (options.shadowHasWriteSideEffects) {
+    return [primary, { shadow_executed: false, reason: "BLOCKED_SHADOW_WRITE_SIDE_EFFECT" }];
+  }
+  try {
+    const shadow = await options.shadowFn();
+    const matched = canonicalizeJcs(shadow) === canonicalizeJcs(primary);
+    return [primary, { shadow_executed: true, matched, shadow_result: shadow }];
+  } catch (err) {
+    return [
+      primary,
+      {
+        shadow_executed: true,
+        matched: false,
+        shadow_error: err instanceof Error ? err.message : String(err),
+      },
+    ];
+  }
 }
 
 export interface A2ATaskRecord {
@@ -332,12 +394,14 @@ function cloneRun(rec: RunStateRecord): RunStateRecord {
     run_id: rec.run_id,
     session_id: rec.session_id,
     tenant_id: rec.tenant_id,
+    ...(rec.workflow_name !== undefined ? { workflow_name: rec.workflow_name } : {}),
     ...(rec.requester_user_id !== undefined ? { requester_user_id: rec.requester_user_id } : {}),
     status: rec.status,
     answer: rec.answer,
     steers: [...rec.steers],
     checkpoint_id: rec.checkpoint_id,
     pending_interrupt: rec.pending_interrupt ? structuredClone(rec.pending_interrupt) : null,
+    ...(rec.interrupted_at_ms !== undefined ? { interrupted_at_ms: rec.interrupted_at_ms } : {}),
     executed_nodes: [...rec.executed_nodes],
   };
 }
@@ -380,6 +444,17 @@ export class MeowFlowService {
   public readonly environment: string;
   public readonly control_plane: RuntimeControlPlane;
   public readonly oauth_config: OAuthResourceConfig;
+  public readonly capability_bus: CapabilityBus;
+  public readonly observability: ObservabilityCapability;
+  public readonly budget_cap: ExactBudgetAndLoopGuardCapability;
+  public readonly security_cap: SecurityGuardrailCapability;
+  public readonly compaction_cap: ContextCompactionCapability;
+  public readonly gateway_cap: ResilienceAndGatewayCapability;
+  public readonly policy_cap: PolicyAuthzCapability;
+  public readonly verifier_cap: StructuredVerifierCapability;
+  public readonly webhook_verifier: WebhookHmacVerifier;
+  public readonly cron_guard: AlwaysOnCronGuard;
+  public readonly stream_queue: DurableStreamQueue;
   private readonly enforceApproverSod: boolean;
   private readonly sqlitePath: string | null;
   private db: DatabaseSync | null = null;
@@ -387,10 +462,12 @@ export class MeowFlowService {
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly runs = new Map<string, RunStateRecord>();
   private readonly runEvents = new Map<string, RunEvent[]>();
+  private readonly eventSubscribers = new Map<string, Set<(ev: RunEvent) => void>>();
   private readonly a2aTasks = new Map<string, A2ATaskRecord>();
   private readonly activeRunControllers = new Map<string, ActiveRunController>();
   private chatAdapter: OpenAICompatibleChatAdapter | null = null;
   private readonly workflowGraph: CompiledGraph;
+  private readonly workflows = new Map<string, CompiledGraph>();
 
   public constructor(
     options: {
@@ -398,6 +475,8 @@ export class MeowFlowService {
       controlPlane?: RuntimeControlPlane | null;
       oauthConfig?: OAuthResourceConfig | null;
       workflowGraph?: CompiledGraph | null;
+      capabilityBus?: CapabilityBus | null;
+      webhookSecret?: string | null;
       sqlitePath?: string | null;
       settings?: FlowSettings | null;
       environment?: string | null;
@@ -498,7 +577,42 @@ export class MeowFlowService {
     if (this.sqlitePath !== null) {
       this.initSqlite(this.sqlitePath);
     }
+    this.observability = new ObservabilityCapability();
+    this.budget_cap = new ExactBudgetAndLoopGuardCapability();
+    this.security_cap = new SecurityGuardrailCapability();
+    this.compaction_cap = new ContextCompactionCapability();
+    this.gateway_cap = new ResilienceAndGatewayCapability();
+    this.policy_cap = new PolicyAuthzCapability({ controlPlane: this.control_plane });
+    this.verifier_cap = new StructuredVerifierCapability();
+    this.capability_bus =
+      options.capabilityBus ??
+      new CapabilityBus([
+        this.observability,
+        this.budget_cap,
+        this.security_cap,
+        this.compaction_cap,
+        this.gateway_cap,
+        this.policy_cap,
+        this.verifier_cap,
+      ]);
+    this.webhook_verifier = new WebhookHmacVerifier({
+      secret:
+        options.webhookSecret ??
+        process.env["MEOWFLOW_WEBHOOK_SECRET"] ??
+        resolvedHmacSecret ??
+        DEFAULT_DEV_FLOW_HMAC_SECRET,
+      clock: this.env.clock,
+      sqlitePath: this.sqlitePath,
+    });
+    this.cron_guard = new AlwaysOnCronGuard({
+      serverCredentialsConfigured: Boolean(process.env["MEOWFLOW_CRON_TOKEN"]),
+      clock: this.env.clock,
+    });
+    this.stream_queue = new DurableStreamQueue({
+      redisUrl: process.env["MEOWFLOW_REDIS_URL"] ?? null,
+    });
     this.workflowGraph = options.workflowGraph ?? this.buildReferenceWorkflowGraph();
+    this.workflows.set("default", this.workflowGraph);
   }
 
   public async aclose(): Promise<void> {
@@ -641,6 +755,7 @@ export class MeowFlowService {
   }
 
   public close(): void {
+    this.webhook_verifier.close();
     if (this.checkpointer !== null) {
       this.checkpointer.close();
       this.checkpointer = null;
@@ -649,6 +764,243 @@ export class MeowFlowService {
       this.db.close();
       this.db = null;
     }
+  }
+
+  public registerWorkflow(name: string, graph: CompiledGraph): void {
+    const clean = name.trim();
+    if (!clean) throw new Error("Workflow name must be non-empty");
+    this.workflows.set(clean, graph);
+  }
+
+  public listWorkflows(): string[] {
+    return [...this.workflows.keys()].sort();
+  }
+
+  public resolveWorkflow(workflowName?: string | null): CompiledGraph {
+    const name = (workflowName ?? "default").trim() || "default";
+    const g = this.workflows.get(name);
+    if (!g) {
+      throw new NotFoundError(`Workflow '${name}' not found`);
+    }
+    return g;
+  }
+
+  public releaseBundle(): ReleaseBundle {
+    return createReleaseBundle({
+      service: "MeowFlow",
+      codeVersion: MEOWFLOW_VERSION,
+      modelSnapshots: {
+        frontier: this.gateway_cap.router.frontier_model[1],
+        small: this.gateway_cap.router.small_model[1],
+      },
+      policySha256: sha256Hex({
+        capabilities: this.capability_bus.capability_ids,
+        workflows: this.listWorkflows(),
+      }).slice(0, 16),
+      schemaVersion: "v1",
+    });
+  }
+
+  public subscribeRunEvents(runId: string, listener: (ev: RunEvent) => void): () => void {
+    let subs = this.eventSubscribers.get(runId);
+    if (!subs) {
+      subs = new Set();
+      this.eventSubscribers.set(runId, subs);
+    }
+    subs.add(listener);
+    return () => {
+      subs?.delete(listener);
+      if (subs && subs.size === 0) {
+        this.eventSubscribers.delete(runId);
+      }
+    };
+  }
+
+  public evaluateSlaTimers(options: { nowUtc?: Date; slaHours?: number } = {}): string[] {
+    const nowMs = (options.nowUtc ?? this.env.clock.nowUtc()).getTime();
+    const slaMs = Math.max(1, (options.slaHours ?? 24) * 3600 * 1000);
+    const expiredRunIds: string[] = [];
+    for (const rec of this.runs.values()) {
+      if (
+        rec.status === "interrupted" &&
+        typeof rec.interrupted_at_ms === "number" &&
+        nowMs - rec.interrupted_at_ms >= slaMs
+      ) {
+        rec.status = "aborted";
+        rec.pending_interrupt = null;
+        this.saveRun(rec);
+        this.appendEvent(rec.run_id, "sla_expired_cancelled", {
+          sla_hours: options.slaHours ?? 24,
+        });
+        expiredRunIds.push(rec.run_id);
+      }
+    }
+    return expiredRunIds;
+  }
+
+  // --- Dual-Mode Atomic Component SDK ---
+  public listCapabilities(): readonly string[] {
+    return this.capability_bus.capability_ids;
+  }
+
+  public async componentGuard(options: {
+    text: string;
+    principal: Principal;
+  }): Promise<{ allowed: boolean; sanitized_text: string; reason: string }> {
+    const ctx = new RunContext({
+      runId: this.env.id_gen.nextId("cmp"),
+      threadId: "component_guard",
+      principal: options.principal,
+      deps: null,
+      env: this.env,
+    });
+    const msg = createMessage({
+      message_id: this.env.id_gen.nextId("m"),
+      role: "user",
+      content: options.text,
+    });
+    try {
+      const [out] = await this.security_cap.onInput(ctx, [msg]);
+      const scrubbed = this.security_cap.scrubber.scrub(out?.content ?? "");
+      return { allowed: true, sanitized_text: scrubbed, reason: "ok" };
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) {
+        return { allowed: false, sanitized_text: "[BLOCKED]", reason: err.message };
+      }
+      throw err;
+    }
+  }
+
+  public async componentPolicyCheck(options: {
+    toolName: string;
+    arguments?: Record<string, unknown>;
+    permissionTier?: PermissionTier;
+    principal: Principal;
+    surface?: "tool" | "ptc" | "subagent" | "skill" | "browser";
+  }): Promise<{ action: "allow" | "ask" | "deny"; rule_id: string; reason: string }> {
+    const spec = new ToolSpec({
+      name: options.toolName,
+      description: `Policy check for ${options.toolName}`,
+      permission_tier: options.permissionTier ?? PermissionTier.L1_REVERSIBLE_WRITE,
+      strict: false,
+    });
+    const toolReq = createToolExecutionRequest({
+      call: createToolCall({
+        call_id: this.env.id_gen.nextId("chk"),
+        name: options.toolName,
+        arguments: options.arguments ?? {},
+      }),
+      spec,
+      surface: options.surface ?? "tool",
+    });
+    try {
+      this.control_plane.assertToolAllowed(options.toolName, spec.permission_tier);
+      this.policy_cap.trust_ladder.assertPermitted(options.principal, spec.permission_tier);
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) {
+        return {
+          action: "deny",
+          rule_id: err.error_code ?? "POLICY_DENIED",
+          reason: err.message,
+        };
+      }
+      throw err;
+    }
+    const localDecision = this.policy_cap.local_engine.evaluate({
+      toolReq,
+      principal: options.principal,
+    });
+    return {
+      action: localDecision.action,
+      rule_id: localDecision.rule_id,
+      reason: localDecision.reason,
+    };
+  }
+
+  public componentCompact(options: {
+    messages: readonly Message[];
+    targetMessages?: number;
+  }): {
+    original_count: number;
+    compacted_count: number;
+    estimated_tokens: number;
+    messages: Message[];
+  } {
+    const target = Math.max(1, options.targetMessages ?? this.compaction_cap.snip_target_messages);
+    const compacted = projectToolPairClosure(options.messages, { targetCount: target });
+    return {
+      original_count: options.messages.length,
+      compacted_count: compacted.length,
+      estimated_tokens: this.compaction_cap.estimateTokens(compacted),
+      messages: compacted,
+    };
+  }
+
+  public componentRoute(options: {
+    query: string;
+    classifierScores?: readonly (readonly [string, number])[] | null;
+    degradationLevel?: DegradationLevel;
+  }): RouteDecision {
+    return this.gateway_cap.router.route({
+      query: options.query,
+      classifierScores: options.classifierScores ?? null,
+      degradationLevel: options.degradationLevel ?? this.gateway_cap.degradation_level,
+    });
+  }
+
+  public componentBudgetEstimate(options: {
+    model: string;
+    estimatedInputTokens: number;
+    maxOutputTokens: number;
+    isBatch?: boolean;
+  }): { model: string; worst_case_usd: string; worst_case_usd_exact: string; is_batch: boolean } {
+    const pricing = ModelPricingRegistry.default();
+    const price = pricing.get(options.model);
+    const worst = price.worstCaseCost({
+      estimatedInputTokens: options.estimatedInputTokens,
+      maxOutputTokens: options.maxOutputTokens,
+      isBatch: options.isBatch ?? false,
+    });
+    return {
+      model: options.model,
+      worst_case_usd: worst.toNumber().toFixed(6),
+      worst_case_usd_exact: worst.toString(),
+      is_batch: Boolean(options.isBatch),
+    };
+  }
+
+  public componentVerify(options: {
+    text: string;
+    expectedKeys?: readonly string[];
+    requiredSubstrings?: readonly string[];
+  }): { ok: boolean; errors: string[]; parsed: Record<string, unknown> | null } {
+    const errors: string[] = [];
+    let parsed: Record<string, unknown> | null = null;
+    if (options.expectedKeys && options.expectedKeys.length > 0) {
+      try {
+        const trimmed = options.text.trim();
+        const fence = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+        const raw = JSON.parse(fence ? (fence[1] ?? "").trim() : trimmed) as unknown;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          errors.push("Expected JSON object output");
+        } else {
+          parsed = raw as Record<string, unknown>;
+          for (const key of options.expectedKeys) {
+            if (!(key in parsed)) {
+              errors.push(`Missing required key '${key}'`);
+            }
+          }
+        }
+      } catch (err) {
+        errors.push(`Invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    for (const sub of options.requiredSubstrings ?? []) {
+      if (!options.text.includes(sub)) {
+        errors.push(`Missing required substring '${sub}'`);
+      }
+    }
+    return { ok: errors.length === 0, errors, parsed };
   }
 
   private buildReferenceWorkflowGraph(): CompiledGraph {
@@ -792,6 +1144,16 @@ export class MeowFlowService {
     });
     bucket.push(evt);
     this.saveEvent(evt);
+    const subs = this.eventSubscribers.get(runId);
+    if (subs) {
+      for (const listener of subs) {
+        try {
+          listener(evt);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+    }
     return evt;
   }
 
@@ -891,9 +1253,13 @@ export class MeowFlowService {
     principal: Principal;
     query: string;
     sessionId?: string | null;
+    workflowName?: string | null;
+    doubleTexting?: DoubleTextingStrategy;
   }): Promise<RunStateRecord> {
     assertWriteScope(options.principal, "start_run");
     this.control_plane.assertModelAllowed();
+    const wfName = (options.workflowName ?? "default").trim() || "default";
+    const targetGraph = this.resolveWorkflow(wfName);
     const sid = options.sessionId || this.nextUniqueId("sess", this.sessions);
     let sess = this.sessions.get(sid);
     if (!sess) {
@@ -925,17 +1291,23 @@ export class MeowFlowService {
       run_id: runId,
       session_id: sid,
       tenant_id: options.principal.tenant_id,
+      workflow_name: wfName,
       requester_user_id: options.principal.user_id,
       status: "running",
       answer: "",
       steers: [],
       checkpoint_id: null,
       pending_interrupt: null,
+      interrupted_at_ms: null,
       executed_nodes: [],
     };
     setBoundedMap(this.runs, runId, runningRec);
     this.saveRun(runningRec);
-    this.appendEvent(runId, "run_started", { session_id: sid, query: options.query });
+    this.appendEvent(runId, "run_started", {
+      session_id: sid,
+      workflow_name: wfName,
+      query: options.query,
+    });
 
     const controller: ActiveRunController = {
       abortController: new AbortController(),
@@ -946,11 +1318,12 @@ export class MeowFlowService {
 
     let graphRes;
     try {
-      graphRes = await this.workflowGraph.ainvoke(
+      graphRes = await targetGraph.ainvoke(
         { query: options.query, tenant_id: options.principal.tenant_id },
         {
           threadId: runId,
           ownerId: options.principal.user_id,
+          doubleTexting: options.doubleTexting ?? DoubleTextingStrategy.REJECT,
           signal: controller.abortController.signal,
           steerQueue: controller.steerQueue,
         },
@@ -986,6 +1359,7 @@ export class MeowFlowService {
       runningRec.answer = "";
       runningRec.checkpoint_id = graphRes.checkpoint_id;
       runningRec.pending_interrupt = { ...graphRes.pending_interrupt };
+      runningRec.interrupted_at_ms = this.env.clock.nowUtc().getTime();
       runningRec.executed_nodes = executedNodes;
       this.saveRun(runningRec);
       this.appendEvent(runId, "interrupt_required", { ...graphRes.pending_interrupt });
@@ -1126,7 +1500,8 @@ export class MeowFlowService {
 
     let resumed;
     try {
-      resumed = await this.workflowGraph.aresume(
+      const targetGraph = this.resolveWorkflow(rec.workflow_name);
+      resumed = await targetGraph.aresume(
         createResumeCommand({
           ticket_id: options.ticketId,
           decision: normDecision,

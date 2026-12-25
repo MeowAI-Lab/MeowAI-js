@@ -2,6 +2,12 @@
  * Engine 5A: 3-tier caching (L1 Content-Hash, L2 Prompt Cache w/ _cache_off & 15-RPM sharding, L3 Guarded Semantic) & 3s Coalescing.
  */
 
+import {
+  ExactContentHashCache as CoreExactContentHashCache,
+  RequestCoalescer as CoreRequestCoalescer,
+  buildCjkSearchTokens,
+} from "@meowai/core";
+
 import { type NormalizedUsage, ProviderName } from "../../domain/models.js";
 import { type ClockPort, SystemClock, sha256Hex } from "../../domain/ports.js";
 
@@ -30,7 +36,7 @@ export class ExactContentHashCache {
     normalizedInput: unknown;
     decodingParams?: Record<string, unknown> | null;
   }): string {
-    return sha256Hex({
+    return CoreExactContentHashCache.hashKey({
       tenant_id: options.tenantId,
       model_id: options.modelId,
       prompt_version: options.promptVersion,
@@ -238,17 +244,11 @@ const VOLATILE_WORDS = [
   "balance",
   "status",
 ];
-const TOKEN_RE = /[a-z0-9_]+|[\u4e00-\u9fff]/gi;
 const SUBJECT_NOUN_RE = /(?:键盘|鼠标|发票|合同|工单|账户|节点|服务|订单|审批|[A-Z]{2,}\d*)/g;
 
 function tokenizeCjkAndWord(text: string): Set<string> {
-  const raw = text.toLowerCase().match(TOKEN_RE) ?? [];
-  const out = new Set<string>(raw);
-  const cjkOnly = raw.filter((t) => t.length === 1 && t >= "\u4e00" && t <= "\u9fff");
-  for (let i = 0; i < cjkOnly.length - 1; i += 1) {
-    out.add(cjkOnly[i]! + cjkOnly[i + 1]!);
-  }
-  return out;
+  const tokenized = buildCjkSearchTokens(text, { includeUnigrams: true });
+  return new Set(tokenized ? tokenized.split(" ").filter(Boolean) : []);
 }
 
 function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -389,22 +389,24 @@ export class RestrictedSemanticCache {
 }
 
 export class RequestCoalescer {
-  private readonly inflight = new Map<string, Promise<unknown>>();
+  private readonly core = new CoreRequestCoalescer<unknown>();
+  private readonly activeKeys = new Set<string>();
   public coalesced_count = 0;
 
   public async run<T>(key: string, coroFactory: () => Promise<T>): Promise<T> {
-    const existing = this.inflight.get(key);
-    if (existing !== undefined) {
+    const alreadyInflight = this.activeKeys.has(key);
+    if (alreadyInflight) {
       this.coalesced_count += 1;
-      return structuredClone(await existing) as T;
+    } else {
+      this.activeKeys.add(key);
     }
-    const promise = coroFactory();
-    this.inflight.set(key, promise);
     try {
-      const res = await promise;
+      const res = await this.core.coalesce(key, coroFactory);
       return structuredClone(res) as T;
     } finally {
-      this.inflight.delete(key);
+      if (!alreadyInflight) {
+        this.activeKeys.delete(key);
+      }
     }
   }
 }

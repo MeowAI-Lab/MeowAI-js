@@ -4,7 +4,14 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { Rational } from "@meowai/core";
+import {
+  MeowSpanRecord,
+  type OtlpHttpSpanExporter,
+  Rational,
+  formatW3cTraceparent,
+  parseW3cTraceparent,
+  sanitizeMetricLabel as coreSanitizeMetricLabel,
+} from "@meowai/core";
 
 import { scrubTextSecrets } from "../../domain/errors.js";
 import { StopReason } from "../../domain/models.js";
@@ -12,28 +19,28 @@ import { type RngPort, SeededRng, sha256Hex } from "../../domain/ports.js";
 
 const ACTIVE_SPAN = new AsyncLocalStorage<string | null>();
 const B64_RE = /(?:data:[^;]+;base64,)?[A-Za-z0-9+/]{120,}={0,2}/g;
-const TP_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-
 export function sanitizeMetricLabel(
   raw: string,
   options: { allowlist: ReadonlySet<string> },
 ): string {
-  return options.allowlist.has(raw) ? raw : "unknown_hallucinated";
+  return coreSanitizeMetricLabel(raw, {
+    allowlist: options.allowlist,
+    fallback: "unknown_hallucinated",
+  });
 }
 
 export function parseOrMintTraceparent(
   traceparent: string | null | undefined,
   options: { seedKey: string },
 ): readonly [string, string, string] {
-  if (traceparent) {
-    const trimmed = traceparent.trim();
-    const m = TP_RE.exec(trimmed);
-    if (m) {
-      return [m[1]!, m[2]!, trimmed];
-    }
+  const parsed = parseW3cTraceparent(traceparent);
+  if (parsed) {
+    return [parsed[0], parsed[1], traceparent!.trim()];
   }
   const d = sha256Hex(options.seedKey);
-  return [d.slice(0, 32), d.slice(32, 48), `00-${d.slice(0, 32)}-${d.slice(32, 48)}-01`];
+  const tid = d.slice(0, 32);
+  const sid = d.slice(32, 48);
+  return [tid, sid, formatW3cTraceparent(tid, sid, { sampled: true })];
 }
 
 export function redactTelemetry(
@@ -241,5 +248,25 @@ export class OTelGenAIRecorder {
     return this.completed_tasks > 0
       ? this.total_billed_usd.div(Rational.of(this.completed_tasks, 1))
       : Rational.ZERO;
+  }
+
+  public async exportToOtlp(exporter: OtlpHttpSpanExporter): Promise<Record<string, unknown>> {
+    const sourceSpans = this.spans.length > 0 ? this.forceFlush() : this.flushed;
+    const records = sourceSpans.map(
+      (s) =>
+        new MeowSpanRecord({
+          spanId: s.span_id,
+          traceId: s.trace_id,
+          name: s.operation_name,
+          kind: s.billing_side,
+          status: s.status,
+          attributes: {
+            ...s.attributes,
+            "meowharness.cost_usd": s.cost_usd,
+            "meowharness.duration_ms": s.duration_ms,
+          },
+        }),
+    );
+    return await exporter.exportSpans(records);
   }
 }

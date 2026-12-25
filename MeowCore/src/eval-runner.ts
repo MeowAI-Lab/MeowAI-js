@@ -36,11 +36,14 @@ export interface EvalTrialOutcome {
   readonly model_id?: string;
   readonly latency_ms?: number;
   readonly error?: string | null;
+  readonly reward_valid?: boolean;
 }
 
 export interface GoldenEvalCaseSummary {
   readonly case_id: string;
   readonly trials: number;
+  readonly valid_trials: number;
+  readonly infra_error_trials: number;
   readonly passed_trials: number;
   readonly pass_at_1: number;
   readonly pass_at_k: number;
@@ -53,10 +56,12 @@ export interface GoldenEvalCaseSummary {
 export interface GoldenEvalReport {
   readonly total_cases: number;
   readonly trials_per_case: number;
+  readonly invalid_reward_trials: number;
   readonly mean_pass_at_1: number;
   readonly mean_pass_at_k: number;
   readonly mean_pass_hat_k: number;
   readonly prompt_cache_hit_ratio: number;
+  readonly cache_metric_formula: "openai_cached_over_prompt" | "anthropic_cache_read_over_total";
   readonly total_cost_usd_fraction: string;
   readonly total_cost_usd_float: number;
   readonly gate_passed: boolean;
@@ -192,9 +197,12 @@ export class GoldenEvalRunner {
     let totalCost = Rational.ZERO;
     let totalPromptTokens = 0;
     let totalCachedTokens = 0;
+    let invalidRewardTrials = 0;
 
     for (const evalCase of cases) {
       let passed = 0;
+      let validTrials = 0;
+      let infraErrorTrials = 0;
       let caseCost = Rational.ZERO;
       const latencies: number[] = [];
 
@@ -206,8 +214,15 @@ export class GoldenEvalRunner {
         const tCost = this.computeTrialCost(outcome);
         caseCost = caseCost.add(tCost);
         totalCost = totalCost.add(tCost);
-        if (outcome.error == null && this.grader(evalCase, outcome.output_text)) {
-          passed += 1;
+        const isRewardValid = (outcome.reward_valid ?? true) && outcome.error == null;
+        if (!isRewardValid) {
+          infraErrorTrials += 1;
+          invalidRewardTrials += 1;
+        } else {
+          validTrials += 1;
+          if (this.grader(evalCase, outcome.output_text)) {
+            passed += 1;
+          }
         }
       }
 
@@ -215,15 +230,19 @@ export class GoldenEvalRunner {
         latencies.length > 0
           ? roundTo(latencies.reduce((a, b) => a + b, 0) / latencies.length, 2)
           : 0.0;
+      const effN = validTrials;
+      const effK = Math.min(k, effN);
 
       summaries.push({
         case_id: evalCase.case_id,
         trials: k,
+        valid_trials: validTrials,
+        infra_error_trials: infraErrorTrials,
         passed_trials: passed,
-        pass_at_1: exactPassAtK(k, passed, 1),
-        pass_at_k: exactPassAtK(k, passed, k),
-        pass_hat_k: exactPassHatK(k, passed, k),
-        bernoulli_pass_pow_k: bernoulliPassPowK(k, passed, k),
+        pass_at_1: effN > 0 ? exactPassAtK(effN, passed, 1) : 0.0,
+        pass_at_k: effN > 0 ? exactPassAtK(effN, passed, effK) : 0.0,
+        pass_hat_k: effN > 0 ? exactPassHatK(effN, passed, effK) : 0.0,
+        bernoulli_pass_pow_k: effN > 0 ? bernoulliPassPowK(effN, passed, effK) : 0.0,
         avg_latency_ms: avgLatency,
         cost_usd_fraction: caseCost.toString(),
       });
@@ -241,6 +260,9 @@ export class GoldenEvalRunner {
 
     const failures: string[] = [];
     if (nCases === 0) failures.push("EMPTY_DATASET");
+    if (invalidRewardTrials > 0) {
+      failures.push(`INVALID_REWARD_INFRA_ERRORS:${invalidRewardTrials}`);
+    }
     if (meanP1 < minPassAt1) {
       failures.push(`PASS_AT_1_BELOW_THRESHOLD:${meanP1}<${minPassAt1}`);
     }
@@ -256,10 +278,12 @@ export class GoldenEvalRunner {
     return {
       total_cases: nCases,
       trials_per_case: k,
+      invalid_reward_trials: invalidRewardTrials,
       mean_pass_at_1: meanP1,
       mean_pass_at_k: meanPk,
       mean_pass_hat_k: meanHat,
       prompt_cache_hit_ratio: cacheRatio,
+      cache_metric_formula: "openai_cached_over_prompt",
       total_cost_usd_fraction: totalCost.toString(),
       total_cost_usd_float: totalCost.toRoundedNumber(6),
       gate_passed: failures.length === 0,

@@ -5,13 +5,17 @@
 import {
   KillSwitchPayloadSchema,
   StandardKillSwitchLevel,
+  formatSseHeartbeat,
   normalizeKillSwitchLevel,
+  sseResponseHeaders,
 } from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import { PolicyDeniedError } from "../domain/errors.js";
-import type { Principal } from "../domain/models.js";
+import { PermissionTier, type Principal, createMessage } from "../domain/models.js";
+import { DoubleTextingStrategy } from "../graph/engine.js";
+import { DegradationLevel } from "../harness/capabilities/gateway-resilience.js";
 import { KillSwitchLevel } from "../harness/capabilities/policy-and-authz.js";
 import { type MeowFlowService, NotFoundError } from "./service.js";
 
@@ -19,6 +23,59 @@ const StartRunBodySchema = z
   .object({
     query: z.string(),
     session_id: z.string().nullable().optional().default(null),
+    workflow_name: z.string().nullable().optional().default(null),
+    double_texting: z.enum(DoubleTextingStrategy).optional().default(DoubleTextingStrategy.REJECT),
+  })
+  .strict();
+
+const ComponentGuardBodySchema = z.object({ text: z.string() }).strict();
+const ComponentPolicyBodySchema = z
+  .object({
+    tool_name: z.string().min(1),
+    arguments: z.record(z.string(), z.unknown()).optional().default({}),
+    permission_tier: z.enum(PermissionTier).optional().default(PermissionTier.L1_REVERSIBLE_WRITE),
+    surface: z.enum(["tool", "ptc", "subagent", "skill", "browser"]).optional().default("tool"),
+  })
+  .strict();
+const ComponentCompactBodySchema = z
+  .object({
+    messages: z.array(
+      z.object({
+        message_id: z.string().optional(),
+        role: z.enum(["system", "developer", "user", "assistant", "tool"]),
+        content: z.string(),
+        pinned: z.boolean().optional(),
+      }),
+    ),
+    target_messages: z.number().int().min(1).optional(),
+  })
+  .strict();
+const ComponentRouteBodySchema = z
+  .object({
+    query: z.string(),
+    degradation_level: z.enum(DegradationLevel).optional(),
+  })
+  .strict();
+const ComponentBudgetBodySchema = z
+  .object({
+    model: z.string().min(1),
+    estimated_input_tokens: z.number().int().min(0),
+    max_output_tokens: z.number().int().min(1),
+    is_batch: z.boolean().optional().default(false),
+  })
+  .strict();
+const ComponentVerifyBodySchema = z
+  .object({
+    text: z.string(),
+    expected_keys: z.array(z.string()).optional(),
+    required_substrings: z.array(z.string()).optional(),
+  })
+  .strict();
+const CronTriggerBodySchema = z
+  .object({
+    job_id: z.string().min(1),
+    permission_tier: z.enum(PermissionTier).optional().default(PermissionTier.L0_READ),
+    dry_run: z.boolean().optional().default(true),
   })
   .strict();
 
@@ -93,6 +150,8 @@ export function registerFlowRestRoutes(
     service: "MeowFlow",
     kill_switch: service.control_plane.level,
     kill_switch_level: service.control_plane.level,
+    capabilities: service.listCapabilities(),
+    release_bundle: service.releaseBundle(),
   });
 
   app.get("/healthz", healthHandler);
@@ -121,6 +180,37 @@ export function registerFlowRestRoutes(
 
   app.get("/.well-known/agent-card.json", async () => service.agentCard());
 
+  app.get("/v1/workflows", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    return { workflows: service.listWorkflows() };
+  });
+
+  app.post<{ Params: { workflow_name: string } }>(
+    "/api/workflows/:workflow_name/runs",
+    async (request, reply) => {
+      const principal = requirePrincipal(service, request, reply);
+      if (!principal) return reply;
+      const parsed = StartRunBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      try {
+        return await service.astartRun({
+          principal,
+          query: parsed.data.query,
+          sessionId: parsed.data.session_id,
+          workflowName: request.params.workflow_name,
+          doubleTexting: parsed.data.double_texting,
+        });
+      } catch (err) {
+        if (err instanceof PolicyDeniedError) return reply.code(403).send({ detail: err.message });
+        if (err instanceof NotFoundError) return reply.code(404).send({ detail: err.message });
+        throw err;
+      }
+    },
+  );
+
   app.post("/v1/runs", async (request, reply) => {
     const principal = requirePrincipal(service, request, reply);
     if (!principal) return reply;
@@ -133,12 +223,28 @@ export function registerFlowRestRoutes(
         principal,
         query: parsed.data.query,
         sessionId: parsed.data.session_id,
+        workflowName: parsed.data.workflow_name,
+        doubleTexting: parsed.data.double_texting,
       });
       return rec;
     } catch (err) {
       if (err instanceof PolicyDeniedError) {
         return reply.code(403).send({ detail: err.message });
       }
+      if (err instanceof NotFoundError) {
+        return reply.code(404).send({ detail: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.get<{ Params: { run_id: string } }>("/v1/runs/:run_id", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    try {
+      return service.getRun({ principal, runId: request.params.run_id });
+    } catch (err) {
+      if (err instanceof NotFoundError) return reply.code(404).send({ detail: err.message });
       throw err;
     }
   });
@@ -207,8 +313,23 @@ export function registerFlowRestRoutes(
         throw err;
       }
 
-      const chunks: string[] = [": ping\n\n"];
-      for (const evt of events) {
+      const qObj = (request.query ?? {}) as Record<string, unknown>;
+      const streamMode =
+        typeof qObj["stream_mode"] === "string" ? qObj["stream_mode"].trim().toLowerCase() : "events";
+      const filteredEvents =
+        streamMode === "messages"
+          ? events.filter((e) => e.event_type === "token_delta" || e.event_type === "completed")
+          : streamMode === "updates"
+            ? events.filter(
+                (e) =>
+                  e.event_type === "node_completed" ||
+                  e.event_type === "completed" ||
+                  e.event_type === "interrupt_required",
+              )
+            : events;
+
+      const chunks: string[] = [formatSseHeartbeat()];
+      for (const evt of filteredEvents) {
         let wireData: Record<string, unknown> = { ...evt };
         if (evt.event_type === "interrupt_required") {
           const p = evt.payload;
@@ -246,11 +367,11 @@ export function registerFlowRestRoutes(
           `id: ${evt.seq}\nevent: ${evt.event_type}\ndata: ${JSON.stringify(wireData)}\n\n`,
         );
       }
-      return reply
-        .header("Content-Type", "text/event-stream; charset=utf-8")
-        .header("Cache-Control", "no-cache")
-        .header("X-Accel-Buffering", "no")
-        .send(chunks.join(""));
+      const hdrs = sseResponseHeaders();
+      for (const [k, v] of Object.entries(hdrs)) {
+        reply.header(k, v);
+      }
+      return reply.send(chunks.join(""));
     },
   );
 
@@ -410,6 +531,156 @@ export function registerFlowRestRoutes(
       }
       throw err;
     }
+  });
+
+  // --- Event Triggers (Webhook HMAC + Cron Dual Guard) ---
+  app.post("/v1/triggers/webhook", async (request, reply) => {
+    const rawSig = request.headers["x-meowflow-signature"];
+    const sig = typeof rawSig === "string" ? rawSig : "";
+    const rawTs = request.headers["x-meowflow-timestamp"];
+    const ts =
+      typeof rawTs === "string" && /^\d+$/.test(rawTs.trim())
+        ? Number.parseInt(rawTs.trim(), 10)
+        : null;
+    const rawTurn = request.headers["x-meowflow-turn-id"];
+    const rawCall = request.headers["x-meowflow-call-id"];
+    const turnId = typeof rawTurn === "string" && rawTurn.trim() ? rawTurn.trim() : "webhook_turn";
+    const callId = typeof rawCall === "string" && rawCall.trim() ? rawCall.trim() : "webhook_call";
+    const bodyStr =
+      typeof request.body === "string" ? request.body : JSON.stringify(request.body ?? {});
+    try {
+      const accepted = await service.webhook_verifier.verifyAndDedupAsync({
+        rawBody: bodyStr,
+        signatureHex: sig,
+        turnId,
+        callId,
+        timestamp: ts,
+      });
+      if (accepted) {
+        await service.stream_queue.publishAsync({
+          eventId: `${turnId}:${callId}`,
+          payload:
+            request.body && typeof request.body === "object"
+              ? (request.body as Record<string, unknown>)
+              : { raw: bodyStr },
+        });
+      }
+      return { accepted, duplicate: !accepted, turn_id: turnId, call_id: callId };
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) return reply.code(403).send({ detail: err.message });
+      throw err;
+    }
+  });
+
+  app.post("/v1/triggers/cron", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = CronTriggerBodySchema.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    try {
+      return service.cron_guard.evaluateJob({
+        jobId: parsed.data.job_id,
+        tier: parsed.data.permission_tier,
+        dryRun: parsed.data.dry_run,
+      });
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) return reply.code(403).send({ detail: err.message });
+      throw err;
+    }
+  });
+
+  // --- Dual-Mode Atomic Component Endpoints ---
+  app.get("/v1/components", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    return {
+      capabilities: service.listCapabilities(),
+      endpoints: [
+        "/v1/components/guard",
+        "/v1/components/policy-check",
+        "/v1/components/compact",
+        "/v1/components/route",
+        "/v1/components/budget-estimate",
+        "/v1/components/verify",
+      ],
+    };
+  });
+
+  app.post("/v1/components/guard", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentGuardBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    return service.componentGuard({ text: parsed.data.text, principal });
+  });
+
+  app.post("/v1/components/policy-check", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentPolicyBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    return service.componentPolicyCheck({
+      toolName: parsed.data.tool_name,
+      arguments: parsed.data.arguments,
+      permissionTier: parsed.data.permission_tier,
+      principal,
+      surface: parsed.data.surface,
+    });
+  });
+
+  app.post("/v1/components/compact", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentCompactBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    const msgs = parsed.data.messages.map((m, idx) =>
+      createMessage({
+        message_id: m.message_id ?? `m_${idx}`,
+        role: m.role,
+        content: m.content,
+        pinned: m.pinned ?? false,
+      }),
+    );
+    return service.componentCompact({
+      messages: msgs,
+      targetMessages: parsed.data.target_messages,
+    });
+  });
+
+  app.post("/v1/components/route", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentRouteBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    return service.componentRoute({
+      query: parsed.data.query,
+      degradationLevel: parsed.data.degradation_level,
+    });
+  });
+
+  app.post("/v1/components/budget-estimate", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentBudgetBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    return service.componentBudgetEstimate({
+      model: parsed.data.model,
+      estimatedInputTokens: parsed.data.estimated_input_tokens,
+      maxOutputTokens: parsed.data.max_output_tokens,
+      isBatch: parsed.data.is_batch,
+    });
+  });
+
+  app.post("/v1/components/verify", async (request, reply) => {
+    const principal = requirePrincipal(service, request, reply);
+    if (!principal) return reply;
+    const parsed = ComponentVerifyBodySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(422).send({ detail: parsed.error.message });
+    return service.componentVerify({
+      text: parsed.data.text,
+      expectedKeys: parsed.data.expected_keys,
+      requiredSubstrings: parsed.data.required_substrings,
+    });
   });
 
   app.post("/a2a/tasks", async (request, reply) => {

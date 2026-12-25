@@ -4,6 +4,8 @@
 
 import { DatabaseSync } from "node:sqlite";
 
+import { buildCjkSearchTokens } from "@meowai/core";
+
 import { TerminalBusinessError } from "../../domain/errors.js";
 import {
   type Principal,
@@ -13,16 +15,8 @@ import {
 import type { System1DecisionClient } from "../structured/system1-primitives.js";
 import type { RemoteMeowWikiProbeAdapter } from "./wiki-probe-adapter.js";
 
-const WORD_OR_CJK_RE = /[a-z0-9_]+|[\u4e00-\u9fff]/gi;
-
 function ftsTokenize(text: string): string {
-  const raw = text.toLowerCase().match(WORD_OR_CJK_RE) ?? [];
-  const out = [...raw];
-  const cjk = raw.filter((t) => t.length === 1 && t >= "\u4e00" && t <= "\u9fff");
-  for (let i = 0; i < cjk.length - 1; i += 1) {
-    out.push(cjk[i]! + cjk[i + 1]!);
-  }
-  return out.join(" ");
+  return buildCjkSearchTokens(text, { includeUnigrams: true });
 }
 
 export class Fts5StrongSignalIndex {

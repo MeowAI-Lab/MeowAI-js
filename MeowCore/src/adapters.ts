@@ -19,7 +19,24 @@ export type NormalizedStopReason =
   | "tool_calls"
   | "refusal"
   | "content_filter"
+  | "pause_turn"
+  | "requires_action"
   | "unknown";
+
+const FLOATING_MODEL_ALIAS_RE = /(?:^|[-:/])latest$/i;
+
+export function validatePinnedModelId(modelId: string, options: { strict?: boolean } = {}): string {
+  const cleaned = modelId.trim();
+  if (!cleaned) {
+    throw new Error("MODEL_ID_EMPTY");
+  }
+  if ((options.strict ?? true) && FLOATING_MODEL_ALIAS_RE.test(cleaned)) {
+    throw new Error(
+      `UNPINNED_FLOATING_MODEL_ALIAS:'${cleaned}' (pin an immutable snapshot ID instead of -latest/:latest)`,
+    );
+  }
+  return cleaned;
+}
 
 export interface ReasoningBlock {
   readonly provider: string;
@@ -39,6 +56,8 @@ export function normalizeFinishReason(
     return "content_filter";
   }
   if (norm === "refusal") return "refusal";
+  if (norm === "pause_turn") return "pause_turn";
+  if (norm === "requires_action") return "requires_action";
   if (
     options.hasToolCalls ||
     norm === "tool_calls" ||
@@ -182,6 +201,7 @@ export interface ChatCompletionResult {
   readonly completion_tokens: number;
   readonly cached_tokens: number;
   readonly reasoning_tokens: number;
+  readonly iterations?: number;
   readonly raw_response: Record<string, unknown>;
 }
 
@@ -500,6 +520,27 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
     const compDetails =
       (usage["completion_tokens_details"] as Record<string, unknown> | undefined) ?? {};
 
+    let promptTokens = Number(usage["prompt_tokens"] ?? 0);
+    let completionTokens = Number(usage["completion_tokens"] ?? 0);
+    let cachedTokens = Number(promptDetails["cached_tokens"] ?? 0);
+    let reasoningTokens = Number(compDetails["reasoning_tokens"] ?? 0);
+    let iterationsCount = 1;
+    const rawIterations = usage["iterations"];
+    if (Array.isArray(rawIterations) && rawIterations.length > 0) {
+      iterationsCount = rawIterations.length;
+      if (promptTokens === 0 && completionTokens === 0) {
+        for (const it of rawIterations) {
+          if (it && typeof it === "object") {
+            const obj = it as Record<string, unknown>;
+            promptTokens += Number(obj["prompt_tokens"] ?? obj["input_tokens"] ?? 0);
+            completionTokens += Number(obj["completion_tokens"] ?? obj["output_tokens"] ?? 0);
+            cachedTokens += Number(obj["cached_tokens"] ?? obj["cache_read_input_tokens"] ?? 0);
+            reasoningTokens += Number(obj["reasoning_tokens"] ?? 0);
+          }
+        }
+      }
+    }
+
     return {
       content: textContent,
       tool_calls: parsedCalls,
@@ -508,10 +549,11 @@ export class OpenAICompatibleChatAdapter extends PooledHttpAdapter {
       finish_reason: rawFinish,
       stop_reason: normStop,
       model: String(data["model"] || payload["model"]),
-      prompt_tokens: Number(usage["prompt_tokens"] ?? 0),
-      completion_tokens: Number(usage["completion_tokens"] ?? 0),
-      cached_tokens: Number(promptDetails["cached_tokens"] ?? 0),
-      reasoning_tokens: Number(compDetails["reasoning_tokens"] ?? 0),
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      cached_tokens: cachedTokens,
+      reasoning_tokens: reasoningTokens,
+      iterations: iterationsCount,
       raw_response: data,
     };
   }

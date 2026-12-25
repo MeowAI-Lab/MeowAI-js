@@ -21,7 +21,7 @@ export * from "./graph/durable/dbos-pg.js";
 export * from "./graph/durable/temporal-adapter.js";
 export * from "./graph/engine.js";
 
-// Middle-Layer CapabilityBus, Bounded AgentLoop & 6 Core Harness Capabilities
+// Middle-Layer CapabilityBus, Bounded AgentLoop & 7 Core Harness Capabilities
 export * from "./harness/context.js";
 export * from "./harness/bus.js";
 export * from "./harness/loop.js";
@@ -31,6 +31,7 @@ export * from "./harness/capabilities/gateway-resilience.js";
 export * from "./harness/capabilities/policy-and-authz.js";
 export * from "./harness/capabilities/security-guardrails.js";
 export * from "./harness/capabilities/observability.js";
+export * from "./harness/capabilities/verifier-gate.js";
 
 // 5 Optional Business Extension Slots
 export * from "./harness/extensions/knowledge-mcp-slot.js";
@@ -52,3 +53,4 @@ export * from "./transports/mcp-server.js";
 export * from "./transports/app.js";
 export * from "./transports/triggers.js";
 export * from "./testing/scripted.js";
+export { main as runFlowCli } from "./cli.js";

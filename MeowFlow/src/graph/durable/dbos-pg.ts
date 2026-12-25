@@ -4,6 +4,8 @@
 
 import crypto from "node:crypto";
 
+import { buildCjkSearchTokens } from "@meowai/core";
+
 import { WorkflowBlockedError } from "../../domain/errors.js";
 import { type ClockPort, SystemClock } from "../../domain/ports.js";
 import {
@@ -369,12 +371,13 @@ export interface PgPoolLike {
   end(): Promise<void>;
 }
 
-export class PostgresDbosStore {
+export class PostgresDbosStore implements DurableExecutionBackend {
   /**
-   * Wave 4 P11: Real PostgreSQL 16 DBOS durable store backed by optional `pg` Pool.
+   * Wave 4 P11 + Wave 3 Full DurableExecutionBackend: Real PostgreSQL 16 DBOS durable store backed by optional `pg` Pool.
    * Enforces transaction-scoped RLS (`app.current_tenant_id`), `pg_advisory_xact_lock`,
-   * checkpoint persistence, and transactional outbox exact-once idempotency.
+   * checkpoint persistence, pending writes, delta logs, lineage blocks, patches & transactional outbox idempotency.
    */
+  public readonly backend_name = "postgres_dbos";
   private readonly dsn: string;
   private readonly tenantId: string;
   private readonly poolMaxSize: number;
@@ -604,5 +607,497 @@ export class PostgresDbosStore {
       }
       return false;
     });
+  }
+
+  public async saveCheckpoint(options: {
+    threadId: string;
+    checkpointId: string;
+    step: number;
+    state: Record<string, unknown>;
+    parentCheckpointId?: string | null;
+  }): Promise<void> {
+    await this.saveCheckpointRecord(
+      createCheckpointRecord({
+        thread_id: options.threadId,
+        checkpoint_id: options.checkpointId,
+        parent_checkpoint_id: options.parentCheckpointId ?? null,
+        step: options.step,
+        state: options.state,
+        created_at_utc: new Date(),
+      }),
+    );
+  }
+
+  public async loadLatestCheckpoint(options: {
+    threadId: string;
+  }): Promise<Record<string, unknown> | null> {
+    const rec = await this.loadLatestRecord(options);
+    return rec ? structuredClone(rec.state) : null;
+  }
+
+  private static rowToCheckpoint(row: Record<string, unknown>): CheckpointRecord {
+    const stateVal =
+      typeof row["state_json"] === "string"
+        ? (JSON.parse(row["state_json"]) as Record<string, unknown>)
+        : ((row["state_json"] as Record<string, unknown> | null) ?? {});
+    const nextVal =
+      typeof row["next_nodes_json"] === "string"
+        ? (JSON.parse(row["next_nodes_json"]) as string[])
+        : ((row["next_nodes_json"] as string[] | null) ?? []);
+    const intVal =
+      typeof row["pending_interrupt_json"] === "string"
+        ? (JSON.parse(row["pending_interrupt_json"]) as Record<string, unknown>)
+        : ((row["pending_interrupt_json"] as Record<string, unknown> | null) ?? null);
+    const createdRaw = row["created_at_utc"];
+    const created =
+      createdRaw instanceof Date
+        ? createdRaw
+        : typeof createdRaw === "string"
+          ? new Date(createdRaw)
+          : new Date();
+    return createCheckpointRecord({
+      thread_id: String(row["thread_id"]),
+      checkpoint_id: String(row["checkpoint_id"]),
+      parent_checkpoint_id:
+        row["parent_checkpoint_id"] != null ? String(row["parent_checkpoint_id"]) : null,
+      step: Number(row["step"]),
+      state: stateVal,
+      next_nodes: nextVal,
+      topology_hash: String(row["topology_hash"] ?? ""),
+      pending_interrupt: intVal,
+      generation: Number(row["generation"] ?? 1),
+      created_at_utc: created,
+    });
+  }
+
+  public async loadCheckpointRecord(options: {
+    threadId: string;
+    checkpointId: string;
+    tenantId?: string | null;
+  }): Promise<CheckpointRecord | null> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT thread_id, checkpoint_id, parent_checkpoint_id, step,
+               state_json, next_nodes_json, topology_hash,
+               pending_interrupt_json, generation, created_at_utc
+        FROM meowflow_checkpoints
+        WHERE tenant_id = $1 AND thread_id = $2 AND checkpoint_id = $3
+        LIMIT 1
+        `,
+        [tid, options.threadId, options.checkpointId],
+      );
+      const row = res.rows[0];
+      return row ? PostgresDbosStore.rowToCheckpoint(row) : null;
+    });
+  }
+
+  public async listHistory(options: {
+    threadId: string;
+    tenantId?: string | null;
+  }): Promise<CheckpointRecord[]> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT thread_id, checkpoint_id, parent_checkpoint_id, step,
+               state_json, next_nodes_json, topology_hash,
+               pending_interrupt_json, generation, created_at_utc
+        FROM meowflow_checkpoints
+        WHERE tenant_id = $1 AND thread_id = $2
+        ORDER BY seq ASC
+        `,
+        [tid, options.threadId],
+      );
+      return res.rows.map((r) => PostgresDbosStore.rowToCheckpoint(r));
+    });
+  }
+
+  public async putWrites(
+    record: PendingWriteRecord,
+    options: { tenantId?: string | null } = {},
+  ): Promise<void> {
+    const tid = this.resolveTenantId(options.tenantId);
+    const lockKey = pgAdvisoryLockKey(`${tid}\0${record.thread_id}`).toString();
+    await this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockKey]);
+      await client.query(
+        `
+        INSERT INTO meowflow_checkpoint_writes (
+          tenant_id, thread_id, checkpoint_id, task_id, node_name, writes_json, created_at_utc
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+        ON CONFLICT (tenant_id, thread_id, checkpoint_id, task_id) DO UPDATE SET
+          node_name = EXCLUDED.node_name,
+          writes_json = EXCLUDED.writes_json
+        `,
+        [
+          tid,
+          record.thread_id,
+          record.checkpoint_id,
+          record.task_id,
+          record.node_name,
+          JSON.stringify(record.writes),
+          record.created_at_utc.toISOString(),
+        ],
+      );
+    });
+  }
+
+  public async loadWrites(options: {
+    threadId: string;
+    checkpointId: string;
+    tenantId?: string | null;
+  }): Promise<PendingWriteRecord[]> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT thread_id, checkpoint_id, task_id, node_name, writes_json, created_at_utc
+        FROM meowflow_checkpoint_writes
+        WHERE tenant_id = $1 AND thread_id = $2 AND checkpoint_id = $3
+        ORDER BY task_id ASC
+        `,
+        [tid, options.threadId, options.checkpointId],
+      );
+      return res.rows.map((row) => {
+        const w =
+          typeof row["writes_json"] === "string"
+            ? (JSON.parse(row["writes_json"]) as Record<string, unknown>)
+            : ((row["writes_json"] as Record<string, unknown> | null) ?? {});
+        const createdRaw = row["created_at_utc"];
+        const created =
+          createdRaw instanceof Date
+            ? createdRaw
+            : typeof createdRaw === "string"
+              ? new Date(createdRaw)
+              : new Date();
+        return createPendingWriteRecord({
+          thread_id: String(row["thread_id"]),
+          checkpoint_id: String(row["checkpoint_id"]),
+          task_id: String(row["task_id"]),
+          node_name: String(row["node_name"]),
+          writes: w,
+          created_at_utc: created,
+        });
+      });
+    });
+  }
+
+  public async appendDelta(options: {
+    threadId: string;
+    channelName: string;
+    step: number;
+    deltaItems: readonly unknown[];
+    tenantId?: string | null;
+  }): Promise<void> {
+    const tid = this.resolveTenantId(options.tenantId);
+    await this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      await client.query(
+        `
+        INSERT INTO meowflow_delta_logs (tenant_id, thread_id, channel_name, step, delta_json)
+        VALUES ($1, $2, $3, $4, $5::jsonb)
+        `,
+        [tid, options.threadId, options.channelName, options.step, JSON.stringify([...options.deltaItems])],
+      );
+    });
+  }
+
+  public async loadDeltas(options: {
+    threadId: string;
+    channelName: string;
+    afterStep?: number;
+    tenantId?: string | null;
+  }): Promise<Array<[number, unknown[]]>> {
+    const tid = this.resolveTenantId(options.tenantId);
+    const afterStep = options.afterStep ?? -1;
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT step, delta_json FROM meowflow_delta_logs
+        WHERE tenant_id = $1 AND thread_id = $2 AND channel_name = $3 AND step > $4
+        ORDER BY seq ASC
+        `,
+        [tid, options.threadId, options.channelName, afterStep],
+      );
+      return res.rows.map((row) => {
+        const items =
+          typeof row["delta_json"] === "string"
+            ? (JSON.parse(row["delta_json"]) as unknown[])
+            : ((row["delta_json"] as unknown[] | null) ?? []);
+        return [Number(row["step"]), items];
+      });
+    });
+  }
+
+  public async copyThread(options: {
+    sourceThreadId: string;
+    targetThreadId: string;
+    upToCheckpointId?: string | null;
+    tenantId?: string | null;
+  }): Promise<string> {
+    const [blocked, reason] = await this.isLineageBlocked({
+      threadId: options.sourceThreadId,
+      tenantId: options.tenantId,
+    });
+    if (blocked) {
+      throw new WorkflowBlockedError(
+        `Cannot fork blocked thread '${options.sourceThreadId}': ${reason}`,
+      );
+    }
+    const history = await this.listHistory({
+      threadId: options.sourceThreadId,
+      tenantId: options.tenantId,
+    });
+    if (history.length === 0) {
+      throw new Error(`Source thread '${options.sourceThreadId}' has no checkpoints`);
+    }
+    const selected: CheckpointRecord[] = [];
+    let found = options.upToCheckpointId == null;
+    for (const rec of history) {
+      selected.push(rec);
+      if (options.upToCheckpointId != null && rec.checkpoint_id === options.upToCheckpointId) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      throw new Error(
+        `Checkpoint '${options.upToCheckpointId}' not found in thread '${options.sourceThreadId}'`,
+      );
+    }
+    const idMap = new Map<string, string>();
+    let lastCp = "";
+    for (let idx = 0; idx < selected.length; idx += 1) {
+      const rec = selected[idx]!;
+      const newCp = `${options.targetThreadId}_cp_${String(idx + 1).padStart(4, "0")}`;
+      idMap.set(rec.checkpoint_id, newCp);
+      const newParent =
+        rec.parent_checkpoint_id !== null ? (idMap.get(rec.parent_checkpoint_id) ?? null) : null;
+      await this.saveCheckpointRecord(
+        createCheckpointRecord({
+          ...rec,
+          thread_id: options.targetThreadId,
+          checkpoint_id: newCp,
+          parent_checkpoint_id: newParent,
+          generation: 1,
+        }),
+        { tenantId: options.tenantId },
+      );
+      lastCp = newCp;
+    }
+    return lastCp;
+  }
+
+  public async markLineageBlocked(options: {
+    threadId: string;
+    reason: string;
+    tenantId?: string | null;
+  }): Promise<void> {
+    const tid = this.resolveTenantId(options.tenantId);
+    await this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      await client.query(
+        `
+        INSERT INTO meowflow_thread_blocks (tenant_id, thread_id, reason)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (tenant_id, thread_id) DO UPDATE SET reason = EXCLUDED.reason
+        `,
+        [tid, options.threadId, options.reason],
+      );
+    });
+  }
+
+  public async isLineageBlocked(options: {
+    threadId: string;
+    tenantId?: string | null;
+  }): Promise<[boolean, string]> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT reason FROM meowflow_thread_blocks
+        WHERE tenant_id = $1 AND thread_id = $2
+        LIMIT 1
+        `,
+        [tid, options.threadId],
+      );
+      const row = res.rows[0];
+      return row ? [true, String(row["reason"] ?? "")] : [false, ""];
+    });
+  }
+
+  public async recordPatch(options: {
+    threadId: string;
+    changeId: string;
+    tenantId?: string | null;
+  }): Promise<boolean> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        INSERT INTO meowflow_patched_markers (tenant_id, thread_id, change_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (tenant_id, thread_id, change_id) DO NOTHING
+        `,
+        [tid, options.threadId, options.changeId],
+      );
+      return Boolean(res.rowCount && res.rowCount > 0);
+    });
+  }
+
+  public async hasPatch(options: {
+    threadId: string;
+    changeId: string;
+    tenantId?: string | null;
+  }): Promise<boolean> {
+    const tid = this.resolveTenantId(options.tenantId);
+    return this.withTransaction(async (client) => {
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT 1 FROM meowflow_patched_markers
+        WHERE tenant_id = $1 AND thread_id = $2 AND change_id = $3
+        LIMIT 1
+        `,
+        [tid, options.threadId, options.changeId],
+      );
+      return res.rows.length > 0;
+    });
+  }
+}
+
+export const PGVECTOR_SCHEMA_SQL = `
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS meowflow_vector_documents (
+    tenant_id TEXT NOT NULL CHECK (tenant_id <> '') DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
+    doc_id TEXT NOT NULL,
+    namespace TEXT NOT NULL DEFAULT 'default',
+    content TEXT NOT NULL,
+    cjk_tokens TEXT NOT NULL,
+    embedding vector(1536),
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, namespace, doc_id)
+);
+ALTER TABLE meowflow_vector_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_vector_documents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_vector_documents_tenant_isolation ON meowflow_vector_documents;
+CREATE POLICY meowflow_vector_documents_tenant_isolation ON meowflow_vector_documents
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+`;
+
+export class PostgresVectorStore {
+  public readonly schema_sql = PGVECTOR_SCHEMA_SQL;
+  private readonly pool: PgPoolLike;
+  private readonly tenantId: string;
+
+  public constructor(options: { pool: PgPoolLike; tenantId: string }) {
+    const tid = options.tenantId.trim();
+    if (!tid) {
+      throw new WorkflowBlockedError("PostgresVectorStore requires a non-empty tenantId.");
+    }
+    this.pool = options.pool;
+    this.tenantId = tid;
+  }
+
+  public async upsertDocument(options: {
+    docId: string;
+    content: string;
+    embedding: readonly number[];
+    namespace?: string;
+    metadata?: Record<string, unknown>;
+    tenantId?: string | null;
+  }): Promise<void> {
+    const tid = (options.tenantId ?? this.tenantId).trim();
+    if (!tid) {
+      throw new WorkflowBlockedError("PostgresVectorStore upsert requires a non-empty tenantId.");
+    }
+    const cjkTokens = buildCjkSearchTokens(options.content, { includeUnigrams: true });
+    const vecLiteral = `[${options.embedding.map((n) => Number(n).toFixed(6)).join(",")}]`;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      await client.query(
+        `
+        INSERT INTO meowflow_vector_documents (
+          tenant_id, doc_id, namespace, content, cjk_tokens, embedding, metadata_json
+        ) VALUES ($1, $2, $3, $4, $5, $6::vector, $7::jsonb)
+        ON CONFLICT (tenant_id, namespace, doc_id) DO UPDATE SET
+          content = EXCLUDED.content,
+          cjk_tokens = EXCLUDED.cjk_tokens,
+          embedding = EXCLUDED.embedding,
+          metadata_json = EXCLUDED.metadata_json,
+          updated_at_utc = NOW()
+        `,
+        [
+          tid,
+          options.docId,
+          options.namespace ?? "default",
+          options.content,
+          cjkTokens,
+          vecLiteral,
+          JSON.stringify(options.metadata ?? {}),
+        ],
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  public async searchHybrid(options: {
+    queryText: string;
+    queryEmbedding: readonly number[];
+    namespace?: string;
+    topK?: number;
+    tenantId?: string | null;
+  }): Promise<Array<Record<string, unknown>>> {
+    const tid = (options.tenantId ?? this.tenantId).trim();
+    if (!tid) {
+      throw new WorkflowBlockedError("PostgresVectorStore search requires a non-empty tenantId.");
+    }
+    const cjkQuery = buildCjkSearchTokens(options.queryText, { includeUnigrams: true });
+    const vecLiteral = `[${options.queryEmbedding.map((n) => Number(n).toFixed(6)).join(",")}]`;
+    const topK = Math.max(1, Math.min(100, options.topK ?? 5));
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [tid]);
+      const res = await client.query(
+        `
+        SELECT doc_id, content, metadata_json,
+               (1.0 - (embedding <=> $4::vector)) AS cosine_score
+        FROM meowflow_vector_documents
+        WHERE tenant_id = $1 AND namespace = $2
+        ORDER BY (
+          0.7 * COALESCE(1.0 - (embedding <=> $4::vector), 0.0)
+          + 0.3 * ts_rank_cd(to_tsvector('simple', cjk_tokens), plainto_tsquery('simple', $3))
+        ) DESC
+        LIMIT $5
+        `,
+        [tid, options.namespace ?? "default", cjkQuery, vecLiteral, topK],
+      );
+      await client.query("COMMIT");
+      return res.rows;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }

@@ -49,6 +49,42 @@
     "./config-base": {
       "types": "./dist/config-base.d.ts",
       "import": "./dist/config-base.js"
+    },
+    "./budget": {
+      "types": "./dist/budget.d.ts",
+      "import": "./dist/budget.js"
+    },
+    "./resilience": {
+      "types": "./dist/resilience.d.ts",
+      "import": "./dist/resilience.js"
+    },
+    "./cache-monitor": {
+      "types": "./dist/cache-monitor.d.ts",
+      "import": "./dist/cache-monitor.js"
+    },
+    "./fides": {
+      "types": "./dist/fides.d.ts",
+      "import": "./dist/fides.js"
+    },
+    "./shell-guard": {
+      "types": "./dist/shell-guard.d.ts",
+      "import": "./dist/shell-guard.js"
+    },
+    "./journal": {
+      "types": "./dist/journal.d.ts",
+      "import": "./dist/journal.js"
+    },
+    "./sandbox-protocol": {
+      "types": "./dist/sandbox-protocol.d.ts",
+      "import": "./dist/sandbox-protocol.js"
+    },
+    "./skills-kit": {
+      "types": "./dist/skills-kit.d.ts",
+      "import": "./dist/skills-kit.js"
+    },
+    "./verifier-kit": {
+      "types": "./dist/verifier-kit.d.ts",
+      "import": "./dist/verifier-kit.js"
     }
   },
   "files": [

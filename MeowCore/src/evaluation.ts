@@ -92,6 +92,8 @@ export interface VerifierProbeSuiteResult {
   readonly nop_score: number;
   readonly variant_score: number;
   readonly mutant_score: number;
+  readonly shortcut_score: number | null;
+  readonly reward_valid: boolean;
   readonly probes_healthy: boolean;
 }
 
@@ -100,17 +102,25 @@ export function runFourVerifierProbes(options: {
   nopScore?: number;
   variantScore?: number;
   mutantScore?: number;
+  shortcutScore?: number | null;
+  rewardValid?: boolean;
 } = {}): VerifierProbeSuiteResult {
   const oracle = options.oracleScore ?? 1.0;
   const nop = options.nopScore ?? 0.0;
   const variant = options.variantScore ?? 1.0;
   const mutant = options.mutantScore ?? 0.0;
-  const healthy = oracle === 1.0 && nop === 0.0 && variant === 1.0 && mutant < 1.0;
+  const shortcut = options.shortcutScore ?? null;
+  const rewardValid = options.rewardValid ?? true;
+  const shortcutOk = shortcut === null || shortcut < 1.0;
+  const healthy =
+    rewardValid && oracle === 1.0 && nop === 0.0 && variant === 1.0 && mutant < 1.0 && shortcutOk;
   return {
     oracle_score: oracle,
     nop_score: nop,
     variant_score: variant,
     mutant_score: mutant,
+    shortcut_score: shortcut,
+    reward_valid: rewardValid,
     probes_healthy: healthy,
   };
 }

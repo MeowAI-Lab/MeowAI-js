@@ -2,38 +2,20 @@
  * Observability: W3C traceparent child-span stitching, single-side cost accounting, tail sampling & $/1000 items.
  */
 
-import { Rational } from "@meowai/core";
+import {
+  MeowSpanRecord,
+  type OtlpHttpSpanExporter,
+  Rational,
+  TailBasedSampler as CoreTailBasedSampler,
+  computeUnitEconomics,
+  formatW3cTraceparent,
+  parseW3cTraceparent,
+  sanitizeMetricLabel,
+} from "@meowai/core";
 
 import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
 
-const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-
-export function parseW3cTraceparent(header: string | null | undefined): [string, string] | null {
-  if (!header) {
-    return null;
-  }
-  const m = TRACEPARENT_RE.exec(header.trim().toLowerCase());
-  if (!m) {
-    return null;
-  }
-  return [m[1]!, m[2]!];
-}
-
-export function formatW3cTraceparent(
-  traceId: string,
-  spanId: string,
-  options: { sampled?: boolean } = {},
-): string {
-  const flags = (options.sampled ?? true) ? "01" : "00";
-  return `00-${traceId}-${spanId}-${flags}`;
-}
-
-export function sanitizeMetricLabel(
-  value: string,
-  options: { allowlist: ReadonlySet<string>; fallback?: string },
-): string {
-  return options.allowlist.has(value) ? value : (options.fallback ?? "other");
-}
+export { formatW3cTraceparent, parseW3cTraceparent, sanitizeMetricLabel };
 
 export interface GenAISpanRecord {
   readonly trace_id: string;
@@ -51,20 +33,19 @@ export interface GenAISpanRecord {
 export class TailBasedSampler {
   public readonly base_sample_rate: number;
   public readonly slow_ms_threshold: number;
+  private readonly core: CoreTailBasedSampler;
 
   public constructor(options: { baseSampleRate?: number; slowMsThreshold?: number } = {}) {
     this.base_sample_rate = options.baseSampleRate ?? 0.1;
     this.slow_ms_threshold = options.slowMsThreshold ?? 2000.0;
+    this.core = new CoreTailBasedSampler({
+      baseSampleRate: this.base_sample_rate,
+      slowMsThreshold: this.slow_ms_threshold,
+    });
   }
 
   public shouldKeep(span: GenAISpanRecord, options: { rngUnit: number }): boolean {
-    if (span.status === "ERROR") {
-      return true;
-    }
     const attrs = span.attributes;
-    if (attrs["gen_ai.response.finish_reason"] === "length") {
-      return true;
-    }
     if (attrs["meowgate.guardrail.action"] === "deny") {
       return true;
     }
@@ -72,10 +53,12 @@ export class TailBasedSampler {
     if (typeof score === "number" && score < 0.5) {
       return true;
     }
-    if (span.duration_ms >= this.slow_ms_threshold) {
-      return true;
-    }
-    return options.rngUnit < this.base_sample_rate;
+    return this.core.shouldKeep({
+      status: span.status,
+      durationMs: span.duration_ms,
+      attributes: attrs,
+      rngUnit: options.rngUnit,
+    });
   }
 }
 
@@ -228,20 +211,37 @@ export class MeowGateTelemetry {
     return count;
   }
 
+  public async exportToOtlp(exporter: OtlpHttpSpanExporter): Promise<Record<string, unknown>> {
+    const batch = this.buffer.length > 0 ? [...this.buffer] : [...this.exported_spans];
+    if (this.buffer.length > 0) {
+      this.flush();
+    }
+    const otelSpans = batch.map(
+      (rec) =>
+        new MeowSpanRecord({
+          spanId: rec.span_id,
+          traceId: rec.trace_id,
+          parentSpanId: rec.parent_span_id,
+          name: rec.operation_name,
+          kind: rec.span_kind,
+          status: rec.status,
+          attributes: {
+            ...rec.attributes,
+            "meowgate.cost_usd": rec.cost_usd,
+            "meowgate.duration_ms": rec.duration_ms,
+          },
+        }),
+    );
+    return exporter.exportSpans(otelSpans);
+  }
+
   public unitEconomicsSnapshot(): Record<string, unknown> {
-    const n = Math.max(1, this.completed_items);
-    const usdPer1k = this.total_server_cost_usd
-      .div(Rational.of(n))
-      .mul(Rational.of(1000));
-    return {
-      total_requests: this.total_requests,
-      completed_items: this.completed_items,
-      zero_llm_offload_rate: Number(
-        (this.zero_llm_requests / Math.max(1, this.total_requests)).toFixed(4),
-      ),
-      total_server_cost_usd: this.total_server_cost_usd.toString(),
-      usd_per_1000_items: usdPer1k.toNumber().toFixed(6),
-      error_rate: Number((this.error_count / Math.max(1, this.total_requests)).toFixed(4)),
-    };
+    return computeUnitEconomics({
+      totalRequests: this.total_requests,
+      completedItems: this.completed_items,
+      zeroLlmRequests: this.zero_llm_requests,
+      errorCount: this.error_count,
+      totalServerCostUsd: this.total_server_cost_usd,
+    });
   }
 }

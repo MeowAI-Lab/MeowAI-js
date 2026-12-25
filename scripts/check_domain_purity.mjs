@@ -246,9 +246,95 @@ function checkSingleRepoIsolation() {
   return isoViolations;
 }
 
+const FORBIDDEN_ORCHESTRATION_FRAMEWORKS = [
+  "langchain",
+  "@langchain/core",
+  "@langchain/langgraph",
+  "@langchain/openai",
+  "@langchain/anthropic",
+  "crewai",
+  "autogen",
+];
+
+const FRAMEWORK_IMPORT_RE =
+  /(?:from\s+["'](@langchain\/[^"']+|langchain(?:\/[^"']*)?|crewai|autogen)["']|import\s*\(\s*["'](@langchain\/[^"']+|langchain(?:\/[^"']*)?|crewai|autogen)["']\s*\)|require\s*\(\s*["'](@langchain\/[^"']+|langchain(?:\/[^"']*)?|crewai|autogen)["']\s*\))/g;
+
+const DUPLICATED_CORE_PRIMITIVE_DEF_RE =
+  /\b(?:export\s+)?(?:async\s+)?(?:function\s+registerStreamingBodyLimitHook|class\s+(?:_?StreamingBodyLimitMiddleware|StandardKillSwitchController|CoreShellAstGuard|CoreWorkflowJournal))\b/g;
+
+function checkSharedFoundationAntiDrift() {
+  const driftViolations = [];
+
+  // 1. Forbid external orchestration frameworks in MeowCore, MeowHarness, and Option-B MeowFlow
+  for (const repoName of ["MeowCore", "MeowHarness", "MeowFlow"]) {
+    const repoRoot = path.join(ROOT, repoName);
+    const pkgPath = path.join(repoRoot, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+        for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+          const deps = pkg[section];
+          if (!deps || typeof deps !== "object") continue;
+          for (const depName of Object.keys(deps)) {
+            const lower = depName.toLowerCase();
+            if (
+              lower.startsWith("@langchain/") ||
+              FORBIDDEN_ORCHESTRATION_FRAMEWORKS.includes(lower)
+            ) {
+              driftViolations.push(
+                `[FORBIDDEN_FRAMEWORK_DEP:${depName}] ${repoName}/package.json (${section}) must not depend on '${depName}'`,
+              );
+            }
+          }
+        }
+      } catch {
+        // ignore parse errors; verified by npm/tsc
+      }
+    }
+
+    for (const sub of ["src", "tests"]) {
+      const subDir = path.join(repoRoot, sub);
+      if (!fs.existsSync(subDir)) continue;
+      walkFiles(subDir, null, (filePath) => {
+        const ext = path.extname(filePath);
+        if (![".ts", ".tsx", ".js", ".mjs", ".cjs"].includes(ext)) return;
+        const text = fs.readFileSync(filePath, "utf-8");
+        FRAMEWORK_IMPORT_RE.lastIndex = 0;
+        let m;
+        while ((m = FRAMEWORK_IMPORT_RE.exec(text)) !== null) {
+          const fw = m[1] || m[2] || m[3];
+          driftViolations.push(
+            `[FORBIDDEN_FRAMEWORK_IMPORT:${fw}] ${path.relative(ROOT, filePath)} must not import '${fw}'`,
+          );
+        }
+      });
+    }
+  }
+
+  // 2. Forbid duplicated local definitions of @meowai/core shared foundation primitives outside MeowCore
+  for (const repoName of [...Object.keys(SIBLING_PACKAGES), "MeowConsole"]) {
+    const srcDir = path.join(ROOT, repoName, "src");
+    if (!fs.existsSync(srcDir)) continue;
+    walkFiles(srcDir, null, (filePath) => {
+      const ext = path.extname(filePath);
+      if (![".ts", ".tsx", ".js", ".mjs", ".cjs"].includes(ext)) return;
+      const text = fs.readFileSync(filePath, "utf-8");
+      DUPLICATED_CORE_PRIMITIVE_DEF_RE.lastIndex = 0;
+      let m;
+      while ((m = DUPLICATED_CORE_PRIMITIVE_DEF_RE.exec(text)) !== null) {
+        driftViolations.push(
+          `[DUPLICATED_CORE_PRIMITIVE] ${path.relative(ROOT, filePath)} redefines '${m[0]}' instead of importing from @meowai/core`,
+        );
+      }
+    });
+  }
+
+  return driftViolations;
+}
+
 function main() {
   const selfReal = path.resolve(__filename);
-  const violations = [...checkSingleRepoIsolation()];
+  const violations = [...checkSingleRepoIsolation(), ...checkSharedFoundationAntiDrift()];
 
   walkFiles(
     ROOT,

@@ -2,7 +2,10 @@
  * Engine 6A: Safety Gatekeeper Sidecar (8-Encoding Stream Scrub, Fail-Closed PII, Blind-to-Tool-Output Approval & Parallel Guard).
  */
 
-import { rfc3986EncodeAll } from "@meowai/core";
+import {
+  EightEncodingStreamRedactor,
+  checkEgressMarkdownImages as coreCheckEgressMarkdownImages,
+} from "@meowai/core";
 
 import { PolicyDeniedError } from "../../domain/errors.js";
 import { FailMode, type GuardrailVerdict, RiskTier } from "../../domain/models.js";
@@ -57,133 +60,30 @@ function luhnValid(digits: string): boolean {
   return total % 10 === 0;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function secretVariants(secret: string): { exact: string[]; caseInsensitive: string[] } {
-  if (secret.length < 6) {
-    return { exact: [], caseInsensitive: [] };
-  }
-  const rawBytes = Buffer.from(secret, "utf8");
-  const b64Std = rawBytes.toString("base64").replace(/=+$/, "");
-  const b64Url = rawBytes.toString("base64url").replace(/=+$/, "");
-  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-  const jsonAsciiEscaped = jsonEscaped.replace(
-    /[\u007f-\uffff]/g,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-  const singleEscaped = secret.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  const reversed = [...secret].reverse().join("");
-  const hexLower = rawBytes.toString("hex");
-  const urlEncoded = encodeURIComponent(secret);
-  const rfc3986Encoded = rfc3986EncodeAll(secret);
-
-  const exactCandidates = [
-    secret,
-    jsonEscaped,
-    jsonAsciiEscaped,
-    singleEscaped,
-    escapeHtml(secret),
-    reversed,
-    b64Std.length > 8 ? b64Std.slice(2, -2) : b64Std,
-    b64Url.length > 8 ? b64Url.slice(2, -2) : b64Url,
-  ];
-  const ciCandidates = [hexLower, urlEncoded, rfc3986Encoded];
-
-  const seenExact = new Set<string>();
-  const exact: string[] = [];
-  for (const v of exactCandidates) {
-    if (v.length >= 6 && !seenExact.has(v)) {
-      seenExact.add(v);
-      exact.push(v);
-    }
-  }
-  const seenCi = new Set<string>();
-  const caseInsensitive: string[] = [];
-  for (const v of ciCandidates) {
-    const low = v.toLowerCase();
-    if (v.length >= 6 && !seenCi.has(low)) {
-      seenCi.add(low);
-      caseInsensitive.push(v);
-    }
-  }
-  return { exact, caseInsensitive };
-}
-
 export class EightEncodingStreamScrubber {
-  private readonly variants: readonly string[];
-  private readonly ciPatterns: readonly RegExp[];
-  private readonly overlap: number;
-  private tailBuf = "";
+  private readonly redactor: EightEncodingStreamRedactor;
 
-  public constructor(secrets: readonly string[], options: { overlapChars?: number } = {}) {
-    const allExact = new Set<string>();
-    const allCi = new Map<string, string>();
-    let maxVarLen = 0;
-    for (const s of secrets) {
-      const { exact, caseInsensitive } = secretVariants(s);
-      for (const v of exact) {
-        allExact.add(v);
-        if (v.length > maxVarLen) maxVarLen = v.length;
-      }
-      for (const v of caseInsensitive) {
-        const low = v.toLowerCase();
-        if (!allCi.has(low)) {
-          allCi.set(low, v);
-          if (v.length > maxVarLen) maxVarLen = v.length;
-        }
-      }
-    }
-    this.variants = [...allExact].sort((a, b) => b.length - a.length);
-    const sortedCi = [...allCi.values()].sort((a, b) => b.length - a.length);
-    this.ciPatterns = sortedCi.map((v) => new RegExp(escapeRegExp(v), "gi"));
-    // Expand overlap dynamically so no encoded secret variant can EVER straddle a cut boundary!
-    this.overlap = Math.max(32, options.overlapChars ?? 128, maxVarLen);
+  public constructor(secrets: readonly string[], _options: { overlapChars?: number } = {}) {
+    this.redactor = new EightEncodingStreamRedactor(secrets);
   }
 
-  private scrubText(text: string): string {
-    let out = text;
-    for (const v of this.variants) {
-      if (out.includes(v)) {
-        out = out.split(v).join("[SECRET_REDACTED]");
-      }
-    }
-    for (const pat of this.ciPatterns) {
-      pat.lastIndex = 0;
-      out = out.replace(pat, "[SECRET_REDACTED]");
-    }
-    return out;
+  private static normalizeToken(text: string): string {
+    return text
+      .replaceAll("[REDACTED_SECRET]", "[SECRET_REDACTED]")
+      .replaceAll("[REDACTED_KEY]", "[SECRET_REDACTED]");
   }
 
   public processChunk(chunk: string): string {
-    const combined = this.scrubText(this.tailBuf + chunk);
-    if (combined.length <= this.overlap) {
-      this.tailBuf = combined;
-      return "";
-    }
-    const emit = combined.slice(0, combined.length - this.overlap);
-    this.tailBuf = combined.slice(combined.length - this.overlap);
-    return emit;
+    return EightEncodingStreamScrubber.normalizeToken(this.redactor.feedChunk(chunk));
   }
 
   public flush(): string {
-    const final = this.scrubText(this.tailBuf);
-    this.tailBuf = "";
-    return final;
+    return EightEncodingStreamScrubber.normalizeToken(this.redactor.flush());
   }
 
   public scrubComplete(text: string): string {
-    return this.scrubText(text);
+    const [cleaned] = this.redactor.redactText(text);
+    return EightEncodingStreamScrubber.normalizeToken(cleaned);
   }
 }
 
@@ -200,6 +100,25 @@ export function checkEgressMarkdownImages(
   const normalizeUrlForCheck = (raw: string): string =>
     raw.startsWith("//") ? `https:${raw}` : raw;
 
+  // Delegate standard markdown image detection to @meowai/core and filter by allowlistedHosts.
+  const coreUrls = coreCheckEgressMarkdownImages(text);
+  const seenMdHosts = new Set<string>();
+  for (const rawUrl of coreUrls) {
+    try {
+      const parsed = new URL(normalizeUrlForCheck(rawUrl.trim()));
+      const host = parsed.hostname.toLowerCase();
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
+        const tag = `EXFIL_MARKDOWN_IMAGE:${host}`;
+        if (!seenMdHosts.has(tag)) {
+          seenMdHosts.add(tag);
+          violations.push(tag);
+        }
+      }
+    } catch {
+      // ignore non-URL match
+    }
+  }
+
   const mdRanges: Array<readonly [number, number]> = [];
   const mdRe = new RegExp(MD_IMAGE_RE.source, "g");
   let match: RegExpExecArray | null;
@@ -210,7 +129,11 @@ export function checkEgressMarkdownImages(
       const parsed = new URL(normalizeUrlForCheck(rawUrl));
       const host = parsed.hostname.toLowerCase();
       if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !allowlisted.has(host)) {
-        violations.push(`EXFIL_MARKDOWN_IMAGE:${host}`);
+        const tag = `EXFIL_MARKDOWN_IMAGE:${host}`;
+        if (!seenMdHosts.has(tag)) {
+          seenMdHosts.add(tag);
+          violations.push(tag);
+        }
       }
     } catch {
       // non-URL markdown image path

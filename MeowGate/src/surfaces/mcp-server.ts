@@ -6,7 +6,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-import { FailMode, type Principal, RiskTier, createPrincipal } from "../domain/models.js";
+import {
+  FailMode,
+  type Principal,
+  ProviderName,
+  RiskTier,
+  createBatchItemRequest,
+  createPrincipal,
+} from "../domain/models.js";
 import { MEOWGATE_VERSION } from "../version.js";
 import { MeowGateSidecar } from "./sidecar-sdk.js";
 
@@ -195,6 +202,156 @@ export function createStatelessMcpServer(
         offline_batch_usd: rec.offline_batch_usd.toString(),
         reason: rec.reason,
       });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_run_pipeline",
+    {
+      description:
+        "End-to-end System-1 pipeline: ingress guard -> 7-stage pre-route -> optional 0-LLM extraction/compliance, decision & cheap judge.",
+      inputSchema: {
+        text: z.string(),
+        mime_type: z.string().optional().default("text/plain"),
+        document_text: z.string().nullable().optional(),
+        decision_options: z.array(z.string()).nullable().optional(),
+        predicate: z.string().nullable().optional(),
+        rubric: z.string().nullable().optional(),
+        candidate_output: z.string().nullable().optional(),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({
+      text,
+      mime_type,
+      document_text,
+      decision_options,
+      predicate,
+      rubric,
+      candidate_output,
+    }) => {
+      const [report, tp] = await sidecar.runPipeline({
+        text,
+        principal: effectivePrincipal,
+        mimeType: mime_type,
+        documentText: document_text ?? null,
+        decisionOptions: decision_options ?? null,
+        predicate: predicate ?? null,
+        rubric: rubric ?? null,
+        candidateOutput: candidate_output ?? null,
+      });
+      return toolResult({ traceparent: tp, report });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_guard_ingress",
+    {
+      description:
+        "Deterministic L0 ingress guardrail checking NFKC control tokens, prompt injection, fail-closed PII, and markdown/image exfiltration.",
+      inputSchema: {
+        text: z.string(),
+        fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ text, fail_mode }) => {
+      const [verdict, tp] = await sidecar.guardIngress({
+        text,
+        principal: effectivePrincipal,
+        failMode: fail_mode,
+      });
+      return toolResult({ traceparent: tp, verdict });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_decide",
+    {
+      description:
+        "Calibrated System-1 non-generative choice or predicate (NOUL) decision via logprobs verbalizer & temperature scaling.",
+      inputSchema: {
+        state_text: z.string(),
+        options: z.array(z.string()).nullable().optional(),
+        predicate: z.string().nullable().optional(),
+        min_confidence: z.number().min(0).max(1).optional(),
+        min_margin: z.number().min(0).max(1).optional(),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ state_text, options, predicate, min_confidence, min_margin }) => {
+      const [verdict, tp] = await sidecar.decideSystem1({
+        stateText: state_text,
+        principal: effectivePrincipal,
+        options: options ?? null,
+        predicate: predicate ?? null,
+        minConfidence: min_confidence,
+        minMargin: min_margin,
+      });
+      return toolResult({ traceparent: tp, verdict });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_submit_batch",
+    {
+      description:
+        "Submit a 50%-discount offline provider batch job with tenant-scoped isolation.",
+      inputSchema: {
+        batch_id: z.string(),
+        provider: z.enum(ProviderName).optional().default(ProviderName.OPENAI),
+        model: z.string().optional().default("fast-mini"),
+        system_prompt: z
+          .string()
+          .optional()
+          .default("Classify each enterprise ticket into strict JSON."),
+        items: z.array(
+          z.object({
+            item_id: z.string(),
+            payload: z.record(z.string(), z.unknown()),
+            priority: z.number().int().min(0).max(2).optional().default(2),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ batch_id, provider, model, system_prompt, items }) => {
+      const reqItems = items.map((it) => createBatchItemRequest(it));
+      const record = await sidecar.submitOfflineBatch({
+        provider,
+        batchId: batch_id,
+        model,
+        items: reqItems,
+        systemPrompt: system_prompt,
+        tenantId: effectivePrincipal.tenant_id,
+      });
+      return toolResult({ batch: record });
+    },
+  );
+
+  mcp.registerTool(
+    "meowgate_get_batch_results",
+    {
+      description:
+        "Fetch status and completed item results for a tenant-owned offline provider batch job.",
+      inputSchema: {
+        batch_id: z.string(),
+        provider: z.enum(ProviderName).optional().default(ProviderName.OPENAI),
+      },
+      annotations: READONLY_TOOL_ANNOTATIONS,
+    },
+    async ({ batch_id, provider }) => {
+      const status = await sidecar.getOfflineBatchStatus({
+        provider,
+        batchId: batch_id,
+        tenantId: effectivePrincipal.tenant_id,
+      });
+      const results = await sidecar.getOfflineBatchResults({
+        provider,
+        batchId: batch_id,
+        tenantId: effectivePrincipal.tenant_id,
+      });
+      return toolResult({ batch: status, results });
     },
   );
 

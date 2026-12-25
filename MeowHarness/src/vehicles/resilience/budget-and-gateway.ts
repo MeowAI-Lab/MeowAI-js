@@ -2,7 +2,17 @@
  * Vehicle 7: Exact Rational 5-Window USD Budget, Doom-Loop, 4-Layer Resilience & 7-Tier Router.
  */
 
-import { Rational } from "@meowai/core";
+import {
+  BidirectionalFallbackPolicy,
+  LoopDetector,
+  Rational,
+  ThreeStateCircuitBreaker,
+  cleanOptionsForFallback,
+  hasUnterminatedJsonString,
+  validatePinnedModelId,
+} from "@meowai/core";
+
+import { CONTINUATION_PROMPT, isPromptTooLongError } from "../../core/recovery.js";
 
 import {
   ApprovalRequiredError,
@@ -106,10 +116,8 @@ export class ModelPricingRegistry {
   }
 
   public register(model: string, price: ModelPrice): this {
-    const cleaned = model.trim();
-    if (cleaned) {
-      this.prices.set(cleaned, price);
-    }
+    const cleaned = validatePinnedModelId(model);
+    this.prices.set(cleaned, price);
     return this;
   }
 
@@ -397,12 +405,12 @@ export class PerRunBudgetController {
   }
 
   /** Create a fresh per-run budget controller sharing persistent session/day/month/total spend maps. */
-  public forkForRun(): PerRunBudgetController {
+  public forkForRun(overrides: { maxSteps?: number } = {}): PerRunBudgetController {
     return new PerRunBudgetController({
       pricing: this.pricing,
       limits: this.limits,
       clock: this.clock,
-      maxSteps: this.max_steps,
+      maxSteps: overrides.maxSteps ?? this.max_steps,
       maxTotalTokens: this.max_total_tokens,
       maxWallSeconds: this.max_wall_seconds,
       sharedSpent: this.spent,
@@ -445,13 +453,14 @@ export class PerRunBudgetController {
 
   public isInWrapUpWindow(): boolean {
     const stepRatio = Rational.of(this.steps_used, Math.max(1, this.max_steps));
+    const onFinalStep = this.max_steps >= 3 && this.steps_used >= this.max_steps - 1;
     const cap = this.limits.run_usd;
     const costRatio =
       cap !== null && cap.gt(Rational.ZERO)
         ? this.settled_usd.add(this.locked_hold_usd).div(cap)
         : Rational.ZERO;
     const threshold = Rational.of(9, 10);
-    return stepRatio.gte(threshold) || costRatio.gte(threshold);
+    return onFinalStep || stepRatio.gte(threshold) || costRatio.gte(threshold);
   }
 
   public async reserve(options: {
@@ -536,9 +545,7 @@ export class DoomLoopDetector {
   public readonly soft_repeat: number;
   public readonly hard_repeat: number;
   public readonly mistake_hitl: number;
-  private lastSig: string | null = null;
-  private repeats = 0;
-  private errStreak = 0;
+  private readonly coreDetector: LoopDetector;
 
   public constructor(
     options: { softRepeat?: number; hardRepeat?: number; mistakeHitl?: number } = {},
@@ -546,6 +553,11 @@ export class DoomLoopDetector {
     this.soft_repeat = options.softRepeat ?? 3;
     this.hard_repeat = options.hardRepeat ?? 5;
     this.mistake_hitl = options.mistakeHitl ?? 6;
+    this.coreDetector = new LoopDetector({
+      softRepeat: this.soft_repeat,
+      hardRepeat: this.hard_repeat,
+      maxErrorStreak: this.mistake_hitl,
+    });
   }
 
   public observeTool(options: {
@@ -553,30 +565,22 @@ export class DoomLoopDetector {
     arguments: Record<string, unknown>;
     isError: boolean;
   }): string | null {
-    const sig = sha256Hex({ tool: options.toolName, arguments: options.arguments });
-    if (sig === this.lastSig) {
-      this.repeats += 1;
-    } else {
-      this.lastSig = sig;
-      this.repeats = 1;
-    }
-    this.errStreak = options.isError ? this.errStreak + 1 : 0;
-
-    if (this.repeats >= this.hard_repeat) {
+    const outcome = this.coreDetector.record(options.toolName, options.arguments, {
+      failed: options.isError,
+    });
+    if (outcome.loop_detected) {
+      if (outcome.reason?.startsWith("consecutive_error_streak:")) {
+        const sig = sha256Hex({ tool: options.toolName, arguments: options.arguments });
+        throw new ApprovalRequiredError(
+          `Consecutive tool error streak reached (${outcome.reason}).`,
+          { ticketId: `err_streak_${options.toolName}`, actionDigest: sig },
+        );
+      }
       throw new LoopDetectedError(
-        `Tool '${options.toolName}' repeated ${this.repeats} times identically.`,
+        `Tool '${options.toolName}' loop detected (${outcome.reason ?? "repeat"}).`,
       );
     }
-    if (this.errStreak >= this.mistake_hitl) {
-      throw new ApprovalRequiredError(
-        `Consecutive tool error streak reached ${this.errStreak}.`,
-        { ticketId: `err_streak_${options.toolName}`, actionDigest: sig },
-      );
-    }
-    if (this.repeats >= this.soft_repeat) {
-      return `Soft loop warning: '${options.toolName}' repeated ${this.repeats}x. Change strategy.`;
-    }
-    return null;
+    return outcome.soft_warning;
   }
 }
 
@@ -597,11 +601,12 @@ export class ModelSlotRegistry {
     model: string,
     options: { isReasoning?: boolean } = {},
   ): void {
+    const pinnedModel = validatePinnedModelId(model);
     const isReasoning = options.isReasoning ?? false;
     if (slot === ModelSlot.EMBEDDING && isReasoning) {
-      throw new Error(`Reasoning model '${model}' cannot be bound to EMBEDDING slot`);
+      throw new Error(`Reasoning model '${pinnedModel}' cannot be bound to EMBEDDING slot`);
     }
-    this.slots.set(slot, [provider, model, isReasoning]);
+    this.slots.set(slot, [provider, pinnedModel, isReasoning]);
   }
 
   public get(slot: ModelSlot): readonly [string, string] {
@@ -614,22 +619,7 @@ export class ModelSlotRegistry {
 }
 
 export function hasUnterminatedString(text: string): boolean {
-  let inStr = false;
-  let esc = false;
-  for (const ch of text) {
-    if (esc) {
-      esc = false;
-      continue;
-    }
-    if (ch === "\\" && inStr) {
-      esc = true;
-      continue;
-    }
-    if (ch === '"') {
-      inStr = !inStr;
-    }
-  }
-  return inStr;
+  return hasUnterminatedJsonString(text);
 }
 
 export function safeJsonRepair(text: string): Record<string, unknown> {
@@ -653,15 +643,7 @@ export function safeJsonRepair(text: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-const VENDOR_CACHE_KEYS = new Set([
-  "cache_control",
-  "cache_breakpoints",
-  "cache_point_indices",
-  "ttl_order",
-  "prompt_cache_key",
-  "prompt_cache_retention",
-  "single_chunk_filler",
-]);
+const EXTRA_VENDOR_OPTION_KEYS = new Set(["thinking_signature", "encrypted_reasoning"]);
 
 /**
  * Strip incompatible cache headers & foreign encrypted reasoning blocks before failover.
@@ -671,9 +653,10 @@ export function cleanForCrossProviderFallback(options: {
   providerOptions: Record<string, unknown>;
   targetProvider: string;
 }): readonly [Message[], Record<string, unknown>] {
+  const [coreCleaned] = cleanOptionsForFallback(options.providerOptions);
   const opts: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(options.providerOptions)) {
-    if (!VENDOR_CACHE_KEYS.has(k)) {
+  for (const [k, v] of Object.entries(coreCleaned)) {
+    if (!EXTRA_VENDOR_OPTION_KEYS.has(k.toLowerCase())) {
       opts[k] = structuredClone(v);
     }
   }
@@ -730,7 +713,7 @@ export class ToolCircuitBreaker {
   public readonly threshold: number;
   public readonly cooldown_seconds: number;
   public readonly clock: ClockPort;
-  private readonly fails = new Map<string, number>();
+  private readonly breakers = new Map<string, ThreeStateCircuitBreaker>();
   private readonly openUntil = new Map<string, number>();
 
   public constructor(
@@ -741,23 +724,36 @@ export class ToolCircuitBreaker {
     this.clock = options.clock ?? new SystemClock();
   }
 
+  private getBreaker(toolName: string): ThreeStateCircuitBreaker {
+    let br = this.breakers.get(toolName);
+    if (!br) {
+      br = new ThreeStateCircuitBreaker({
+        failureThreshold: this.threshold,
+        cooldownSeconds: this.cooldown_seconds,
+        clock: () => this.clock.monotonicSeconds(),
+      });
+      this.breakers.set(toolName, br);
+    }
+    return br;
+  }
+
   public assertClosed(toolName: string): void {
-    const until = this.openUntil.get(toolName) ?? 0.0;
-    const now = this.clock.monotonicSeconds();
-    if (until > now) {
-      throw new CircuitOpenError(toolName, until - now);
+    const br = this.getBreaker(toolName);
+    if (!br.allowRequest()) {
+      const remaining = Math.max(0, (this.openUntil.get(toolName) ?? 0) - this.clock.monotonicSeconds());
+      throw new CircuitOpenError(toolName, remaining);
     }
   }
 
   public record(toolName: string, options: { failed: boolean }): boolean {
+    const br = this.getBreaker(toolName);
     if (!options.failed) {
-      this.fails.set(toolName, 0);
+      br.recordSuccess();
       this.openUntil.delete(toolName);
       return false;
     }
-    const count = (this.fails.get(toolName) ?? 0) + 1;
-    this.fails.set(toolName, count);
-    if (count >= this.threshold) {
+    const nextState = br.recordFailure();
+    if (nextState === "open") {
       this.openUntil.set(toolName, this.clock.monotonicSeconds() + this.cooldown_seconds);
       return true;
     }
@@ -766,13 +762,17 @@ export class ToolCircuitBreaker {
 }
 
 /**
- * 4-layer nested fault recovery: transient backoff, 2x 529 cross-provider failover & max_tokens 2-stage.
+ * 4-layer nested fault recovery: transient backoff, 5xx/529 & optional REFUSAL cross-provider failover,
+ * prompt_too_long emergency compaction, and max_tokens 2-stage (token escalation + CONTINUATION_PROMPT).
  */
 export class GatewayResilienceEngine {
   public readonly max_retries: number;
   public readonly base_delay_seconds: number;
   public readonly fallback_provider: string;
   public readonly fallback_model: string;
+  public readonly enable_refusal_fallback: boolean;
+  public readonly max_continuation_turns: number;
+  public readonly fallback_policy: BidirectionalFallbackPolicy;
   private readonly rng: RngPort;
 
   public constructor(
@@ -781,6 +781,8 @@ export class GatewayResilienceEngine {
       baseDelaySeconds?: number;
       fallbackProvider?: string;
       fallbackModel?: string;
+      enableRefusalFallback?: boolean;
+      maxContinuationTurns?: number;
       rng?: RngPort | null;
     } = {},
   ) {
@@ -788,6 +790,13 @@ export class GatewayResilienceEngine {
     this.base_delay_seconds = options.baseDelaySeconds ?? 0.0;
     this.fallback_provider = options.fallbackProvider ?? "openai";
     this.fallback_model = options.fallbackModel ?? "fallback-frontier";
+    this.enable_refusal_fallback = options.enableRefusalFallback ?? false;
+    this.max_continuation_turns = Math.max(0, options.maxContinuationTurns ?? 2);
+    this.fallback_policy = new BidirectionalFallbackPolicy({
+      fallbackProvider: this.fallback_provider,
+      fallbackModel: this.fallback_model,
+      consecutive5xxThreshold: 2,
+    });
     this.rng = options.rng ?? new SystemRng();
   }
 
@@ -805,28 +814,43 @@ export class GatewayResilienceEngine {
     onModelSwitch?: ((nextModel: string) => Promise<void> | void) | null;
     onTokenEscalation?: ((model: string, nextMaxTokens: number) => Promise<void> | void) | null;
     onIntermediateUsage?: ((model: string, usage: UsageMetrics) => Promise<void> | void) | null;
+    onPromptTooLong?: ((messages: Message[]) => Promise<Message[]> | Message[]) | null;
   }): Promise<ModelResponse> {
     let attempts = 0;
-    let streak529 = 0;
+    let streak5xx = 0;
     let usedFallback = false;
     let escalatedMax = false;
+    let continuationTurns = 0;
+    let compactedForLength = false;
     let curModel = options.model;
     let curMsgs = [...options.messages];
     let curOpts = structuredClone(options.providerOptions);
     let curMax = options.maxTokens;
     let priorUsage: UsageMetrics | null = null;
+    let accumulatedContent = "";
 
     while (true) {
       let resp: ModelResponse;
       try {
         resp = await options.callFn(curModel, curMsgs, curOpts, curMax);
       } catch (exc) {
+        if (isPromptTooLongError(exc) && !compactedForLength && options.onPromptTooLong) {
+          compactedForLength = true;
+          curMsgs = await options.onPromptTooLong(curMsgs);
+          continue;
+        }
         if (exc instanceof TransientInfraError) {
           attempts += 1;
-          streak529 = exc.status_code === 529 ? streak529 + 1 : 0;
-          if (streak529 >= 2 && !usedFallback) {
+          const is5xx =
+            exc.status_code !== null && (exc.status_code === 529 || exc.status_code >= 500);
+          streak5xx = is5xx ? streak5xx + 1 : 0;
+          const fb = this.fallback_policy.evaluate({
+            consecutive5xx: streak5xx,
+            alreadyUsedFallback: usedFallback,
+          });
+          if (fb.should_fallback) {
             [curMsgs, curOpts] = cleanForCrossProviderFallback({
-              messages: options.messages,
+              messages: curMsgs,
               providerOptions: options.providerOptions,
               targetProvider: this.fallback_provider,
             });
@@ -860,19 +884,87 @@ export class GatewayResilienceEngine {
       }
 
       if (resp.stop_reason === StopReason.REFUSAL) {
+        if (this.enable_refusal_fallback) {
+          const fb = this.fallback_policy.evaluate({
+            stopReason: "refusal",
+            alreadyUsedFallback: usedFallback,
+          });
+          if (fb.should_fallback) {
+            [curMsgs, curOpts] = cleanForCrossProviderFallback({
+              messages: curMsgs,
+              providerOptions: options.providerOptions,
+              targetProvider: this.fallback_provider,
+            });
+            curModel = this.fallback_model;
+            usedFallback = true;
+            priorUsage = priorUsage ? mergeUsageOnly(priorUsage, resp.usage) : resp.usage;
+            await options.onIntermediateUsage?.(resp.model, resp.usage);
+            await options.onModelSwitch?.(curModel);
+            continue;
+          }
+        }
         return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;
       }
-      if (resp.stop_reason === StopReason.MAX_TOKENS && !escalatedMax) {
-        escalatedMax = true;
-        priorUsage = resp.usage;
-        await options.onIntermediateUsage?.(curModel, resp.usage);
-        curMax = Math.min(curMax * 2, 16_384);
-        await options.onTokenEscalation?.(curModel, curMax);
-        continue;
+      if (resp.stop_reason === StopReason.MAX_TOKENS) {
+        if (!escalatedMax) {
+          escalatedMax = true;
+          priorUsage = priorUsage ? mergeUsageOnly(priorUsage, resp.usage) : resp.usage;
+          await options.onIntermediateUsage?.(curModel, resp.usage);
+          curMax = Math.min(curMax * 2, 16_384);
+          await options.onTokenEscalation?.(curModel, curMax);
+          continue;
+        }
+        if (continuationTurns < this.max_continuation_turns) {
+          continuationTurns += 1;
+          accumulatedContent = `${accumulatedContent}${resp.message.content}`;
+          priorUsage = priorUsage ? mergeUsageOnly(priorUsage, resp.usage) : resp.usage;
+          await options.onIntermediateUsage?.(curModel, resp.usage);
+          curMsgs = [
+            ...curMsgs,
+            resp.message,
+            createMessage({
+              message_id: `cont_${continuationTurns}`,
+              role: "user",
+              content: CONTINUATION_PROMPT,
+            }),
+          ];
+          await options.onTokenEscalation?.(curModel, curMax);
+          continue;
+        }
       }
-      return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;
+      const stitchedResp = accumulatedContent
+        ? createModelResponse({
+            response_id: resp.response_id,
+            model: resp.model,
+            provider: resp.provider,
+            message: createMessage({
+              message_id: resp.message.message_id,
+              role: resp.message.role,
+              content: `${accumulatedContent}${resp.message.content}`,
+              reasoning_blocks: resp.message.reasoning_blocks,
+              tool_calls: resp.message.tool_calls,
+              tool_result: resp.message.tool_result,
+              taint: resp.message.taint,
+              pinned: resp.message.pinned,
+            }),
+            stop_reason: resp.stop_reason,
+            usage: resp.usage,
+          })
+        : resp;
+      return priorUsage ? mergeResponseUsage(stitchedResp, priorUsage) : stitchedResp;
     }
   }
+}
+
+function mergeUsageOnly(a: UsageMetrics, b: UsageMetrics): UsageMetrics {
+  return new UsageMetrics({
+    input_tokens: a.input_tokens + b.input_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+    reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+    cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+    cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+    iterations: a.iterations + b.iterations,
+  });
 }
 
 function mergeResponseUsage(finalResp: ModelResponse, priorUsage: UsageMetrics): ModelResponse {

@@ -2,24 +2,21 @@
  * Anti-cheating Evaluation Flywheel: pass^k, Honesty Gap, Dual-Perspective Judge, Kappa & Ratchet.
  */
 
-function comb(n: number, k: number): number {
-  if (k < 0 || k > n) return 0;
-  if (k === 0 || k === n) return 1;
-  const r = Math.min(k, n - k);
-  let res = 1;
-  for (let i = 1; i <= r; i += 1) {
-    res = (res * (n - r + i)) / i;
-  }
-  return res;
-}
+import {
+  type TrajectoryMetrics,
+  cohensKappa as coreCohensKappa,
+  computeTrajectoryMetrics,
+  exactPassAtK,
+} from "@meowai/core";
+
+export { computeTrajectoryMetrics };
+export type { TrajectoryMetrics };
 
 export function passAtK(n: number, c: number, k: number): number {
   if (n <= 0 || k <= 0 || k > n) {
     throw new Error("Invalid pass@k parameters");
   }
-  if (c <= 0) return 0.0;
-  if (n - c < k) return 1.0;
-  return 1.0 - comb(n - c, k) / comb(n, k);
+  return exactPassAtK(n, c, k);
 }
 
 export function passPowK(p: number, k: number): number {
@@ -40,21 +37,7 @@ export function cohensKappa(a: readonly number[], b: readonly number[]): number 
   if (a.length !== b.length || a.length === 0) {
     throw new Error("cohensKappa requires equal non-empty sequences");
   }
-  const n = a.length;
-  let agree = 0;
-  for (let i = 0; i < n; i += 1) {
-    if (a[i] === b[i]) agree += 1;
-  }
-  const po = agree / n;
-  const labels = new Set([...a, ...b]);
-  let pe = 0;
-  for (const lbl of labels) {
-    const countA = a.filter((x) => x === lbl).length;
-    const countB = b.filter((y) => y === lbl).length;
-    pe += (countA / n) * (countB / n);
-  }
-  if (pe >= 1.0) return 1.0;
-  return Number(((po - pe) / (1.0 - pe)).toFixed(4));
+  return coreCohensKappa(a, b);
 }
 
 export class DualPerspectiveJudge {
@@ -126,4 +109,86 @@ export function ratchetKeepOrRevert(options: {
     harness_gap: Number((options.l1 - options.l3).toFixed(4)),
     decision: options.l3 >= options.baselineL3 ? "KEEP" : "REVERT",
   };
+}
+
+export interface LessonRecord {
+  readonly category: string;
+  readonly pattern_key: string;
+  readonly fix_guidance: string;
+  readonly evidence_refs: readonly string[];
+  occurrences: number;
+  confidence: number;
+}
+
+/**
+ * Self-healing Eval Flywheel Promoter: Lesson -> Pattern -> Instinct (deterministic rule promotion).
+ */
+export class LessonPatternInstinctPromoter {
+  private readonly lessons = new Map<string, LessonRecord>();
+  public readonly promoted_patterns = new Set<string>();
+  public readonly promoted_instincts = new Set<string>();
+
+  public recordLesson(options: {
+    category: string;
+    patternKey: string;
+    fixGuidance: string;
+    evidenceRef?: string;
+    confidence?: number;
+  }): LessonRecord {
+    const existing = this.lessons.get(options.patternKey);
+    if (existing) {
+      existing.occurrences += 1;
+      existing.confidence = Math.min(
+        1.0,
+        Number((existing.confidence + (options.confidence ?? 0.15)).toFixed(4)),
+      );
+      if (options.evidenceRef) {
+        (existing.evidence_refs as string[]).push(options.evidenceRef);
+      }
+      return existing;
+    }
+    const rec: LessonRecord = {
+      category: options.category,
+      pattern_key: options.patternKey,
+      fix_guidance: options.fixGuidance,
+      evidence_refs: options.evidenceRef ? [options.evidenceRef] : [],
+      occurrences: 1,
+      confidence: options.confidence ?? 0.5,
+    };
+    this.lessons.set(options.patternKey, rec);
+    return rec;
+  }
+
+  public promoteEligiblePatterns(options: { minOccurrences?: number } = {}): LessonRecord[] {
+    const minOcc = Math.max(1, options.minOccurrences ?? 2);
+    const newlyPromoted: LessonRecord[] = [];
+    for (const rec of this.lessons.values()) {
+      if (rec.occurrences >= minOcc && !this.promoted_patterns.has(rec.pattern_key)) {
+        this.promoted_patterns.add(rec.pattern_key);
+        newlyPromoted.push(rec);
+      }
+    }
+    return newlyPromoted;
+  }
+
+  public promoteToInstincts(options: { minConfidence?: number } = {}): LessonRecord[] {
+    const minConf = options.minConfidence ?? 0.8;
+    const newlyInstincts: LessonRecord[] = [];
+    for (const key of this.promoted_patterns) {
+      const rec = this.lessons.get(key);
+      if (rec && rec.confidence >= minConf && !this.promoted_instincts.has(key)) {
+        this.promoted_instincts.add(key);
+        newlyInstincts.push(rec);
+      }
+    }
+    return newlyInstincts;
+  }
+
+  public summary(): Record<string, unknown> {
+    return {
+      lessons_count: this.lessons.size,
+      patterns_count: this.promoted_patterns.size,
+      instincts_count: this.promoted_instincts.size,
+    };
+  }
 }

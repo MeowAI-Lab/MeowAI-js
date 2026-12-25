@@ -6,7 +6,14 @@ import crypto, { type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { fnmatch, resolveWithExistingRealpath } from "@meowai/core";
+import {
+  CoreShellAstGuard,
+  ShellDecision,
+  StandardKillSwitchController,
+  StandardKillSwitchLevel,
+  fnmatch,
+  resolveWithExistingRealpath,
+} from "@meowai/core";
 
 import {
   ApprovalRequiredError,
@@ -31,6 +38,7 @@ export enum KillSwitchLevel {
 }
 
 export class RuntimeControlPlane {
+  public readonly controller = new StandardKillSwitchController();
   public level: KillSwitchLevel = KillSwitchLevel.NORMAL;
   public readonly shed_tools = new Set<string>();
   public reason = "";
@@ -38,6 +46,27 @@ export class RuntimeControlPlane {
   public setLevel(level: KillSwitchLevel, options: { reason?: string } = {}): void {
     this.level = level;
     this.reason = options.reason ?? "";
+    const stdLevel =
+      level === KillSwitchLevel.HUMAN_FALLBACK
+        ? StandardKillSwitchLevel.DEGRADED_READ_ONLY
+        : (level as unknown as StandardKillSwitchLevel);
+    this.controller.update({ level: stdLevel, reason: this.reason });
+  }
+
+  public applyStandard(params: {
+    level?: string | StandardKillSwitchLevel | null;
+    active?: boolean | null;
+    reason?: string;
+    updatedBy?: string;
+  }): KillSwitchLevel {
+    const st = this.controller.update(params);
+    const mapped =
+      st.level === StandardKillSwitchLevel.DEGRADED_READ_ONLY
+        ? KillSwitchLevel.HUMAN_FALLBACK
+        : (st.level as unknown as KillSwitchLevel);
+    this.level = mapped;
+    this.reason = st.reason;
+    return mapped;
   }
 
   public shedTool(toolName: string): void {
@@ -825,6 +854,20 @@ export class ShellAstGuard {
         action: PolicyAction.DENY,
         rule_id: "SHELL_SUBSHELL_DENY",
         reason: "Command substitution ($(...) or backticks) is forbidden.",
+        bypass_immune: true,
+      });
+    }
+    const coreShellVerdict = new CoreShellAstGuard({
+      allowedReadPrefixes: this.allowed_prefixes,
+    }).evaluate(command);
+    if (
+      coreShellVerdict.decision === ShellDecision.DENY &&
+      /git\s+(?:reset|checkout|clean)/i.test(command)
+    ) {
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: "CORE_SHELL_DANGEROUS_GIT_DENY",
+        reason: coreShellVerdict.reason,
         bypass_immune: true,
       });
     }
@@ -2101,8 +2144,14 @@ export class DualAuthorityReceiptVerifier {
 
 export class PolicyAuthzCapability extends BaseCapability {
   public override readonly capability_id = "policy_authz";
-  public override readonly runs_after = ["security_guardrails"] as const;
-  public override readonly runs_before = ["context_compaction", "budget_and_loop"] as const;
+  public override readonly runs_after = [
+    "observability",
+    "budget_and_loop",
+    "security_guardrails",
+    "context_compaction",
+    "gateway_resilience",
+  ] as const;
+  public override readonly runs_before = ["verifier_gate"] as const;
 
   public readonly control_plane: RuntimeControlPlane;
   public readonly trust_ladder: TrustLadder;

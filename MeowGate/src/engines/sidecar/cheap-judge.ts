@@ -4,6 +4,7 @@
 
 import crypto from "node:crypto";
 
+import { bradleyTerryRankings as coreBradleyTerryRankings } from "@meowai/core";
 import { z } from "zod";
 
 import {
@@ -126,57 +127,22 @@ export function bradleyTerryRankings(
   matchups: ReadonlyArray<readonly [string, string, string]>,
   options: { iterations?: number } = {},
 ): Record<string, number> {
-  const iterations = options.iterations ?? 50;
-  const playerSet = new Set<string>();
-  for (const [a, b] of matchups) {
-    playerSet.add(a);
-    playerSet.add(b);
-  }
-  const players = [...playerSet].sort();
-  if (players.length === 0) {
+  if (matchups.length === 0) {
     return {};
   }
-  const wins = new Map<string, number>(players.map((p) => [p, 0.0]));
-  const pairs = new Map<string, number>();
+  const pairwise: Array<readonly [string, string]> = [];
   for (const [a, b, winner] of matchups) {
     if (winner === a) {
-      wins.set(a, (wins.get(a) ?? 0) + 1.0);
+      pairwise.push([a, b], [a, b]);
     } else if (winner === b) {
-      wins.set(b, (wins.get(b) ?? 0) + 1.0);
+      pairwise.push([b, a], [b, a]);
     } else {
-      wins.set(a, (wins.get(a) ?? 0) + 0.5);
-      wins.set(b, (wins.get(b) ?? 0) + 0.5);
+      pairwise.push([a, b], [b, a]);
     }
-    const key = a < b ? `${a}\0${b}` : `${b}\0${a}`;
-    pairs.set(key, (pairs.get(key) ?? 0) + 1);
   }
-
-  let scores = new Map<string, number>(players.map((p) => [p, 1.0]));
-  for (let iter = 0; iter < iterations; iter += 1) {
-    const nextScores = new Map<string, number>();
-    for (const p of players) {
-      let denom = 0.0;
-      for (const q of players) {
-        if (p === q) continue;
-        const key = p < q ? `${p}\0${q}` : `${q}\0${p}`;
-        const nPq = pairs.get(key) ?? 0;
-        if (nPq > 0) {
-          denom += nPq / ((scores.get(p) ?? 1.0) + (scores.get(q) ?? 1.0));
-        }
-      }
-      nextScores.set(p, denom > 0.0 ? (wins.get(p) ?? 0.0) / denom : (scores.get(p) ?? 1.0));
-    }
-    const mean =
-      [...nextScores.values()].reduce((acc, v) => acc + v, 0.0) / Math.max(1, nextScores.size);
-    const normalized = new Map<string, number>();
-    for (const [p, v] of nextScores.entries()) {
-      normalized.set(p, mean > 0 ? v / mean : 1.0);
-    }
-    scores = normalized;
-  }
-
-  const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]);
-  return Object.fromEntries(ranked.map(([p, v]) => [p, Number(v.toFixed(4))]));
+  const scores = coreBradleyTerryRankings(pairwise, options);
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(ranked);
 }
 
 const RawJudgeCriterionSchema = z
@@ -307,9 +273,11 @@ export class CalibratedCheapJudge {
     blockerIds?: ReadonlySet<string>;
     trailingCachePrefix?: string | null;
     tenantId?: string;
+    failSoftOnJudgeError?: boolean;
   }): Promise<JudgeVerdict> {
     const blockerIds = options.blockerIds ?? new Set<string>();
     const deterministicChecks = options.deterministicChecks ?? [];
+    const failSoft = options.failSoftOnJudgeError ?? false;
 
     // Path 0: Zero-cost deterministic code assertions ALWAYS run first!
     if (deterministicChecks.length > 0) {
@@ -341,6 +309,7 @@ export class CalibratedCheapJudge {
           prompt_injection_detected: false,
           contested: false,
           stop_block_cap_reached: false,
+          reward_valid: true,
         });
       }
     }
@@ -383,18 +352,41 @@ export class CalibratedCheapJudge {
 
     // Path B: Isolated low-effort fallback
     if (rawOut === null) {
-      const res = await pipe.extractTyped({
-        provider: this.provider,
-        model: this.judge_model,
-        systemPrompt: "You are an impartial, heterogeneous binary-rubric evaluator.",
-        userPrompt: fencedPrompt,
-        contract: RAW_JUDGE_CONTRACT,
-        reasoningEffort: "low",
-        maxTokens: 384,
-        tenantId: options.tenantId,
-      });
-      rawOut = res.parsed;
-      pathUsed = "isolated_low_effort";
+      try {
+        const res = await pipe.extractTyped({
+          provider: this.provider,
+          model: this.judge_model,
+          systemPrompt: "You are an impartial, heterogeneous binary-rubric evaluator.",
+          userPrompt: fencedPrompt,
+          contract: RAW_JUDGE_CONTRACT,
+          reasoningEffort: "low",
+          maxTokens: 384,
+          tenantId: options.tenantId,
+        });
+        rawOut = res.parsed;
+        pathUsed = "isolated_low_effort";
+      } catch (err) {
+        if (
+          !failSoft ||
+          err instanceof BudgetExceededError ||
+          err instanceof PolicyDeniedError ||
+          err instanceof ModelRefusalError
+        ) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        return Object.freeze({
+          passed: false,
+          score: 0.0,
+          path_used: "isolated_low_effort",
+          criteria: Object.freeze([]),
+          gotchas: Object.freeze([`judge_infra_error:${msg.slice(0, 120)}`]),
+          prompt_injection_detected: false,
+          contested: true,
+          stop_block_cap_reached: false,
+          reward_valid: false,
+        });
+      }
     }
 
     const criteria: JudgeCriterionVerdict[] = rawOut.criteria.map((c) =>
@@ -421,6 +413,7 @@ export class CalibratedCheapJudge {
       prompt_injection_detected: rawOut.prompt_injection_detected,
       contested: false,
       stop_block_cap_reached: false,
+      reward_valid: true,
     });
   }
 

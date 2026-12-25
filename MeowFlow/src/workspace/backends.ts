@@ -8,6 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { resolveContainedPath } from "@meowai/core";
+
 import { PolicyDeniedError, ToolResultEnvelope } from "../domain/errors.js";
 import { type ToolResult, createToolCall, createToolResult } from "../domain/models.js";
 import type { SandboxRuntimeProtocol, ToolProtocol } from "../domain/protocols.js";
@@ -281,6 +283,12 @@ export class NoSandboxBackend implements SandboxRuntimeProtocol {
       { ruleId: "NOSANDBOX_SHELL_DENY" },
     );
   }
+
+  public async exportArtifact(_relPath: string): Promise<Buffer> {
+    throw new PolicyDeniedError("Artifact export disabled in L0 NoSandboxBackend.", {
+      ruleId: "NOSANDBOX_ARTIFACT_DENY",
+    });
+  }
 }
 
 export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
@@ -441,6 +449,11 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       timeoutSeconds,
     });
     return { exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr };
+  }
+
+  public async exportArtifact(relPath: string): Promise<Buffer> {
+    const safePath = resolveContainedPath(this.workspaceRoot, relPath);
+    return fs.readFileSync(safePath);
   }
 }
 
@@ -650,6 +663,16 @@ export class HardenedDockerSandboxBackend implements SandboxRuntimeProtocol {
       "HardenedDockerSandboxBackend requires an active container runner; refusing simulated exit_code=0.",
       { ruleId: "DOCKER_SANDBOX_RUNNER_UNAVAILABLE" },
     );
+  }
+
+  public async exportArtifact(relPath: string): Promise<Buffer> {
+    if (!this.workspace_mount) {
+      throw new PolicyDeniedError("Cannot export artifact without workspaceMount.", {
+        ruleId: "DOCKER_ARTIFACT_MOUNT_MISSING",
+      });
+    }
+    const safePath = resolveContainedPath(this.workspace_mount, relPath);
+    return fs.readFileSync(safePath);
   }
 }
 
@@ -883,6 +906,143 @@ export class InProcessPTCSandbox {
       steps_executed: results.length,
       reduced_output: options.reducer(results),
     };
+  }
+}
+
+export interface CloudSandboxClientLike {
+  createSession(options: { provider: string; sandboxId: string }): Promise<{ sessionId: string }>;
+  execCommand(options: {
+    sessionId: string;
+    argv: readonly string[];
+    env: Record<string, string>;
+    timeoutSeconds: number;
+  }): Promise<Record<string, unknown>>;
+  exportFile(options: { sessionId: string; relPath: string }): Promise<Buffer>;
+  destroySession(sessionId: string): Promise<void>;
+}
+
+export class CloudSandboxBackendAdapter implements SandboxRuntimeProtocol {
+  public readonly provider: "e2b" | "modal" | "k8s_pod";
+  public readonly sandbox_id: string;
+  private readonly client: CloudSandboxClientLike | null;
+  private readonly journal: PendingStartJournal | null;
+  private sessionId: string | null = null;
+  private closed = false;
+  private steps = 0;
+
+  public constructor(options: {
+    provider?: "e2b" | "modal" | "k8s_pod";
+    sandboxId?: string;
+    client?: CloudSandboxClientLike | null;
+    journal?: PendingStartJournal | null;
+  } = {}) {
+    this.provider = options.provider ?? "e2b";
+    this.sandbox_id = assertValidSandboxId(options.sandboxId ?? `cloud_${this.provider}`);
+    this.client = options.client ?? null;
+    this.journal = options.journal ?? null;
+  }
+
+  public get backend_name(): string {
+    return `cloud_sandbox_${this.provider}`;
+  }
+
+  private requireClient(): CloudSandboxClientLike {
+    if (!this.client) {
+      throw new PolicyDeniedError(
+        `CloudSandboxBackendAdapter(${this.provider}) requires a configured client SDK/endpoint; failing closed.`,
+        { ruleId: "CLOUD_SANDBOX_CLIENT_UNAVAILABLE" },
+      );
+    }
+    return this.client;
+  }
+
+  public async reset(): Promise<Record<string, unknown>> {
+    const cli = this.requireClient();
+    if (this.sessionId !== null) {
+      await cli.destroySession(this.sessionId).catch(() => undefined);
+      this.sessionId = null;
+    }
+    this.closed = false;
+    this.steps = 0;
+    if (this.journal) {
+      await this.journal.recordPending(this.sandbox_id, {
+        backend: this.backend_name,
+        provider: this.provider,
+      });
+    }
+    const created = await cli.createSession({
+      provider: this.provider,
+      sandboxId: this.sandbox_id,
+    });
+    this.sessionId = created.sessionId;
+    return {
+      backend: this.backend_name,
+      session_id: this.sessionId,
+      status: "ready",
+    };
+  }
+
+  public async step(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.closed) throw new Error(`${this.backend_name} is closed`);
+    this.steps += 1;
+    const argv = action["argv"];
+    if (Array.isArray(argv) && argv.length > 0) {
+      return this.execShell(argv.map(String));
+    }
+    return { ok: true, step: this.steps, session_id: this.sessionId };
+  }
+
+  public async state(): Promise<Record<string, unknown>> {
+    return {
+      backend: this.backend_name,
+      session_id: this.sessionId,
+      closed: this.closed,
+      steps: this.steps,
+    };
+  }
+
+  public async close(): Promise<void> {
+    this.closed = true;
+    const sid = this.sessionId;
+    this.sessionId = null;
+    if (sid !== null && this.client !== null) {
+      await this.client.destroySession(sid).catch(() => undefined);
+    }
+    if (this.journal) {
+      await this.journal.clear(this.sandbox_id);
+    }
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  public async execShell(
+    argv: readonly string[],
+    options: { cwd?: string; timeoutSeconds?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    if (this.closed) throw new Error(`${this.backend_name} is closed`);
+    const cli = this.requireClient();
+    if (this.sessionId === null) {
+      await this.reset();
+    }
+    return cli.execCommand({
+      sessionId: this.sessionId!,
+      argv,
+      env: buildMinimalSandboxEnv(),
+      timeoutSeconds: options.timeoutSeconds ?? 30.0,
+    });
+  }
+
+  public async exportArtifact(relPath: string): Promise<Buffer> {
+    if (this.closed) throw new Error(`${this.backend_name} is closed`);
+    const cli = this.requireClient();
+    if (this.sessionId === null) {
+      throw new PolicyDeniedError("Cloud sandbox session not started.", {
+        ruleId: "CLOUD_SANDBOX_NOT_STARTED",
+      });
+    }
+    return cli.exportFile({ sessionId: this.sessionId, relPath });
   }
 }
 

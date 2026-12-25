@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { Rational, canonicalizeJcs } from "@meowai/core";
+import { CoreWorkflowJournal, Rational, canonicalizeJcs } from "@meowai/core";
 
 import {
   MeowGateError,
@@ -109,12 +109,14 @@ export class ToonMicroBatchCodec {
 export class WorkflowJournal {
   /**
    * Zero-dependency crash-resumable batch journal with O_CREAT|O_EXCL, exclusive lock & SHA-256 semantic keys.
+   * Delegates JSONL append & torn-tail recovery to @meowai/core CoreWorkflowJournal.
    */
   public readonly journal_dir: string;
   public readonly run_id: string;
   public readonly journal_path: string;
   public readonly manifest_path: string;
   public readonly lock_path: string;
+  private readonly coreJournal: CoreWorkflowJournal;
   private lockDb: DatabaseSync | null = null;
 
   public constructor(journalDir: string, runId: string) {
@@ -127,7 +129,10 @@ export class WorkflowJournal {
     this.journal_dir = path.resolve(journalDir);
     fs.mkdirSync(this.journal_dir, { recursive: true });
     this.run_id = runId;
-    this.journal_path = path.join(this.journal_dir, `${runId}.journal.jsonl`);
+    this.coreJournal = new CoreWorkflowJournal(this.journal_dir, {
+      filename: `${runId}.journal.jsonl`,
+    });
+    this.journal_path = this.coreJournal.journalPath;
     this.manifest_path = path.join(this.journal_dir, `${runId}.manifest.json`);
     this.lock_path = path.join(this.journal_dir, `${runId}.lock`);
   }
@@ -138,8 +143,7 @@ export class WorkflowJournal {
     payload: Record<string, unknown>;
     schemaVersion?: string;
   }): string {
-    return sha256Hex({
-      kind: options.kind,
+    return CoreWorkflowJournal.semanticKey(options.kind, {
       item_id: options.itemId,
       payload: options.payload,
       v: options.schemaVersion ?? "v1",
@@ -219,36 +223,25 @@ export class WorkflowJournal {
       return new Map();
     }
     const done = new Map<string, BatchItemResult>();
-    const content = fs.readFileSync(this.journal_path, "utf8");
-    const nonEmptyLines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (let i = 0; i < nonEmptyLines.length; i += 1) {
-      const line = nonEmptyLines[i]!;
-      let row: { semantic_key: string; result: BatchItemResult };
-      try {
-        row = JSON.parse(line) as { semantic_key: string; result: BatchItemResult };
-      } catch (err) {
-        // Tolerate a torn/truncated trailing JSONL line from a mid-write crash.
-        if (i === nonEmptyLines.length - 1) {
-          break;
-        }
-        throw err;
-      }
-      if (!row || typeof row !== "object" || !row.result || typeof row.result !== "object") {
-        if (i === nonEmptyLines.length - 1) {
-          break;
-        }
+    const rawEntries = this.coreJournal.loadAll();
+    for (const [skey, payload] of rawEntries.entries()) {
+      const candidate =
+        payload["result"] && typeof payload["result"] === "object"
+          ? (payload["result"] as BatchItemResult)
+          : (payload as unknown as BatchItemResult);
+      if (!candidate || typeof candidate !== "object" || typeof candidate.item_id !== "string") {
         continue;
       }
       done.set(
-        String(row.semantic_key),
+        skey,
         createBatchItemResult({
-          item_id: row.result.item_id,
-          ok: row.result.ok,
+          item_id: candidate.item_id,
+          ok: Boolean(candidate.ok),
           from_journal: true,
-          data: row.result.data,
-          error_code: row.result.error_code,
-          error_message: row.result.error_message,
-          dlq: row.result.dlq,
+          data: candidate.data,
+          error_code: candidate.error_code,
+          error_message: candidate.error_message,
+          dlq: candidate.dlq,
         }),
       );
     }
@@ -256,8 +249,7 @@ export class WorkflowJournal {
   }
 
   public appendResult(semanticKey: string, result: BatchItemResult): void {
-    const line = `${canonicalizeJcs({ semantic_key: semanticKey, result })}\n`;
-    fs.appendFileSync(this.journal_path, line, "utf8");
+    this.coreJournal.append(semanticKey, { result });
   }
 }
 

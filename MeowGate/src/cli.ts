@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * MeowGate CLI: info, version, route, serve & zero-stdout-pollution mcp-stdio.
+ * MeowGate CLI: info, version, route, pipeline, extract, guard, judge, decide, batch, serve & mcp-stdio.
  */
 
+import fs from "node:fs";
 import { parseArgs } from "node:util";
 
 import {
@@ -13,19 +14,70 @@ import {
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { GateSettings } from "./config.js";
-import { createPrincipal } from "./domain/models.js";
+import { FailMode, RiskTier, createPrincipal } from "./domain/models.js";
 import { createApp } from "./surfaces/app.js";
 import { createStatelessMcpServer } from "./surfaces/mcp-server.js";
-import { buildDefaultSidecar } from "./surfaces/sidecar-sdk.js";
+import { MeowGateSidecar, buildDefaultSidecar } from "./surfaces/sidecar-sdk.js";
 import { MEOWGATE_VERSION } from "./version.js";
 
-const USAGE_LINE = "Usage: meowgate <info|version|route|serve|mcp-stdio> [options]\n";
+const USAGE_LINE =
+  "Usage: meowgate <info|version|route|pipeline|extract|guard|judge|decide|batch|serve|mcp-stdio> [options]\n";
 
 export type ParsedCliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "info" }
   | { readonly kind: "version" }
   | { readonly kind: "route"; readonly text: string; readonly tenantId: string }
+  | {
+      readonly kind: "pipeline";
+      readonly text: string;
+      readonly tenantId: string;
+      readonly documentText?: string;
+      readonly options?: readonly string[];
+      readonly predicate?: string;
+      readonly rubric?: string;
+      readonly candidateOutput?: string;
+    }
+  | {
+      readonly kind: "extract";
+      readonly documentText: string;
+      readonly tenantId: string;
+    }
+  | {
+      readonly kind: "guard-ingress";
+      readonly text: string;
+      readonly tenantId: string;
+    }
+  | {
+      readonly kind: "guard-action";
+      readonly intent: string;
+      readonly action: string;
+      readonly args: Record<string, unknown>;
+      readonly riskTier: RiskTier | null;
+      readonly tenantId: string;
+    }
+  | {
+      readonly kind: "judge";
+      readonly rubric: string;
+      readonly candidate: string;
+      readonly expected?: string;
+      readonly tenantId: string;
+    }
+  | {
+      readonly kind: "decide";
+      readonly stateText: string;
+      readonly options?: readonly string[];
+      readonly predicate?: string;
+      readonly tenantId: string;
+    }
+  | {
+      readonly kind: "batch-advise";
+      readonly itemCount: number;
+      readonly sharedPrefixTokens: number;
+      readonly perItemDynamicTokens: number;
+      readonly perItemOutputTokens: number;
+      readonly slaHours: number;
+    }
   | {
       readonly kind: "serve";
       readonly host?: string;
@@ -59,6 +111,13 @@ function parseStrictPort(raw: string): number {
   return parsed;
 }
 
+function parseNonNegInt(raw: string | undefined, name: string): number | string {
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) {
+    return `Invalid or missing --${name}: expected non-negative integer\n`;
+  }
+  return Number.parseInt(raw.trim(), 10);
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   let values: {
     help?: boolean;
@@ -66,6 +125,22 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     port?: string;
     "sqlite-path"?: string;
     "tenant-id"?: string;
+    "document-text"?: string;
+    file?: string;
+    options?: string;
+    predicate?: string;
+    rubric?: string;
+    candidate?: string;
+    expected?: string;
+    intent?: string;
+    action?: string;
+    args?: string;
+    "risk-tier"?: string;
+    items?: string;
+    "prefix-tokens"?: string;
+    "dynamic-tokens"?: string;
+    "output-tokens"?: string;
+    "sla-hours"?: string;
   };
   let positionals: string[];
 
@@ -78,6 +153,22 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         port: { type: "string" },
         "sqlite-path": { type: "string" },
         "tenant-id": { type: "string" },
+        "document-text": { type: "string" },
+        file: { type: "string" },
+        options: { type: "string" },
+        predicate: { type: "string" },
+        rubric: { type: "string" },
+        candidate: { type: "string" },
+        expected: { type: "string" },
+        intent: { type: "string" },
+        action: { type: "string" },
+        args: { type: "string" },
+        "risk-tier": { type: "string" },
+        items: { type: "string" },
+        "prefix-tokens": { type: "string" },
+        "dynamic-tokens": { type: "string" },
+        "output-tokens": { type: "string" },
+        "sla-hours": { type: "string" },
       },
       strict: true,
       allowPositionals: true,
@@ -114,6 +205,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     return null;
   };
 
+  const resolveTenantId = (): string | ParsedCliCommand => {
+    if (values["tenant-id"] !== undefined && !values["tenant-id"].trim()) {
+      return { kind: "error", message: "Invalid --tenant-id: empty value\n", exitCode: 2 };
+    }
+    return values["tenant-id"]?.trim() ?? "tenant_default";
+  };
+
   if (cmd === "version") {
     const optErr = checkDisallowedOptions(new Set());
     if (optErr) return optErr;
@@ -135,10 +233,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   if (cmd === "route") {
     const optErr = checkDisallowedOptions(new Set(["tenant-id"]));
     if (optErr) return optErr;
-    if (values["tenant-id"] !== undefined && !values["tenant-id"].trim()) {
-      return { kind: "error", message: "Invalid --tenant-id: empty value\n", exitCode: 2 };
-    }
-    const tenantId = values["tenant-id"]?.trim() ?? "tenant_default";
+    const tenantId = resolveTenantId();
+    if (typeof tenantId !== "string") return tenantId;
     const text = restPositionals.join(" ").trim();
     if (!text) {
       return {
@@ -148,6 +244,227 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       };
     }
     return { kind: "route", text, tenantId };
+  }
+
+  if (cmd === "pipeline") {
+    const optErr = checkDisallowedOptions(
+      new Set(["tenant-id", "document-text", "options", "predicate", "rubric", "candidate"]),
+    );
+    if (optErr) return optErr;
+    const tenantId = resolveTenantId();
+    if (typeof tenantId !== "string") return tenantId;
+    const text = restPositionals.join(" ").trim();
+    if (!text) {
+      return {
+        kind: "error",
+        message:
+          "Usage: meowgate pipeline <text> [--document-text <doc>] [--options a,b] [--rubric <r>]\n",
+        exitCode: 2,
+      };
+    }
+    const opts = values.options
+      ? values.options
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    return {
+      kind: "pipeline",
+      text,
+      tenantId,
+      ...(values["document-text"] !== undefined ? { documentText: values["document-text"] } : {}),
+      ...(opts && opts.length > 0 ? { options: opts } : {}),
+      ...(values.predicate !== undefined ? { predicate: values.predicate } : {}),
+      ...(values.rubric !== undefined ? { rubric: values.rubric } : {}),
+      ...(values.candidate !== undefined ? { candidateOutput: values.candidate } : {}),
+    };
+  }
+
+  if (cmd === "extract") {
+    const optErr = checkDisallowedOptions(new Set(["tenant-id", "file"]));
+    if (optErr) return optErr;
+    const tenantId = resolveTenantId();
+    if (typeof tenantId !== "string") return tenantId;
+    let documentText = restPositionals.join(" ").trim();
+    if (values.file) {
+      try {
+        documentText = fs.readFileSync(values.file, "utf8");
+      } catch (err) {
+        return {
+          kind: "error",
+          message: `Failed to read --file '${values.file}': ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 2,
+        };
+      }
+    }
+    if (!documentText) {
+      return {
+        kind: "error",
+        message: "Usage: meowgate extract <document_text> | --file <path> [--tenant-id <id>]\n",
+        exitCode: 2,
+      };
+    }
+    return { kind: "extract", documentText, tenantId };
+  }
+
+  if (cmd === "guard") {
+    const [sub, ...subPos] = restPositionals;
+    if (sub === "ingress") {
+      const optErr = checkDisallowedOptions(new Set(["tenant-id"]));
+      if (optErr) return optErr;
+      const tenantId = resolveTenantId();
+      if (typeof tenantId !== "string") return tenantId;
+      const text = subPos.join(" ").trim();
+      if (!text) {
+        return {
+          kind: "error",
+          message: "Usage: meowgate guard ingress <text> [--tenant-id <id>]\n",
+          exitCode: 2,
+        };
+      }
+      return { kind: "guard-ingress", text, tenantId };
+    }
+    if (sub === "action") {
+      const optErr = checkDisallowedOptions(
+        new Set(["tenant-id", "intent", "action", "args", "risk-tier"]),
+      );
+      if (optErr) return optErr;
+      const tenantId = resolveTenantId();
+      if (typeof tenantId !== "string") return tenantId;
+      const intent = (values.intent ?? "").trim();
+      const action = (values.action ?? "").trim();
+      if (!intent || !action) {
+        return {
+          kind: "error",
+          message:
+            "Usage: meowgate guard action --intent <text> --action <name> [--args <json>] [--risk-tier low|medium|high]\n",
+          exitCode: 2,
+        };
+      }
+      let parsedArgs: Record<string, unknown> = {};
+      if (values.args) {
+        try {
+          const obj = JSON.parse(values.args) as unknown;
+          if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+            return { kind: "error", message: "--args must be a JSON object\n", exitCode: 2 };
+          }
+          parsedArgs = obj as Record<string, unknown>;
+        } catch (err) {
+          return {
+            kind: "error",
+            message: `Invalid JSON for --args: ${err instanceof Error ? err.message : String(err)}\n`,
+            exitCode: 2,
+          };
+        }
+      }
+      let riskTier: RiskTier | null = null;
+      if (values["risk-tier"]) {
+        const norm = values["risk-tier"].trim().toLowerCase();
+        if (norm === "low") riskTier = RiskTier.LOW;
+        else if (norm === "medium") riskTier = RiskTier.MEDIUM;
+        else if (norm === "high") riskTier = RiskTier.HIGH;
+        else {
+          return {
+            kind: "error",
+            message: `Invalid --risk-tier '${values["risk-tier"]}': use low, medium, or high\n`,
+            exitCode: 2,
+          };
+        }
+      }
+      return { kind: "guard-action", intent, action, args: parsedArgs, riskTier, tenantId };
+    }
+    return {
+      kind: "error",
+      message: "Usage: meowgate guard <ingress|action> [options]\n",
+      exitCode: 2,
+    };
+  }
+
+  if (cmd === "judge") {
+    const optErr = checkDisallowedOptions(new Set(["tenant-id", "rubric", "candidate", "expected"]));
+    if (optErr) return optErr;
+    const tenantId = resolveTenantId();
+    if (typeof tenantId !== "string") return tenantId;
+    const rubric = (values.rubric ?? "").trim();
+    const candidate = (values.candidate ?? restPositionals.join(" ")).trim();
+    if (!rubric || !candidate) {
+      return {
+        kind: "error",
+        message: "Usage: meowgate judge --rubric <text> --candidate <text> [--expected <ref>]\n",
+        exitCode: 2,
+      };
+    }
+    return {
+      kind: "judge",
+      rubric,
+      candidate,
+      ...(values.expected !== undefined ? { expected: values.expected } : {}),
+      tenantId,
+    };
+  }
+
+  if (cmd === "decide") {
+    const optErr = checkDisallowedOptions(new Set(["tenant-id", "options", "predicate"]));
+    if (optErr) return optErr;
+    const tenantId = resolveTenantId();
+    if (typeof tenantId !== "string") return tenantId;
+    const stateText = restPositionals.join(" ").trim();
+    const opts = values.options
+      ? values.options
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    if (!stateText || ((!opts || opts.length === 0) && !values.predicate)) {
+      return {
+        kind: "error",
+        message: "Usage: meowgate decide <state_text> --options <a,b,c> | --predicate <text>\n",
+        exitCode: 2,
+      };
+    }
+    return {
+      kind: "decide",
+      stateText,
+      ...(opts && opts.length > 0 ? { options: opts } : {}),
+      ...(values.predicate !== undefined ? { predicate: values.predicate } : {}),
+      tenantId,
+    };
+  }
+
+  if (cmd === "batch") {
+    const [sub] = restPositionals;
+    if (sub !== "advise") {
+      return {
+        kind: "error",
+        message:
+          "Usage: meowgate batch advise --items <n> --prefix-tokens <n> --dynamic-tokens <n> --output-tokens <n> [--sla-hours <h>]\n",
+        exitCode: 2,
+      };
+    }
+    const optErr = checkDisallowedOptions(
+      new Set(["items", "prefix-tokens", "dynamic-tokens", "output-tokens", "sla-hours"]),
+    );
+    if (optErr) return optErr;
+    const items = parseNonNegInt(values.items, "items");
+    if (typeof items === "string") return { kind: "error", message: items, exitCode: 2 };
+    const prefixTok = parseNonNegInt(values["prefix-tokens"], "prefix-tokens");
+    if (typeof prefixTok === "string") return { kind: "error", message: prefixTok, exitCode: 2 };
+    const dynTok = parseNonNegInt(values["dynamic-tokens"], "dynamic-tokens");
+    if (typeof dynTok === "string") return { kind: "error", message: dynTok, exitCode: 2 };
+    const outTok = parseNonNegInt(values["output-tokens"], "output-tokens");
+    if (typeof outTok === "string") return { kind: "error", message: outTok, exitCode: 2 };
+    const slaHours = values["sla-hours"] !== undefined ? Number(values["sla-hours"]) : 24.0;
+    if (!Number.isFinite(slaHours) || slaHours <= 0) {
+      return { kind: "error", message: "Invalid --sla-hours: must be positive\n", exitCode: 2 };
+    }
+    return {
+      kind: "batch-advise",
+      itemCount: Math.max(1, items),
+      sharedPrefixTokens: prefixTok,
+      perItemDynamicTokens: dynTok,
+      perItemOutputTokens: outTok,
+      slaHours,
+    };
   }
 
   if (cmd === "serve") {
@@ -207,6 +524,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return 0;
 
     case "info": {
+      const sc = buildDefaultSidecar();
+      const bundle = sc.releaseBundle();
+      await sc.aclose();
       const info = {
         name: "MeowGate",
         version: MEOWGATE_VERSION,
@@ -220,6 +540,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           "A2A v1.0",
           "CLI",
         ],
+        release_bundle: bundle,
       };
       process.stdout.write(`${JSON.stringify(info, null, 2)}\n`);
       return 0;
@@ -237,6 +558,151 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       sc.telemetry.flush();
       await sc.aclose();
       process.stdout.write(`${JSON.stringify({ traceparent: tp, decision: dec }, null, 2)}\n`);
+      return 0;
+    }
+
+    case "pipeline": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [report, tp] = await sc.runPipeline({
+        text: parsed.text,
+        principal,
+        documentText: parsed.documentText ?? null,
+        decisionOptions: parsed.options ?? null,
+        predicate: parsed.predicate ?? null,
+        rubric: parsed.rubric ?? null,
+        candidateOutput: parsed.candidateOutput ?? null,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, report }, null, 2)}\n`);
+      return report.status === "completed" ? 0 : 1;
+    }
+
+    case "extract": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [out, tp] = await sc.extractAndCheckCompliance({
+        documentText: parsed.documentText,
+        principal,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, ...out }, null, 2)}\n`);
+      return out["verdict"] === "reject" ? 1 : 0;
+    }
+
+    case "guard-ingress": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [verdict, tp] = await sc.guardIngress({
+        text: parsed.text,
+        principal,
+        failMode: FailMode.CLOSED,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, verdict }, null, 2)}\n`);
+      return verdict.action === "allow" ? 0 : 1;
+    }
+
+    case "guard-action": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [verdict, tp] = await sc.guardActionBlind({
+        trustedUserIntent: parsed.intent,
+        proposedAction: parsed.action,
+        proposedArgs: parsed.args,
+        principal,
+        riskTier: parsed.riskTier,
+        failMode: FailMode.CLOSED,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, verdict }, null, 2)}\n`);
+      return verdict.action === "allow" ? 0 : 1;
+    }
+
+    case "judge": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [verdict, tp] = await sc.judgeOutput({
+        rubric: parsed.rubric,
+        candidateOutput: parsed.candidate,
+        principal,
+        expectedReference: parsed.expected ?? null,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, verdict }, null, 2)}\n`);
+      return verdict.passed ? 0 : 1;
+    }
+
+    case "decide": {
+      const sc = buildDefaultSidecar();
+      const principal = createPrincipal({
+        tenant_id: parsed.tenantId,
+        user_id: "cli_user",
+        roles: ["engineer"],
+        scopes: ["read", "write"],
+      });
+      const [verdict, tp] = await sc.decideSystem1({
+        stateText: parsed.stateText,
+        principal,
+        options: parsed.options ?? null,
+        predicate: parsed.predicate ?? null,
+      });
+      sc.telemetry.flush();
+      await sc.aclose();
+      process.stdout.write(`${JSON.stringify({ traceparent: tp, verdict }, null, 2)}\n`);
+      return verdict.abstained ? 1 : 0;
+    }
+
+    case "batch-advise": {
+      const rec = MeowGateSidecar.adviseBatchVsCached({
+        itemCount: parsed.itemCount,
+        sharedPrefixTokens: parsed.sharedPrefixTokens,
+        perItemDynamicTokens: parsed.perItemDynamicTokens,
+        perItemOutputTokens: parsed.perItemOutputTokens,
+        slaHours: parsed.slaHours,
+      });
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            recommended_track: rec.recommended_track,
+            online_cached_usd: rec.online_cached_usd.toString(),
+            offline_batch_usd: rec.offline_batch_usd.toString(),
+            reason: rec.reason,
+          },
+          null,
+          2,
+        )}\n`,
+      );
       return 0;
     }
 

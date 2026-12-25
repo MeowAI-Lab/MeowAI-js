@@ -3,6 +3,15 @@
  */
 
 import {
+  BidirectionalFallbackPolicy,
+  BreakerState as CoreBreakerState,
+  ThreeStateCircuitBreaker as CoreThreeStateCircuitBreaker,
+  cleanOptionsForFallback as coreCleanOptionsForFallback,
+  hasUnterminatedJsonString,
+  validatePinnedModelId,
+} from "@meowai/core";
+
+import {
   CircuitOpenError,
   ErrorClass,
   MeowFlowError,
@@ -64,6 +73,7 @@ export class ModelSlotRegistry {
   private readonly slots = new Map<ModelSlot, ModelSlotEntry>();
 
   public bind(entry: ModelSlotEntry): void {
+    validatePinnedModelId(entry.model, { strict: true });
     if (entry.slot === ModelSlot.EMBEDDING && entry.is_reasoning_model) {
       throw new Error(
         `Cannot bind reasoning model '${entry.model}' into EMBEDDING slot`,
@@ -82,23 +92,7 @@ export class ModelSlotRegistry {
 }
 
 export function hasUnterminatedString(text: string): boolean {
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inString) {
-      escaped = true;
-      continue;
-    }
-    if (ch === '"') {
-      inString = !inString;
-    }
-  }
-  return inString;
+  return hasUnterminatedJsonString(text);
 }
 
 export function safeJsonRepair(text: string): Record<string, unknown> {
@@ -124,8 +118,7 @@ export function safeJsonRepair(text: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-const PROVIDER_SPECIFIC_OPT_KEYS = new Set([
-  "cache_control",
+const EXTRA_PROVIDER_OPT_KEYS = new Set([
   "cache_breakpoints",
   "cache_point_indices",
   "ttl_order",
@@ -138,11 +131,9 @@ export function stripProviderSpecificStateForFallback(
   request: ModelRequest,
   options: { targetProvider: string; targetModel: string },
 ): ModelRequest {
-  const cleanedOpts: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(request.provider_options)) {
-    if (!PROVIDER_SPECIFIC_OPT_KEYS.has(k)) {
-      cleanedOpts[k] = structuredClone(v);
-    }
+  const [cleanedOpts] = coreCleanOptionsForFallback(structuredClone(request.provider_options));
+  for (const k of EXTRA_PROVIDER_OPT_KEYS) {
+    delete cleanedOpts[k];
   }
   const cleanedMessages: Message[] = request.messages.map((msg) => {
     if (msg.reasoning_blocks.length > 0) {
@@ -359,16 +350,12 @@ export class DualBucketRateLimiter {
   }
 }
 
-interface BreakerState {
-  consecutive_failures: number;
-  open_until_monotonic: number;
-}
-
 export class ToolCircuitBreaker {
   public readonly failure_threshold: number;
   public readonly cooldown_seconds: number;
   private readonly clock: ClockPort;
-  private readonly states = new Map<string, BreakerState>();
+  private readonly breakers = new Map<string, CoreThreeStateCircuitBreaker>();
+  private readonly openUntil = new Map<string, number>();
 
   public constructor(
     options: {
@@ -382,28 +369,37 @@ export class ToolCircuitBreaker {
     this.clock = options.clock ?? new SystemClock();
   }
 
+  private getBreaker(toolName: string): CoreThreeStateCircuitBreaker {
+    let br = this.breakers.get(toolName);
+    if (!br) {
+      br = new CoreThreeStateCircuitBreaker({
+        failureThreshold: this.failure_threshold,
+        cooldownSeconds: this.cooldown_seconds,
+        clock: () => this.clock.monotonicSeconds(),
+      });
+      this.breakers.set(toolName, br);
+    }
+    return br;
+  }
+
   public assertClosed(toolName: string): void {
-    const st = this.states.get(toolName);
-    if (!st) return;
-    const now = this.clock.monotonicSeconds();
-    if (st.open_until_monotonic > now) {
-      throw new CircuitOpenError(toolName, st.open_until_monotonic - now);
+    const br = this.breakers.get(toolName);
+    if (!br) return;
+    if (!br.allowRequest()) {
+      const until = this.openUntil.get(toolName) ?? this.clock.monotonicSeconds();
+      throw new CircuitOpenError(toolName, Math.max(0, until - this.clock.monotonicSeconds()));
     }
   }
 
   public recordSuccess(toolName: string): void {
-    this.states.set(toolName, { consecutive_failures: 0, open_until_monotonic: 0.0 });
+    this.getBreaker(toolName).recordSuccess();
+    this.openUntil.delete(toolName);
   }
 
   public recordFailure(toolName: string): boolean {
-    let st = this.states.get(toolName);
-    if (!st) {
-      st = { consecutive_failures: 0, open_until_monotonic: 0.0 };
-      this.states.set(toolName, st);
-    }
-    st.consecutive_failures += 1;
-    if (st.consecutive_failures >= this.failure_threshold) {
-      st.open_until_monotonic = this.clock.monotonicSeconds() + this.cooldown_seconds;
+    const state = this.getBreaker(toolName).recordFailure();
+    if (state === CoreBreakerState.OPEN) {
+      this.openUntil.set(toolName, this.clock.monotonicSeconds() + this.cooldown_seconds);
       return true;
     }
     return false;
@@ -423,15 +419,24 @@ function sleepSeconds(seconds: number): Promise<void> {
 
 export class ResilienceAndGatewayCapability extends BaseCapability {
   public override readonly capability_id = "gateway_resilience";
-  public override readonly runs_after = ["budget_and_loop"] as const;
+  public override readonly runs_after = [
+    "observability",
+    "budget_and_loop",
+    "security_guardrails",
+    "context_compaction",
+  ] as const;
+  public override readonly runs_before = ["policy_authz", "verifier_gate"] as const;
 
   public readonly max_transient_retries: number;
   public readonly base_backoff_seconds: number;
   public readonly max_backoff_seconds: number;
   public readonly fallback_target: readonly [string, string] | null;
+  public readonly fallback_on_refusal: boolean;
+  public readonly enable_auto_routing: boolean;
   public readonly router: SevenTierModelRouter;
   public readonly rate_limiter: DualBucketRateLimiter;
   public readonly circuit_breaker: ToolCircuitBreaker;
+  private readonly fallbackPolicy: BidirectionalFallbackPolicy | null;
   private readonly rng: RngPort;
   public degradation_level: DegradationLevel = DegradationLevel.L0_FRONTIER;
 
@@ -441,6 +446,8 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
       baseBackoffSeconds?: number;
       maxBackoffSeconds?: number;
       fallbackTarget?: readonly [string, string] | null;
+      fallbackOnRefusal?: boolean;
+      enableAutoRouting?: boolean;
       router?: SevenTierModelRouter | null;
       rateLimiter?: DualBucketRateLimiter | null;
       circuitBreaker?: ToolCircuitBreaker | null;
@@ -455,10 +462,51 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
       options.fallbackTarget !== undefined
         ? options.fallbackTarget
         : ["fallback", "fallback-frontier"];
+    this.fallback_on_refusal = options.fallbackOnRefusal ?? true;
+    this.enable_auto_routing = options.enableAutoRouting ?? false;
     this.router = options.router ?? new SevenTierModelRouter();
     this.rate_limiter = options.rateLimiter ?? new DualBucketRateLimiter();
     this.circuit_breaker = options.circuitBreaker ?? new ToolCircuitBreaker();
+    this.fallbackPolicy =
+      this.fallback_target !== null
+        ? new BidirectionalFallbackPolicy({
+            fallbackProvider: this.fallback_target[0],
+            fallbackModel: this.fallback_target[1],
+            consecutive5xxThreshold: 2,
+          })
+        : null;
     this.rng = options.rng ?? new SystemRng();
+  }
+
+  public override async onBeforeModelRequest(
+    ctx: RunContext<unknown>,
+    request: ModelRequest,
+  ): Promise<ModelRequest> {
+    if (!this.enable_auto_routing && request.metadata["auto_route"] !== true) {
+      return request;
+    }
+    const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
+    const query = lastUser?.content ?? "";
+    const scores = Array.isArray(request.metadata["classifier_scores"])
+      ? (request.metadata["classifier_scores"] as Array<readonly [string, number]>)
+      : null;
+    const decision = this.router.route({
+      query,
+      classifierScores: scores,
+      degradationLevel: this.degradation_level,
+    });
+    if (decision.target_provider !== "static") {
+      request.provider = decision.target_provider;
+      request.model = decision.target_model;
+    }
+    ctx.metadata["route_decision"] = decision;
+    ctx.emitEvent("model_routed", {
+      tier: decision.tier,
+      provider: decision.target_provider,
+      model: decision.target_model,
+      requires_human_review: decision.requires_human_review,
+    });
+    return request;
   }
 
   private computeBackoff(attempt: number, retryAfter: number | null): number {
@@ -578,6 +626,27 @@ export class ResilienceAndGatewayCapability extends BaseCapability {
       }
 
       if (response.stop_reason === StopReason.REFUSAL) {
+        if (this.fallback_on_refusal && this.fallbackPolicy !== null && !recovery.used_fallback) {
+          const decision = this.fallbackPolicy.evaluate({
+            stopReason: "refusal",
+            alreadyUsedFallback: recovery.used_fallback,
+          });
+          if (decision.should_fallback && decision.target_provider && decision.target_model) {
+            accumulatedDiscardedUsage = combineUsage(accumulatedDiscardedUsage, response.usage);
+            ctx.scope.aux_usage.push(response.usage);
+            activeReq = stripProviderSpecificStateForFallback(pristine, {
+              targetProvider: decision.target_provider,
+              targetModel: decision.target_model,
+            });
+            recovery.used_fallback = true;
+            ctx.emitEvent("model_refusal_fallback_triggered", {
+              from_model: pristine.model,
+              to_provider: decision.target_provider,
+              to_model: decision.target_model,
+            });
+            continue;
+          }
+        }
         if (accumulatedDiscardedUsage !== null) {
           return createModelResponse({
             ...response,

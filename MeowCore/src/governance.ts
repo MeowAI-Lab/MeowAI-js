@@ -37,6 +37,7 @@ const KILL_SWITCH_ALIASES: Readonly<Record<string, StandardKillSwitchLevel>> = {
   read_only_inbound: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
   human_fallback: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
   tool_shedding: StandardKillSwitchLevel.TOOL_SHEDDING,
+  tool_disabled: StandardKillSwitchLevel.TOOL_SHEDDING,
   shed_tools: StandardKillSwitchLevel.TOOL_SHEDDING,
   shed_writes_and_new_sandbox: StandardKillSwitchLevel.TOOL_SHEDDING,
   global_kill: StandardKillSwitchLevel.GLOBAL_KILL,
@@ -133,6 +134,25 @@ export class StandardKillSwitchController {
 // ---------------------------------------------------------------------------
 
 export type PolicyDecisionKind = "approved" | "not_applicable" | "user_approval" | "denied";
+
+export enum CanonicalPolicyAction {
+  ALLOW = "ALLOW",
+  DENY = "DENY",
+  REQUIRE_APPROVAL = "REQUIRE_APPROVAL",
+}
+
+export enum TrustLadderTier {
+  L0_READ = "L0_READ",
+  L1_REVERSIBLE_WRITE = "L1_REVERSIBLE_WRITE",
+  L2_HIGH_RISK_WRITE = "L2_HIGH_RISK_WRITE",
+  L3_FORBIDDEN = "L3_FORBIDDEN",
+}
+
+export function toCanonicalPolicyAction(kind: PolicyDecisionKind): CanonicalPolicyAction {
+  if (kind === "denied") return CanonicalPolicyAction.DENY;
+  if (kind === "user_approval") return CanonicalPolicyAction.REQUIRE_APPROVAL;
+  return CanonicalPolicyAction.ALLOW;
+}
 
 const DECISION_SEVERITY: Readonly<Record<PolicyDecisionKind, number>> = {
   approved: 0,
@@ -263,9 +283,9 @@ export class FiveTierOpaPolicyEngine {
         ruleId: "org_require_prod_release_approval",
         tier: PolicyTier.ORG,
         priority: 800,
-        toolPattern: "deploy_firmware_prod",
+        toolPattern: "deploy_production_release",
         decision: "user_approval",
-        reason: "ORG_HITL: production firmware release requires cryptographic approval",
+        reason: "ORG_HITL: production release requires cryptographic approval",
       }),
       new PolicyRule({
         ruleId: "default_allow_reads",
@@ -276,6 +296,40 @@ export class FiveTierOpaPolicyEngine {
         reason: "DEFAULT: read-only workspace inspection allowed",
       }),
     ];
+  }
+
+  public static fromDeclarativeRules(
+    rawRules: ReadonlyArray<Record<string, unknown>>,
+    options: { shadowMode?: boolean } = {},
+  ): FiveTierOpaPolicyEngine {
+    const parsed: PolicyRule[] = rawRules.map((item, idx) => {
+      const tierRaw = Number(item["tier"] ?? PolicyTier.WORKSPACE);
+      const tier: PolicyTier =
+        tierRaw >= PolicyTier.DEFAULT && tierRaw <= PolicyTier.PLATFORM_ADMIN
+          ? (tierRaw as PolicyTier)
+          : PolicyTier.WORKSPACE;
+      const decisionRaw = String(item["decision"] ?? "denied");
+      const decision: PolicyDecisionKind =
+        decisionRaw === "approved" ||
+        decisionRaw === "not_applicable" ||
+        decisionRaw === "user_approval" ||
+        decisionRaw === "denied"
+          ? decisionRaw
+          : "denied";
+      return new PolicyRule({
+        ruleId: String(item["rule_id"] ?? `decl_rule_${idx}`),
+        tier,
+        priority: Math.max(0, Math.min(999, Math.trunc(Number(item["priority"] ?? 500)))),
+        toolPattern: String(item["tool_pattern"] ?? "*"),
+        decision,
+        reason: String(item["reason"] ?? "Declarative policy rule"),
+        maxWritesPerTurn:
+          typeof item["max_writes_per_turn"] === "number" ? item["max_writes_per_turn"] : null,
+        argSubstringMatch:
+          typeof item["arg_substring_match"] === "string" ? item["arg_substring_match"] : null,
+      });
+    });
+    return new FiveTierOpaPolicyEngine({ rules: parsed, shadowMode: options.shadowMode });
   }
 
   public addRule(rule: PolicyRule): void {

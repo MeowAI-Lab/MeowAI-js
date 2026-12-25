@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * MeowFlow CLI: info, version, unified REST+MCP HTTP server & pure-stderr MCP Stdio.
+ * MeowFlow CLI: info, version, run, workflows, resume, sessions, component, serve & mcp-stdio.
  */
 
 import crypto from "node:crypto";
@@ -14,6 +14,7 @@ import {
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { FlowSettings } from "./config.js";
+import { PermissionTier, Principal, createMessage } from "./domain/models.js";
 import { createApp } from "./transports/app.js";
 import { buildMcpServer } from "./transports/mcp-server.js";
 import { MeowFlowService } from "./transports/service.js";
@@ -111,7 +112,6 @@ export function createMcpStdioService(
   sqlitePath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): MeowFlowService {
-  // Local MCP Stdio never binds an HTTP listener; exempt from requiring an external HTTP HMAC secret.
   const hasExternalSecret = Boolean(
     (env["MEOWFLOW_HMAC_SECRET"] ?? env["MEOW_HMAC_SECRET"] ?? "").trim(),
   );
@@ -126,22 +126,45 @@ export function createMcpStdioService(
   return new MeowFlowService({ settings, sqlitePath });
 }
 
+function cliPrincipal(tenantId = "tenant_default"): Principal {
+  return new Principal({
+    tenant_id: tenantId,
+    user_id: "cli_operator",
+    roles: ["admin", "approver"],
+    scopes: ["read", "write", "admin"],
+  });
+}
+
+function emitOutput(payload: Record<string, unknown>, options: { jsonSentinel?: boolean } = {}): void {
+  const body = JSON.stringify(payload, null, 2);
+  if (options.jsonSentinel) {
+    process.stdout.write(`=== BEGIN_JSON ===\n${body}\n=== END_JSON ===\n`);
+  } else {
+    process.stdout.write(`${body}\n`);
+  }
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const cmd = argv[0];
 
   if (cmd === "info") {
+    const svc = new MeowFlowService();
     const summary = {
       name: "MeowFlow",
       version: MEOWFLOW_VERSION,
       mode: "pure_template",
+      capabilities: svc.listCapabilities(),
+      workflows: svc.listWorkflows(),
+      release_bundle: svc.releaseBundle(),
       layers: {
         outer:
           "Deterministic State Graph + 3-Tier Durable Runtime (SQLite+Journal / DBOS-PG / Temporal)",
         middle:
-          "Topological CapabilityBus (Compaction / Exact USD Budget / OPA+Receipts / FIDES+PII / OTel / Gateway)",
+          "7-Slot Onion CapabilityBus (Observability / Budget+Loop / Guardrails / Compaction / Gateway / Policy+Authz / Verifier)",
         bottom: "Optional Unified Workspace / 5-Tier Zero-Secret Sandbox",
       },
     };
+    await svc.aclose();
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return 0;
   }
@@ -149,6 +172,236 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
     process.stdout.write(`meowflow ${MEOWFLOW_VERSION}\n`);
     return 0;
+  }
+
+  if (cmd === "workflows") {
+    const svc = new MeowFlowService();
+    emitOutput({ workflows: svc.listWorkflows(), capabilities: svc.listCapabilities() });
+    await svc.aclose();
+    return 0;
+  }
+
+  if (cmd === "sessions") {
+    const { values } = parseArgs({
+      args: [...argv.slice(1)],
+      strict: true,
+      allowPositionals: false,
+      options: {
+        "sqlite-path": { type: "string" },
+        "tenant-id": { type: "string" },
+      },
+    });
+    const svc = new MeowFlowService({ sqlitePath: values["sqlite-path"] ?? null });
+    const list = svc.listSessions({ principal: cliPrincipal(values["tenant-id"]) });
+    emitOutput({ sessions: list });
+    await svc.aclose();
+    return 0;
+  }
+
+  if (cmd === "run") {
+    const { values, positionals } = parseArgs({
+      args: [...argv.slice(1)],
+      strict: true,
+      allowPositionals: true,
+      options: {
+        prompt: { type: "string", short: "p" },
+        workflow: { type: "string" },
+        "session-id": { type: "string" },
+        "output-format": { type: "string" },
+        "json-sentinel": { type: "boolean" },
+        "sqlite-path": { type: "string" },
+        "tenant-id": { type: "string" },
+      },
+    });
+    const query = (values.prompt ?? positionals.join(" ")).trim();
+    if (!query) {
+      process.stderr.write("Usage: meowflow run -p <prompt> [--workflow <name>] [--session-id <id>] [--output-format text|json] [--json-sentinel]\n");
+      return 2;
+    }
+    const svc = new MeowFlowService({ sqlitePath: values["sqlite-path"] ?? null });
+    try {
+      const rec = await svc.astartRun({
+        principal: cliPrincipal(values["tenant-id"]),
+        query,
+        sessionId: values["session-id"] ?? null,
+        workflowName: values.workflow ?? null,
+      });
+      if ((values["output-format"] ?? "json") === "text" && !values["json-sentinel"]) {
+        process.stdout.write(`${rec.answer || rec.status}\n`);
+      } else {
+        emitOutput(rec as unknown as Record<string, unknown>, {
+          jsonSentinel: Boolean(values["json-sentinel"]),
+        });
+      }
+      return rec.status === "failed" || rec.status === "aborted" ? 1 : 0;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (cmd === "resume") {
+    const { values } = parseArgs({
+      args: [...argv.slice(1)],
+      strict: true,
+      allowPositionals: false,
+      options: {
+        "run-id": { type: "string" },
+        "ticket-id": { type: "string" },
+        decision: { type: "string" },
+        reason: { type: "string" },
+        "response-text": { type: "string" },
+        "sqlite-path": { type: "string" },
+        "tenant-id": { type: "string" },
+      },
+    });
+    const runId = (values["run-id"] ?? "").trim();
+    const ticketId = (values["ticket-id"] ?? "").trim();
+    const dec = (values.decision ?? "approve").trim() as
+      | "approve"
+      | "approved"
+      | "edit_and_approve"
+      | "reject"
+      | "rejected"
+      | "respond";
+    if (!runId || !ticketId) {
+      process.stderr.write("Usage: meowflow resume --run-id <id> --ticket-id <id> --decision <approve|reject|respond>\n");
+      return 2;
+    }
+    const svc = new MeowFlowService({ sqlitePath: values["sqlite-path"] ?? null });
+    try {
+      const rec = await svc.aresumeRun({
+        principal: cliPrincipal(values["tenant-id"]),
+        runId,
+        ticketId,
+        decision: dec,
+        reason: values.reason ?? "",
+        responseText: values["response-text"] ?? null,
+        allowSelfApproval: true,
+      });
+      emitOutput(rec as unknown as Record<string, unknown>);
+      return rec.status === "completed" ? 0 : 1;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (cmd === "component") {
+    const sub = argv[1];
+    const svc = new MeowFlowService();
+    try {
+      if (sub === "guard") {
+        const { values, positionals } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: true,
+          options: { text: { type: "string" }, "tenant-id": { type: "string" } },
+        });
+        const text = (values.text ?? positionals.join(" ")).trim();
+        const res = await svc.componentGuard({ text, principal: cliPrincipal(values["tenant-id"]) });
+        emitOutput(res);
+        return res.allowed ? 0 : 1;
+      }
+      if (sub === "policy-check") {
+        const { values } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: false,
+          options: {
+            tool: { type: "string" },
+            args: { type: "string" },
+            tier: { type: "string" },
+            "tenant-id": { type: "string" },
+          },
+        });
+        const toolName = (values.tool ?? "").trim();
+        if (!toolName) {
+          process.stderr.write("Usage: meowflow component policy-check --tool <name> [--args <json>]\n");
+          return 2;
+        }
+        const parsedArgs = values.args ? (JSON.parse(values.args) as Record<string, unknown>) : {};
+        const tier = (values.tier as PermissionTier | undefined) ?? PermissionTier.L1_REVERSIBLE_WRITE;
+        const res = await svc.componentPolicyCheck({
+          toolName,
+          arguments: parsedArgs,
+          permissionTier: tier,
+          principal: cliPrincipal(values["tenant-id"]),
+        });
+        emitOutput(res);
+        return res.action === "allow" ? 0 : 1;
+      }
+      if (sub === "compact") {
+        const { values } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: false,
+          options: { messages: { type: "string" }, target: { type: "string" } },
+        });
+        const rawMsgs = values.messages
+          ? (JSON.parse(values.messages) as Array<{ role: "user" | "assistant" | "system"; content: string }>)
+          : [];
+        const built = rawMsgs.map((m, idx) =>
+          createMessage({ message_id: `cli_${idx}`, role: m.role, content: m.content }),
+        );
+        const res = svc.componentCompact({
+          messages: built,
+          targetMessages: values.target ? Number.parseInt(values.target, 10) : undefined,
+        });
+        emitOutput(res as unknown as Record<string, unknown>);
+        return 0;
+      }
+      if (sub === "route") {
+        const { values, positionals } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: true,
+          options: { query: { type: "string" } },
+        });
+        const query = (values.query ?? positionals.join(" ")).trim();
+        const res = svc.componentRoute({ query });
+        emitOutput(res as unknown as Record<string, unknown>);
+        return 0;
+      }
+      if (sub === "budget-estimate") {
+        const { values } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: false,
+          options: {
+            model: { type: "string" },
+            "input-tokens": { type: "string" },
+            "output-tokens": { type: "string" },
+          },
+        });
+        const res = svc.componentBudgetEstimate({
+          model: values.model ?? "frontier-default",
+          estimatedInputTokens: Number.parseInt(values["input-tokens"] ?? "1000", 10),
+          maxOutputTokens: Number.parseInt(values["output-tokens"] ?? "512", 10),
+        });
+        emitOutput(res);
+        return 0;
+      }
+      if (sub === "verify") {
+        const { values, positionals } = parseArgs({
+          args: [...argv.slice(2)],
+          strict: true,
+          allowPositionals: true,
+          options: { text: { type: "string" }, keys: { type: "string" } },
+        });
+        const text = (values.text ?? positionals.join(" ")).trim();
+        const expectedKeys = values.keys
+          ? values.keys.split(",").map((k) => k.trim()).filter(Boolean)
+          : undefined;
+        const res = svc.componentVerify({ text, expectedKeys });
+        emitOutput(res);
+        return res.ok ? 0 : 1;
+      }
+      process.stderr.write(
+        "Usage: meowflow component <guard|policy-check|compact|route|budget-estimate|verify> [options]\n",
+      );
+      return 2;
+    } finally {
+      await svc.aclose();
+    }
   }
 
   if (cmd === "serve") {
@@ -159,7 +412,6 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       sqlite_path: parsed.sqlitePath,
     });
-    // MeowFlowService persists run/session/checkpoint state in SQLite: never let DATABASE_URL bypass the single-worker guard.
     assertSingleWorkerForSqlite({
       databaseUrl: null,
       sqlitePath: parsed.sqlitePath,
@@ -198,7 +450,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   process.stderr.write(
-    "Usage: meowflow <info|version|serve [host] [port] [--sqlite-path PATH]|mcp-stdio [--sqlite-path PATH]>\n",
+    "Usage: meowflow <info|version|run|workflows|resume|sessions|component|serve|mcp-stdio> [options]\n",
   );
   return 1;
 }

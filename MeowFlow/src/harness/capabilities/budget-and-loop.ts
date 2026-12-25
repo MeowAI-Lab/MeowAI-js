@@ -2,7 +2,12 @@
  * Slot 2: Exact Rational 5-Window USD Hard Budget Controller & Doom-Loop Circuit Breaker.
  */
 
-import { Rational } from "@meowai/core";
+import {
+  LoopDetectedError as CoreLoopDetectedError,
+  LoopDetector as CoreLoopDetector,
+  Rational,
+  validatePinnedModelId,
+} from "@meowai/core";
 
 import {
   ApprovalRequiredError,
@@ -92,6 +97,7 @@ export class ModelPricingRegistry {
   }
 
   public register(model: string, price: ModelPrice): void {
+    validatePinnedModelId(model, { strict: true });
     this.prices.set(model, price);
   }
 
@@ -472,8 +478,7 @@ export class DoomLoopDetector {
   public readonly soft_repeat_threshold: number;
   public readonly hard_repeat_threshold: number;
   public readonly mistake_hitl_threshold: number;
-  private lastSignature: string | null = null;
-  private repeatCount = 0;
+  private readonly coreLoop: CoreLoopDetector;
   private consecutiveErrors = 0;
   private stalledTextTurns = 0;
   public readonly soft_warnings: string[] = [];
@@ -488,6 +493,11 @@ export class DoomLoopDetector {
     this.soft_repeat_threshold = options.softRepeatThreshold ?? 3;
     this.hard_repeat_threshold = options.hardRepeatThreshold ?? 5;
     this.mistake_hitl_threshold = options.mistakeHitlThreshold ?? 6;
+    this.coreLoop = new CoreLoopDetector({
+      softRepeat: this.soft_repeat_threshold,
+      hardRepeat: this.hard_repeat_threshold,
+      maxErrorStreak: this.mistake_hitl_threshold + 100,
+    });
   }
 
   public observeToolCall(options: {
@@ -496,25 +506,30 @@ export class DoomLoopDetector {
     isError: boolean;
   }): string | null {
     const signature = sha256Hex({ tool: options.toolName, arguments: options.arguments });
-    if (signature === this.lastSignature) {
-      this.repeatCount += 1;
-    } else {
-      this.lastSignature = signature;
-      this.repeatCount = 1;
-    }
-
     if (options.isError) {
       this.consecutiveErrors += 1;
     } else {
       this.consecutiveErrors = 0;
     }
 
-    if (this.repeatCount >= this.hard_repeat_threshold) {
-      throw new LoopDetectedError(
-        `Doom-loop breaker tripped: tool '${options.toolName}' called ${this.repeatCount} ` +
-          "consecutive times with identical arguments.",
-      );
+    let warning: string | null = null;
+    try {
+      const outcome = this.coreLoop.record(options.toolName, options.arguments, {
+        failed: options.isError,
+      });
+      if (outcome.loop_detected) {
+        throw new LoopDetectedError(
+          outcome.reason ?? `Doom-loop breaker tripped for tool '${options.toolName}'.`,
+        );
+      }
+      warning = outcome.soft_warning;
+    } catch (err) {
+      if (err instanceof CoreLoopDetectedError) {
+        throw new LoopDetectedError(err.message);
+      }
+      throw err;
     }
+
     if (this.consecutiveErrors >= this.mistake_hitl_threshold) {
       throw new ApprovalRequiredError(
         `Tool error streak reached ${this.consecutiveErrors}; human intervention required.`,
@@ -524,10 +539,7 @@ export class DoomLoopDetector {
         },
       );
     }
-    if (this.repeatCount >= this.soft_repeat_threshold) {
-      const warning =
-        `Warning: tool '${options.toolName}' repeated ${this.repeatCount} times with identical ` +
-        "arguments. Change strategy or summarize findings.";
+    if (warning !== null) {
       this.soft_warnings.push(warning);
       return warning;
     }
@@ -554,8 +566,14 @@ export class DoomLoopDetector {
 
 export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
   public override readonly capability_id = "budget_and_loop";
-  public override readonly runs_after = ["context_compaction"] as const;
-  public override readonly runs_before = ["gateway_resilience"] as const;
+  public override readonly runs_after = ["observability"] as const;
+  public override readonly runs_before = [
+    "security_guardrails",
+    "context_compaction",
+    "gateway_resilience",
+    "policy_authz",
+    "verifier_gate",
+  ] as const;
   public readonly controller: PerRunBudgetController;
   public readonly loop_detector: DoomLoopDetector;
 
@@ -651,6 +669,7 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
       });
       throw err;
     }
+    ctx.metadata["last_model_cost_usd"] = actual.toString();
     ctx.emitEvent("budget_settled", {
       model: billedModel,
       actual_usd: actual.toString(),

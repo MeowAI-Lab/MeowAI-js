@@ -2,7 +2,9 @@
  * Vehicle 3A: 10 Lifecycle Deterministic Hooks & 6-Mode PlanMode <-> ActMode Controller.
  */
 
-import { SqliteTombstoneRecordStore } from "@meowai/core";
+import fs from "node:fs";
+
+import { SqliteTombstoneRecordStore, runInIsolatedProcessGroup } from "@meowai/core";
 
 import { HookBlockedError, PolicyDeniedError } from "../../domain/errors.js";
 import { PermissionMode, PermissionTier } from "../../domain/models.js";
@@ -10,7 +12,7 @@ import { sha256Hex } from "../../domain/ports.js";
 import type { ToolSpec } from "../../domain/protocols.js";
 
 /**
- * All 10 deterministic Claude-Code / Codex lifecycle hooks.
+ * All 12 deterministic Claude-Code / Codex lifecycle hooks.
  */
 export enum HookEvent {
   SESSION_START = "SessionStart",
@@ -22,7 +24,9 @@ export enum HookEvent {
   PRE_COMPACT = "PreCompact",
   SUBAGENT_START = "SubagentStart",
   SUBAGENT_STOP = "SubagentStop",
+  NOTIFICATION = "Notification",
   STOP = "Stop",
+  SESSION_END = "SessionEnd",
 }
 
 /**
@@ -60,6 +64,27 @@ export function escapeHookContext(rawText: string): string {
     .replace(/<\/hook_context>/gi, "&lt;/hook_context&gt;");
 }
 
+export interface DeclarativeHookSpec {
+  readonly id?: string;
+  readonly event: HookEvent | string;
+  readonly type: "command" | "prompt";
+  readonly argv?: readonly string[];
+  readonly prompt?: string;
+  readonly timeout_seconds?: number;
+  readonly on_failure?: "block" | "warn";
+  readonly once?: boolean;
+}
+
+export type PromptHookEvaluatorFn = (
+  prompt: string,
+  payload: Record<string, unknown>,
+) => Promise<{ allow: boolean; reason?: string; additional_context?: string }> | {
+  allow: boolean;
+  reason?: string;
+  additional_context?: string;
+};
+
+const VALID_HOOK_EVENTS = new Set<string>(Object.values(HookEvent));
 interface RegisteredHook {
   readonly hook_id: string;
   readonly event: HookEvent;
@@ -146,6 +171,123 @@ export class HookEngine {
     });
   }
 
+  /**
+   * Load declarative hooks from a JSON file path or config object supporting BOTH:
+   * - `type: "command"` (isolated subprocess receiving JSON payload on stdin; exit 0 stdout JSON / exit 2 stderr block)
+   * - `type: "prompt"` (evaluated via pluggable `promptEvaluator` callback; fail-closed if omitted)
+   */
+  public loadFromJson(
+    configOrPath: string | { hooks: readonly DeclarativeHookSpec[] },
+    options: { promptEvaluator?: PromptHookEvaluatorFn | null; cwd?: string } = {},
+  ): number {
+    const raw =
+      typeof configOrPath === "string"
+        ? (JSON.parse(fs.readFileSync(configOrPath, "utf8")) as {
+            hooks?: readonly DeclarativeHookSpec[];
+          })
+        : configOrPath;
+    const specs = Array.isArray(raw.hooks) ? raw.hooks : [];
+    let loaded = 0;
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]!;
+      if (!VALID_HOOK_EVENTS.has(String(spec.event))) {
+        throw new Error(`Unsupported hook event '${String(spec.event)}'`);
+      }
+      const event = spec.event as HookEvent;
+      const hookId = spec.id ?? `json_hook_${i + 1}`;
+      const timeoutSeconds = spec.timeout_seconds ?? 5.0;
+
+      if (spec.type === "command") {
+        const argv = spec.argv ?? [];
+        if (argv.length === 0) {
+          throw new Error(`Command hook '${hookId}' missing non-empty argv`);
+        }
+        this.register({
+          hookId,
+          event,
+          timeoutSeconds,
+          onFailure: spec.on_failure ?? "block",
+          once: spec.once ?? false,
+          handler: async (payload) => {
+            const res = await runInIsolatedProcessGroup(argv, {
+              cwd: options.cwd,
+              timeoutSeconds,
+              stdinData: JSON.stringify(payload),
+            });
+            if (res.timed_out) {
+              throw new Error("HOOK_TIMEOUT");
+            }
+            if (res.exit_code === 2) {
+              return createHookOutcome({
+                exit_code: 2,
+                stderr: res.stderr.trim() || "Command hook blocked execution (exit 2).",
+              });
+            }
+            if (res.exit_code !== 0) {
+              throw new HookBlockedError(
+                hookId,
+                `Command hook exited with code ${res.exit_code}: ${res.stderr.trim()}`,
+              );
+            }
+            const stdout = res.stdout.trim();
+            if (!stdout) return createHookOutcome({ exit_code: 0 });
+            try {
+              const parsed = JSON.parse(stdout) as Record<string, unknown>;
+              return createHookOutcome({
+                exit_code: 0,
+                additional_context:
+                  typeof parsed["additional_context"] === "string"
+                    ? parsed["additional_context"]
+                    : "",
+                updated_input:
+                  parsed["updated_input"] && typeof parsed["updated_input"] === "object"
+                    ? (parsed["updated_input"] as Record<string, unknown>)
+                    : null,
+                defer: Boolean(parsed["defer"]),
+              });
+            } catch {
+              return createHookOutcome({ exit_code: 0, additional_context: stdout });
+            }
+          },
+        });
+        loaded += 1;
+      } else if (spec.type === "prompt") {
+        const promptTpl = spec.prompt ?? "";
+        const evaluator = options.promptEvaluator ?? null;
+        this.register({
+          hookId,
+          event,
+          timeoutSeconds,
+          onFailure: spec.on_failure ?? "block",
+          once: spec.once ?? false,
+          handler: async (payload) => {
+            if (!evaluator) {
+              return createHookOutcome({
+                exit_code: 2,
+                stderr: `Prompt hook '${hookId}' requires a promptEvaluator (fail-closed).`,
+              });
+            }
+            const decision = await evaluator(promptTpl, payload);
+            if (!decision.allow) {
+              return createHookOutcome({
+                exit_code: 2,
+                stderr: decision.reason ?? `Prompt hook '${hookId}' denied action.`,
+              });
+            }
+            return createHookOutcome({
+              exit_code: 0,
+              additional_context: decision.additional_context ?? "",
+            });
+          },
+        });
+        loaded += 1;
+      } else {
+        throw new Error(`Unsupported hook type '${String((spec as { type?: unknown }).type)}'`);
+      }
+    }
+    return loaded;
+  }
+
   public async dispatch(
     event: HookEvent,
     payload: Record<string, unknown>,
@@ -230,6 +372,7 @@ export class PlanModeController {
   public readonly plan_model: string;
   public readonly act_model: string;
   public readonly in_isolated_sandbox: boolean;
+  public readonly preserve_static_tool_prefix: boolean;
   public current_plan: ApprovedPlanRecord | null = null;
   private revision = 0;
   public auto_consecutive_blocks = 0;
@@ -242,11 +385,13 @@ export class PlanModeController {
       planModel?: string;
       actModel?: string;
       inIsolatedSandbox?: boolean;
+      preserveStaticToolPrefix?: boolean;
     } = {},
   ) {
     const mode = options.mode ?? PermissionMode.DEFAULT;
     const inIsolatedSandbox = options.inIsolatedSandbox ?? false;
     this.in_isolated_sandbox = inIsolatedSandbox;
+    this.preserve_static_tool_prefix = options.preserveStaticToolPrefix ?? false;
     this.plan_model = options.planModel ?? "plan-reasoner";
     this.act_model = options.actModel ?? "act-coder";
     if (mode === PermissionMode.BYPASS_PERMISSIONS && !inIsolatedSandbox) {
@@ -290,10 +435,14 @@ export class PlanModeController {
   }
 
   /**
-   * Physically strip ALL mutating/write tools when in PlanMode!
+   * Dual-mode tool prefix control:
+   * - Default (`preserve_static_tool_prefix=false`): physically strip ALL mutating/write tools in PlanMode.
+   * - KV-Cache stability mode (`preserve_static_tool_prefix=true`): keep full static tool list intact
+   *   so prompt prefix hashes remain 100% stable across PLAN <-> ACT transitions while GovernancePolicyEngine
+   *   enforces PLAN_MODE_DENY at execution time.
    */
   public filterToolsForMode(tools: readonly ToolSpec[]): readonly ToolSpec[] {
-    if (this.mode === PermissionMode.PLAN) {
+    if (this.mode === PermissionMode.PLAN && !this.preserve_static_tool_prefix) {
       return tools.filter(
         (t) => t.permission_tier === PermissionTier.L0_READ && !t.mutates_workspace,
       );

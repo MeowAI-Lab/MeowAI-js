@@ -9,7 +9,6 @@ import {
   isDevEnvironment,
   issueSignedBearerToken,
   makeBearerAdminPreHandler,
-  normalizeKillSwitchLevel,
   resolveStrictEnvironment,
   timingSafeEqualStr,
   validateProductionSecret,
@@ -29,7 +28,7 @@ import {
   createPrincipal,
 } from "../domain/models.js";
 import { MEOWGATE_VERSION } from "../version.js";
-import type { MeowGateSidecar } from "./sidecar-sdk.js";
+import { MeowGateSidecar } from "./sidecar-sdk.js";
 
 export { DEFAULT_DEV_GATE_ADMIN_TOKEN, DEFAULT_DEV_GATE_HMAC_SECRET };
 
@@ -95,6 +94,49 @@ const SubmitBatchApiRequestSchema = z
       .optional()
       .default("Classify each enterprise ticket into strict JSON."),
     items: z.array(BatchItemInputSchema),
+  })
+  .strict();
+
+const PipelineApiRequestSchema = z
+  .object({
+    text: z.string(),
+    mime_type: z.string().optional().default("text/plain"),
+    document_text: z.string().nullable().optional().default(null),
+    decision_options: z.array(z.string()).nullable().optional().default(null),
+    predicate: z.string().nullable().optional().default(null),
+    rubric: z.string().nullable().optional().default(null),
+    candidate_output: z.string().nullable().optional().default(null),
+    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
+  })
+  .strict();
+
+const DecideApiRequestSchema = z
+  .object({
+    state_text: z.string(),
+    options: z.array(z.string()).nullable().optional().default(null),
+    predicate: z.string().nullable().optional().default(null),
+    system_rubric: z.string().optional(),
+    abstain_label: z.string().optional(),
+    min_confidence: z.number().min(0).max(1).optional(),
+    min_margin: z.number().min(0).max(1).optional(),
+  })
+  .strict();
+
+const OnlineBatchApiRequestSchema = z
+  .object({
+    run_id: z.string().min(1).max(128),
+    mode: z.enum(["route", "extract", "echo"]).optional().default("route"),
+    items: z.array(BatchItemInputSchema),
+  })
+  .strict();
+
+const BatchAdviseApiRequestSchema = z
+  .object({
+    item_count: z.number().int().min(1),
+    shared_prefix_tokens: z.number().int().min(0),
+    per_item_dynamic_tokens: z.number().int().min(0),
+    per_item_output_tokens: z.number().int().min(0),
+    sla_hours: z.number().positive().optional().default(24.0),
   })
   .strict();
 
@@ -282,6 +324,7 @@ export function registerGateRestRoutes(
         shed_lanes: [...sidecar.kill_switch.shed_lanes].sort(),
         force_human_fallback: sidecar.kill_switch.force_human_fallback,
       },
+      release_bundle: sidecar.releaseBundle(),
     };
   };
 
@@ -316,26 +359,15 @@ export function registerGateRestRoutes(
       const body = parsed.data;
       let resolved: StandardKillSwitchLevel;
       try {
-        resolved = normalizeKillSwitchLevel({ level: body.level, active: body.active });
+        resolved = sidecar.kill_switch.applyStandard({
+          level: body.level,
+          active: body.active,
+          reason: body.reason,
+          updatedBy: body.updated_by,
+          shedLanes: body.shed_lanes,
+        });
       } catch (err) {
         return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
-      }
-      if (resolved === StandardKillSwitchLevel.NORMAL) {
-        sidecar.kill_switch.global_kill = false;
-        sidecar.kill_switch.shed_lanes.clear();
-        sidecar.kill_switch.force_human_fallback = false;
-      } else if (resolved === StandardKillSwitchLevel.GLOBAL_KILL) {
-        sidecar.kill_switch.global_kill = true;
-      } else if (resolved === StandardKillSwitchLevel.TOOL_SHEDDING) {
-        sidecar.kill_switch.global_kill = false;
-        sidecar.kill_switch.force_human_fallback = false;
-        sidecar.kill_switch.shed_lanes = new Set(
-          body.shed_lanes && body.shed_lanes.length > 0 ? body.shed_lanes : ["batch", "extraction"],
-        );
-      } else if (resolved === StandardKillSwitchLevel.DEGRADED_READ_ONLY) {
-        sidecar.kill_switch.global_kill = false;
-        sidecar.kill_switch.shed_lanes.clear();
-        sidecar.kill_switch.force_human_fallback = true;
       }
       return {
         ok: true,
@@ -462,6 +494,92 @@ export function registerGateRestRoutes(
     });
     reply.header("traceparent", childTp);
     return verdict;
+  });
+
+  app.post("/v1/pipeline", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = PipelineApiRequestSchema.parse(request.body);
+    const [report, childTp] = await sidecar.runPipeline({
+      text: body.text,
+      principal,
+      mimeType: body.mime_type,
+      documentText: body.document_text,
+      decisionOptions: body.decision_options,
+      predicate: body.predicate,
+      rubric: body.rubric,
+      candidateOutput: body.candidate_output,
+      failMode: body.fail_mode,
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    reply.header("traceparent", childTp);
+    return report;
+  });
+
+  app.post("/v1/decide", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = DecideApiRequestSchema.parse(request.body);
+    const [verdict, childTp] = await sidecar.decideSystem1({
+      stateText: body.state_text,
+      principal,
+      options: body.options,
+      predicate: body.predicate,
+      systemRubric: body.system_rubric,
+      abstainLabel: body.abstain_label,
+      minConfidence: body.min_confidence,
+      minMargin: body.min_margin,
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    reply.header("traceparent", childTp);
+    return verdict;
+  });
+
+  app.post("/v1/batches/online", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = OnlineBatchApiRequestSchema.parse(request.body);
+    const items = body.items.map((it) => createBatchItemRequest(it));
+    const report = await sidecar.runOnlineBatch({
+      runId: body.run_id,
+      items,
+      workerFn: async (item) => {
+        if (body.mode === "extract") {
+          const docText = String(item.payload["document_text"] ?? item.payload["text"] ?? "");
+          const [out] = await sidecar.extractAndCheckCompliance({
+            documentText: docText,
+            principal,
+          });
+          return out;
+        }
+        if (body.mode === "route") {
+          const text = String(item.payload["text"] ?? JSON.stringify(item.payload));
+          const [dec] = await sidecar.preRoute({ text, principal });
+          return { decision: dec };
+        }
+        return { item_id: item.item_id, payload: item.payload };
+      },
+    });
+    return report;
+  });
+
+  app.post("/v1/batches/advise", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    authenticate(request);
+    const body = BatchAdviseApiRequestSchema.parse(request.body);
+    const rec = MeowGateSidecar.adviseBatchVsCached({
+      itemCount: body.item_count,
+      sharedPrefixTokens: body.shared_prefix_tokens,
+      perItemDynamicTokens: body.per_item_dynamic_tokens,
+      perItemOutputTokens: body.per_item_output_tokens,
+      slaHours: body.sla_hours,
+    });
+    return {
+      recommended_track: rec.recommended_track,
+      online_cached_usd: rec.online_cached_usd.toString(),
+      offline_batch_usd: rec.offline_batch_usd.toString(),
+      reason: rec.reason,
+    };
   });
 
   app.post("/v1/batches", async (request: FastifyRequest, reply: FastifyReply) => {

@@ -7,6 +7,7 @@ import {
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   resolveAllowedHosts,
   writeWebResponseToFastify,
 } from "@meowai/core";
@@ -33,6 +34,7 @@ export interface MeowFlowApp extends FastifyInstance {
 export interface CreateAppOptions {
   allowedHosts?: ReadonlySet<string> | null;
   rateLimitRpm?: number | null;
+  redisUrl?: string | null;
   bodyLimit?: number;
 }
 
@@ -87,12 +89,14 @@ export function createApp(
       : resolveAllowedHosts("meowflow");
   const mcpServer = buildMcpServer(svc);
 
+  const maxBodyBytes = options.bodyLimit ?? 2_000_000;
   const app = Fastify({
     logger: false,
-    bodyLimit: options.bodyLimit ?? 2_000_000,
+    bodyLimit: maxBodyBytes,
   }) as unknown as MeowFlowApp;
   app.decorate("service", svc);
   app.decorate("mcpServer", mcpServer);
+  registerStreamingBodyLimitHook(app, { maxBodyBytes });
 
   app.setErrorHandler((err: FastifyError | Error, _request, reply) => {
     if (err instanceof WorkflowBlockedError) {
@@ -116,6 +120,7 @@ export function createApp(
   installStandardHttpGovernance(app, {
     serviceName: "MeowFlow",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
+    redisUrl: options.redisUrl ?? process.env["MEOWFLOW_REDIS_URL"] ?? null,
     environment: svc.environment,
     killSwitchProvider: () => svc.control_plane.level,
   });

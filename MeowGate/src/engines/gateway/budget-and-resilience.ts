@@ -2,7 +2,15 @@
  * Engine 5B: 5-slot isolation, Dual-Bucket RPM+TPM Limiter, Rational 5-Window Budget & Immutable Cross-Provider Fallback.
  */
 
-import { Rational } from "@meowai/core";
+import {
+  BreakerState,
+  ThreeStateCircuitBreaker as CoreThreeStateCircuitBreaker,
+  Rational,
+  cleanOptionsForFallback as coreCleanOptionsForFallback,
+  validatePinnedModelId,
+} from "@meowai/core";
+
+export { BreakerState };
 
 import {
   BudgetExceededError,
@@ -31,6 +39,7 @@ export class ModelSlotRegistry {
   private readonly slots = new Map<ModelSlot, [ProviderName, string]>();
 
   public register(slot: ModelSlot, provider: ProviderName, modelId: string): void {
+    validatePinnedModelId(modelId, { strict: true });
     const low = modelId.toLowerCase();
     if (slot === ModelSlot.EMBEDDING && GENERATIVE_ONLY_KEYWORDS.some((k) => low.includes(k))) {
       throw new PolicyDeniedError(
@@ -367,6 +376,7 @@ export class FiveWindowFractionBudget {
   }
 
   public registerPriceCard(card: ModelPriceCard): void {
+    validatePinnedModelId(card.model_id, { strict: true });
     this.prices.set(card.model_id, card);
   }
 
@@ -697,18 +707,11 @@ export class DualBucketRateLimiter {
   }
 }
 
-export enum BreakerState {
-  CLOSED = "closed",
-  OPEN = "open",
-  HALF_OPEN = "half_open",
-}
-
 export class ThreeStateCircuitBreaker {
   public readonly failure_threshold: number;
   public readonly cooldown_seconds: number;
   private readonly clock: ClockPort;
-  private readonly failures = new Map<string, number>();
-  private readonly openUntil = new Map<string, number>();
+  private readonly breakers = new Map<string, CoreThreeStateCircuitBreaker>();
 
   public constructor(
     options: {
@@ -722,36 +725,36 @@ export class ThreeStateCircuitBreaker {
     this.clock = options.clock ?? new SystemClock();
   }
 
+  private getBreaker(target: string): CoreThreeStateCircuitBreaker {
+    let br = this.breakers.get(target);
+    if (!br) {
+      br = new CoreThreeStateCircuitBreaker({
+        failureThreshold: this.failure_threshold,
+        cooldownSeconds: this.cooldown_seconds,
+        clock: () => this.clock.monotonicSeconds(),
+      });
+      this.breakers.set(target, br);
+    }
+    return br;
+  }
+
   public state(target: string): BreakerState {
-    const until = this.openUntil.get(target);
-    if (until === undefined) {
-      return BreakerState.CLOSED;
-    }
-    if (this.clock.monotonicSeconds() < until) {
-      return BreakerState.OPEN;
-    }
-    return BreakerState.HALF_OPEN;
+    const br = this.breakers.get(target);
+    return br ? br.state : BreakerState.CLOSED;
   }
 
   public assertAllowed(target: string): void {
-    if (this.state(target) === BreakerState.OPEN) {
+    if (!this.getBreaker(target).allowRequest()) {
       throw new CircuitOpenError(target);
     }
   }
 
   public recordSuccess(target: string): void {
-    this.failures.set(target, 0);
-    this.openUntil.delete(target);
+    this.getBreaker(target).recordSuccess();
   }
 
   public recordFailure(target: string): BreakerState {
-    const fails = (this.failures.get(target) ?? 0) + 1;
-    this.failures.set(target, fails);
-    if (fails >= this.failure_threshold) {
-      this.openUntil.set(target, this.clock.monotonicSeconds() + this.cooldown_seconds);
-      return BreakerState.OPEN;
-    }
-    return BreakerState.CLOSED;
+    return this.getBreaker(target).recordFailure();
   }
 }
 
@@ -774,8 +777,7 @@ export interface FallbackTarget {
   readonly model: string;
 }
 
-const PRIVATE_VENDOR_OPTION_KEYS: ReadonlySet<string> = new Set([
-  "cache_control",
+const EXTRA_VENDOR_OPTION_KEYS: ReadonlySet<string> = new Set([
   "cache_breakpoints",
   "prompt_cache_key",
   "prompt_cache_retention",
@@ -788,12 +790,12 @@ const PRIVATE_VENDOR_OPTION_KEYS: ReadonlySet<string> = new Set([
 export function cleanOptionsForFallback(
   options?: Record<string, unknown> | null,
 ): Record<string, unknown> {
-  const cleaned = structuredClone(options ?? {});
-  for (const k of PRIVATE_VENDOR_OPTION_KEYS) {
-    delete cleaned[k];
+  const [coreCleaned] = coreCleanOptionsForFallback(structuredClone(options ?? {}));
+  for (const k of EXTRA_VENDOR_OPTION_KEYS) {
+    delete coreCleaned[k];
   }
-  cleaned["sdk_max_retries"] = 0;
-  return cleaned;
+  coreCleaned["sdk_max_retries"] = 0;
+  return coreCleaned;
 }
 
 function toCallerAbortError(signal: AbortSignal): Error {

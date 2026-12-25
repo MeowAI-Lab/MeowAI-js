@@ -2,7 +2,11 @@
  * Slot 5: FIDES Taint Control, 4-Layer Guardrails, Dual-Side Fail-Closed PII, 8-Variant Scrubber & 2-Stage Audit.
  */
 
-import { rfc3986EncodeAll, stripInvisibleUnicode } from "@meowai/core";
+import {
+  EightEncodingStreamRedactor,
+  checkEgressMarkdownImages as coreCheckEgressMarkdownImages,
+  stripInvisibleUnicode,
+} from "@meowai/core";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import {
@@ -43,15 +47,6 @@ const CN_PHONE_RE = /(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)/g;
 const EMAIL_RE = /\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
 const CN_ID_RE =
   /(?<!\d)([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)/g;
-
-function htmlEscape(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
 
 export function sanitizeUntrustedText(text: string): string {
   let cleaned = text.normalize("NFKC").replace(ANSI_OSC_RE, "");
@@ -150,98 +145,23 @@ export function stripBinaryMetadata(rawBytes: Uint8Array): Buffer {
   return Buffer.concat(chunks);
 }
 
-function escapeRegexLiteral(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 export class SecretScrubber {
-  private readonly variants: string[] = [];
-  private readonly ciPatterns: Array<{ key: string; regex: RegExp }> = [];
+  private readonly redactor: EightEncodingStreamRedactor;
 
   public constructor(secrets: readonly string[] = []) {
-    for (const secret of secrets) {
-      this.registerSecret(secret);
-    }
+    this.redactor = new EightEncodingStreamRedactor(secrets);
   }
 
   public registerSecret(secret: string): void {
-    if (secret.length < 6) return;
-    const rawBytes = Buffer.from(secret, "utf8");
-    const stdB64 = rawBytes.toString("base64").replace(/=+$/, "");
-    const urlB64 = rawBytes
-      .toString("base64")
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_")
-      .replace(/=+$/, "");
-    const reversed = Array.from(secret).reverse().join("");
-    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-    const asciiJsonEscaped = jsonEscaped.replace(
-      /[^\x20-\x7e]/g,
-      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
-    );
-    const hexEncoded = rawBytes.toString("hex");
-    const urlEncoded = encodeURIComponent(secret);
-    const rfc3986Encoded = rfc3986EncodeAll(secret);
-    const candidates = [
-      secret,
-      jsonEscaped,
-      asciiJsonEscaped,
-      reversed,
-      stdB64,
-      urlB64,
-      hexEncoded,
-      urlEncoded,
-      rfc3986Encoded,
-      htmlEscape(secret),
-    ];
-    for (const c of candidates) {
-      if (c.length >= 6 && !this.variants.includes(c)) {
-        this.variants.push(c);
-      }
-    }
-    this.variants.sort((a, b) => b.length - a.length);
-
-    // Case-insensitive matchers for hex and %xx percent-encoded variants
-    for (const ciCandidate of [hexEncoded, urlEncoded, rfc3986Encoded]) {
-      if (ciCandidate.length >= 6) {
-        const lowerKey = ciCandidate.toLowerCase();
-        if (!this.ciPatterns.some((entry) => entry.key === lowerKey)) {
-          this.ciPatterns.push({
-            key: lowerKey,
-            regex: new RegExp(escapeRegexLiteral(ciCandidate), "gi"),
-          });
-        }
-      }
-    }
-    this.ciPatterns.sort((a, b) => b.key.length - a.key.length);
-  }
-
-  private applyRedactions(input: string): string {
-    let redacted = input;
-    for (const variant of this.variants) {
-      if (redacted.includes(variant)) {
-        redacted = redacted.split(variant).join("[REDACTED_SECRET]");
-      }
-    }
-    for (const entry of this.ciPatterns) {
-      entry.regex.lastIndex = 0;
-      if (entry.regex.test(redacted)) {
-        entry.regex.lastIndex = 0;
-        redacted = redacted.replace(entry.regex, "[REDACTED_SECRET]");
-      }
-    }
-    return redacted;
+    this.redactor.registerSecret(secret);
   }
 
   public scrub(text: string): string {
-    const stripped = stripInvisibleUnicode(text);
-    if (stripped !== text) {
-      const redactedStripped = this.applyRedactions(stripped);
-      if (redactedStripped !== stripped) {
-        return redactedStripped;
-      }
+    const [redacted, hits] = this.redactor.redactText(text);
+    if (hits > 0) {
+      return redacted.replaceAll("[REDACTED_KEY]", "[REDACTED_SECRET]");
     }
-    return this.applyRedactions(text);
+    return text;
   }
 }
 
@@ -432,7 +352,13 @@ export class FidesTaintTracker {
 
 export class SecurityGuardrailCapability extends BaseCapability {
   public override readonly capability_id = "security_guardrails";
-  public override readonly runs_before = ["policy_authz", "context_compaction"] as const;
+  public override readonly runs_after = ["observability", "budget_and_loop"] as const;
+  public override readonly runs_before = [
+    "context_compaction",
+    "gateway_resilience",
+    "policy_authz",
+    "verifier_gate",
+  ] as const;
 
   public readonly pii_gateway: FailClosedPiiGateway;
   public readonly scrubber: SecretScrubber;
@@ -594,7 +520,11 @@ export class SecurityGuardrailCapability extends BaseCapability {
     if (this.scrubber.scrub(normalized) !== normalized) {
       return "SECRET_EXFIL_BLOCKED";
     }
-    if (isUntrusted && MARKDOWN_IMAGE_URL_RE.test(normalized)) {
+    if (
+      isUntrusted &&
+      (coreCheckEgressMarkdownImages(normalized).length > 0 ||
+        MARKDOWN_IMAGE_URL_RE.test(normalized))
+    ) {
       return "MARKDOWN_IMAGE_EXFIL_BLOCKED";
     }
     return null;

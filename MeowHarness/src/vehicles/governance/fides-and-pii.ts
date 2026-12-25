@@ -2,6 +2,8 @@
  * Vehicle 3C: FIDES Taint Control, Dual-Side Fail-Closed PII, 8-Variant Secret Scrubber & 2-Stage Audit.
  */
 
+import { EightEncodingStreamRedactor, checkEgressMarkdownImages } from "@meowai/core";
+
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import {
   ConfidentialityLabel,
@@ -76,63 +78,24 @@ export function stripJpegExif(raw: Uint8Array): Buffer {
   return Buffer.concat(chunks);
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
-
-function encodeUriAll(text: string): string {
-  return encodeURIComponent(text).replace(
-    /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-}
-
 /**
- * 8-variant secret redactor (raw, JSON, reversed, std/url Base64, hex, URL, HTML).
+ * 8-variant secret redactor delegated to @meowai/core EightEncodingStreamRedactor
+ * (raw, JSON, reversed, std/url Base64, hex, URL, HTML).
  */
 export class SecretScrubber {
-  private readonly variants: string[] = [];
+  private readonly coreRedactor: EightEncodingStreamRedactor;
 
   public constructor(secrets: readonly string[] = []) {
-    for (const s of secrets) {
-      this.register(s);
-    }
+    this.coreRedactor = new EightEncodingStreamRedactor(secrets);
   }
 
   public register(secret: string): void {
-    if (secret.length < 6) return;
-    const rawBuf = Buffer.from(secret, "utf8");
-    const forms = [
-      secret,
-      JSON.stringify(secret).slice(1, -1),
-      Array.from(secret).reverse().join(""),
-      rawBuf.toString("base64").replace(/=+$/, ""),
-      rawBuf.toString("base64url").replace(/=+$/, ""),
-      rawBuf.toString("hex"),
-      encodeUriAll(secret),
-      escapeHtml(secret),
-    ];
-    for (const f of forms) {
-      if (f.length >= 6 && !this.variants.includes(f)) {
-        this.variants.push(f);
-      }
-    }
-    this.variants.sort((a, b) => b.length - a.length);
+    this.coreRedactor.registerSecret(secret);
   }
 
   public scrub(text: string): string {
-    let out = text;
-    for (const v of this.variants) {
-      if (out.includes(v)) {
-        out = out.split(v).join("[REDACTED_SECRET]");
-      }
-    }
-    return out;
+    const [cleaned] = this.coreRedactor.redactText(text);
+    return cleaned.replaceAll("[REDACTED_KEY]", "[REDACTED_SECRET]");
   }
 }
 
@@ -398,7 +361,10 @@ export class FidesGuard {
     if (this.scrubber.scrub(text) !== text) {
       return "SECRET_EXFIL";
     }
-    if (MD_IMG_RE.test(text) && this.current_taint.integrity === IntegrityLabel.UNTRUSTED) {
+    if (
+      (MD_IMG_RE.test(text) || checkEgressMarkdownImages(text).length > 0) &&
+      this.current_taint.integrity === IntegrityLabel.UNTRUSTED
+    ) {
       return "MARKDOWN_IMAGE_EXFIL";
     }
     return null;

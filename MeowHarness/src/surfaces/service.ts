@@ -11,6 +11,8 @@ import {
   BearerAuthError,
   OpenAICompatibleChatAdapter,
   OpenAICompatibleConfig,
+  type ReleaseBundle,
+  createReleaseBundle,
   isDevEnvironment,
   resolveLlmProviderMode,
   timingSafeEqualStr,
@@ -19,6 +21,7 @@ import {
 
 import { HarnessSettings } from "../config.js";
 import { PureHarnessLoop } from "../core/loop.js";
+import { FourModeRewindController, type RewindMode } from "../core/session.js";
 import {
   PolicyDeniedError,
   RunConflictError,
@@ -53,7 +56,17 @@ import {
   type LLMProviderProtocol,
   type ToolProtocol,
   ToolSpec,
+  type VerifierProtocol,
 } from "../domain/protocols.js";
+import {
+  ContextCompactionEngine,
+  projectToolPairClosure,
+} from "../vehicles/context/compaction.js";
+import {
+  type DocGardeningReport,
+  runEntropyDocGardeningCheck,
+} from "../vehicles/extensibility/scaffolding.js";
+import { SkillCatalog } from "../vehicles/extensibility/skills-mcp-rag.js";
 import { PlanModeController } from "../vehicles/governance/hooks-and-plan.js";
 import {
   GovernancePolicyEngine,
@@ -64,6 +77,15 @@ import {
   ModelPricingRegistry,
   PerRunBudgetController,
 } from "../vehicles/resilience/budget-and-gateway.js";
+import {
+  HarborIsolatedVerifier,
+  MultiStageStopVerifier,
+} from "../vehicles/verifier/harbor-runner.js";
+import {
+  RepoMapBuilder,
+  WorkspaceCheckpointer,
+} from "../vehicles/workspace/fs-and-repomap.js";
+import { VERSION } from "../version.js";
 
 export interface SessionView {
   readonly session_id: string;
@@ -652,6 +674,13 @@ export class MeowHarnessService {
   public readonly env: DeterministicEnv;
   public readonly control_plane: RuntimeControlPlane;
   public readonly in_isolated_sandbox: boolean;
+  public readonly workspace_root: string;
+  public readonly skills_root: string;
+  public readonly policy_engine: GovernancePolicyEngine;
+  public readonly compaction: ContextCompactionEngine;
+  public readonly verifier: VerifierProtocol;
+  public readonly rewind_controller = new FourModeRewindController();
+  public readonly checkpointer: WorkspaceCheckpointer;
   private readonly llm: LLMProviderProtocol & { aclose?: () => Promise<void> };
   private readonly tools: readonly ToolProtocol[];
   public readonly oauth: OAuthConfig;
@@ -675,6 +704,11 @@ export class MeowHarnessService {
       oauth?: OAuthConfig | null;
       inIsolatedSandbox?: boolean;
       sqlitePath?: string | null;
+      workspaceRoot?: string | null;
+      skillsRoot?: string | null;
+      verifier?: VerifierProtocol | null;
+      policyEngine?: GovernancePolicyEngine | null;
+      compaction?: ContextCompactionEngine | null;
       maxSessions?: number;
       maxRuns?: number;
       maxEventsPerRun?: number;
@@ -685,6 +719,22 @@ export class MeowHarnessService {
     this.env = options.env ?? new DeterministicEnv();
     this.control_plane = options.controlPlane ?? new RuntimeControlPlane();
     this.in_isolated_sandbox = options.inIsolatedSandbox ?? false;
+    this.workspace_root = path.resolve(
+      options.workspaceRoot ?? this.settings.workspace_root ?? process.cwd(),
+    );
+    this.skills_root = path.resolve(
+      options.skillsRoot ?? path.join(this.workspace_root, ".agents", "skills"),
+    );
+    this.policy_engine =
+      options.policyEngine ?? new GovernancePolicyEngine({ controlPlane: this.control_plane });
+    this.compaction = options.compaction ?? new ContextCompactionEngine();
+    this.verifier =
+      options.verifier ??
+      new MultiStageStopVerifier({
+        workspaceRoot: this.workspace_root,
+        requireOnlyWhenMutated: true,
+      });
+    this.checkpointer = new WorkspaceCheckpointer(this.workspace_root);
     this.maxSessions = Math.max(16, options.maxSessions ?? 5_000);
     this.maxRuns = Math.max(16, options.maxRuns ?? 10_000);
     this.maxEventsPerRun = Math.max(32, options.maxEventsPerRun ?? 2_000);
@@ -930,6 +980,7 @@ export class MeowHarnessService {
     prompt: string;
     sessionId?: string | null;
     mode?: PermissionMode;
+    maxSteps?: number;
   }): Promise<RunView> {
     this.control_plane.assertModelAllowed();
     const mode = options.mode ?? PermissionMode.PLAN;
@@ -938,6 +989,7 @@ export class MeowHarnessService {
     const planCtrl = new PlanModeController({
       mode,
       inIsolatedSandbox: this.in_isolated_sandbox,
+      preserveStaticToolPrefix: true,
       ...(configuredModel ? { planModel: configuredModel, actModel: configuredModel } : {}),
     });
     const sid = options.sessionId ?? this.nextUniqueId("sess", this.sessions);
@@ -967,14 +1019,15 @@ export class MeowHarnessService {
       tools: this.tools,
       planMode: planCtrl,
       budget: new PerRunBudgetController({ pricing }),
-      policy: new GovernancePolicyEngine({ controlPlane: this.control_plane }),
+      policy: this.policy_engine,
+      verifier: this.verifier,
       env: this.env,
     });
     const loopRes = await loop.arun({
       userInput: options.prompt,
       principal: options.principal,
       sessionId: sid,
-      maxSteps: 6,
+      maxSteps: options.maxSteps ?? 6,
       priorMessages: sess.messages,
     });
 
@@ -1368,15 +1421,260 @@ export class MeowHarnessService {
     return { level: options.level, reason };
   }
 
+  public getRun(options: { principal: Principal; runId: string }): RunView {
+    const rv = this.runs.get(options.runId);
+    if (!rv || rv.tenant_id !== options.principal.tenant_id) {
+      throw new Error(`Run '${options.runId}' not found`);
+    }
+    return cloneRun(rv);
+  }
+
+  public async arewindSession(options: {
+    principal: Principal;
+    sessionId: string;
+    mode: RewindMode;
+    targetMessageId?: string | null;
+    checkpointId?: string | null;
+  }): Promise<Record<string, unknown>> {
+    const sess = this.sessions.get(options.sessionId);
+    if (!sess || sess.tenant_id !== options.principal.tenant_id) {
+      throw new Error(`Session '${options.sessionId}' not found`);
+    }
+    const res = await this.rewind_controller.rewind({
+      messages: sess.messages,
+      mode: options.mode,
+      targetMessageId: options.targetMessageId ?? null,
+      checkpointer: options.checkpointId ? this.checkpointer : null,
+      checkpointId: options.checkpointId ?? null,
+    });
+    sess.messages = [...res.remaining_messages];
+    this.saveSession(sess);
+    return {
+      session_id: sess.session_id,
+      mode: res.mode,
+      rewound_messages: res.rewound_messages,
+      checkpoint_restored: res.checkpoint_restored,
+      summary_added: res.summary_added,
+      remaining_count: sess.messages.length,
+    };
+  }
+
+  public releaseBundle(): ReleaseBundle {
+    const activeModel =
+      this.llm instanceof OpenAICompatibleHarnessLLM
+        ? this.llm.configured_model
+        : "local_deterministic";
+    return createReleaseBundle({
+      service: "MeowHarness",
+      codeVersion: VERSION,
+      modelSnapshots: { primary: activeModel },
+      promptSha256: sha256Hex("MeowHarness:system_prefix:v1"),
+      skillsSha256: sha256Hex(this.skills_root),
+      policySha256: sha256Hex(`kill_switch=${this.control_plane.level}`),
+      schemaVersion: "1.0",
+    });
+  }
+
+  public listComponents(): Record<string, unknown> {
+    return {
+      architecture: "0-Graph-Framework Minimal While Loop + 8 Heavy Outer Vehicles",
+      codeact_http_exposed: false,
+      components: [
+        "policy-check",
+        "verify",
+        "compact",
+        "skills",
+        "repomap",
+        "garden",
+      ],
+      tools: this.tools.map((t) => t.spec.name),
+      workspace_root: this.workspace_root,
+      skills_root: this.skills_root,
+    };
+  }
+
+  public async componentPolicyCheck(options: {
+    principal: Principal;
+    toolName: string;
+    arguments?: Record<string, unknown>;
+    permissionTier?: PermissionTier;
+    mutatesWorkspace?: boolean;
+    mode?: PermissionMode;
+  }): Promise<Record<string, unknown>> {
+    const spec = new ToolSpec({
+      name: options.toolName,
+      description: `Policy probe for ${options.toolName}`,
+      permission_tier: options.permissionTier ?? PermissionTier.L2_HIGH_RISK_WRITE,
+      mutates_workspace: options.mutatesWorkspace ?? false,
+      strict: false,
+    });
+    try {
+      const dec = await this.policy_engine.authorizeTool({
+        spec,
+        arguments: options.arguments ?? {},
+        principal: options.principal,
+        mode: options.mode ?? PermissionMode.DEFAULT,
+        consumeReceipt: false,
+      });
+      return {
+        allowed: dec.action === "allow",
+        action: dec.action,
+        rule_id: dec.rule_id,
+        reason: dec.reason,
+      };
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) {
+        return {
+          allowed: false,
+          action: "deny",
+          rule_id: err.error_code,
+          reason: err.message,
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const code =
+        err && typeof err === "object" && "error_code" in err
+          ? String((err as { error_code: unknown }).error_code)
+          : "APPROVAL_REQUIRED";
+      return {
+        allowed: false,
+        action: code === "APPROVAL_REQUIRED" ? "ask" : "deny",
+        rule_id: code,
+        reason: msg,
+      };
+    }
+  }
+
+  public async componentVerify(
+    options: {
+      workspaceRoot?: string | null;
+      workspaceMutated?: boolean;
+      checkDocGardening?: boolean;
+      verifierScript?: string | null;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    const root = path.resolve(options.workspaceRoot ?? this.workspace_root);
+    const harbor = options.verifierScript
+      ? new HarborIsolatedVerifier({
+          verifierScript: options.verifierScript,
+          workdir: root,
+        })
+      : null;
+    const verifier = new MultiStageStopVerifier({
+      workspaceRoot: root,
+      harborVerifier: harbor,
+      checkDocGardening: options.checkDocGardening ?? false,
+      requireOnlyWhenMutated: false,
+    });
+    const res = await verifier.verify({
+      workspaceMutated: options.workspaceMutated ?? true,
+      messages: [],
+      context: { workspace_root: root },
+    });
+    return {
+      status: res.status,
+      passed: res.passed,
+      summary: res.summary,
+      feedback_prompt: res.feedback_prompt,
+      evidence: res.evidence,
+    };
+  }
+
+  public componentCompact(options: {
+    messages: ReadonlyArray<{ role: string; content: string; message_id?: string; pinned?: boolean }>;
+    targetCount?: number;
+    summaryId?: string;
+  }): Record<string, unknown> {
+    const msgs: Message[] = options.messages.map((m, idx) =>
+      createMessage({
+        message_id: m.message_id ?? `cmp_${idx + 1}`,
+        role: (m.role as MessageRole) || "user",
+        content: m.content,
+        pinned: Boolean(m.pinned),
+      }),
+    );
+    const beforeTokens = this.compaction.estimateTokens(msgs);
+    let compacted =
+      options.targetCount !== undefined
+        ? projectToolPairClosure(msgs, { targetCount: Math.max(2, options.targetCount) })
+        : this.compaction.compactHistorySidecar(msgs, {
+            summaryId: options.summaryId ?? this.env.id_gen.nextId("sum"),
+          });
+    if (compacted.length > msgs.length) {
+      compacted = msgs;
+    }
+    const afterTokens = this.compaction.estimateTokens(compacted);
+    return {
+      before_count: msgs.length,
+      after_count: compacted.length,
+      before_tokens: beforeTokens,
+      after_tokens: afterTokens,
+      messages: compacted.map((m) => ({
+        message_id: m.message_id,
+        role: m.role,
+        content: m.content,
+        pinned: m.pinned,
+      })),
+    };
+  }
+
+  public componentListSkills(options: { skillsRoot?: string | null } = {}): Record<string, unknown> {
+    const root = path.resolve(options.skillsRoot ?? this.skills_root);
+    const cat = new SkillCatalog(root);
+    cat.discover();
+    const index = cat.level1Index();
+    return { skills_root: root, count: index.length, skills: index };
+  }
+
+  public componentActivateSkill(options: {
+    name: string;
+    skillsRoot?: string | null;
+  }): Record<string, unknown> {
+    const root = path.resolve(options.skillsRoot ?? this.skills_root);
+    const cat = new SkillCatalog(root);
+    cat.discover();
+    return cat.activateLevel2(options.name);
+  }
+
+  public componentRepoMap(
+    options: {
+      workspaceRoot?: string | null;
+      maxMapTokens?: number;
+      chatFiles?: readonly string[];
+      mentionedIdentifiers?: readonly string[];
+    } = {},
+  ): Record<string, unknown> {
+    const root = path.resolve(options.workspaceRoot ?? this.workspace_root);
+    const builder = new RepoMapBuilder(root, { maxMapTokens: options.maxMapTokens ?? 1024 });
+    const repoMap = builder.buildMap({
+      chatFiles: options.chatFiles,
+      mentionedIdentifiers: options.mentionedIdentifiers,
+    });
+    return {
+      workspace_root: root,
+      max_map_tokens: builder.max_map_tokens,
+      repo_map: repoMap,
+    };
+  }
+
+  public componentDocGardening(
+    options: { workspaceRoot?: string | null } = {},
+  ): DocGardeningReport {
+    return runEntropyDocGardeningCheck(options.workspaceRoot ?? this.workspace_root);
+  }
+
   public acpManifest(): Record<string, unknown> {
     return {
       protocol: "acp/1.0",
       name: "MeowHarness",
+      version: VERSION,
       modes: Object.values(PermissionMode),
+      release_bundle: this.releaseBundle(),
       capabilities: {
         planMode: true,
         steer: true,
         forkSession: true,
+        rewindSession: true,
         mandatoryVerifier: true,
       },
     };

@@ -9,6 +9,8 @@ import {
   SqliteTombstoneRecordStore,
   type StoredRecordRow,
   containsPlaintextCredential,
+  resolveContainedPath,
+  runInIsolatedProcessGroup,
 } from "@meowai/core";
 import YAML from "yaml";
 
@@ -105,6 +107,12 @@ export interface SkillEntry {
   readonly body: string;
   readonly has_anti_hijack_bounds: boolean;
   readonly include_tools: readonly string[];
+  readonly allowed_tools: readonly string[];
+  readonly model: string | null;
+  readonly context_fork: boolean;
+  readonly disable_model_invocation: boolean;
+  readonly hooks_once: boolean;
+  readonly skill_dir: string | null;
 }
 
 /**
@@ -135,7 +143,8 @@ export class SkillCatalog {
         });
       }
       if (!dir.isDirectory()) continue;
-      const mdPath = path.join(this.rootDir, dir.name, "SKILL.md");
+      const skillDir = path.join(this.rootDir, dir.name);
+      const mdPath = path.join(skillDir, "SKILL.md");
       let st: fs.Stats;
       try {
         st = fs.lstatSync(mdPath);
@@ -152,6 +161,12 @@ export class SkillCatalog {
       const name = String(meta["name"] || dir.name);
       const desc = String(meta["description"] || "").trim();
       const rawTools = Array.isArray(meta["include_tools"]) ? meta["include_tools"] : [];
+      const rawAllowed = meta["allowed-tools"] ?? meta["allowed_tools"];
+      const allowedTools = Array.isArray(rawAllowed)
+        ? rawAllowed.map((t) => String(t))
+        : typeof rawAllowed === "string" && rawAllowed.trim()
+          ? rawAllowed.split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
       this.skills.set(
         name,
         Object.freeze({
@@ -160,6 +175,12 @@ export class SkillCatalog {
           body,
           has_anti_hijack_bounds: desc.includes("USE FOR:") && desc.includes("DO NOT USE FOR:"),
           include_tools: Object.freeze(rawTools.map((t) => String(t))),
+          allowed_tools: Object.freeze(allowedTools),
+          model: typeof meta["model"] === "string" && meta["model"].trim() ? meta["model"].trim() : null,
+          context_fork: String(meta["context"] ?? "").trim().toLowerCase() === "fork",
+          disable_model_invocation: Boolean(meta["disable-model-invocation"] ?? false),
+          hooks_once: Boolean(meta["hooks-once"] ?? meta["hooks_once"] ?? false),
+          skill_dir: skillDir,
         }),
       );
     }
@@ -171,6 +192,8 @@ export class SkillCatalog {
       name: s.name,
       description: s.description.slice(0, 200),
       anti_hijack_ok: s.has_anti_hijack_bounds,
+      context_fork: s.context_fork,
+      disable_model_invocation: s.disable_model_invocation,
     }));
   }
 
@@ -179,16 +202,124 @@ export class SkillCatalog {
     if (!entry) {
       throw new Error(`Unknown skill '${name}'`);
     }
+    if (entry.disable_model_invocation) {
+      throw new PolicyDeniedError(`Skill '${name}' has disable-model-invocation enabled.`, {
+        ruleId: "SKILL_INVOCATION_DISABLED",
+      });
+    }
     this.loaded_skills.add(name);
     return {
       name: entry.name,
       body: entry.body,
       tool_addition: [...entry.include_tools],
+      allowed_tools: [...entry.allowed_tools],
+      model: entry.model,
+      context_fork: entry.context_fork,
+      hooks_once: entry.hooks_once,
     };
+  }
+
+  public readLevel3Reference(skillName: string, refRelPath: string): string {
+    const entry = this.skills.get(skillName);
+    if (!entry || !entry.skill_dir) {
+      throw new Error(`Unknown skill '${skillName}'`);
+    }
+    if (refRelPath.includes("/") || refRelPath.includes("\\") || refRelPath.includes("..")) {
+      throw new PolicyDeniedError(`Skill reference must stay <=1 hop inside references/: '${refRelPath}'.`, {
+        ruleId: "SKILL_REF_TRAVERSAL",
+      });
+    }
+    const refsDir = path.join(entry.skill_dir, "references");
+    const target = resolveContainedPath(refsDir, refRelPath);
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new PolicyDeniedError(`Skill reference symlink blocked: '${refRelPath}'.`, {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    return fs.readFileSync(target, "utf8");
+  }
+
+  public async runLevel3Script(
+    skillName: string,
+    scriptRelPath: string,
+    options: { args?: readonly string[]; timeoutSeconds?: number } = {},
+  ): Promise<Record<string, unknown>> {
+    const entry = this.skills.get(skillName);
+    if (!entry || !entry.skill_dir) {
+      throw new Error(`Unknown skill '${skillName}'`);
+    }
+    if (scriptRelPath.includes("..") || scriptRelPath.includes("/") || scriptRelPath.includes("\\")) {
+      throw new PolicyDeniedError(`Skill script path must be a single filename under scripts/: '${scriptRelPath}'.`, {
+        ruleId: "SKILL_SCRIPT_TRAVERSAL",
+      });
+    }
+    const scriptsDir = path.join(entry.skill_dir, "scripts");
+    const scriptPath = resolveContainedPath(scriptsDir, scriptRelPath);
+    const st = fs.lstatSync(scriptPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new PolicyDeniedError(`Skill script symlink blocked: '${scriptRelPath}'.`, {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    const runner = scriptPath.endsWith(".py")
+      ? ["python3", "-I", scriptPath]
+      : [process.execPath, scriptPath];
+    const res = await runInIsolatedProcessGroup([...runner, ...(options.args ?? [])], {
+      cwd: entry.skill_dir,
+      timeoutSeconds: options.timeoutSeconds ?? 15.0,
+    });
+    return { ...res };
   }
 
   public unloadSkill(name: string): void {
     this.loaded_skills.delete(name);
+  }
+}
+
+/**
+ * Governed L0 read-only ToolProtocol allowing the model to progressively activate a Level-2 SKILL.md.
+ */
+export class SkillActivateTool implements ToolProtocol {
+  private readonly catalog: SkillCatalog;
+  public readonly spec: ToolSpec;
+
+  public constructor(catalog: SkillCatalog) {
+    this.catalog = catalog;
+    this.spec = new ToolSpec({
+      name: "activate_skill",
+      description: "Activate a Level-2 SKILL.md instruction package from the workspace catalog.",
+      input_schema: {
+        type: "object",
+        properties: { name: { type: "string" } },
+        required: ["name"],
+        additionalProperties: false,
+      },
+      strict: true,
+      permission_tier: PermissionTier.L0_READ,
+      mutates_workspace: false,
+    });
+  }
+
+  public async execute(options: {
+    arguments: Record<string, unknown>;
+    principal: Principal;
+    idempotencyKey?: string | null;
+  }): Promise<ToolResultEnvelope> {
+    const name = String(options.arguments["name"]);
+    try {
+      const payload = this.catalog.activateLevel2(name);
+      return ToolResultEnvelope.success(payload, {
+        idempotencyKey: options.idempotencyKey ?? null,
+      });
+    } catch (err) {
+      if (err instanceof PolicyDeniedError) throw err;
+      return ToolResultEnvelope.failure({
+        errorCode: "SKILL_NOT_FOUND",
+        hint: err instanceof Error ? err.message : String(err),
+        idempotencyKey: options.idempotencyKey ?? null,
+      });
+    }
   }
 }
 

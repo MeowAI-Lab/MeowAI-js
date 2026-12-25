@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 import { PolicyDeniedError } from "../domain/errors.js";
-import { Principal } from "../domain/models.js";
+import { PermissionTier, Principal, createMessage } from "../domain/models.js";
 import { MEOWFLOW_VERSION } from "../version.js";
 import type { MeowFlowService } from "./service.js";
 
@@ -84,10 +84,11 @@ export function buildMcpServer(
       inputSchema: {
         query: z.string(),
         session_id: z.string().nullable().optional(),
+        workflow_name: z.string().nullable().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ query, session_id }) => {
+    async ({ query, session_id, workflow_name }) => {
       if (
         !principal.scopes.includes("write") &&
         !principal.scopes.includes("admin") &&
@@ -101,10 +102,183 @@ export function buildMcpServer(
         principal,
         query,
         sessionId: session_id ?? null,
+        workflowName: workflow_name ?? null,
       });
       return {
         content: [{ type: "text" as const, text: JSON.stringify(rec) }],
       };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_list_workflows",
+    {
+      description: "List registered deterministic StateGraph workflows available to start.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async () => ({
+      content: [{ type: "text" as const, text: JSON.stringify({ workflows: service.listWorkflows() }) }],
+    }),
+  );
+
+  mcp.registerTool(
+    "flow_resume_run",
+    {
+      description: "Resume an interrupted MeowFlow HITL workflow run with an explicit approval decision.",
+      inputSchema: {
+        run_id: z.string(),
+        ticket_id: z.string(),
+        decision: z.enum([
+          "approve",
+          "approved",
+          "edit_and_approve",
+          "reject",
+          "rejected",
+          "respond",
+        ]),
+        reason: z.string().optional().default(""),
+        response_text: z.string().nullable().optional(),
+        edited_args: z.record(z.string(), z.unknown()).nullable().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ run_id, ticket_id, decision, reason, response_text, edited_args }) => {
+      const rec = await service.aresumeRun({
+        principal,
+        runId: run_id,
+        ticketId: ticket_id,
+        decision,
+        reason,
+        responseText: response_text ?? null,
+        editedArgs: edited_args ?? null,
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify(rec) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_steer_run",
+    {
+      description: "Enqueue a live steer instruction into a running or interrupted MeowFlow run.",
+      inputSchema: { run_id: z.string(), instruction: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ run_id, instruction }) => {
+      const rec = service.steerRun({ principal, runId: run_id, instruction });
+      return { content: [{ type: "text" as const, text: JSON.stringify(rec) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_abort_run",
+    {
+      description: "Abort a running or interrupted MeowFlow run.",
+      inputSchema: { run_id: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    async ({ run_id }) => {
+      const rec = service.abortRun({ principal, runId: run_id });
+      return { content: [{ type: "text" as const, text: JSON.stringify(rec) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_component_guard",
+    {
+      description: "Atomic Slot-3 SecurityGuardrail check (NFKC, prompt injection, fail-closed PII, secret scrub).",
+      inputSchema: { text: z.string() },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ text }) => {
+      const res = await service.componentGuard({ text, principal });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_component_policy_check",
+    {
+      description: "Atomic Slot-6 PolicyAuthz check (Shell AST, protected paths, RBAC/scope & trust ladder).",
+      inputSchema: {
+        tool_name: z.string(),
+        arguments: z.record(z.string(), z.unknown()).optional().default({}),
+        permission_tier: z.enum(PermissionTier).optional().default(PermissionTier.L1_REVERSIBLE_WRITE),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ tool_name, arguments: toolArgs, permission_tier }) => {
+      const res = await service.componentPolicyCheck({
+        toolName: tool_name,
+        arguments: toolArgs,
+        permissionTier: permission_tier,
+        principal,
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_component_compact",
+    {
+      description: "Atomic Slot-4 ContextCompaction check projecting tool-pair closure and token estimate.",
+      inputSchema: {
+        messages: z.array(
+          z.object({
+            role: z.enum(["system", "developer", "user", "assistant", "tool"]),
+            content: z.string(),
+            pinned: z.boolean().optional(),
+          }),
+        ),
+        target_messages: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ messages, target_messages }) => {
+      const built = messages.map((m, i) =>
+        createMessage({
+          message_id: `mcp_m_${i}`,
+          role: m.role,
+          content: m.content,
+          pinned: m.pinned ?? false,
+        }),
+      );
+      const res = service.componentCompact({ messages: built, targetMessages: target_messages });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_component_route",
+    {
+      description: "Atomic Slot-5 SevenTierModelRouter routing decision for a query.",
+      inputSchema: { query: z.string() },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ query }) => {
+      const res = service.componentRoute({ query });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    },
+  );
+
+  mcp.registerTool(
+    "flow_component_verify",
+    {
+      description: "Atomic Slot-7 StructuredVerifier check for JSON keys and required substrings.",
+      inputSchema: {
+        text: z.string(),
+        expected_keys: z.array(z.string()).optional(),
+        required_substrings: z.array(z.string()).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ text, expected_keys, required_substrings }) => {
+      const res = service.componentVerify({
+        text,
+        expectedKeys: expected_keys,
+        requiredSubstrings: required_substrings,
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
     },
   );
 

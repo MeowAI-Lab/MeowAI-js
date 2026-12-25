@@ -11,15 +11,89 @@
 import crypto from "node:crypto";
 
 import { sha256JcsHex, timingSafeEqualStr, utcNowIso } from "./crypto.js";
+import { Rational } from "./rational.js";
 import { redactByokTelemetryCopy } from "./security.js";
 
 export type SpanKind = "SERVER" | "CLIENT" | "INTERNAL";
 export type SpanStatus = "UNSET" | "OK" | "ERROR";
+export type GenAIOperationName = "invoke_agent" | "chat" | "execute_tool" | "embeddings";
 
 const NUL_AND_C0_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+const W3C_TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/i;
 
 export function sanitizeAuditText(text: string): string {
   return text.replace(NUL_AND_C0_RE, "");
+}
+
+export function parseW3cTraceparent(header: string | null | undefined): [string, string] | null {
+  if (!header) return null;
+  const m = W3C_TRACEPARENT_RE.exec(header.trim());
+  if (!m || !m[1] || !m[2]) return null;
+  return [m[1].toLowerCase(), m[2].toLowerCase()];
+}
+
+export function formatW3cTraceparent(
+  traceId: string,
+  spanId: string,
+  options: { sampled?: boolean } = {},
+): string {
+  return `00-${traceId}-${spanId}-${(options.sampled ?? true) ? "01" : "00"}`;
+}
+
+export function sanitizeMetricLabel(
+  value: string,
+  options: { allowlist: ReadonlySet<string>; fallback?: string },
+): string {
+  return options.allowlist.has(value) ? value : (options.fallback ?? "other");
+}
+
+export class TailBasedSampler {
+  public readonly baseSampleRate: number;
+  public readonly slowMsThreshold: number;
+
+  public constructor(options: { baseSampleRate?: number; slowMsThreshold?: number } = {}) {
+    this.baseSampleRate = options.baseSampleRate ?? 0.1;
+    this.slowMsThreshold = options.slowMsThreshold ?? 2000.0;
+  }
+
+  public shouldKeep(params: {
+    status: SpanStatus;
+    durationMs?: number;
+    attributes?: Record<string, unknown> | null;
+    rngUnit?: number;
+  }): boolean {
+    if (params.status === "ERROR") return true;
+    const attrs = params.attributes ?? {};
+    const finish = attrs["gen_ai.response.finish_reason"];
+    if (finish === "length" || finish === "max_tokens") return true;
+    if (attrs["guardrail.action"] === "deny" || attrs["meowgate.guardrail.action"] === "deny") {
+      return true;
+    }
+    const score = attrs["judge.score"] ?? attrs["meowgate.judge.score"];
+    if (typeof score === "number" && score < 0.5) return true;
+    if ((params.durationMs ?? 0) >= this.slowMsThreshold) return true;
+    return (params.rngUnit ?? 0) < this.baseSampleRate;
+  }
+}
+
+export function computeUnitEconomics(params: {
+  totalRequests: number;
+  completedItems: number;
+  zeroLlmRequests: number;
+  errorCount: number;
+  totalServerCostUsd: Rational;
+}): Record<string, unknown> {
+  const n = Math.max(1, params.completedItems);
+  const usdPer1k = params.totalServerCostUsd.div(Rational.of(n, 1)).mul(Rational.of(1000, 1));
+  const totalReq = Math.max(1, params.totalRequests);
+  return {
+    total_requests: params.totalRequests,
+    completed_items: params.completedItems,
+    error_count: params.errorCount,
+    zero_llm_offload_rate: Math.round((params.zeroLlmRequests / totalReq) * 10000) / 10000,
+    total_server_cost_usd: params.totalServerCostUsd.toString(),
+    usd_per_1000_items: usdPer1k.toRoundedNumber(6),
+  };
 }
 
 export interface TraceStateSnapshot {
@@ -32,6 +106,7 @@ export interface TraceStateSnapshot {
 export class MeowSpanRecord {
   public readonly span_id: string;
   public readonly trace_id: string;
+  public readonly parent_span_id: string | null;
   public readonly name: string;
   public readonly kind: SpanKind;
   public readonly status: SpanStatus;
@@ -42,6 +117,7 @@ export class MeowSpanRecord {
   public constructor(params: {
     spanId: string;
     traceId: string;
+    parentSpanId?: string | null;
     name: string;
     kind: SpanKind;
     status: SpanStatus;
@@ -51,6 +127,7 @@ export class MeowSpanRecord {
   }) {
     this.span_id = params.spanId;
     this.trace_id = params.traceId;
+    this.parent_span_id = params.parentSpanId ?? null;
     this.name = params.name;
     this.kind = params.kind;
     this.status = params.status;
@@ -121,6 +198,7 @@ export class MeowTelemetryCollector {
   public recordSpan(params: {
     name: string;
     traceId: string;
+    parentSpanId?: string | null;
     kind?: SpanKind;
     status?: SpanStatus;
     attributes?: Record<string, unknown> | null;
@@ -132,6 +210,7 @@ export class MeowTelemetryCollector {
     const rec = new MeowSpanRecord({
       spanId: `sp_${crypto.randomBytes(6).toString("hex")}`,
       traceId: params.traceId,
+      parentSpanId: params.parentSpanId ?? null,
       name: params.name,
       kind: params.kind ?? "SERVER",
       status: params.status ?? "UNSET",

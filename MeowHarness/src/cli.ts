@@ -1,33 +1,67 @@
 #!/usr/bin/env node
 /**
- * MeowHarness CLI: info, headless `-p`, unified HTTP server & pure-stderr MCP Stdio.
+ * MeowHarness CLI: info, headless `-p`, interactive `chat` REPL, atomic vehicle subcommands,
+ * unified HTTP server & pure-stderr MCP Stdio.
  */
 
+import path from "node:path";
+import * as readline from "node:readline/promises";
 import { parseArgs } from "node:util";
 
 import { assertSingleWorkerForSqlite, isMainCliEntry } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { HarnessSettings } from "./config.js";
-import { PermissionMode, Principal } from "./domain/models.js";
+import type { RewindMode } from "./core/session.js";
+import { PermissionMode, PermissionTier, Principal } from "./domain/models.js";
 import { createApp } from "./surfaces/app.js";
 import { buildMcpServer } from "./surfaces/mcp-server.js";
 import { MeowHarnessService } from "./surfaces/service.js";
+import { LongHorizonScaffolder } from "./vehicles/extensibility/scaffolding.js";
 import { VERSION } from "./version.js";
 
+export type CliCommand =
+  | "info"
+  | "run"
+  | "chat"
+  | "serve"
+  | "mcp-stdio"
+  | "verify"
+  | "policy-check"
+  | "skills"
+  | "repomap"
+  | "scaffold"
+  | "garden"
+  | "sessions";
+
 export interface ParsedCliArgs {
-  command: "info" | "run" | "serve" | "mcp-stdio";
+  command: CliCommand;
+  subcommand?: string;
+  targetName?: string;
   prompt?: string;
   outputFormat: "json" | "text";
+  jsonSentinel: boolean;
   permissionMode: PermissionMode;
+  sessionId?: string;
+  maxSteps?: number;
+  workspace?: string;
+  skillsDir?: string;
+  configDir?: string;
   optHost?: string;
   optPort?: number;
   posHost?: string;
   posPort?: number;
   sqlitePath?: string;
+  toolName?: string;
+  shellCommand?: string;
+  permissionTier?: PermissionTier;
+  docGardening?: boolean;
+  maxTokens?: number;
+  projectName?: string;
 }
 
 const VALID_MODES = new Set<string>(Object.values(PermissionMode));
+const VALID_TIERS = new Set<string>(Object.values(PermissionTier));
 
 function parsePortStrict(raw: string, label: string): number {
   const trimmed = raw.trim();
@@ -41,6 +75,18 @@ function parsePortStrict(raw: string, label: string): number {
   return n;
 }
 
+function parsePositiveIntStrict(raw: string, label: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${label} '${raw}'`);
+  }
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(n) || n < 1) {
+    throw new Error(`Invalid ${label} '${raw}'`);
+  }
+  return n;
+}
+
 function normalizeParseArgsError(command: string, err: unknown): Error {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   const msg = err instanceof Error ? err.message : String(err);
@@ -48,6 +94,17 @@ function normalizeParseArgsError(command: string, err: unknown): Error {
     return new Error(`Missing value for ${command} option (${msg})`);
   }
   return new Error(`Unknown ${command} option (${msg})`);
+}
+
+function resolveSkillsDir(args: {
+  skillsDir?: string;
+  configDir?: string;
+  workspace?: string;
+}): string | undefined {
+  if (args.skillsDir) return path.resolve(args.skillsDir);
+  if (args.configDir) return path.join(path.resolve(args.configDir), "skills");
+  if (args.workspace) return path.join(path.resolve(args.workspace), ".agents", "skills");
+  return undefined;
 }
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -70,6 +127,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     return {
       command: "info",
       outputFormat: "json",
+      jsonSentinel: false,
       permissionMode: PermissionMode.DONT_ASK,
     };
   }
@@ -78,6 +136,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       prompt?: string;
       "output-format"?: string;
       "permission-mode"?: string;
+      "json-sentinel"?: boolean;
+      "session-id"?: string;
+      "max-steps"?: string;
+      workspace?: string;
+      "skills-dir"?: string;
+      "config-dir"?: string;
+      "sqlite-path"?: string;
     };
     let positionals: string[];
     try {
@@ -87,6 +152,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
           prompt: { type: "string", short: "p" },
           "output-format": { type: "string" },
           "permission-mode": { type: "string" },
+          "json-sentinel": { type: "boolean" },
+          "session-id": { type: "string" },
+          "max-steps": { type: "string" },
+          workspace: { type: "string" },
+          "skills-dir": { type: "string" },
+          "config-dir": { type: "string" },
+          "sqlite-path": { type: "string" },
         },
         strict: true,
         allowPositionals: true,
@@ -117,13 +189,87 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (!prompt) {
       throw new Error("Missing required -p / --prompt argument");
     }
-    return { command: "run", prompt, outputFormat, permissionMode };
+    return {
+      command: "run",
+      prompt,
+      outputFormat,
+      jsonSentinel: Boolean(values["json-sentinel"]),
+      permissionMode,
+      sessionId: values["session-id"],
+      maxSteps:
+        values["max-steps"] !== undefined
+          ? parsePositiveIntStrict(values["max-steps"], "--max-steps")
+          : undefined,
+      workspace: values.workspace,
+      skillsDir: values["skills-dir"],
+      configDir: values["config-dir"],
+      sqlitePath: values["sqlite-path"],
+    };
+  }
+  if (cmd === "chat") {
+    let values: {
+      "permission-mode"?: string;
+      "session-id"?: string;
+      "max-steps"?: string;
+      workspace?: string;
+      "skills-dir"?: string;
+      "config-dir"?: string;
+      "sqlite-path"?: string;
+    };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          "permission-mode": { type: "string" },
+          "session-id": { type: "string" },
+          "max-steps": { type: "string" },
+          workspace: { type: "string" },
+          "skills-dir": { type: "string" },
+          "config-dir": { type: "string" },
+          "sqlite-path": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("chat", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown chat option '${positionals[0]!}'`);
+    }
+    const rawMode = values["permission-mode"];
+    let permissionMode: PermissionMode = PermissionMode.PLAN;
+    if (rawMode !== undefined) {
+      if (!VALID_MODES.has(rawMode)) {
+        throw new Error(`Invalid --permission-mode '${rawMode}'`);
+      }
+      permissionMode = rawMode as PermissionMode;
+    }
+    return {
+      command: "chat",
+      outputFormat: "text",
+      jsonSentinel: false,
+      permissionMode,
+      sessionId: values["session-id"],
+      maxSteps:
+        values["max-steps"] !== undefined
+          ? parsePositiveIntStrict(values["max-steps"], "--max-steps")
+          : undefined,
+      workspace: values.workspace,
+      skillsDir: values["skills-dir"],
+      configDir: values["config-dir"],
+      sqlitePath: values["sqlite-path"],
+    };
   }
   if (cmd === "serve") {
     let values: {
       host?: string;
       port?: string;
       "sqlite-path"?: string;
+      workspace?: string;
+      "skills-dir"?: string;
+      "config-dir"?: string;
     };
     let positionals: string[];
     try {
@@ -133,6 +279,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
           host: { type: "string" },
           port: { type: "string" },
           "sqlite-path": { type: "string" },
+          workspace: { type: "string" },
+          "skills-dir": { type: "string" },
+          "config-dir": { type: "string" },
         },
         strict: true,
         allowPositionals: true,
@@ -143,29 +292,40 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     const optHost = values.host;
     const optPort =
       values.port !== undefined ? parsePortStrict(values.port, "--port") : undefined;
-    const sqlitePath = values["sqlite-path"];
     const posHost = positionals[0];
     const posPort =
       positionals[1] !== undefined ? parsePortStrict(positionals[1], "port") : undefined;
     return {
       command: "serve",
       outputFormat: "json",
+      jsonSentinel: false,
       permissionMode: PermissionMode.DONT_ASK,
       optHost,
       optPort,
       posHost,
       posPort,
-      sqlitePath,
+      sqlitePath: values["sqlite-path"],
+      workspace: values.workspace,
+      skillsDir: values["skills-dir"],
+      configDir: values["config-dir"],
     };
   }
   if (cmd === "mcp-stdio") {
-    let values: { "sqlite-path"?: string };
+    let values: {
+      "sqlite-path"?: string;
+      workspace?: string;
+      "skills-dir"?: string;
+      "config-dir"?: string;
+    };
     let positionals: string[];
     try {
       ({ values, positionals } = parseArgs({
         args: rest,
         options: {
           "sqlite-path": { type: "string" },
+          workspace: { type: "string" },
+          "skills-dir": { type: "string" },
+          "config-dir": { type: "string" },
         },
         strict: true,
         allowPositionals: true,
@@ -179,11 +339,370 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     return {
       command: "mcp-stdio",
       outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      sqlitePath: values["sqlite-path"],
+      workspace: values.workspace,
+      skillsDir: values["skills-dir"],
+      configDir: values["config-dir"],
+    };
+  }
+  if (cmd === "verify") {
+    let values: { workspace?: string; "doc-gardening"?: boolean };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          workspace: { type: "string" },
+          "doc-gardening": { type: "boolean" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("verify", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown verify option '${positionals[0]!}'`);
+    }
+    return {
+      command: "verify",
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      workspace: values.workspace,
+      docGardening: Boolean(values["doc-gardening"]),
+    };
+  }
+  if (cmd === "policy-check") {
+    let values: {
+      tool?: string;
+      command?: string;
+      tier?: string;
+      mode?: string;
+    };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          tool: { type: "string" },
+          command: { type: "string" },
+          tier: { type: "string" },
+          mode: { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("policy-check", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown policy-check option '${positionals[0]!}'`);
+    }
+    if (!values.tool) {
+      throw new Error("Missing required --tool argument for policy-check");
+    }
+    const tier = values.tier ?? PermissionTier.L2_HIGH_RISK_WRITE;
+    if (!VALID_TIERS.has(tier)) {
+      throw new Error(`Invalid --tier '${tier}'`);
+    }
+    const mode = values.mode ?? PermissionMode.DEFAULT;
+    if (!VALID_MODES.has(mode)) {
+      throw new Error(`Invalid --mode '${mode}'`);
+    }
+    return {
+      command: "policy-check",
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: mode as PermissionMode,
+      toolName: values.tool,
+      shellCommand: values.command,
+      permissionTier: tier as PermissionTier,
+    };
+  }
+  if (cmd === "skills") {
+    const [sub, ...subRest] = rest;
+    if (sub !== "list" && sub !== "activate") {
+      throw new Error("Expected: skills list | skills activate <name>");
+    }
+    let values: { "skills-dir"?: string; workspace?: string; "config-dir"?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: subRest,
+        options: {
+          "skills-dir": { type: "string" },
+          workspace: { type: "string" },
+          "config-dir": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("skills", err);
+    }
+    if (sub === "activate" && positionals.length !== 1) {
+      throw new Error("skills activate requires <skill-name>");
+    }
+    if (sub === "list" && positionals.length > 0) {
+      throw new Error(`Unknown skills list option '${positionals[0]!}'`);
+    }
+    return {
+      command: "skills",
+      subcommand: sub,
+      targetName: positionals[0],
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      workspace: values.workspace,
+      skillsDir: values["skills-dir"],
+      configDir: values["config-dir"],
+    };
+  }
+  if (cmd === "repomap") {
+    let values: { workspace?: string; "max-tokens"?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: {
+          workspace: { type: "string" },
+          "max-tokens": { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("repomap", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown repomap option '${positionals[0]!}'`);
+    }
+    return {
+      command: "repomap",
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      workspace: values.workspace,
+      maxTokens:
+        values["max-tokens"] !== undefined
+          ? parsePositiveIntStrict(values["max-tokens"], "--max-tokens")
+          : 1024,
+    };
+  }
+  if (cmd === "scaffold") {
+    const [sub, ...subRest] = rest;
+    if (sub !== "init" && sub !== "smoke") {
+      throw new Error("Expected: scaffold init | scaffold smoke");
+    }
+    let values: { workspace?: string; name?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: subRest,
+        options: {
+          workspace: { type: "string" },
+          name: { type: "string" },
+        },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("scaffold", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown scaffold option '${positionals[0]!}'`);
+    }
+    return {
+      command: "scaffold",
+      subcommand: sub,
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      workspace: values.workspace,
+      projectName: values.name,
+    };
+  }
+  if (cmd === "garden") {
+    let values: { workspace?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: { workspace: { type: "string" } },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("garden", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown garden option '${positionals[0]!}'`);
+    }
+    return {
+      command: "garden",
+      outputFormat: "json",
+      jsonSentinel: false,
+      permissionMode: PermissionMode.DONT_ASK,
+      workspace: values.workspace,
+    };
+  }
+  if (cmd === "sessions") {
+    let values: { "sqlite-path"?: string };
+    let positionals: string[];
+    try {
+      ({ values, positionals } = parseArgs({
+        args: rest,
+        options: { "sqlite-path": { type: "string" } },
+        strict: true,
+        allowPositionals: true,
+      }));
+    } catch (err) {
+      throw normalizeParseArgsError("sessions", err);
+    }
+    if (positionals.length > 0) {
+      throw new Error(`Unknown sessions option '${positionals[0]!}'`);
+    }
+    return {
+      command: "sessions",
+      outputFormat: "json",
+      jsonSentinel: false,
       permissionMode: PermissionMode.DONT_ASK,
       sqlitePath: values["sqlite-path"],
     };
   }
-  throw new Error(`Unknown or missing command '${cmd ?? ""}'. Expected: info|run|serve|mcp-stdio`);
+  throw new Error(
+    `Unknown or missing command '${cmd ?? ""}'. Expected: info|run|chat|serve|mcp-stdio|verify|policy-check|skills|repomap|scaffold|garden|sessions`,
+  );
+}
+
+export interface ChatReplOptions {
+  service: MeowHarnessService;
+  principal?: Principal;
+  initialMode?: PermissionMode;
+  sessionId?: string | null;
+  maxSteps?: number;
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+}
+
+/**
+ * Lightweight zero-dependency interactive terminal REPL (`meowharness chat`).
+ * Supports `/plan`, `/act`, `/verify`, `/skills`, `/rewind`, `/fork`, `/status`, `/help`, `/exit`.
+ */
+export async function runChatRepl(options: ChatReplOptions): Promise<number> {
+  const principal =
+    options.principal ??
+    new Principal({
+      tenant_id: "tenant_default",
+      user_id: "cli_operator",
+      roles: ["engineer"],
+      scopes: ["read", "write"],
+    });
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  let mode: PermissionMode = options.initialMode ?? PermissionMode.PLAN;
+  let sessionId: string | null = options.sessionId ?? null;
+
+  const rl = readline.createInterface({ input, output, terminal: false });
+  output.write(
+    `[MeowHarness chat v${VERSION}] mode=${mode} (type /help for commands, /exit to quit)\n`,
+  );
+
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      if (line === "/exit" || line === "/quit") {
+        output.write("Bye.\n");
+        break;
+      }
+      if (line === "/help") {
+        output.write(
+          "Commands: /plan | /act | /verify | /skills | /rewind [mode] | /fork | /status | /help | /exit\n",
+        );
+        continue;
+      }
+      if (line === "/plan") {
+        mode = PermissionMode.PLAN;
+        output.write(`[mode] switched to ${mode}\n`);
+        continue;
+      }
+      if (line === "/act") {
+        mode = PermissionMode.ACCEPT_EDITS;
+        output.write(`[mode] switched to ${mode}\n`);
+        continue;
+      }
+      if (line === "/status") {
+        output.write(
+          `${JSON.stringify({
+            session_id: sessionId,
+            mode,
+            kill_switch: options.service.control_plane.level,
+            workspace_root: options.service.workspace_root,
+          })}\n`,
+        );
+        continue;
+      }
+      if (line === "/verify") {
+        const res = await options.service.componentVerify();
+        output.write(`${JSON.stringify(res)}\n`);
+        continue;
+      }
+      if (line === "/skills") {
+        const res = options.service.componentListSkills();
+        output.write(`${JSON.stringify(res)}\n`);
+        continue;
+      }
+      if (line === "/fork") {
+        if (!sessionId) {
+          output.write("[fork] no active session yet.\n");
+          continue;
+        }
+        const forked = options.service.forkSession({ principal, sourceId: sessionId });
+        sessionId = forked.session_id;
+        output.write(`[fork] active session is now ${sessionId}\n`);
+        continue;
+      }
+      if (line.startsWith("/rewind")) {
+        if (!sessionId) {
+          output.write("[rewind] no active session yet.\n");
+          continue;
+        }
+        const arg = line.split(/\s+/)[1] ?? "conversation_only";
+        const rwMode: RewindMode =
+          arg === "code_only" ||
+          arg === "conversation_only" ||
+          arg === "both" ||
+          arg === "summarize_from"
+            ? arg
+            : "conversation_only";
+        const res = await options.service.arewindSession({
+          principal,
+          sessionId,
+          mode: rwMode,
+        });
+        output.write(`${JSON.stringify(res)}\n`);
+        continue;
+      }
+
+      const rv = await options.service.astartRun({
+        principal,
+        prompt: line,
+        sessionId,
+        mode,
+        maxSteps: options.maxSteps,
+      });
+      sessionId = rv.session_id;
+      output.write(`[${rv.status}] ${rv.answer}\n`);
+    }
+  } finally {
+    rl.close();
+  }
+  return 0;
 }
 
 export async function runCli(argv: readonly string[]): Promise<number> {
@@ -196,26 +715,39 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (args.command === "info") {
-    const payload = {
-      name: "MeowHarness",
-      version: VERSION,
-      mode: "pure_template",
-      architecture: "0-Graph-Framework Minimal While Loop + 8 Heavy Outer Vehicles",
-      surfaces: [
-        "CLI/Headless -p",
-        "REST+SSE/AG-UI",
-        "ACP",
-        "MCP Streamable HTTP/Stdio",
-        "Optional Daemon",
-      ],
-    };
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    return 0;
+    const svc = new MeowHarnessService({ settings: HarnessSettings.fromEnv() });
+    try {
+      const payload = {
+        name: "MeowHarness",
+        version: VERSION,
+        mode: "pure_template",
+        architecture: "0-Graph-Framework Minimal While Loop + 8 Heavy Outer Vehicles",
+        release_bundle: svc.releaseBundle(),
+        components: svc.listComponents(),
+        surfaces: [
+          "CLI/Headless -p",
+          "CLI/Interactive chat REPL",
+          "REST+SSE/AG-UI",
+          "ACP",
+          "MCP Streamable HTTP/Stdio",
+          "Optional Daemon",
+        ],
+      };
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      return 0;
+    } finally {
+      await svc.aclose();
+    }
   }
 
   if (args.command === "run") {
     const settings = HarnessSettings.fromEnv();
-    const svc = new MeowHarnessService({ settings });
+    const svc = new MeowHarnessService({
+      settings,
+      workspaceRoot: args.workspace,
+      skillsRoot: resolveSkillsDir(args),
+      sqlitePath: args.sqlitePath,
+    });
     const principal = new Principal({
       tenant_id: "tenant_default",
       user_id: "headless_ci",
@@ -227,17 +759,166 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       rv = await svc.astartRun({
         principal,
         prompt: args.prompt!,
+        sessionId: args.sessionId ?? null,
         mode: args.permissionMode,
+        maxSteps: args.maxSteps,
       });
     } finally {
       await svc.aclose();
     }
-    if (args.outputFormat === "json") {
+    if (args.jsonSentinel) {
+      process.stdout.write(
+        `=== BEGIN_JSON ===\n${JSON.stringify(rv, null, 2)}\n=== END_JSON ===\n`,
+      );
+    } else if (args.outputFormat === "json") {
       process.stdout.write(`${JSON.stringify(rv, null, 2)}\n`);
     } else {
       process.stdout.write(`${rv.answer}\n`);
     }
-    return 0;
+    return rv.status === "completed" ? 0 : 1;
+  }
+
+  if (args.command === "chat") {
+    const settings = HarnessSettings.fromEnv();
+    const svc = new MeowHarnessService({
+      settings,
+      workspaceRoot: args.workspace,
+      skillsRoot: resolveSkillsDir(args),
+      sqlitePath: args.sqlitePath,
+    });
+    try {
+      return await runChatRepl({
+        service: svc,
+        initialMode: args.permissionMode,
+        sessionId: args.sessionId ?? null,
+        maxSteps: args.maxSteps,
+      });
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "verify") {
+    const svc = new MeowHarnessService({
+      settings: HarnessSettings.fromEnv(),
+      workspaceRoot: args.workspace,
+    });
+    try {
+      const res = await svc.componentVerify({
+        workspaceRoot: args.workspace,
+        checkDocGardening: args.docGardening,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return res["passed"] === true ? 0 : 1;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "policy-check") {
+    const svc = new MeowHarnessService({ settings: HarnessSettings.fromEnv() });
+    const principal = new Principal({
+      tenant_id: "tenant_default",
+      user_id: "cli_policy_probe",
+      roles: ["engineer"],
+      scopes: ["read", "write"],
+    });
+    try {
+      const res = await svc.componentPolicyCheck({
+        principal,
+        toolName: args.toolName!,
+        arguments: args.shellCommand ? { command: args.shellCommand } : {},
+        permissionTier: args.permissionTier,
+        mode: args.permissionMode,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return res["allowed"] === true ? 0 : 1;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "skills") {
+    const svc = new MeowHarnessService({
+      settings: HarnessSettings.fromEnv(),
+      workspaceRoot: args.workspace,
+      skillsRoot: resolveSkillsDir(args),
+    });
+    try {
+      if (args.subcommand === "list") {
+        const res = svc.componentListSkills();
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        return 0;
+      }
+      const res = svc.componentActivateSkill({ name: args.targetName! });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "repomap") {
+    const svc = new MeowHarnessService({
+      settings: HarnessSettings.fromEnv(),
+      workspaceRoot: args.workspace,
+    });
+    try {
+      const res = svc.componentRepoMap({ maxMapTokens: args.maxTokens ?? 1024 });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "scaffold") {
+    const root = path.resolve(args.workspace ?? process.cwd());
+    const scaffolder = new LongHorizonScaffolder();
+    if (args.subcommand === "init") {
+      const res = scaffolder.initWorkspace(root, { projectName: args.projectName });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    const res = await scaffolder.runSmoke(root);
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return res["passed"] === true ? 0 : 1;
+  }
+
+  if (args.command === "garden") {
+    const svc = new MeowHarnessService({
+      settings: HarnessSettings.fromEnv(),
+      workspaceRoot: args.workspace,
+    });
+    try {
+      const rep = svc.componentDocGardening();
+      process.stdout.write(`${JSON.stringify(rep, null, 2)}\n`);
+      return rep.healthy ? 0 : 1;
+    } finally {
+      await svc.aclose();
+    }
+  }
+
+  if (args.command === "sessions") {
+    const settings = HarnessSettings.fromEnv();
+    const dbPath = (args.sqlitePath ?? settings.sqlite_path ?? "").trim() || null;
+    const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });
+    const principal = new Principal({
+      tenant_id: "tenant_default",
+      user_id: "cli_operator",
+      roles: ["engineer"],
+      scopes: ["read"],
+    });
+    try {
+      const sessions = svc.listSessions({ principal });
+      process.stdout.write(`${JSON.stringify(sessions, null, 2)}\n`);
+      return 0;
+    } finally {
+      await svc.aclose();
+    }
   }
 
   if (args.command === "serve") {
@@ -250,7 +931,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       databaseUrl: null,
       sqlitePath: dbPath,
     });
-    const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });
+    const svc = new MeowHarnessService({
+      settings,
+      sqlitePath: dbPath,
+      workspaceRoot: args.workspace,
+      skillsRoot: resolveSkillsDir(args),
+    });
     const app = createApp(svc);
     let shuttingDown = false;
     const shutdown = async (sig: string): Promise<void> => {
@@ -274,7 +960,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const settings = HarnessSettings.fromEnv();
     const dbPath =
       (args.sqlitePath ?? settings.sqlite_path ?? "").trim() || ".meowharness_state.db";
-    const svc = new MeowHarnessService({ settings, sqlitePath: dbPath });
+    const svc = new MeowHarnessService({
+      settings,
+      sqlitePath: dbPath,
+      workspaceRoot: args.workspace,
+      skillsRoot: resolveSkillsDir(args),
+    });
     const mcp = buildMcpServer(svc);
     const transport = new StdioServerTransport();
     let shuttingDown = false;

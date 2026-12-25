@@ -116,6 +116,7 @@ export class OtlpHttpSpanExporter {
       return {
         traceId: hexId(sp.trace_id, 32),
         spanId: hexId(sp.span_id, 16),
+        ...(sp.parent_span_id ? { parentSpanId: hexId(sp.parent_span_id, 16) } : {}),
         name: sp.name,
         kind: SPAN_KIND_TO_OTLP[sp.kind] ?? 1,
         startTimeUnixNano: startNs,
@@ -173,6 +174,44 @@ export class OtlpHttpSpanExporter {
       await resp.body.cancel().catch(() => undefined);
     }
     return { exported: spans.length, status_code: resp.status, endpoint: url };
+  }
+}
+
+export class AsyncBatchOtlpExporter {
+  public readonly exporter: OtlpHttpSpanExporter;
+  public readonly maxQueueSize: number;
+  private readonly buffer: MeowSpanRecord[] = [];
+  private dropped = 0;
+
+  public constructor(exporter: OtlpHttpSpanExporter, options: { maxQueueSize?: number } = {}) {
+    this.exporter = exporter;
+    this.maxQueueSize = Math.max(16, options.maxQueueSize ?? 4096);
+  }
+
+  public enqueue(span: MeowSpanRecord): boolean {
+    if (this.buffer.length >= this.maxQueueSize) {
+      this.dropped += 1;
+      return false;
+    }
+    this.buffer.push(span);
+    return true;
+  }
+
+  public get droppedCount(): number {
+    return this.dropped;
+  }
+
+  public get pendingCount(): number {
+    return this.buffer.length;
+  }
+
+  public async flush(): Promise<Record<string, unknown>> {
+    if (this.buffer.length === 0) {
+      return { exported: 0, dropped: this.dropped, status_code: 200 };
+    }
+    const batch = this.buffer.splice(0, this.buffer.length);
+    const res = await this.exporter.exportSpans(batch);
+    return { ...res, dropped: this.dropped };
   }
 }
 

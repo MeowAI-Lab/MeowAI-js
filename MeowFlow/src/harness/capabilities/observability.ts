@@ -4,7 +4,14 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { Rational } from "@meowai/core";
+import {
+  MeowSpanRecord,
+  type OtlpHttpSpanExporter,
+  Rational,
+  formatW3cTraceparent,
+  parseW3cTraceparent,
+  sanitizeMetricLabel as coreSanitizeMetricLabel,
+} from "@meowai/core";
 
 import { scrubTextSecrets } from "../../domain/errors.js";
 import { type ModelResponse, StopReason, type ToolResult } from "../../domain/models.js";
@@ -14,30 +21,29 @@ import type { ModelRequest, RunContext, ToolExecutionRequest } from "../context.
 
 const CURRENT_SPAN_STORAGE = new AsyncLocalStorage<string | null>();
 const BASE64_BLOB_RE = /(?:data:[^;]+;base64,)?[A-Za-z0-9+/]{120,}={0,2}/g;
-const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
 
 export function sanitizeMetricLabel(
   rawValue: string,
   options: { allowlist: ReadonlySet<string>; fallback?: string },
 ): string {
-  const fallback = options.fallback ?? "unknown_hallucinated";
-  return options.allowlist.has(rawValue) ? rawValue : fallback;
+  return coreSanitizeMetricLabel(rawValue, {
+    allowlist: options.allowlist,
+    fallback: options.fallback ?? "unknown_hallucinated",
+  });
 }
 
 export function parseOrMintTraceparent(
   traceparent: string | null | undefined,
   options: { seedKey: string },
 ): readonly [string, string, string] {
-  if (traceparent) {
-    const match = TRACEPARENT_RE.exec(traceparent.trim());
-    if (match && match[1] && match[2]) {
-      return [match[1], match[2], traceparent.trim()];
-    }
+  const parsed = parseW3cTraceparent(traceparent);
+  if (parsed !== null) {
+    return [parsed[0], parsed[1], traceparent!.trim()];
   }
   const digest = sha256Hex(options.seedKey);
   const traceId = digest.slice(0, 32);
   const spanId = digest.slice(32, 48);
-  return [traceId, spanId, `00-${traceId}-${spanId}-01`];
+  return [traceId, spanId, formatW3cTraceparent(traceId, spanId)];
 }
 
 export function redactTelemetryValue(
@@ -169,7 +175,14 @@ export class UnitEconomicsSnapshot {
 
 export class ObservabilityCapability extends BaseCapability {
   public override readonly capability_id = "observability";
-  public override readonly runs_before = ["gateway_resilience"] as const;
+  public override readonly runs_before = [
+    "budget_and_loop",
+    "security_guardrails",
+    "context_compaction",
+    "gateway_resilience",
+    "policy_authz",
+    "verifier_gate",
+  ] as const;
 
   public readonly allowed_tools: ReadonlySet<string>;
   public readonly allowed_models: ReadonlySet<string>;
@@ -265,6 +278,28 @@ export class ObservabilityCapability extends BaseCapability {
     return kept;
   }
 
+  public async exportToOtlp(exporter: OtlpHttpSpanExporter): Promise<Record<string, unknown>> {
+    const toExport =
+      this.recorded_spans.length > 0 ? this.forceFlush() : [...this.flushed_spans];
+    const otelSpans = toExport.map(
+      (sp) =>
+        new MeowSpanRecord({
+          spanId: sp.span_id,
+          traceId: sp.trace_id,
+          parentSpanId: sp.parent_span_id,
+          name: sp.operation_name,
+          kind: sp.billing_side,
+          status: sp.status,
+          attributes: {
+            ...sp.attributes,
+            "meowflow.cost_usd": sp.cost_usd,
+            "meowflow.duration_ms": sp.duration_ms,
+          },
+        }),
+    );
+    return exporter.exportSpans(otelSpans);
+  }
+
   public unitEconomics(): UnitEconomicsSnapshot {
     return new UnitEconomicsSnapshot({
       totalCostUsd: this.total_billed_usd,
@@ -346,6 +381,13 @@ export class ObservabilityCapability extends BaseCapability {
       attrs["gen_ai.response.chars"] = response.message.content.length;
     }
 
+    const settledCostRaw = ctx.metadata["last_model_cost_usd"];
+    const costUsdStr =
+      typeof settledCostRaw === "string" && settledCostRaw.trim().length > 0
+        ? settledCostRaw.trim()
+        : "0";
+    delete ctx.metadata["last_model_cost_usd"];
+
     this.recordSpan(
       createGenAISpan({
         trace_id: traceId,
@@ -356,6 +398,7 @@ export class ObservabilityCapability extends BaseCapability {
         is_streaming: isStreaming,
         billing_side: this.billing_side,
         duration_ms: durationMs,
+        cost_usd: costUsdStr,
         attributes: attrs,
       }),
       { replayKey },

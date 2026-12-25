@@ -370,3 +370,83 @@ export class ToolArgumentValidator {
     };
   }
 }
+
+export function validateFieldOrdering(
+  schema: Record<string, unknown>,
+  options: { evidenceFields?: readonly string[]; decisionFields?: readonly string[] } = {},
+): string[] {
+  const props = schema["properties"];
+  if (!isPlainObject(props)) return [];
+  const keys = Object.keys(props);
+  const evidence = new Set(options.evidenceFields ?? ["evidence", "reason", "rationale", "verbatim_evidence"]);
+  const decision = new Set(options.decisionFields ?? ["decision", "verdict", "label", "passed", "action_index"]);
+  let lastEvidence = -1;
+  let firstDecision = Number.POSITIVE_INFINITY;
+  keys.forEach((k, idx) => {
+    if (evidence.has(k)) lastEvidence = Math.max(lastEvidence, idx);
+    if (decision.has(k)) firstDecision = Math.min(firstDecision, idx);
+  });
+  if (lastEvidence !== -1 && firstDecision < lastEvidence) {
+    return [
+      `Decision field appears before evidence field (decision@${firstDecision} < evidence@${lastEvidence}); place reasoning/evidence first.`,
+    ];
+  }
+  return [];
+}
+
+export function lintStrictSchema(schema: Record<string, unknown>, depth = 0): string[] {
+  const violations: string[] = [];
+  if (depth > 5) {
+    violations.push(`Schema nesting depth ${depth} exceeds strict max depth 5`);
+    return violations;
+  }
+  if (schema["type"] === "object") {
+    if (schema["additionalProperties"] !== false) {
+      violations.push("Strict object schema must set additionalProperties=false");
+    }
+    const props = isPlainObject(schema["properties"]) ? schema["properties"] : {};
+    const req = new Set(Array.isArray(schema["required"]) ? schema["required"].map(String) : []);
+    for (const key of Object.keys(props)) {
+      if (!req.has(key)) {
+        violations.push(`Strict object schema missing required key '${key}'`);
+      }
+      const child = props[key];
+      if (isPlainObject(child)) {
+        violations.push(...lintStrictSchema(child, depth + 1));
+      }
+    }
+  } else if (schema["type"] === "array" && isPlainObject(schema["items"])) {
+    violations.push(...lintStrictSchema(schema["items"], depth + 1));
+  }
+  return violations;
+}
+
+export class JsonSchemaTransformer {
+  public static compileForProvider(
+    schema: Record<string, unknown>,
+    provider: "openai" | "anthropic" | "gemini",
+  ): Record<string, unknown> {
+    const clone = JSON.parse(JSON.stringify(schema)) as Record<string, unknown>;
+    const walk = (node: Record<string, unknown>): void => {
+      if (provider === "gemini") {
+        delete node["additionalProperties"];
+        delete node["$schema"];
+      }
+      if (provider === "openai" && node["type"] === "object") {
+        node["additionalProperties"] = false;
+        const props = isPlainObject(node["properties"]) ? node["properties"] : {};
+        node["required"] = Object.keys(props);
+      }
+      if (isPlainObject(node["properties"])) {
+        for (const child of Object.values(node["properties"])) {
+          if (isPlainObject(child)) walk(child);
+        }
+      }
+      if (isPlainObject(node["items"])) {
+        walk(node["items"]);
+      }
+    };
+    walk(clone);
+    return clone;
+  }
+}

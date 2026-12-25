@@ -2,6 +2,11 @@
  * Engine 2A: Cross-provider Strict JSON Schema transformer, safe state-machine repair, bounded retry & JSONL.
  */
 
+import {
+  hasUnterminatedJsonString,
+  lintStrictSchema as coreLintStrictSchema,
+  validateFieldOrdering as coreValidateFieldOrdering,
+} from "@meowai/core";
 import type { ZodType } from "zod";
 
 import {
@@ -87,77 +92,10 @@ export function lintStrictSchema(
   schema: Record<string, unknown>,
   options: { path?: string; depth?: number; maxDepth?: number } = {},
 ): string[] {
-  const pathStr = options.path ?? "root";
   const depth = options.depth ?? 0;
   const maxDepth = options.maxDepth ?? 5;
-  const issues: string[] = [];
-
-  if (depth > maxDepth) {
-    issues.push(`${pathStr}: nesting depth ${depth} exceeds strict max_depth=${maxDepth}`);
-    return issues;
-  }
-
-  if (schema["type"] === "object") {
-    if (schema["additionalProperties"] !== false) {
-      issues.push(`${pathStr}: must explicitly declare additionalProperties: false`);
-    }
-    const props = schema["properties"];
-    if (props && typeof props === "object" && !Array.isArray(props)) {
-      const propRec = props as Record<string, unknown>;
-      const reqArr = Array.isArray(schema["required"]) ? (schema["required"] as string[]) : [];
-      const req = new Set(reqArr);
-      const missing = Object.keys(propRec)
-        .filter((k) => !req.has(k))
-        .sort();
-      if (missing.length > 0) {
-        issues.push(
-          `${pathStr}: Strict mode requires all properties in required; missing ${JSON.stringify(missing)}`,
-        );
-      }
-      for (const [key, sub] of Object.entries(propRec)) {
-        if (sub && typeof sub === "object" && !Array.isArray(sub)) {
-          issues.push(
-            ...lintStrictSchema(sub as Record<string, unknown>, {
-              path: `${pathStr}.${key}`,
-              depth: depth + 1,
-              maxDepth,
-            }),
-          );
-        }
-      }
-    }
-  }
-
-  const items = schema["items"];
-  if (schema["type"] === "array" && items && typeof items === "object" && !Array.isArray(items)) {
-    issues.push(
-      ...lintStrictSchema(items as Record<string, unknown>, {
-        path: `${pathStr}[]`,
-        depth: depth + 1,
-        maxDepth,
-      }),
-    );
-  }
-
-  for (const comb of ["anyOf", "oneOf", "allOf"]) {
-    const branches = schema[comb];
-    if (Array.isArray(branches)) {
-      for (let idx = 0; idx < branches.length; idx += 1) {
-        const branch = branches[idx];
-        if (branch && typeof branch === "object" && !Array.isArray(branch)) {
-          issues.push(
-            ...lintStrictSchema(branch as Record<string, unknown>, {
-              path: `${pathStr}.${comb}[${idx}]`,
-              depth: depth + 1,
-              maxDepth,
-            }),
-          );
-        }
-      }
-    }
-  }
-
-  return issues;
+  const adjustedDepth = depth + Math.max(0, 5 - maxDepth);
+  return coreLintStrictSchema(schema, adjustedDepth);
 }
 
 export function validateFieldOrdering(
@@ -167,36 +105,10 @@ export function validateFieldOrdering(
     verdictFields?: readonly string[];
   } = {},
 ): string[] {
-  const evidenceFields = options.evidenceFields ?? [
-    "evidence",
-    "verbatim_evidence",
-    "reason",
-    "thought",
-  ];
-  const verdictFields = options.verdictFields ?? [
-    "verdict",
-    "label",
-    "decision",
-    "passed",
-    "score",
-    "action",
-  ];
-  const props = schema["properties"];
-  if (!props || typeof props !== "object" || Array.isArray(props)) {
-    return [];
-  }
-  const order = Object.keys(props as Record<string, unknown>);
-  const evIndices = evidenceFields.map((f) => order.indexOf(f)).filter((i) => i >= 0);
-  const vdIndices = verdictFields.map((f) => order.indexOf(f)).filter((i) => i >= 0);
-  if (evIndices.length === 0 || vdIndices.length === 0) {
-    return [];
-  }
-  if (Math.max(...evIndices) > Math.min(...vdIndices)) {
-    return [
-      `Causal field-order violation: evidence/reason fields must precede verdict fields; got order=${JSON.stringify(order)}`,
-    ];
-  }
-  return [];
+  return coreValidateFieldOrdering(schema, {
+    evidenceFields: options.evidenceFields,
+    decisionFields: options.verdictFields,
+  });
 }
 
 export class JsonSchemaTransformer {
@@ -419,23 +331,7 @@ export function stripThinkTags(text: string): [string, string] {
 }
 
 export function hasUnterminatedString(text: string): boolean {
-  let inStr = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (inStr) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-    } else if (ch === '"') {
-      inStr = true;
-    }
-  }
-  return inStr;
+  return hasUnterminatedJsonString(text);
 }
 
 function extractFirstJsonCandidate(text: string): string {

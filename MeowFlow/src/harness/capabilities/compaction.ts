@@ -3,6 +3,8 @@
  */
 
 import {
+  ArtifactOffloader,
+  PromptCachePolicyManager,
   buildStructuredCompactionSummary,
   estimateMessagesTokensCjk,
   splitLines,
@@ -80,9 +82,18 @@ export function buildProviderCacheHints(options: {
 export class SpillStore {
   private readonly blobs = new Map<string, string>();
   private readonly maxEntries: number;
+  private readonly diskOffloader: ArtifactOffloader | null;
 
-  public constructor(options: { maxEntries?: number } = {}) {
+  public constructor(
+    options: { maxEntries?: number; spillDir?: string | null; ttlSeconds?: number } = {},
+  ) {
     this.maxEntries = Math.max(16, options.maxEntries ?? 5_000);
+    this.diskOffloader = options.spillDir
+      ? new ArtifactOffloader(options.spillDir, {
+          charThreshold: 1,
+          ttlSeconds: options.ttlSeconds ?? 3600,
+        })
+      : null;
   }
 
   public spill(
@@ -96,6 +107,14 @@ export class SpillStore {
       if (oldestKey !== undefined) this.blobs.delete(oldestKey);
     }
     this.blobs.set(digest, content);
+    let diskPath: string | null = null;
+    if (this.diskOffloader !== null) {
+      const [, artifact] = this.diskOffloader.offloadIfOversized(content, {
+        prefix: "spill",
+        previewChars,
+      });
+      diskPath = artifact?.path ?? null;
+    }
     const totalChars = Array.from(content).length;
     const preview = sliceUnicodeSafe(content, previewChars);
     return {
@@ -103,7 +122,13 @@ export class SpillStore {
       sha256: digest,
       total_chars: totalChars,
       preview,
+      ...(diskPath !== null ? { disk_path: diskPath } : {}),
     };
+  }
+
+  public sweepExpired(options: { nowEpochSeconds?: number } = {}): number {
+    if (this.diskOffloader === null) return 0;
+    return this.diskOffloader.sweepExpired(options);
   }
 
   public readRange(
@@ -127,24 +152,28 @@ export class SpillStore {
 export class CacheHealthMonitor {
   public readonly drop_threshold: number;
   private readonly maxAlerts: number;
+  private readonly coreManager: PromptCachePolicyManager;
   public last_hit_ratio: number | null = null;
   public readonly alerts: Array<Record<string, unknown>> = [];
 
   public constructor(options: { dropThreshold?: number; maxAlerts?: number } = {}) {
     this.drop_threshold = options.dropThreshold ?? 0.2;
     this.maxAlerts = Math.max(16, options.maxAlerts ?? 1_000);
+    this.coreManager = new PromptCachePolicyManager({ dropThreshold: this.drop_threshold });
   }
 
   public record(usage: UsageMetrics): Record<string, unknown> | null {
     const fullIn = usage.full_context_tokens;
     if (fullIn <= 0) return null;
     const ratio = usage.cache_read_tokens / fullIn;
+    const prev = this.last_hit_ratio;
+    const alertMsg = this.coreManager.recordHitRatio(ratio);
     let alert: Record<string, unknown> | null = null;
-    if (this.last_hit_ratio !== null && this.last_hit_ratio - ratio >= this.drop_threshold) {
+    if (alertMsg !== null && prev !== null) {
       alert = {
-        previous_hit_ratio: Number(this.last_hit_ratio.toFixed(4)),
+        previous_hit_ratio: Number(prev.toFixed(4)),
         current_hit_ratio: Number(ratio.toFixed(4)),
-        drop: Number((this.last_hit_ratio - ratio).toFixed(4)),
+        drop: Number((prev - ratio).toFixed(4)),
       };
       if (this.alerts.length >= this.maxAlerts) {
         this.alerts.shift();
@@ -290,8 +319,16 @@ export function computeV2PrefixFingerprint(messages: readonly Message[]): string
 
 export class ContextCompactionCapability extends BaseCapability {
   public override readonly capability_id = "context_compaction";
-  public override readonly runs_after = ["security_guardrails", "policy_authz"] as const;
-  public override readonly runs_before = ["budget_and_loop", "gateway_resilience"] as const;
+  public override readonly runs_after = [
+    "observability",
+    "budget_and_loop",
+    "security_guardrails",
+  ] as const;
+  public override readonly runs_before = [
+    "gateway_resilience",
+    "policy_authz",
+    "verifier_gate",
+  ] as const;
 
   public readonly max_single_tool_chars: number;
   public readonly max_batch_tool_chars: number;

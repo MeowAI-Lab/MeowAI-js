@@ -310,7 +310,10 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
   it("issues signed HttpOnly session tokens and enforces Zero Token Passthrough across all 7 backends", () => {
     const { token, principal } = createSignedSessionToken("admin");
     expect(verifySignedSessionToken(token)?.userId).toBe("ops_admin");
-    expect(verifySignedSessionToken(`${token.slice(0, -2)}00`)).toBeNull();
+    const tampered = token.endsWith("00")
+      ? `${token.slice(0, -2)}11`
+      : `${token.slice(0, -2)}00`;
+    expect(verifySignedSessionToken(tampered)).toBeNull();
 
     const ragHeaders = buildBackendAuthHeaders("meowrag", principal, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
     const wikiHeaders = buildBackendAuthHeaders("meowwiki", principal);

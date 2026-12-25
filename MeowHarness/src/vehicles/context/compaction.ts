@@ -2,7 +2,12 @@
  * Vehicle 2: Layered Compaction, Sawtooth Cleanup, BFS Tool-Pair Closure & Prompt Cache Stability Monitor.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 import {
+  ArtifactOffloader,
+  PromptCachePolicyManager,
   Rational,
   buildStructuredCompactionSummary,
   estimateMessagesTokensCjk,
@@ -99,6 +104,7 @@ export function buildProviderCacheHints(options: {
  */
 export class CacheHealthMonitor {
   public readonly drop_threshold: number;
+  public readonly policy_manager: PromptCachePolicyManager;
   public last_prefix_hash: string | null = null;
   public last_hit_ratio: number | null = null;
   public prefix_breaks = 0;
@@ -106,33 +112,50 @@ export class CacheHealthMonitor {
 
   public constructor(options: { dropThreshold?: number } = {}) {
     this.drop_threshold = options.dropThreshold ?? 0.2;
+    this.policy_manager = new PromptCachePolicyManager({ dropThreshold: this.drop_threshold });
   }
 
   public checkPrefix(options: {
     systemText: string;
     sortedToolNames: readonly string[];
   }): boolean {
-    const fp = sha256Hex({ system: options.systemText, tools: [...options.sortedToolNames] });
+    const serialized = JSON.stringify({ system: options.systemText, tools: [...options.sortedToolNames] });
+    const audit = this.policy_manager.checkPrefixBytes(serialized);
     const prev = this.last_prefix_hash;
-    const broke = prev !== null && fp !== prev;
-    if (prev !== null && broke) {
+    this.last_prefix_hash = audit.prefix_sha256;
+    if (audit.prefix_broke) {
       this.prefix_breaks += 1;
       this.alerts.push({
         kind: "prefix_mutation",
-        previous: prev.slice(0, 12),
-        current: fp.slice(0, 12),
+        previous: (prev ?? "").slice(0, 12),
+        current: audit.prefix_sha256.slice(0, 12),
       });
     }
-    this.last_prefix_hash = fp;
-    return broke;
+    return audit.prefix_broke;
+  }
+
+  public checkPrefixBytes(serializedPrefix: string): boolean {
+    const audit = this.policy_manager.checkPrefixBytes(serializedPrefix);
+    const prev = this.last_prefix_hash;
+    this.last_prefix_hash = audit.prefix_sha256;
+    if (audit.prefix_broke) {
+      this.prefix_breaks += 1;
+      this.alerts.push({
+        kind: "prefix_mutation",
+        previous: (prev ?? "").slice(0, 12),
+        current: audit.prefix_sha256.slice(0, 12),
+      });
+    }
+    return audit.prefix_broke;
   }
 
   public recordUsage(usage: UsageMetrics): Record<string, unknown> | null {
     const fullIn = usage.full_context_tokens;
     if (fullIn <= 0) return null;
     const ratio = usage.cache_read_tokens / fullIn;
+    const coreAlert = this.policy_manager.recordHitRatio(ratio);
     let alert: Record<string, unknown> | null = null;
-    if (this.last_hit_ratio !== null && this.last_hit_ratio - ratio >= this.drop_threshold) {
+    if (coreAlert !== null && this.last_hit_ratio !== null) {
       alert = {
         kind: "cache_hit_drop",
         previous_hit_ratio: Number(this.last_hit_ratio.toFixed(4)),
@@ -158,6 +181,16 @@ export class CacheHealthMonitor {
 
 export class SpillStore {
   private readonly blobs = new Map<string, string>();
+  private readonly offloader: ArtifactOffloader | null;
+
+  public constructor(options: { spillDir?: string | null; ttlSeconds?: number } = {}) {
+    this.offloader = options.spillDir
+      ? new ArtifactOffloader(options.spillDir, {
+          charThreshold: 64,
+          ttlSeconds: options.ttlSeconds ?? 3600,
+        })
+      : null;
+  }
 
   public spill(
     content: string,
@@ -165,12 +198,25 @@ export class SpillStore {
   ): Record<string, unknown> {
     const digest = sha256Hex(content);
     this.blobs.set(digest, content);
+    let diskPath: string | null = null;
+    if (this.offloader !== null) {
+      const [, art] = this.offloader.offloadIfOversized(content, {
+        prefix: "spill",
+        previewChars: options.previewChars ?? 2000,
+      });
+      if (art) diskPath = art.path;
+    }
     return {
       persisted_output: `<persisted-output sha256="${digest}" chars="${content.length}">`,
       sha256: digest,
       total_chars: content.length,
       preview: sliceUnicodeSafe(content, options.previewChars ?? 2000),
+      ...(diskPath ? { path: diskPath } : {}),
     };
+  }
+
+  public sweepExpired(options: { nowEpochSeconds?: number } = {}): number {
+    return this.offloader ? this.offloader.sweepExpired(options) : 0;
   }
 
   public readRange(
@@ -188,6 +234,108 @@ export class SpillStore {
     const start = Math.max(0, (options.startLine ?? 1) - 1);
     const limit = Math.max(1, options.limitLines ?? 100);
     return lines.slice(start, start + limit).join("\n");
+  }
+}
+
+/**
+ * Anti-recursive summary guard: detects whether a message slice already starts from a compaction summary.
+ */
+export function hasExistingSummary(messages: readonly Message[]): boolean {
+  return messages.some((m) => m.message_id.startsWith("compact_summary_"));
+}
+
+/**
+ * Atomic exclusive-create ("wx") transcript archiver under `.transcripts/<sessionId>_<seq>.jsonl`.
+ */
+export function archiveTranscriptExclusive(options: {
+  workspaceRoot: string;
+  sessionId: string;
+  messages: readonly Message[];
+  archiveName?: string;
+}): string {
+  const safeSess = options.sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "session";
+  const dir = path.join(path.resolve(options.workspaceRoot), ".transcripts");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const filename =
+    options.archiveName ?? `${safeSess}_${Date.now()}_${sha256Hex(options.messages.map((m) => m.message_id)).slice(0, 8)}.jsonl`;
+  const target = path.join(dir, filename);
+  const lines = options.messages.map((m) =>
+    JSON.stringify({
+      message_id: m.message_id,
+      role: m.role,
+      content: m.content,
+      pinned: m.pinned,
+    }),
+  );
+  // Exclusive "wx" flag guarantees zero silent overwrite races!
+  fs.writeFileSync(target, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  return target;
+}
+
+export interface GsscDrawers {
+  system_rules: string;
+  repo_map?: string;
+  active_plan?: string;
+  skills_and_memory?: string;
+  evidence_handles?: string;
+  conversation: readonly Message[];
+}
+
+/**
+ * Vehicle 2 GSSC (Gather-Select-Structure-Compress) 6-drawer context builder preserving static prefix order.
+ */
+export class GSSCContextBuilder {
+  public build(drawers: GsscDrawers): Message[] {
+    const out: Message[] = [
+      createMessage({
+        message_id: "gssc_system_rules",
+        role: "system",
+        content: drawers.system_rules,
+        pinned: true,
+      }),
+    ];
+    if (drawers.repo_map && drawers.repo_map.trim()) {
+      out.push(
+        createMessage({
+          message_id: "gssc_repo_map",
+          role: "developer",
+          content: `<repo_map>\n${drawers.repo_map.trim()}\n</repo_map>`,
+          pinned: true,
+        }),
+      );
+    }
+    if (drawers.active_plan && drawers.active_plan.trim()) {
+      out.push(
+        createMessage({
+          message_id: "gssc_active_plan",
+          role: "developer",
+          content: `<active_plan>\n${drawers.active_plan.trim()}\n</active_plan>`,
+          pinned: true,
+        }),
+      );
+    }
+    if (drawers.skills_and_memory && drawers.skills_and_memory.trim()) {
+      out.push(
+        createMessage({
+          message_id: "gssc_skills_and_memory",
+          role: "developer",
+          content: `<skills_and_memory>\n${drawers.skills_and_memory.trim()}\n</skills_and_memory>`,
+        }),
+      );
+    }
+    if (drawers.evidence_handles && drawers.evidence_handles.trim()) {
+      out.push(
+        createMessage({
+          message_id: "gssc_evidence_handles",
+          role: "developer",
+          content: `<evidence_handles>\n${drawers.evidence_handles.trim()}\n</evidence_handles>`,
+        }),
+      );
+    }
+    for (const m of drawers.conversation) {
+      if (m.role !== "system") out.push(m);
+    }
+    return out;
   }
 }
 
@@ -317,7 +465,7 @@ export class ContextCompactionEngine {
   public readonly context_token_watermark: number;
   public readonly sawtooth_clear_every: number;
   public readonly sawtooth_stale_bytes: number;
-  public readonly spill_store = new SpillStore();
+  public readonly spill_store: SpillStore;
   public readonly cache_monitor = new CacheHealthMonitor();
   public readonly sidecars: Record<string, CompactionSidecar> = {};
   public underestimate_factor = 1.0;
@@ -333,6 +481,8 @@ export class ContextCompactionEngine {
       contextTokenWatermark?: number;
       sawtoothClearEvery?: number;
       sawtoothStaleBytes?: number;
+      spillDir?: string | null;
+      spillTtlSeconds?: number;
     } = {},
   ) {
     this.max_single_tool_chars = options.maxSingleToolChars ?? 30_000;
@@ -342,6 +492,10 @@ export class ContextCompactionEngine {
     this.context_token_watermark = options.contextTokenWatermark ?? 80_000;
     this.sawtooth_clear_every = Math.max(1, options.sawtoothClearEvery ?? 5);
     this.sawtooth_stale_bytes = options.sawtoothStaleBytes ?? 65_536;
+    this.spill_store = new SpillStore({
+      spillDir: options.spillDir ?? null,
+      ttlSeconds: options.spillTtlSeconds ?? 3600,
+    });
   }
 
   public resetRunState(): void {
@@ -436,15 +590,20 @@ export class ContextCompactionEngine {
     messages: readonly Message[],
     options: { summaryId: string },
   ): Message[] {
+    const nonSummary = messages.filter((m) => !m.message_id.startsWith("compact_summary_"));
+    const firstUser = nonSummary.find((m) => m.role === "user");
     const fp = sha256Hex(messages.map((m) => [m.role, m.content]));
     if (!this.sidecars[fp]) {
-      const structured = buildStructuredCompactionSummary(messages);
+      const structured = buildStructuredCompactionSummary(nonSummary);
+      const originalGoalTag = firstUser
+        ? `<original_question>${firstUser.content.slice(0, 500)}</original_question>\n`
+        : "";
       this.sidecars[fp] = Object.freeze({
         prefix_fingerprint: fp,
         summary_message: createMessage({
           message_id: `compact_summary_${options.summaryId}`,
           role: "developer",
-          content: structured.renderXml(),
+          content: `${originalGoalTag}${structured.renderXml()}`,
         }),
         original_count: messages.length,
       });
