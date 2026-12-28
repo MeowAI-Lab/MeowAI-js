@@ -274,7 +274,7 @@ describe("MeowHarness <-> Standalone MeowWiki connector", () => {
     });
     expect(res["accepted"]).toBe(true);
     expect(written).toHaveLength(1);
-    expect(written[0]!["mode"]).toBe("draft_only");
+    expect(written[0]!["mode"]).toBeUndefined();
     expect(written[0]!["thread_polluted"]).toBe(false);
     expect(written[0]!["verifier_passed"]).toBe(true);
   });

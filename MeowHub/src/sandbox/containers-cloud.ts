@@ -66,48 +66,62 @@ export const SANDBOX_BACKEND_MATRIX: Readonly<Record<SandboxBackendKind, Sandbox
     }),
   });
 
-/** Generate hardened Docker spec (UID 10001, --read-only, --cap-drop ALL, enable_icc=false). */
+/** Generate hardened Docker spec (UID 10001, --read-only, --cap-drop ALL, ro skills, optional gVisor). */
 export function buildHardenedDockerRunArgs(input: {
   session_id: string;
   image: string;
   egress_proxy_network?: string;
   memory_mb?: number;
   pids_limit?: number;
+  skills_ro_mount?: string | null;
+  runtime?: string | null;
 }): Record<string, unknown> {
   const egressNet = input.egress_proxy_network ?? "meowhub-egress-only";
   const memoryMb = input.memory_mb ?? 1024;
   const pidsLimit = input.pids_limit ?? 64;
+  const skillsMount =
+    input.skills_ro_mount === undefined ? "/data/skills:/skills:ro" : input.skills_ro_mount;
   const containerName = `mh-${crypto
     .createHash("sha256")
     .update(input.session_id, "utf8")
     .digest("hex")
     .slice(0, 16)}`;
 
+  const argv: string[] = [
+    "docker",
+    "run",
+    "--rm",
+    "--name",
+    containerName,
+    "--user",
+    "10001:10001",
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges:true",
+    "--pids-limit",
+    String(pidsLimit),
+    "--memory",
+    `${memoryMb}m`,
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=64m",
+    "--network",
+    egressNet,
+  ];
+  if (input.runtime) {
+    argv.push("--runtime", input.runtime);
+  }
+  if (skillsMount) {
+    argv.push("-v", skillsMount.endsWith(":ro") ? skillsMount : `${skillsMount}:ro`);
+  }
+  argv.push(input.image);
+
   return {
     container_name: containerName,
-    argv: [
-      "docker",
-      "run",
-      "--rm",
-      "--name",
-      containerName,
-      "--user",
-      "10001:10001",
-      "--read-only",
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges:true",
-      "--pids-limit",
-      String(pidsLimit),
-      "--memory",
-      `${memoryMb}m`,
-      "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=64m",
-      "--network",
-      egressNet,
-      input.image,
-    ],
+    argv,
+    runtime: input.runtime ?? "runc",
+    skills_ro_mount: skillsMount,
     network_options: { "com.docker.network.bridge.enable_icc": "false" },
     kill_process_on_timeout: true,
     podman_info_sigkill_timeout_ms: 5000,

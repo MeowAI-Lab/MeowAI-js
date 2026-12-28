@@ -11,6 +11,19 @@
 ## 质量门禁
 每次提交必须全部通过：`npm run typecheck && npm run lint && npm run test && npm run build`。
 
+<design_and_scope_constraints>
+## 防 AI 味（Anti-AI-Slop）美学与交互作用域约束
+1. **高密度控制面审美，严禁泛滥模板化**：
+   - 禁止堆砌无语义的白底紫/粉渐变卡片、炫光霓虹阴影或装饰性玻璃拟态；所有色彩必须承载明确语义（`slate` 承载信息层级、`sky` 指示活跃流/控制、`emerald` 指示已核验/只读、`amber` 指示审慎/L2 待批、`rose` 指示阻断/L3/错误）。
+   - 遵循 `globals.css` 语义 Design Tokens（`--surface-canvas` / `--surface-panel` / `--surface-elevated` / `--border-subtle` / `--ink-primary` / `--ink-muted`），确保暗色与亮色双主题可读对比度不低于 WCAG AA。
+2. **排印与信息层级**：
+   - 正文与表单采用系统无衬线字体，ID / 哈希 / 成本 / SQL / 游标统一使用等宽字体（`font-mono`）与等宽数字对齐（`tabular-nums`）；卡片内禁止超过 3 个视觉权重层级。
+3. **动效克制与可访问性**：
+   - 仅在流式活跃指示器与展开过渡使用轻量动效；严禁无限弹跳/旋转装饰动画；所有过渡必须服从 `@media (prefers-reduced-motion: reduce)`。
+4. **作用域红线**：
+   - 严禁通过内联 `<style>` 或 raw HTML 绕过受控 React 组件与 A2UI 白名单目录；新增可视化优先复用 `A2UISurfaceRenderer`、`SafeEChartsCard`、`SafeMarkdown` 或独立 Origin `MCPAppHost`。
+</design_and_scope_constraints>
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 ## This is NOT the Next.js you know

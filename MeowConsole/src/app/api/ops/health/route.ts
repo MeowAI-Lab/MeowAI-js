@@ -3,7 +3,10 @@ import {
   SESSION_COOKIE_NAME,
   verifySignedSessionToken,
 } from "@/server/auth/session";
-import { probeAllBackendsHealth } from "@/server/adapters/backend-adapters";
+import {
+  getEnabledBackends,
+  probeAllBackendsHealth,
+} from "@/server/adapters/backend-adapters";
 import { getConsoleRuntime } from "@/server/runtime";
 import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 
@@ -13,6 +16,7 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const probeBackends = req.nextUrl.searchParams.get("probe") === "1";
   const wantDetails = probeBackends || req.nextUrl.searchParams.get("detail") === "1";
+  const enabledBackends = getEnabledBackends();
 
   // Shallow container healthcheck (`GET /api/ops/health` without `?probe=1` / `?detail=1`):
   // lightweight, unauthenticated, zero internal spans/feedbacks/backend probes.
@@ -22,6 +26,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       status: "ok",
       service: "MeowConsole",
       version: "0.1.0",
+      enabledBackends,
       backends: [],
     });
   }
@@ -58,6 +63,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     version: "0.1.0",
     sandboxProxyOrigin: process.env.NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN ?? "http://127.0.0.1:3001",
     traceparent: trace.traceparent,
+    enabledBackends,
     ops: {
       killSwitchLevel: ops.killSwitchLevel,
       killSwitchReason: ops.killSwitchReason,

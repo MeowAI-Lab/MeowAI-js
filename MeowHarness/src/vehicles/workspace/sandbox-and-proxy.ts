@@ -4,17 +4,18 @@
 
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import dns from "node:dns";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import vm from "node:vm";
 import zlib from "node:zlib";
 
 import {
+  DialTimeDnsPinningGuard,
   type ParsedTarEntry,
   SandboxSecurityError,
+  SsrfBlockedError,
   isForbiddenIp,
   parseTarEntriesSafe,
   resolveWithExistingRealpath,
@@ -22,6 +23,7 @@ import {
 
 import { PolicyDeniedError } from "../../domain/errors.js";
 import {
+  PermissionTier,
   type Principal,
   type ToolCall,
   type ToolResult,
@@ -32,7 +34,7 @@ import type {
   SandboxRuntimeProtocol,
   ToolProtocol,
 } from "../../domain/protocols.js";
-import { assertPathContained, assertSafeStorageId } from "./fs-and-repomap.js";
+import { assertPathContained, assertSafeStorageId, isProtectedPath } from "./fs-and-repomap.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -326,12 +328,16 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
   }
 
   public buildSeatbeltProfile(): string {
-    const normalizedRoot = resolveWithExistingRealpath(this.rootDir)
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"');
+    const escapeSb = (p: string): string => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const normalizedRoot = escapeSb(resolveWithExistingRealpath(this.rootDir));
+    const isolatedTmp = escapeSb(path.join(resolveWithExistingRealpath(this.rootDir), ".sandbox_tmp"));
+    const normalizedHome = escapeSb(os.homedir());
     return (
-      "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow sysctl-read)\n" +
-      `(allow file-write* (subpath "${normalizedRoot}") (subpath "/tmp") (subpath "/private/tmp"))\n` +
+      "(version 1)\n(deny default)\n(allow process*)\n(allow sysctl-read)\n" +
+      `(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library") (subpath "/dev") (subpath "/private/var/db"))\n` +
+      `(deny file-read* (subpath "${normalizedHome}"))\n` +
+      `(allow file-read* (subpath "${normalizedRoot}") (subpath "${isolatedTmp}"))\n` +
+      `(allow file-write* (subpath "${normalizedRoot}") (subpath "${isolatedTmp}"))\n` +
       "(deny network*)\n"
     );
   }
@@ -348,9 +354,16 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
       const resolvedCwd = options.cwd ? assertPathContained(this.rootDir, options.cwd) : this.rootDir;
       return [
         "bwrap",
+        "--new-session",
         "--unshare-net",
         "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
         "--die-with-parent",
+        "--tmpfs",
+        "/tmp",
         "--ro-bind",
         "/usr",
         "/usr",
@@ -458,20 +471,65 @@ export class LocalOSSandboxBackend implements SandboxRuntimeProtocol {
     relPath: string,
     options: { maxBytes?: number } = {},
   ): Promise<Uint8Array> {
+    if (isProtectedPath(relPath)) {
+      throw new PolicyDeniedError(`Artifact export blocked for protected path '${relPath}'.`, {
+        ruleId: "ARTIFACT_PROTECTED_PATH",
+      });
+    }
     const resolved = assertPathContained(this.rootDir, relPath);
+    const relFromRoot = path.relative(this.rootDir, resolved);
+    if (isProtectedPath(relFromRoot)) {
+      throw new PolicyDeniedError(`Artifact export blocked for protected path '${relPath}'.`, {
+        ruleId: "ARTIFACT_PROTECTED_PATH",
+      });
+    }
+    // Check every path segment for symlinks before opening with O_NOFOLLOW
+    const parts = relFromRoot.split(path.sep).filter((p) => p && p !== ".");
+    let cur = this.rootDir;
+    for (const part of parts) {
+      cur = path.join(cur, part);
+      const segStat = await fsp.lstat(cur);
+      if (segStat.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Artifact '${relPath}' must be a regular non-symlink file.`, {
+          ruleId: "ARTIFACT_INVALID_FILE",
+        });
+      }
+    }
     const maxBytes = Math.max(1024, options.maxBytes ?? 5 * 1024 * 1024);
-    const st = fs.lstatSync(resolved);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new PolicyDeniedError(`Artifact '${relPath}' must be a regular non-symlink file.`, {
-        ruleId: "ARTIFACT_INVALID_FILE",
-      });
+    const nofollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+    let fh: fsp.FileHandle;
+    try {
+      fh = await fsp.open(resolved, fs.constants.O_RDONLY | nofollowFlag);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ELOOP") {
+        throw new PolicyDeniedError(`Artifact '${relPath}' must be a regular non-symlink file.`, {
+          ruleId: "ARTIFACT_INVALID_FILE",
+        });
+      }
+      throw err;
     }
-    if (st.size > maxBytes) {
-      throw new PolicyDeniedError(`Artifact '${relPath}' exceeds ${maxBytes} bytes.`, {
-        ruleId: "ARTIFACT_TOO_LARGE",
-      });
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new PolicyDeniedError(`Artifact '${relPath}' must be a regular non-symlink file.`, {
+          ruleId: "ARTIFACT_INVALID_FILE",
+        });
+      }
+      if (st.size > maxBytes) {
+        throw new PolicyDeniedError(`Artifact '${relPath}' exceeds ${maxBytes} bytes.`, {
+          ruleId: "ARTIFACT_TOO_LARGE",
+        });
+      }
+      const data = await fh.readFile();
+      if (data.byteLength > maxBytes) {
+        throw new PolicyDeniedError(`Artifact '${relPath}' exceeds ${maxBytes} bytes.`, {
+          ruleId: "ARTIFACT_TOO_LARGE",
+        });
+      }
+      return new Uint8Array(data);
+    } finally {
+      await fh.close();
     }
-    return new Uint8Array(fs.readFileSync(resolved));
   }
 }
 
@@ -830,8 +888,209 @@ export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
   }
 }
 
+const ISOLATED_CODEACT_WORKER_SCRIPT = `
+"use strict";
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const pending = new Map();
+let seq = 0;
+let initialized = false;
+const writeMsg = (obj) => {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+};
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.type === "tool_result") {
+    const entry = pending.get(msg.id);
+    if (entry) {
+      pending.delete(msg.id);
+      if (msg.ok) entry.resolve(msg.data);
+      else entry.reject(new Error(msg.error || "TOOL_ERROR"));
+    }
+    return;
+  }
+  if (msg.type === "init" && !initialized) {
+    initialized = true;
+    const callFn = (toolName, args = {}) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      pending.set(id, { resolve, reject });
+      writeMsg({ type: "call_tool", id, name: String(toolName), args: args && typeof args === "object" ? args : {} });
+    });
+    const printFn = (...args) => {
+      writeMsg({ type: "print", text: args.map((a) => String(a)).join(" ") });
+    };
+    const frozenInputs = Object.freeze(msg.inputs && typeof msg.inputs === "object" ? msg.inputs : {});
+    const body = msg.includeResultBinding
+      ? "return (async () => { let result = null;\\n" + msg.code + "\\nreturn result; })();"
+      : "return (async () => {\\n" + msg.code + "\\n})();";
+    const AsyncRunner = Function(
+      "inputs",
+      msg.callToolName,
+      "print",
+      "process",
+      "require",
+      "global",
+      "globalThis",
+      "Buffer",
+      "fetch",
+      "module",
+      "exports",
+      body,
+    );
+    Promise.resolve()
+      .then(() => AsyncRunner(frozenInputs, callFn, printFn, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined))
+      .then((value) => {
+        writeMsg({ type: "done", ok: true, result: value === undefined ? null : value });
+        process.exit(0);
+      })
+      .catch((err) => {
+        writeMsg({ type: "done", ok: false, error: err && err.message ? String(err.message) : String(err) });
+        process.exit(0);
+      });
+  }
+});
+`;
+
+async function runIsolatedCodeactWorker(options: {
+  code: string;
+  inputs: Record<string, unknown>;
+  timeoutMs: number;
+  callToolName: "call_tool" | "callTool";
+  includeResultBinding: boolean;
+  onCallTool: (toolName: string, args: Record<string, unknown>) => Promise<unknown>;
+  onPrint?: (text: string) => void;
+}): Promise<unknown> {
+  return await new Promise<unknown>((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ["--max-old-space-size=128", "-e", ISOLATED_CODEACT_WORKER_SCRIPT],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+          NODE_ENV: "production",
+        },
+      },
+    );
+
+    let settled = false;
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const finish = (err: unknown, value?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+      if (err !== null) reject(err);
+      else resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      finish(
+        new PolicyDeniedError(`CodeAct timed out after ${options.timeoutMs}ms.`, {
+          ruleId: "CODEACT_TIMEOUT",
+        }),
+      );
+    }, options.timeoutMs);
+    timer.unref?.();
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      let nlIdx: number;
+      while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
+        const rawLine = stdoutBuf.slice(0, nlIdx).trim();
+        stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+        if (!rawLine) continue;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(rawLine) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const msgType = String(msg["type"] ?? "");
+        if (msgType === "print") {
+          options.onPrint?.(String(msg["text"] ?? ""));
+        } else if (msgType === "call_tool") {
+          const reqId = Number(msg["id"] ?? 0);
+          const toolName = String(msg["name"] ?? "");
+          const toolArgs =
+            msg["args"] && typeof msg["args"] === "object" && !Array.isArray(msg["args"])
+              ? (msg["args"] as Record<string, unknown>)
+              : {};
+          void options
+            .onCallTool(toolName, toolArgs)
+            .then((data) => {
+              if (!settled && child.stdin.writable) {
+                child.stdin.write(
+                  `${JSON.stringify({ type: "tool_result", id: reqId, ok: true, data })}\n`,
+                );
+              }
+            })
+            .catch((err) => {
+              if (err instanceof PolicyDeniedError) {
+                finish(err);
+                return;
+              }
+              if (!settled && child.stdin.writable) {
+                child.stdin.write(
+                  `${JSON.stringify({
+                    type: "tool_result",
+                    id: reqId,
+                    ok: false,
+                    error: err instanceof Error ? err.message : String(err),
+                  })}\n`,
+                );
+              }
+            });
+        } else if (msgType === "done") {
+          if (msg["ok"] === true) {
+            finish(null, msg["result"]);
+          } else {
+            finish(new Error(String(msg["error"] ?? "CodeAct worker error")));
+          }
+        }
+      }
+    });
+
+    child.on("error", (err) => {
+      finish(err);
+    });
+
+    child.on("close", (code) => {
+      if (!settled) {
+        finish(
+          new Error(
+            `CodeAct worker exited unexpectedly (code=${String(code)}): ${stderrBuf.slice(0, 300)}`,
+          ),
+        );
+      }
+    });
+
+    child.stdin.write(
+      `${JSON.stringify({
+        type: "init",
+        code: options.code,
+        inputs: structuredClone(options.inputs),
+        callToolName: options.callToolName,
+        includeResultBinding: options.includeResultBinding,
+      })}\n`,
+    );
+  });
+}
+
 /**
- * L4: CodeAct / Programmatic Tool Calling enforcing 100% re-entry through unified Governance Gate.
+ * L4: CodeAct / Programmatic Tool Calling enforcing 100% Governance re-entry & blocking L2/L3 auto-loops.
  */
 export class InProcessPTCSandbox {
   private readonly tools = new Map<string, ToolProtocol>();
@@ -847,30 +1106,140 @@ export class InProcessPTCSandbox {
     this.governedExecutor = options.governedExecutor;
   }
 
+  public static assertPtcAutoLoopAllowed(tool: ToolProtocol): void {
+    const tier = tool.spec.permission_tier;
+    if (tier === PermissionTier.L3_FORBIDDEN) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids L3 tool '${tool.spec.name}' unconditionally.`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+    if (tier === PermissionTier.L2_HIGH_RISK_WRITE) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids per-action approval L2 write tool '${tool.spec.name}'.`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+    if (tool.spec.allow_in_ptc === false) {
+      throw new PolicyDeniedError(
+        `Tool '${tool.spec.name}' is explicitly marked allow_in_ptc=false.`,
+        { ruleId: "PTC_TOOL_FORBIDDEN" },
+      );
+    }
+    if (tier !== PermissionTier.L0_READ && tool.spec.allow_in_ptc !== true) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids mutating write tool '${tool.spec.name}' (${tier}) without explicit allow_in_ptc=true.`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+  }
+
   public async runBatch(options: {
     principal: Principal;
     steps: ReadonlyArray<readonly [string, Record<string, unknown>]>;
     reducer: (results: ToolResult[]) => Record<string, unknown>;
   }): Promise<Record<string, unknown>> {
     const results: ToolResult[] = [];
+    let rawChars = 0;
     for (let i = 0; i < options.steps.length; i += 1) {
       const [toolName, args] = options.steps[i]!;
       const tool = this.tools.get(toolName);
       if (!tool) {
-        throw new Error(`Unknown PTC tool '${toolName}'`);
+        throw new PolicyDeniedError(`Unknown PTC tool '${toolName}'.`, { ruleId: "UNKNOWN_TOOL" });
       }
+      InProcessPTCSandbox.assertPtcAutoLoopAllowed(tool);
       const call = createToolCall({
         call_id: `ptc_${i + 1}`,
         name: toolName,
         arguments: { ...args },
       });
       const res = await this.governedExecutor(call, tool, options.principal, "ptc", null);
+      rawChars += JSON.stringify(res.envelope.toJSON()).length;
       results.push(res);
     }
+    const reduced = options.reducer(results);
+    const summaryChars = JSON.stringify(reduced).length;
+    const savingsPct =
+      rawChars > 0 ? Number(Math.max(0, (1 - summaryChars / rawChars) * 100).toFixed(2)) : 0;
     return {
       response_inclusion: "excluded",
       steps_executed: results.length,
-      reduced_output: options.reducer(results),
+      reduced_output: reduced,
+      raw_chars_excluded: rawChars,
+      summary_chars: summaryChars,
+      estimated_token_savings_pct: savingsPct,
+    };
+  }
+
+  public async runCodeactProgram(options: {
+    principal: Principal;
+    code: string;
+    inputs?: Record<string, unknown>;
+    maxToolCalls?: number;
+  }): Promise<Record<string, unknown>> {
+    if (/\b(?:process|require|import|eval|Function|__proto__|constructor|prototype)\b/.test(options.code)) {
+      throw new PolicyDeniedError(
+        "CodeAct snippet contains forbidden sandbox escape identifier.",
+        { ruleId: "CODEACT_FORBIDDEN_IDENTIFIER" },
+      );
+    }
+    const maxCalls = options.maxToolCalls ?? 100;
+    const stdoutLines: string[] = [];
+    let callCount = 0;
+    let rawCharsExcluded = 0;
+
+    const callTool = async (
+      toolName: string,
+      args: Record<string, unknown> = {},
+    ): Promise<unknown> => {
+      callCount += 1;
+      if (callCount > maxCalls) {
+        throw new PolicyDeniedError(`PTC max_tool_calls limit (${maxCalls}) exceeded.`, {
+          ruleId: "PTC_CALL_CAP_EXCEEDED",
+        });
+      }
+      const tool = this.tools.get(toolName);
+      if (!tool) {
+        throw new PolicyDeniedError(`Unknown PTC tool '${toolName}'.`, { ruleId: "UNKNOWN_TOOL" });
+      }
+      InProcessPTCSandbox.assertPtcAutoLoopAllowed(tool);
+      const call = createToolCall({
+        call_id: `ptc_code_${callCount}`,
+        name: toolName,
+        arguments: { ...args },
+      });
+      const res = await this.governedExecutor(call, tool, options.principal, "ptc", null);
+      rawCharsExcluded += JSON.stringify(res.envelope.toJSON()).length;
+      if (res.is_error || !res.envelope.ok) {
+        throw new Error(`${res.envelope.error_code ?? "TOOL_ERROR"}: ${res.envelope.hint ?? ""}`);
+      }
+      return res.envelope.data;
+    };
+
+    const resultVal = await runIsolatedCodeactWorker({
+      code: options.code,
+      inputs: options.inputs ?? {},
+      timeoutMs: 5000,
+      callToolName: "call_tool",
+      includeResultBinding: true,
+      onCallTool: callTool,
+      onPrint: (text) => stdoutLines.push(text),
+    });
+    const stdoutSummary = stdoutLines.join("\n");
+    const summaryChars = JSON.stringify({ stdout_summary: stdoutSummary, result: resultVal }).length;
+    const savingsPct =
+      rawCharsExcluded > 0
+        ? Number(Math.max(0, (1 - summaryChars / rawCharsExcluded) * 100).toFixed(2))
+        : 0;
+    return {
+      ok: true,
+      response_inclusion: "excluded",
+      steps_executed: callCount,
+      stdout_summary: stdoutSummary,
+      result: resultVal,
+      raw_chars_excluded: rawCharsExcluded,
+      summary_chars: summaryChars,
+      estimated_token_savings_pct: savingsPct,
     };
   }
 }
@@ -1014,9 +1383,10 @@ const FORBIDDEN_CODEACT_TOKENS_RE =
   /\b(?:process|require|import|eval|Function|globalThis|global|Buffer|child_process|fs|constructor|__proto__|prototype)\b/;
 
 /**
- * In-process SDK-ONLY Restricted CodeAct Runner (NEVER exposed via HTTP or MCP).
- * Executes short JavaScript expressions/async blocks inside a stripped `node:vm` context
- * where every tool invocation routes 100% through the unified `GovernanceExecFn` spine.
+ * SDK-ONLY Restricted CodeAct Runner (NEVER exposed via HTTP or MCP).
+ * Executes short JavaScript async blocks inside an isolated Node worker subprocess
+ * (zero `node:vm`, minimal env, memory/timeout caps) where every tool invocation
+ * enforces `assertPtcAutoLoopAllowed` and routes 100% through `GovernanceExecFn`.
  */
 export class RestrictedCodeActRunner {
   private readonly tools = new Map<string, ToolProtocol>();
@@ -1066,6 +1436,7 @@ export class RestrictedCodeActRunner {
           ruleId: "CODEACT_UNKNOWN_TOOL",
         });
       }
+      InProcessPTCSandbox.assertPtcAutoLoopAllowed(tool);
       const res = await this.governedExecutor(
         createToolCall({ call_id: `codeact_${callCount}`, name: toolName, arguments: { ...args } }),
         tool,
@@ -1076,39 +1447,15 @@ export class RestrictedCodeActRunner {
       return res.envelope.toJSON();
     };
 
-    const sandboxObj = Object.create(null) as Record<string, unknown>;
-    sandboxObj["callTool"] = callTool;
-    sandboxObj["inputs"] = Object.freeze(structuredClone(options.inputs ?? {}));
-    sandboxObj["JSON"] = JSON;
-    sandboxObj["Math"] = Math;
-    sandboxObj["Object"] = Object;
-    sandboxObj["Array"] = Array;
-    sandboxObj["Number"] = Number;
-    sandboxObj["String"] = String;
-    sandboxObj["Boolean"] = Boolean;
-    const ctx = vm.createContext(sandboxObj, {
-      codeGeneration: { strings: false, wasm: false },
+    const value = await runIsolatedCodeactWorker({
+      code: options.code,
+      inputs: options.inputs ?? {},
+      timeoutMs: this.timeoutMs,
+      callToolName: "callTool",
+      includeResultBinding: false,
+      onCallTool: callTool,
     });
-    const script = new vm.Script(`(async () => {\n${options.code}\n})()`);
-    const executionPromise = script.runInContext(ctx, { timeout: this.timeoutMs }) as Promise<unknown>;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const value = await Promise.race([
-        executionPromise,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            reject(
-              new PolicyDeniedError(`CodeAct timed out after ${this.timeoutMs}ms.`, {
-                ruleId: "CODEACT_TIMEOUT",
-              }),
-            );
-          }, this.timeoutMs);
-        }),
-      ]);
-      return { ok: true, result: value, tool_calls_executed: callCount };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+    return { ok: true, result: value, tool_calls_executed: callCount };
   }
 }
 
@@ -1127,100 +1474,130 @@ export class DnsPinningSsrfGuard {
   public readonly allowed_domains: ReadonlySet<string> | null;
   private readonly resolver: ResolverFn | null;
   private readonly asyncResolver: AsyncResolverFn | null;
+  private readonly coreGuard: DialTimeDnsPinningGuard;
 
   public constructor(
     options: {
       allowedDomains?: Iterable<string> | null;
       resolver?: ResolverFn | null;
       asyncResolver?: AsyncResolverFn | null;
+      blockDohDot?: boolean;
     } = {},
   ) {
     this.allowed_domains = options.allowedDomains
-      ? new Set(Array.from(options.allowedDomains, (d) => d.toLowerCase()))
+      ? new Set(
+          Array.from(options.allowedDomains, (d) =>
+            d.trim().toLowerCase().replace(/\.+$/, ""),
+          ),
+        )
       : null;
     this.resolver = options.resolver ?? null;
     this.asyncResolver = options.asyncResolver ?? null;
+    this.coreGuard = new DialTimeDnsPinningGuard({
+      allowedDomains: this.allowed_domains ?? [],
+      blockDohDot: options.blockDohDot ?? true,
+    });
   }
 
-  private preValidateUrl(url: string): { host: string; port: number; literalIp: string | null } {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new PolicyDeniedError("Only http/https allowed.", { ruleId: "SSRF_SCHEME_DENY" });
-    }
-    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
-    if (scheme !== "http" && scheme !== "https") {
-      throw new PolicyDeniedError("Only http/https allowed.", { ruleId: "SSRF_SCHEME_DENY" });
-    }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (!host) {
-      throw new PolicyDeniedError("Missing hostname.", { ruleId: "SSRF_NO_HOST" });
-    }
-    if (this.allowed_domains !== null && !this.allowed_domains.has(host)) {
+  private assertExplicitEmptyAllowlist(url: string): void {
+    if (this.allowed_domains !== null && this.allowed_domains.size === 0) {
+      let host = url;
+      try {
+        host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      } catch {
+        // leave raw url
+      }
       throw new PolicyDeniedError(`Host '${host}' outside egress allowlist.`, {
         ruleId: "EGRESS_DENY",
       });
     }
-    const port = parsed.port ? Number(parsed.port) : scheme === "https" ? 443 : 80;
-    try {
-      if (isIpBlocked(host)) {
-        throw new PolicyDeniedError(`Blocked IP '${host}'.`, { ruleId: "SSRF_BLOCKED_IP" });
-      }
-      return { host, port, literalIp: host };
-    } catch (err) {
-      if (err instanceof PolicyDeniedError) throw err;
-    }
-    return { host, port, literalIp: null };
   }
 
-  private verifyResolvedIps(
-    host: string,
-    port: number,
-    ips: readonly string[],
-  ): readonly [string, string, number] {
-    if (ips.length === 0 || ips.some((ip) => isForbiddenIp(ip)[0])) {
-      throw new PolicyDeniedError(`Host '${host}' resolved to blocked internal/IMDS IP.`, {
-        ruleId: "SSRF_BLOCKED_IP",
-      });
+  private mapCoreError(err: unknown, url: string): never {
+    if (err instanceof PolicyDeniedError) throw err;
+    if (err instanceof SsrfBlockedError) {
+      const msg = err.message;
+      if (msg.startsWith("DOMAIN_NOT_IN_ALLOWLIST:")) {
+        const host = msg.slice("DOMAIN_NOT_IN_ALLOWLIST:".length);
+        throw new PolicyDeniedError(`Host '${host}' outside egress allowlist.`, {
+          ruleId: "EGRESS_DENY",
+        });
+      }
+      if (msg.startsWith("FORBIDDEN_SCHEME:") || msg.startsWith("INVALID_URL:")) {
+        throw new PolicyDeniedError("Only http/https allowed.", { ruleId: "SSRF_SCHEME_DENY" });
+      }
+      if (msg === "MISSING_HOSTNAME") {
+        throw new PolicyDeniedError("Missing hostname.", { ruleId: "SSRF_NO_HOST" });
+      }
+      if (msg.startsWith("SSRF_BLOCKED_DNS_PORT:")) {
+        throw new PolicyDeniedError(`Blocked DNS Port 53 egress tunneling: ${msg}`, {
+          ruleId: "SSRF_DNS_PORT_DENY",
+        });
+      }
+      if (msg.startsWith("DOH_DOT_BYPASS_BLOCKED:")) {
+        throw new PolicyDeniedError(`Blocked DoH/DoT bypass endpoint: ${msg}`, {
+          ruleId: "SSRF_DOH_DOT_DENY",
+        });
+      }
+      if (msg === "INLINE_URL_CREDENTIALS_FORBIDDEN") {
+        throw new PolicyDeniedError("Inline URL credentials (user:pass@host) are forbidden.", {
+          ruleId: "SSRF_INLINE_CREDENTIALS_DENY",
+        });
+      }
+      if (msg.startsWith("DNS_RESOLUTION_SYNC_UNAVAILABLE:")) {
+        throw new PolicyDeniedError(
+          `Synchronous DNS resolution unavailable for '${url}'; provide a sync resolver or call validateAndPinAsync().`,
+          { ruleId: "SSRF_SYNC_DNS_UNAVAILABLE" },
+        );
+      }
+      if (
+        msg.startsWith("RESOLVED_TARGET_DENIED:") ||
+        msg.startsWith("NON_PUBLIC_IP_BLOCKED:") ||
+        msg.startsWith("CGNAT_") ||
+        msg.startsWith("AWS_IMDSV6") ||
+        msg.startsWith("EMBEDDED_IPV4_") ||
+        msg.startsWith("DNS_RESOLUTION_EMPTY:") ||
+        msg.startsWith("DNS_RESOLUTION_FAILED:")
+      ) {
+        throw new PolicyDeniedError(`Target resolved to blocked internal/IMDS IP (${msg}).`, {
+          ruleId: "SSRF_BLOCKED_IP",
+        });
+      }
+      throw new PolicyDeniedError(msg, { ruleId: "SSRF_BLOCKED" });
     }
-    return [host, ips[0]!, port];
+    throw err;
   }
 
   public validateAndPin(url: string): readonly [string, string, number] {
-    const { host, port, literalIp } = this.preValidateUrl(url);
-    if (literalIp !== null) {
-      return [host, literalIp, port];
+    this.assertExplicitEmptyAllowlist(url);
+    try {
+      const pinned = this.coreGuard.validateAndPin(url, {
+        allowHttpPlain: true,
+        resolver: this.resolver ?? undefined,
+      });
+      return [pinned.hostname, pinned.pinned_ip, pinned.port];
+    } catch (err) {
+      this.mapCoreError(err, url);
     }
-    if (this.resolver === null) {
-      throw new PolicyDeniedError(
-        `Synchronous DNS resolution unavailable for hostname '${host}'; provide a sync resolver or call validateAndPinAsync().`,
-        { ruleId: "SSRF_SYNC_DNS_UNAVAILABLE" },
-      );
-    }
-    const ips = this.resolver(host, port);
-    return this.verifyResolvedIps(host, port, ips);
   }
 
   public async validateAndPinAsync(url: string): Promise<readonly [string, string, number]> {
-    const { host, port, literalIp } = this.preValidateUrl(url);
-    if (literalIp !== null) {
-      return [host, literalIp, port];
+    this.assertExplicitEmptyAllowlist(url);
+    try {
+      const resolver =
+        this.asyncResolver !== null
+          ? async (h: string, p: number) => await this.asyncResolver!(h, p)
+          : this.resolver !== null
+            ? async (h: string, p: number) => this.resolver!(h, p)
+            : undefined;
+      const pinned = await this.coreGuard.validateAndPinAsync(url, {
+        allowHttpPlain: true,
+        resolver,
+      });
+      return [pinned.hostname, pinned.pinned_ip, pinned.port];
+    } catch (err) {
+      this.mapCoreError(err, url);
     }
-    let ips: string[];
-    if (this.asyncResolver !== null) {
-      ips = await this.asyncResolver(host, port);
-    } else if (this.resolver !== null) {
-      ips = this.resolver(host, port);
-    } else {
-      try {
-        const records = await dns.promises.lookup(host, { all: true });
-        ips = [...new Set(records.map((r) => r.address))].sort();
-      } catch {
-        ips = [];
-      }
-    }
-    return this.verifyResolvedIps(host, port, ips);
   }
 }
 

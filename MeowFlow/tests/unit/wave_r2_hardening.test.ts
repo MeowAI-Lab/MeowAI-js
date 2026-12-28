@@ -80,7 +80,6 @@ import {
   WorkflowJournal,
   WorkspaceCheckpointer,
   ZeroCredentialEgressProxy,
-  createApp,
   createBudgetWindowLimits,
   createMessage,
   createModelRequest,
@@ -98,6 +97,7 @@ import {
   signReceipt,
   stripBinaryMetadata,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -201,7 +201,7 @@ describe("Wave R2 Hardening Regressions (MeowFlow)", () => {
       const settings = new FlowSettings();
       expect(settings.environment).toBe("production");
 
-      const service = new MeowFlowService({ settings });
+      const service = new MeowFlowService({ settings, allowInMemoryInProd: true });
       const app = createApp(service);
       try {
         // Static dev tokens MUST be disabled in production!
@@ -1247,13 +1247,14 @@ describe("Wave R2 Hardening Regressions (MeowFlow)", () => {
         redisClient: nodeRedisMock as never,
       });
       const rawBody = Buffer.from('{"ok":true}');
-      const sig = wh.sign(rawBody);
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = wh.sign(rawBody, { timestamp: ts, turnId: "t1", callId: "c1" });
       expect(() =>
-        wh.verifyAndDedup({ rawBody, signatureHex: sig, turnId: "t1", callId: "c1" }),
+        wh.verifyAndDedup({ rawBody, signatureHex: sig, turnId: "t1", callId: "c1", timestamp: ts }),
       ).toThrow(/ASYNC_REDIS_CLIENT_REQUIRES_verifyAndDedupAsync/);
       expect(networkCalls).toBe(0);
       expect(
-        await wh.verifyAndDedupAsync({ rawBody, signatureHex: sig, turnId: "t1", callId: "c1" }),
+        await wh.verifyAndDedupAsync({ rawBody, signatureHex: sig, turnId: "t1", callId: "c1", timestamp: ts }),
       ).toBe(true);
       expect(networkCalls).toBe(1);
 

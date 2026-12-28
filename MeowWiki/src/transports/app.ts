@@ -10,6 +10,7 @@ import {
   installStandardHttpGovernance,
   normalizeKillSwitchLevel,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -117,29 +118,33 @@ async function handleStatelessWikiMcp(
 ): Promise<unknown> {
   const verifiedCtx = getMcpAuthPrincipal<RequestContext>(request) ?? null;
 
-  const execMcp = async (): Promise<Response> => {
-    const perReqServer = buildStandaloneWikiMcpServer(options.wikiService, {
-      allowWikiWrite: options.allowWikiWrite,
-    });
-    const transport = new WebStandardStreamableHTTPServerTransport({
-      enableJsonResponse: true,
-    });
-    await perReqServer.connect(transport);
-    try {
-      const webReq = buildWebRequestFromFastify(request);
-      return await transport.handleRequest(webReq);
-    } finally {
-      await transport.close();
-      await perReqServer.close();
-    }
+  const perReqServer = buildStandaloneWikiMcpServer(options.wikiService, {
+    allowWikiWrite: options.allowWikiWrite,
+  });
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    enableJsonResponse: true,
+  });
+  const closeAll = async (): Promise<void> => {
+    await transport.close().catch(() => undefined);
+    await perReqServer.close().catch(() => undefined);
   };
 
-  const webResp = verifiedCtx
-    ? await runWithRequestContext(verifiedCtx, execMcp)
-    : await execMcp();
+  try {
+    await perReqServer.connect(transport);
+    const execMcp = async (): Promise<Response> => {
+      const webReq = buildWebRequestFromFastify(request);
+      return await transport.handleRequest(webReq);
+    };
 
-  reply.header("Cache-Control", "private, no-store");
-  return await writeWebResponseToFastify(reply, webResp);
+    const webResp = verifiedCtx
+      ? await runWithRequestContext(verifiedCtx, execMcp)
+      : await execMcp();
+
+    reply.header("Cache-Control", "private, no-store");
+    return await writeWebResponseToFastify(reply, webResp);
+  } finally {
+    await closeAll();
+  }
 }
 
 export function createWikiOnlyApp(
@@ -170,25 +175,16 @@ export function createWikiOnlyApp(
   app.decorate("wikiService", wikiService);
   app.decorate("mcpServer", mcpServer);
 
-  // Pre-body Content-Length OOM DoS guard (before body parsing)
-  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    const rawLen = request.headers["content-length"];
-    if (typeof rawLen === "string" && /^\d+$/.test(rawLen) && Number(rawLen) > maxBodyBytes) {
-      return reply.code(413).send({
-        error: "PAYLOAD_TOO_LARGE",
-        max_bytes: maxBodyBytes,
-      });
-    }
-    return undefined;
-  });
-
-  // DNS-Rebinding + Origin guard
+  // 1. DNS-Rebinding Host + CORS Origin guard (runs first on every request)
   registerDnsRebindingGuard(app, {
     allowedHosts: options.allowedHosts ?? null,
     allowedOrigins: options.allowedOrigins ?? null,
   });
 
-  // Layer-0 standard governance (/metrics, request-id, rate limit, response security headers)
+  // 2. Streaming body limit hook (defends against both Content-Length and Transfer-Encoding: chunked DoS)
+  registerStreamingBodyLimitHook(app, { maxBodyBytes });
+
+  // 3. Layer-0 standard governance (/metrics, request-id, rate limit, response security headers)
   installStandardHttpGovernance(app, {
     serviceName: "MeowWiki",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
@@ -292,6 +288,8 @@ export function createWikiOnlyApp(
     }
     wikiService.control_plane.applyStandardLevel(resolved, req.reason, {
       shedLanes: req.shed_lanes,
+      shedTools: req.shed_tools,
+      updatedBy: ctx.user_id,
     });
     return {
       ok: true,

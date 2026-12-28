@@ -31,30 +31,58 @@ interface GroupFrame {
   hasNestedGroup: boolean;
 }
 
-const BRACE_QUANTIFIER_RE = /^\{\d+(?:,\d*)?\}/;
+const BRACE_QUANTIFIER_RE = /^\{(\d+)(?:,(\d*))?\}/;
+const MAX_BRACE_QUANTIFIER_BOUND = 64;
+const MAX_GREP_LINE_CHARS = 16_384;
 
-function matchRepeatingQuantifier(pattern: string, pos: number): number {
+function matchRepeatingQuantifier(pattern: string, pos: number): { len: number; nullable: boolean } {
   if (pos >= pattern.length) {
-    return 0;
+    return { len: 0, nullable: false };
   }
   const ch = pattern[pos];
   let len = 0;
-  if (ch === "+" || ch === "*") {
+  let nullable = false;
+  if (ch === "+") {
     len = 1;
+  } else if (ch === "*") {
+    len = 1;
+    nullable = true;
   } else if (ch === "{") {
     const m = BRACE_QUANTIFIER_RE.exec(pattern.slice(pos));
     if (m) {
+      const minVal = Number.parseInt(m[1]!, 10);
+      const maxStr = m[2];
+      if (!Number.isSafeInteger(minVal) || minVal > MAX_BRACE_QUANTIFIER_BOUND) {
+        throw new UnsafeRegexError(
+          `Brace quantifier lower bound exceeds maximum (${MAX_BRACE_QUANTIFIER_BOUND}).`,
+        );
+      }
+      if (maxStr !== undefined && maxStr !== "") {
+        const maxVal = Number.parseInt(maxStr, 10);
+        if (
+          !Number.isSafeInteger(maxVal) ||
+          maxVal > MAX_BRACE_QUANTIFIER_BOUND ||
+          maxVal < minVal
+        ) {
+          throw new UnsafeRegexError(
+            `Brace quantifier upper bound is invalid or exceeds maximum (${MAX_BRACE_QUANTIFIER_BOUND}).`,
+          );
+        }
+      }
       len = m[0].length;
+      nullable = minVal === 0;
     }
   }
   if (len > 0 && pattern[pos + len] === "?") {
     len += 1;
   }
-  return len;
+  return { len, nullable };
 }
 
 function broadWildcardKindsOverlap(a: string, b: string): boolean {
-  if (a === "." || b === "." || a === "[^]" || b === "[^]") return true;
+  if (a === "." || b === "." || a === "[^]" || b === "[^]" || a === "[]" || b === "[]") {
+    return true;
+  }
   if (a === b) return true;
   const pair = a < b ? `${a}|${b}` : `${b}|${a}`;
   // Disjoint built-in character classes cannot cause ambiguous backtracking splits:
@@ -81,10 +109,16 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
   let charClassStart = -1;
   let totalRepeatingQuantifiers = 0;
   let broadWildcardRepeats = 0;
+  let prevAtomStart = -1;
   let prevAtomEnd = -1;
   let prevAtomBroadKind: string | null = null;
+  let prevAtomLiteral: string | null = null;
   let lastQuantifiedBroadEnd = -1;
   let lastQuantifiedBroadKind: string | null = null;
+  let lastQuantifiedLiteralEnd = -1;
+  let lastQuantifiedLiteral: string | null = null;
+  // Tracks whether only nullable tokens (e.g. a?, (?:)) appeared since the last quantified broad wildcard
+  let nullableBridgeActive = false;
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
@@ -95,6 +129,7 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
         if ((next >= "1" && next <= "9") || (next === "k" && pattern[i + 2] === "<")) {
           throw new UnsafeRegexError("Regex backreferences are forbidden for linear-time safety.");
         }
+        prevAtomStart = i;
         prevAtomEnd = i + 1;
         prevAtomBroadKind =
           next === "s" ||
@@ -105,6 +140,11 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
           next === "D"
             ? `\\${next}`
             : null;
+        prevAtomLiteral = prevAtomBroadKind === null ? next : null;
+        const nextCh = pattern[i + 2];
+        if (nextCh !== "?" && nextCh !== "*") {
+          // Non-nullable separator breaks bridge unless it itself is quantified next
+        }
       }
       i += 1;
       continue;
@@ -117,8 +157,11 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
         !(pattern[charClassStart + 1] === "^" && i === charClassStart + 2)
       ) {
         inCharClass = false;
+        prevAtomStart = charClassStart;
         prevAtomEnd = i;
-        prevAtomBroadKind = pattern[charClassStart + 1] === "^" ? "[^]" : null;
+        // Treat BOTH negated [^...] and positive [...] character classes as broad wildcards
+        prevAtomBroadKind = pattern[charClassStart + 1] === "^" ? "[^]" : "[]";
+        prevAtomLiteral = null;
       }
       continue;
     }
@@ -166,7 +209,7 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
       if (!closed) {
         continue;
       }
-      const quantLen = matchRepeatingQuantifier(pattern, i + 1);
+      const { len: quantLen } = matchRepeatingQuantifier(pattern, i + 1);
       if (quantLen > 0) {
         totalRepeatingQuantifiers += 1;
         if (totalRepeatingQuantifiers > 3) {
@@ -183,14 +226,22 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
           frame.hasQuantifier = true;
         }
         i += quantLen;
+      } else if (pattern[i + 1] === "?" || (prevAtomEnd === -1 && lastQuantifiedBroadEnd !== -1)) {
+        // Nullable group like (?:) or (abc)? preserves adjacency bridge
+        nullableBridgeActive = true;
+        if (pattern[i + 1] === "?") {
+          i += 1;
+        }
       }
       const parent = stack[stack.length - 1];
       if (parent) {
         parent.hasQuantifier = parent.hasQuantifier || closed.hasQuantifier;
         parent.hasAlternation = parent.hasAlternation || closed.hasAlternation;
       }
+      prevAtomStart = i;
       prevAtomEnd = i;
       prevAtomBroadKind = null;
+      prevAtomLiteral = null;
       continue;
     }
 
@@ -199,14 +250,19 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
       if (top) {
         top.hasAlternation = true;
       }
+      prevAtomStart = -1;
       prevAtomEnd = -1;
       prevAtomBroadKind = null;
+      prevAtomLiteral = null;
       lastQuantifiedBroadEnd = -1;
       lastQuantifiedBroadKind = null;
+      lastQuantifiedLiteralEnd = -1;
+      lastQuantifiedLiteral = null;
+      nullableBridgeActive = false;
       continue;
     }
 
-    const quantLen = matchRepeatingQuantifier(pattern, i);
+    const { len: quantLen, nullable } = matchRepeatingQuantifier(pattern, i);
     if (quantLen > 0) {
       totalRepeatingQuantifiers += 1;
       if (totalRepeatingQuantifiers > 3) {
@@ -215,11 +271,11 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
         );
       }
       if (prevAtomBroadKind !== null && prevAtomEnd === i - 1) {
-        const atomStart =
-          pattern[prevAtomEnd - 1] === "\\" && prevAtomEnd >= 1 ? prevAtomEnd - 1 : prevAtomEnd;
-        if (
+        const isAdjacent =
           lastQuantifiedBroadEnd !== -1 &&
-          lastQuantifiedBroadEnd === atomStart - 1 &&
+          (lastQuantifiedBroadEnd === prevAtomStart - 1 || nullableBridgeActive);
+        if (
+          isAdjacent &&
           lastQuantifiedBroadKind !== null &&
           broadWildcardKindsOverlap(lastQuantifiedBroadKind, prevAtomBroadKind)
         ) {
@@ -235,12 +291,28 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
         }
         lastQuantifiedBroadEnd = i + quantLen - 1;
         lastQuantifiedBroadKind = prevAtomBroadKind;
+        nullableBridgeActive = false;
+      } else if (prevAtomLiteral !== null && prevAtomEnd === i - 1) {
+        const isAdjLit =
+          lastQuantifiedLiteralEnd !== -1 &&
+          (lastQuantifiedLiteralEnd === prevAtomStart - 1 || nullableBridgeActive);
+        if (isAdjLit && lastQuantifiedLiteral === prevAtomLiteral) {
+          throw new UnsafeRegexError(
+            "Adjacent identical repeating literal quantifiers are forbidden for linear-time safety.",
+          );
+        }
+        lastQuantifiedLiteralEnd = i + quantLen - 1;
+        lastQuantifiedLiteral = prevAtomLiteral;
+        if (!nullable) {
+          nullableBridgeActive = false;
+        }
       }
       for (const frame of stack) {
         frame.hasQuantifier = true;
       }
       i += quantLen - 1;
       prevAtomBroadKind = null;
+      prevAtomLiteral = null;
       continue;
     }
 
@@ -248,12 +320,31 @@ export function validateSafeRegex(pattern: string, options: { maxLength?: number
       for (const frame of stack) {
         frame.hasQuantifier = true;
       }
+      if (lastQuantifiedBroadEnd !== -1 || lastQuantifiedLiteralEnd !== -1) {
+        nullableBridgeActive = true;
+      }
       prevAtomBroadKind = null;
+      prevAtomLiteral = null;
       continue;
     }
 
+    // Check if the previous non-quantified atom broke the nullable bridge
+    const nextIsNullableQuant =
+      pattern[i + 1] === "?" ||
+      pattern[i + 1] === "*" ||
+      (pattern[i + 1] === "{" && pattern.slice(i + 1).startsWith("{0,"));
+    if (!nextIsNullableQuant && lastQuantifiedBroadEnd !== -1 && i > lastQuantifiedBroadEnd + 1) {
+      // Only break bridge if this character itself isn't about to be quantified
+      const { len: upcomingQuant } = matchRepeatingQuantifier(pattern, i + 1);
+      if (upcomingQuant === 0) {
+        nullableBridgeActive = false;
+      }
+    }
+
+    prevAtomStart = i;
     prevAtomEnd = i;
     prevAtomBroadKind = ch === "." ? "." : null;
+    prevAtomLiteral = ch === "." ? null : ch;
   }
 }
 
@@ -336,7 +427,9 @@ export class SafeDocumentExplorer {
         if (scannedBytes > this.maxGrepBytes) {
           return matches;
         }
-        if (compiled.test(line)) {
+        const boundedLine =
+          line.length > MAX_GREP_LINE_CHARS ? line.slice(0, MAX_GREP_LINE_CHARS) : line;
+        if (compiled.test(boundedLine)) {
           matches.push({
             doc_id: doc.doc_id,
             title: doc.title,

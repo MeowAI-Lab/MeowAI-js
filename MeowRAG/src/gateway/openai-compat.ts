@@ -387,19 +387,33 @@ export class OpenAICompatibleRAGEmbedding implements EmbeddingProvider {
       ...extraFields,
     });
     const headers: Record<string, string> = {
+      ...this.cfg.extraHeaders,
       "content-type": "application/json",
       ...(this.cfg.apiKey ? { authorization: `Bearer ${this.cfg.apiKey}` } : {}),
     };
+    const timeoutMs = Math.max(1000, Math.round(this.cfg.timeoutSeconds * 1000));
     const resp = this.transport
       ? await this.transport({ url, path: "/embeddings", method: "POST", headers, body })
-      : await fetch(url, { method: "POST", headers, body });
+      : await fetch(url, {
+          method: "POST",
+          headers,
+          body,
+          redirect: "manual",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new Error(`Embedding HTTP redirect blocked (${resp.status})`);
+    }
     if (!resp.ok) {
       throw new Error(`Embedding HTTP ${resp.status}`);
     }
     const parsed = (await resp.json()) as {
       data?: Array<{ index?: number; embedding?: number[] }>;
     };
-    const sorted = [...(parsed.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    if (!Array.isArray(parsed.data)) {
+      throw new Error("Embedding HTTP response missing 'data' array");
+    }
+    const sorted = [...parsed.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
     return sorted.map((it) => (it.embedding ?? []).map((v) => Number(v)));
   }
 

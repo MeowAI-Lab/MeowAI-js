@@ -245,7 +245,9 @@ export class OpenAIRealtimeWebSocketBridge {
     input_audio_format?: string;
     output_audio_format?: string;
     tools?: Array<Record<string, unknown>> | null;
+    truncation_retention_ratio?: number;
   }): Promise<void> {
+    const ratio = Math.max(0.3, Math.min(0.9, input.truncation_retention_ratio ?? 0.7));
     const payload = {
       type: "session.update",
       session: {
@@ -254,6 +256,10 @@ export class OpenAIRealtimeWebSocketBridge {
         input_audio_format: input.input_audio_format ?? "pcm16",
         output_audio_format: input.output_audio_format ?? "pcm16",
         modalities: ["audio", "text"],
+        truncation: {
+          type: "retention_ratio",
+          retention_ratio: ratio,
+        },
         tools: input.tools ?? [],
       },
     };
@@ -650,7 +656,9 @@ export interface WebRtcPeerConnectionLike {
 }
 
 export interface WebRtcPeerModuleLike {
-  RTCPeerConnection: new () => WebRtcPeerConnectionLike;
+  RTCPeerConnection: new (config?: {
+    iceServers?: Array<Record<string, string>>;
+  }) => WebRtcPeerConnectionLike;
   RTCSessionDescription: new (init: { sdp: string; type: string }) => unknown;
 }
 
@@ -687,12 +695,18 @@ export class WebRtcPeerBridge {
     call_id: string;
     offer_sdp: string;
     offer_type?: string;
+    ice_servers?: ReadonlyArray<Record<string, string>> | null;
   }): Promise<Record<string, string>> {
     if (Buffer.byteLength(input.offer_sdp, "utf8") > MAX_SDP_BYTES) {
       throw new WebRtcSignalingError("SDP offer exceeds 1 MiB cap");
     }
     const rtc = await this._module_loader();
-    const pc = new rtc.RTCPeerConnection();
+    const pc =
+      input.ice_servers && input.ice_servers.length > 0
+        ? new rtc.RTCPeerConnection({
+            iceServers: input.ice_servers.map((entry) => ({ ...entry })),
+          })
+        : new rtc.RTCPeerConnection();
     try {
       await pc.setRemoteDescription(
         new rtc.RTCSessionDescription({ sdp: input.offer_sdp, type: input.offer_type ?? "offer" }),
@@ -728,6 +742,143 @@ export class WebRtcPeerBridge {
 
   public async [Symbol.asyncDispose](): Promise<void> {
     await this.closeAll();
+  }
+}
+
+/**
+ * Production Single-Connection WebSocket Streaming TTS Bridge (Ch13 Prosody Guard).
+ *
+ * Streams LLM token deltas straight over ONE persistent WebSocket per turn so TTS
+ * preserves cross-sentence prosody instead of re-initializing per sentence.
+ */
+export class WebSocketStreamingTtsBridge {
+  public readonly wss_url: string;
+  public readonly api_key: string;
+  public readonly voice_id: string;
+  public readonly output_format: string;
+  public readonly connect_timeout_ms: number;
+  private readonly _max_inbox_size: number;
+  private readonly _connector: WsConnector;
+  private _ws: AsyncWebSocketProtocol | null = null;
+  private _connect_count = 0;
+  private _chunks_sent = 0;
+  private _flushed = false;
+  private _cancelled = false;
+  private _first_send_ts: number | null = null;
+  private _first_audio_ms: number | null = null;
+
+  public constructor(input: {
+    wss_url: string;
+    api_key?: string;
+    voice_id?: string;
+    output_format?: string;
+    connect_timeout_ms?: number;
+    max_inbox_size?: number;
+    connector?: WsConnector | null;
+  }) {
+    this.wss_url = input.wss_url;
+    this.api_key = input.api_key ?? "";
+    this.voice_id = input.voice_id ?? "default";
+    this.output_format = input.output_format ?? "pcm_24000";
+    this.connect_timeout_ms = Math.max(50, input.connect_timeout_ms ?? DEFAULT_WS_CONNECT_TIMEOUT_MS);
+    this._max_inbox_size = Math.max(1, input.max_inbox_size ?? DEFAULT_WS_MAX_INBOX_SIZE);
+    this._connector = input.connector ?? defaultWsConnect;
+  }
+
+  public async connect(): Promise<void> {
+    const headers: Record<string, string> = this.api_key
+      ? { Authorization: `Bearer ${this.api_key}` }
+      : {};
+    this._ws = await this._connector(this.wss_url, headers, {
+      connect_timeout_ms: this.connect_timeout_ms,
+      max_inbox_size: this._max_inbox_size,
+    });
+    this._connect_count += 1;
+    this._flushed = false;
+    this._cancelled = false;
+    await this._ws.send(
+      JSON.stringify({
+        type: "tts.init",
+        voice_id: this.voice_id,
+        output_format: this.output_format,
+      }),
+    );
+  }
+
+  private requireWs(): AsyncWebSocketProtocol {
+    if (!this._ws) {
+      throw new Error("WebSocketStreamingTtsBridge is not connected.");
+    }
+    return this._ws;
+  }
+
+  public async sendTextChunk(textDelta: string): Promise<void> {
+    if (this._flushed) {
+      throw new Error(
+        "PROSODY REDLINE: Cannot push more text chunks after flush() on a single-turn streaming TTS WS",
+      );
+    }
+    if (this._cancelled || !textDelta) {
+      return;
+    }
+    if (this._first_send_ts === null) {
+      this._first_send_ts = performance.now();
+    }
+    this._chunks_sent += 1;
+    await this.requireWs().send(JSON.stringify({ type: "tts.text_delta", text: textDelta }));
+  }
+
+  public async flush(): Promise<void> {
+    if (this._flushed) return;
+    this._flushed = true;
+    await this.requireWs().send(JSON.stringify({ type: "tts.flush" }));
+  }
+
+  public async receiveAudioChunk(): Promise<Buffer> {
+    const raw = await this.requireWs().recv();
+    let audio: Buffer;
+    if (Buffer.isBuffer(raw)) {
+      audio = raw;
+    } else {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      const b64 = String(obj["audio_b64"] ?? obj["audio"] ?? "");
+      audio = b64 ? Buffer.from(b64, "base64") : Buffer.alloc(0);
+    }
+    if (audio.byteLength > 0 && this._first_audio_ms === null && this._first_send_ts !== null) {
+      this._first_audio_ms = Math.round((performance.now() - this._first_send_ts) * 100) / 100;
+    }
+    return audio;
+  }
+
+  public async cancel(): Promise<void> {
+    this._cancelled = true;
+    if (this._ws) {
+      await this._ws.send(JSON.stringify({ type: "tts.cancel" }));
+      await this.close();
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this._ws) {
+      await this._ws.close();
+      this._ws = null;
+    }
+  }
+
+  public get first_audio_ms(): number | null {
+    return this._first_audio_ms;
+  }
+
+  public get chunks_sent(): number {
+    return this._chunks_sent;
+  }
+
+  public get single_connection_verified(): boolean {
+    return this._connect_count === 1 && this._chunks_sent > 0;
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }
 

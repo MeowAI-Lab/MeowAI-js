@@ -5,7 +5,9 @@
 import { MeowBaseSettings } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
-import { HarnessSettings, createApp, parseCliArgs } from "../../src/index.js";
+import { HarnessSettings } from "../../src/index.js";
+import { parseCliArgs } from "../../src/cli.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("Default boot smoke test for MeowHarness", () => {
   it("boots cleanly with health, readyz, docker Host header, real run, and CLI flags", async () => {

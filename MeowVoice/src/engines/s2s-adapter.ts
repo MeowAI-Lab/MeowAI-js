@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 
 import { convertAudioBytes, synthesizeSinePcm16 } from "../codecs/audio.js";
+import { buildKvCacheEffortMessage } from "../governance/sla.js";
 import {
   type AudioChunk,
   AudioCodec,
@@ -14,6 +15,7 @@ import {
 import {
   type EffortLevel,
   type EngineTurnOutput,
+  RealtimeEngineError,
   type RealtimeVoiceEngine,
   ResponseCreateSequencer,
   validateRealtimeToolChoice,
@@ -89,45 +91,97 @@ export class ParallelAuditLog {
 export class NativeS2SEngine implements RealtimeVoiceEngine {
   public readonly profile: S2SProviderProfile;
   public readonly tool_choice: string;
+  public readonly require_parallel_audit: boolean;
+  public readonly fast_mode: boolean;
+  public readonly max_output_tokens: number;
+  public readonly vad_mode: "semantic_vad" | "server_vad";
+  public readonly semantic_vad_eagerness: "low" | "auto" | "high";
+  public readonly compaction_retention_ratio: number;
   public readonly sequencer = new ResponseCreateSequencer();
   public readonly audit_log = new ParallelAuditLog();
   private readonly transcriptionsByItemId = new Map<string, string>();
   private readonly cancelledItemsList: Array<Record<string, unknown>> = [];
 
   public constructor(
-    options: { provider?: S2SProviderKind; toolChoice?: string } = {},
+    options: {
+      provider?: S2SProviderKind;
+      toolChoice?: string;
+      requireParallelAudit?: boolean;
+      fastMode?: boolean;
+      maxOutputTokens?: number;
+      vadMode?: "semantic_vad" | "server_vad";
+      semanticVadEagerness?: "low" | "auto" | "high";
+      compactionRetentionRatio?: number;
+    } = {},
   ) {
     const toolChoice = options.toolChoice ?? "auto";
     validateRealtimeToolChoice(toolChoice);
     this.profile = PROVIDER_PROFILES[options.provider ?? "offline_s2s"];
     this.tool_choice = toolChoice;
+    this.require_parallel_audit = options.requireParallelAudit ?? true;
+    this.fast_mode = options.fastMode ?? true;
+    this.max_output_tokens = Math.max(32, options.maxOutputTokens ?? 256);
+    this.vad_mode = options.vadMode ?? "semantic_vad";
+    this.semantic_vad_eagerness = options.semanticVadEagerness ?? "auto";
+    this.compaction_retention_ratio = Math.max(
+      0.3,
+      Math.min(0.9, options.compactionRetentionRatio ?? 0.7),
+    );
   }
 
   public buildSessionConfigPayload(options: {
     audioFormat: AudioFormat;
     systemInstructions: string;
     enableParallelTranscription?: boolean;
+    vadMode?: "semantic_vad" | "server_vad";
+    eagerness?: "low" | "auto" | "high";
   }): Record<string, unknown> {
+    const parallelEnabled = options.enableParallelTranscription ?? true;
+    if (this.require_parallel_audit && !parallelEnabled) {
+      throw new RealtimeEngineError(
+        "AUDIT REDLINE: Native S2S requires parallel audit transcription to remain enabled",
+      );
+    }
+    const effectiveVad = options.vadMode ?? this.vad_mode;
+    const turnDetection: Record<string, unknown> = {
+      type: effectiveVad,
+      interrupt_response: false,
+      create_response: false,
+    };
+    if (effectiveVad === "semantic_vad") {
+      turnDetection["eagerness"] = options.eagerness ?? this.semantic_vad_eagerness;
+    }
     const payload: Record<string, unknown> = {
       provider: this.profile.provider,
       model: this.profile.model,
       instructions: options.systemInstructions,
       tool_choice: this.tool_choice,
+      fast_mode: this.fast_mode,
+      max_response_output_tokens: this.max_output_tokens,
       input_audio_format: options.audioFormat.codec,
       output_audio_format: options.audioFormat.codec,
       sample_rate_hz: options.audioFormat.sample_rate_hz,
-      turn_detection: {
-        type: "server_vad",
-        interrupt_response: false,
-        create_response: false,
+      turn_detection: turnDetection,
+      truncation: {
+        type: "retention_ratio",
+        retention_ratio: this.compaction_retention_ratio,
       },
-      input_audio_transcription: { enabled: options.enableParallelTranscription ?? true },
+      input_audio_transcription: { enabled: parallelEnabled },
       video_mime_passthrough: this.profile.supports_video_frames,
     };
     if (this.profile.supports_transparent_audio) {
       payload["transparent"] = true;
     }
     return payload;
+  }
+
+  public buildEffortControlMessage(options: {
+    effortLevel: EffortLevel;
+    fastMode?: boolean;
+  }): Record<string, unknown> {
+    return buildKvCacheEffortMessage(options.effortLevel, {
+      fast_mode: options.fastMode ?? this.fast_mode,
+    });
   }
 
   public buildTurnMessagePayload(options: {
@@ -138,7 +192,7 @@ export class NativeS2SEngine implements RealtimeVoiceEngine {
     const msg: Record<string, unknown> = {
       role: "user",
       content: options.text,
-      output_config: { effort: options.effortLevel },
+      output_config: { effort: options.effortLevel, fast_mode: this.fast_mode },
     };
     if (options.mediaMime && this.profile.supports_video_frames) {
       msg["media_mime"] = options.mediaMime;
@@ -221,6 +275,9 @@ export class NativeS2SEngine implements RealtimeVoiceEngine {
     }
 
     await this.sequencer.completeOrCancelActive();
+    const baseTtft =
+      effortLevel === "low" ? 190.0 : effortLevel === "medium" ? 245.0 : 285.0;
+    const ttftMs = this.fast_mode ? baseTtft : Math.round(baseTtft * 145) / 100;
     return {
       item_id: assistantItemId,
       content_index: 0,
@@ -231,8 +288,11 @@ export class NativeS2SEngine implements RealtimeVoiceEngine {
       tool_calls: [],
       effort_level: effortLevel,
       engine_kind: `s2s_native:${this.profile.provider}`,
-      llm_ttft_ms: effortLevel === "low" ? 190.0 : 245.0,
+      llm_ttft_ms: ttftMs,
       tts_ttfa_ms: 85.0,
+      stt_ms: 0.0,
+      fast_mode: this.fast_mode,
+      thinking_directive: this.buildEffortControlMessage({ effortLevel }),
     };
   }
 

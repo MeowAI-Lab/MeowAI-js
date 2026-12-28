@@ -35,10 +35,20 @@ export interface FormulaSpec {
   readonly unit?: string;
 }
 
+export interface OntologySchemaImportResult {
+  readonly tables_imported: number;
+  readonly relations_imported: number;
+  readonly formulas_imported: number;
+  readonly aliases_imported: number;
+  readonly ontology_version: string | null;
+}
+
 export class SchemaFormulaRegistry {
   private readonly tables = new Map<string, TableSchemaSpec>();
   private readonly relations: ERRelationSpec[] = [];
   private readonly formulas = new Map<string, FormulaSpec>();
+  private readonly glossaryAliases = new Map<string, string>();
+  private ontologyVersion: string | null = null;
 
   public registerTable(spec: TableSchemaSpec): void {
     this.tables.set(spec.table_name.toLowerCase(), spec);
@@ -52,7 +62,36 @@ export class SchemaFormulaRegistry {
     this.formulas.set(spec.metric_name.toLowerCase(), spec);
   }
 
-  public ingestOntologyHints(hints: Record<string, unknown>): void {
+  public registerGlossaryAlias(alias: string, canonicalTerm: string): void {
+    const cleanAlias = alias.trim().toLowerCase();
+    const cleanCanonical = canonicalTerm.trim();
+    if (!cleanAlias || !cleanCanonical) return;
+    this.glossaryAliases.set(cleanAlias, cleanCanonical);
+  }
+
+  public getOntologyVersion(): string | null {
+    return this.ontologyVersion;
+  }
+
+  public getGlossaryAliases(): ReadonlyMap<string, string> {
+    return this.glossaryAliases;
+  }
+
+  public resolveGlossaryAlias(term: string): string | null {
+    return this.glossaryAliases.get(term.trim().toLowerCase()) ?? null;
+  }
+
+  public importOntologySchemaHints(hints: Record<string, unknown>): OntologySchemaImportResult {
+    let tablesImported = 0;
+    let relationsImported = 0;
+    let formulasImported = 0;
+    let aliasesImported = 0;
+
+    const rawVersion = hints["ontology_version"];
+    if (typeof rawVersion === "string" && rawVersion.trim()) {
+      this.ontologyVersion = rawVersion.trim();
+    }
+
     const rawTables = hints["tables"];
     if (Array.isArray(rawTables)) {
       for (const item of rawTables) {
@@ -73,8 +112,10 @@ export class SchemaFormulaRegistry {
           columns: cols,
           primary_key: String(rec["primary_key"] ?? "id"),
         });
+        tablesImported += 1;
       }
     }
+
     const rawLinks = hints["er_links"];
     if (Array.isArray(rawLinks)) {
       for (const item of rawLinks) {
@@ -85,14 +126,91 @@ export class SchemaFormulaRegistry {
         if (!src || !dst) continue;
         this.registerRelation({
           left_table: src,
-          left_column: "id",
+          left_column: String(rec["source_column"] ?? "id"),
           right_table: dst,
-          right_column: `${src}_id`,
+          right_column: String(rec["target_column"] ?? `${src}_id`),
           relation_type: String(rec["cardinality"] ?? "1:N"),
           description: String(rec["description"] ?? rec["link_name"] ?? ""),
         });
+        relationsImported += 1;
       }
     }
+
+    const rawFormulas = hints["formulas"];
+    if (Array.isArray(rawFormulas)) {
+      for (const item of rawFormulas) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const metricName = String(rec["metric_name"] ?? rec["name"] ?? "").trim();
+        const sqlExpr = String(
+          rec["sql_expression"] ?? rec["expression"] ?? rec["formula"] ?? "",
+        ).trim();
+        if (!metricName || !sqlExpr) continue;
+        const rawTablesReq = rec["tables_required"] ?? rec["tables"];
+        const tablesReq = Array.isArray(rawTablesReq)
+          ? rawTablesReq.map((t) => String(t).trim()).filter(Boolean)
+          : undefined;
+        const unitRaw = rec["unit"];
+        const unit = typeof unitRaw === "string" && unitRaw.trim() ? unitRaw.trim() : undefined;
+        this.registerFormula({
+          metric_name: metricName,
+          sql_expression: sqlExpr,
+          description: String(rec["description"] ?? ""),
+          ...(tablesReq && tablesReq.length > 0 ? { tables_required: tablesReq } : {}),
+          ...(unit ? { unit } : {}),
+        });
+        formulasImported += 1;
+      }
+    }
+
+    const rawAliases = hints["glossary_aliases"];
+    if (Array.isArray(rawAliases)) {
+      for (const item of rawAliases) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const canonical = String(rec["canonical"] ?? rec["term"] ?? rec["target"] ?? "").trim();
+        if (!canonical) continue;
+        if (typeof rec["alias"] === "string" && rec["alias"].trim()) {
+          this.registerGlossaryAlias(rec["alias"], canonical);
+          aliasesImported += 1;
+        }
+        if (Array.isArray(rec["aliases"])) {
+          for (const a of rec["aliases"]) {
+            if (typeof a === "string" && a.trim()) {
+              this.registerGlossaryAlias(a, canonical);
+              aliasesImported += 1;
+            }
+          }
+        }
+      }
+    } else if (rawAliases && typeof rawAliases === "object") {
+      for (const [key, val] of Object.entries(rawAliases as Record<string, unknown>)) {
+        if (typeof val === "string" && val.trim()) {
+          this.registerGlossaryAlias(key, val);
+          aliasesImported += 1;
+        } else if (Array.isArray(val)) {
+          // Support canonical -> [alias1, alias2] shape
+          for (const alias of val) {
+            if (typeof alias === "string" && alias.trim()) {
+              this.registerGlossaryAlias(alias, key);
+              aliasesImported += 1;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      tables_imported: tablesImported,
+      relations_imported: relationsImported,
+      formulas_imported: formulasImported,
+      aliases_imported: aliasesImported,
+      ontology_version: this.ontologyVersion,
+    };
+  }
+
+  public ingestOntologyHints(hints: Record<string, unknown>): void {
+    this.importOntologySchemaHints(hints);
   }
 
   public retrieveContext(
@@ -105,8 +223,15 @@ export class SchemaFormulaRegistry {
   } {
     const maxTables = Math.max(1, options.maxTables ?? 4);
     const maxFormulas = Math.max(1, options.maxFormulas ?? 4);
-    const qToks = new Set(tokenizeBm25(query));
-    const qLower = query.toLowerCase();
+    let expandedQuery = query;
+    const rawLower = query.toLowerCase();
+    for (const [alias, canonical] of this.glossaryAliases.entries()) {
+      if (rawLower.includes(alias)) {
+        expandedQuery = `${expandedQuery} ${canonical}`;
+      }
+    }
+    const qToks = new Set(tokenizeBm25(expandedQuery));
+    const qLower = expandedQuery.toLowerCase();
 
     const overlapScore = (text: string): number => {
       const toks = new Set(tokenizeBm25(text));

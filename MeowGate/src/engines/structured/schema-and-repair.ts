@@ -1,18 +1,40 @@
 /**
  * Engine 2A: Cross-provider Strict JSON Schema transformer, safe state-machine repair, bounded retry & JSONL.
+ *
+ * Delegates canonical Stage-1 schema/repair/validation primitives to `@meowai/core` while preserving
+ * `MeowGate` error classes (`LengthTruncatedError`, `SchemaValidationError`) and System-1 pipeline semantics.
  */
 
 import {
+  JsonSchemaTransformer as CoreJsonSchemaTransformer,
+  SchemaFlowPostGuards,
+  StructuredContractError,
+  TruncatedStructuredOutputError,
+  type TypedSchemaContract,
   hasUnterminatedJsonString,
+  isOptionalSchema,
+  lintAbstentionCapableSchema,
+  lintNoAssistantPrefill,
   lintStrictSchema as coreLintStrictSchema,
+  normalizeToolArguments as coreNormalizeToolArguments,
+  rejectBoolAsNumber,
+  repairInvalidJsonEscapes,
+  resolveModelCapabilities,
+  reverseNullToUndefined,
+  safeExtractNonFalsy,
+  safeJsonParseAndRepair as coreSafeJsonParseAndRepair,
+  sanitizeModelParameters,
+  stripThinkAndHarmonyChannels,
+  stripThinkTags,
   validateFieldOrdering as coreValidateFieldOrdering,
+  validateTypedPayload as coreValidateTypedPayload,
 } from "@meowai/core";
-import type { ZodType } from "zod";
 
 import {
   LengthTruncatedError,
   ModelRefusalError,
   SchemaValidationError,
+  TerminalBusinessError,
 } from "../../domain/errors.js";
 import {
   ProviderName,
@@ -22,70 +44,52 @@ import {
 } from "../../domain/models.js";
 import type { ModelGatewayProtocol } from "../../domain/protocols.js";
 
+export {
+  SchemaFlowPostGuards,
+  type TypedSchemaContract,
+  isOptionalSchema,
+  lintAbstentionCapableSchema,
+  lintNoAssistantPrefill,
+  rejectBoolAsNumber,
+  repairInvalidJsonEscapes,
+  reverseNullToUndefined,
+  safeExtractNonFalsy,
+  stripThinkTags,
+};
+
 export type StructuredMode = "native_strict" | "forced_tool" | "no_think" | "prompted_repair";
 
-const THINK_BLOCK_RE = /<think>[\s\S]*?(?:<\/think>|$)/gi;
-const CODE_FENCE_RE = /```(?:json)?\s*([\s\S]*?)\s*```/i;
-const INVALID_LATEX_ESC_RE = /(?<!\\)\\(?!["\\/bfnrtu])/g;
+const TOOL_BEARING_KEYS = new Set([
+  "tools",
+  "tool_choice",
+  "mcp_servers",
+  "functions",
+  "function_call",
+]);
 
-function stripTrailingCommasOutsideStrings(raw: string): string {
-  const out: string[] = [];
-  let inStr = false;
-  let escaped = false;
-  const n = raw.length;
-  for (let i = 0; i < n; i += 1) {
-    const ch = raw[i]!;
-    if (inStr) {
-      out.push(ch);
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-      out.push(ch);
-      continue;
-    }
-    if (ch === ",") {
-      let j = i + 1;
-      while (j < n && (raw[j] === " " || raw[j] === "\t" || raw[j] === "\r" || raw[j] === "\n")) {
-        j += 1;
-      }
-      if (j < n && (raw[j] === "}" || raw[j] === "]")) {
-        continue;
-      }
-    }
-    out.push(ch);
+function stripToolKeysRecursive(obj: unknown): unknown {
+  if (Array.isArray(obj)) {
+    return obj.map(stripToolKeysRecursive);
   }
-  return out.join("");
-}
-
-function deepClone<T>(obj: T): T {
-  return structuredClone(obj);
+  if (obj !== null && typeof obj === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (!TOOL_BEARING_KEYS.has(k)) {
+        out[k] = stripToolKeysRecursive(v);
+      }
+    }
+    return out;
+  }
+  return obj;
 }
 
 export function toolFreeSettings(
   providerOptions?: Record<string, unknown> | null,
 ): Record<string, unknown> {
-  const cleaned: Record<string, unknown> = deepClone(providerOptions ?? {});
-  for (const key of ["tools", "tool_choice", "mcp_servers", "functions", "function_call"]) {
-    delete cleaned[key];
-  }
-  for (const nestedKey of ["model_kwargs", "extra_body"]) {
-    const nested = cleaned[nestedKey];
-    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-      const rec = nested as Record<string, unknown>;
-      for (const key of ["tools", "tool_choice", "mcp_servers", "functions", "function_call"]) {
-        delete rec[key];
-      }
-    }
-  }
-  return cleaned;
+  const cleaned = stripToolKeysRecursive(structuredClone(providerOptions ?? {}));
+  return cleaned !== null && typeof cleaned === "object" && !Array.isArray(cleaned)
+    ? (cleaned as Record<string, unknown>)
+    : {};
 }
 
 export function lintStrictSchema(
@@ -103,11 +107,13 @@ export function validateFieldOrdering(
   options: {
     evidenceFields?: readonly string[];
     verdictFields?: readonly string[];
+    recursive?: boolean;
   } = {},
 ): string[] {
   return coreValidateFieldOrdering(schema, {
     evidenceFields: options.evidenceFields,
     decisionFields: options.verdictFields,
+    recursive: options.recursive,
   });
 }
 
@@ -122,126 +128,22 @@ export class JsonSchemaTransformer {
 
   public transform(
     schema: Record<string, unknown>,
-    options: { provider: ProviderName },
+    options: { provider: ProviderName; strictBudget?: boolean },
   ): Record<string, unknown> {
-    const rawDefs = schema["$defs"];
-    const defs =
-      rawDefs && typeof rawDefs === "object" && !Array.isArray(rawDefs)
-        ? deepClone(rawDefs as Record<string, unknown>)
-        : {};
-    const counter = { count: 0 };
-    const transformed = this.walk(deepClone(schema), {
-      provider: options.provider,
-      defs,
-      seenRefs: new Set(),
-      depth: 0,
-      counter,
-    });
-    delete transformed["$defs"];
-    if (options.provider === ProviderName.ANTHROPIC) {
-      for (const comb of ["oneOf", "anyOf", "allOf"]) {
-        delete transformed[comb];
+    try {
+      return CoreJsonSchemaTransformer.transform(schema, {
+        provider: options.provider,
+        maxDepth: this.maxDepth,
+        maxNodes: this.maxNodes,
+        strictBudget: options.strictBudget,
+      });
+    } catch (err) {
+      if (err instanceof StructuredContractError) {
+        throw new SchemaValidationError(err.message, { violations: err.violations });
       }
+      throw err;
     }
-    return transformed;
   }
-
-  private walk(
-    node: Record<string, unknown>,
-    ctx: {
-      provider: ProviderName;
-      defs: Record<string, unknown>;
-      seenRefs: ReadonlySet<string>;
-      depth: number;
-      counter: { count: number };
-    },
-  ): Record<string, unknown> {
-    ctx.counter.count += 1;
-    if (ctx.counter.count > this.maxNodes || ctx.depth > this.maxDepth) {
-      return { type: "object", additionalProperties: false, properties: {}, required: [] };
-    }
-
-    const ref = node["$ref"];
-    if (typeof ref === "string" && ref.startsWith("#/$defs/")) {
-      const name = ref.slice("#/$defs/".length);
-      if (ctx.seenRefs.has(name) || !(name in ctx.defs)) {
-        return { type: "string", description: `Cycle-truncated ref '${name}'` };
-      }
-      const target = deepClone(ctx.defs[name] as Record<string, unknown>);
-      const nextSeen = new Set(ctx.seenRefs);
-      nextSeen.add(name);
-      return this.walk(target, { ...ctx, seenRefs: nextSeen, depth: ctx.depth + 1 });
-    }
-
-    const out: Record<string, unknown> = { ...node };
-    if (ctx.provider === ProviderName.GEMINI) {
-      delete out["additionalProperties"];
-      delete out["prefixItems"];
-      delete out["const"];
-      if ("oneOf" in out && !("anyOf" in out)) {
-        out["anyOf"] = out["oneOf"];
-        delete out["oneOf"];
-      }
-    } else if (
-      ctx.provider === ProviderName.OPENAI ||
-      ctx.provider === ProviderName.ANTHROPIC ||
-      ctx.provider === ProviderName.SCRIPTED
-    ) {
-      delete out["format"];
-      if (out["type"] === "object") {
-        out["additionalProperties"] = false;
-        const props = out["properties"];
-        if (props && typeof props === "object" && !Array.isArray(props)) {
-          out["required"] = Object.keys(props as Record<string, unknown>);
-        }
-      }
-    }
-
-    const props = out["properties"];
-    if (props && typeof props === "object" && !Array.isArray(props)) {
-      const newProps: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
-        if (v && typeof v === "object" && !Array.isArray(v)) {
-          newProps[k] = this.walk(v as Record<string, unknown>, { ...ctx, depth: ctx.depth + 1 });
-        } else {
-          newProps[k] = v;
-        }
-      }
-      out["properties"] = newProps;
-    }
-
-    const items = out["items"];
-    if (items && typeof items === "object" && !Array.isArray(items)) {
-      out["items"] = this.walk(items as Record<string, unknown>, { ...ctx, depth: ctx.depth + 1 });
-    }
-
-    for (const comb of ["anyOf", "oneOf", "allOf"]) {
-      const branches = out[comb];
-      if (Array.isArray(branches)) {
-        out[comb] = branches.map((b) =>
-          b && typeof b === "object" && !Array.isArray(b)
-            ? this.walk(b as Record<string, unknown>, { ...ctx, depth: ctx.depth + 1 })
-            : b,
-        );
-      }
-    }
-
-    return out;
-  }
-}
-
-export function reverseNullToUndefined(
-  data: Record<string, unknown>,
-  options: { optionalKeys: ReadonlySet<string> },
-): Record<string, unknown> {
-  const cleaned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(data)) {
-    if (options.optionalKeys.has(k) && v === null) {
-      continue;
-    }
-    cleaned[k] = v;
-  }
-  return cleaned;
 }
 
 export function negotiateStructuredMode(options: {
@@ -276,39 +178,75 @@ export function buildProviderWirePayload(options: {
   schemaName: string;
   maxTokens: number;
   temperature?: number | null;
+  topP?: number | null;
+  seed?: number | null;
+  repetitionPenalty?: number | null;
+  textVerbosity?: "low" | "medium" | "high" | null;
   reasoningEffort?: string;
   useResponsesApi?: boolean;
+  grammar?: string | null;
+  messages?: ReadonlyArray<Record<string, unknown>> | null;
 }): Record<string, unknown> {
-  const transformer = new JsonSchemaTransformer();
-  const adaptedSchema = transformer.transform(options.schema, { provider: options.provider });
-  const safeMaxTokens = Math.max(16, options.maxTokens);
-  const payload: Record<string, unknown> = {
-    model: options.model,
-    max_output_tokens: safeMaxTokens,
-    assistant_prefill_disabled: true,
-  };
-  const low = options.model.toLowerCase();
-  const isReasoningSeries = ["gpt-5", "o1", "o3", "o4"].some((k) => low.includes(k));
-  const temp = options.temperature !== undefined ? options.temperature : 0.0;
-  if (!isReasoningSeries && temp !== null) {
-    payload["temperature"] = temp;
-  }
-  const effort = options.reasoningEffort ?? "none";
-  if (effort !== "none") {
-    payload["reasoning"] = { effort };
+  if (options.messages) {
+    const prefillErrs = lintNoAssistantPrefill(options.messages);
+    if (prefillErrs.length > 0) {
+      throw new SchemaValidationError(prefillErrs.join("; "), { violations: prefillErrs });
+    }
   }
 
+  const transformer = new JsonSchemaTransformer();
+  const adaptedSchema = transformer.transform(options.schema, { provider: options.provider });
   const useResponsesApi = options.useResponsesApi ?? true;
+  const sanProv =
+    options.provider === ProviderName.OPENAI && useResponsesApi
+      ? "openai_responses"
+      : options.provider === ProviderName.OPENAI
+        ? "openai_compat"
+        : options.provider === ProviderName.ANTHROPIC
+          ? "anthropic"
+          : options.provider === ProviderName.GEMINI
+            ? "gemini"
+            : "local";
+
+  const sanitized = sanitizeModelParameters({
+    provider: sanProv,
+    model: options.model,
+    maxTokens: options.maxTokens,
+    temperature: options.temperature !== undefined ? options.temperature : 0.0,
+    topP: options.topP ?? null,
+    seed: options.seed ?? null,
+    repetitionPenalty: options.repetitionPenalty ?? null,
+    textVerbosity: options.textVerbosity ?? null,
+    reasoningEffort: options.reasoningEffort ?? "none",
+    strictStructuredOrCode: true,
+  });
+
+  const wireParams = { ...sanitized.wire_params };
+  const verbosity = wireParams["text_verbosity"];
+  delete wireParams["text_verbosity"];
+
+  const payload: Record<string, unknown> = {
+    model: options.model,
+    ...wireParams,
+  };
+
   if (options.provider === ProviderName.OPENAI) {
     if (useResponsesApi) {
-      payload["text"] = {
-        format: {
+      const textObj: Record<string, unknown> = {};
+      if (verbosity !== undefined) textObj["verbosity"] = verbosity;
+      if (options.grammar) {
+        textObj["format"] = { type: "grammar", syntax: "lark", definition: options.grammar };
+      } else {
+        textObj["format"] = {
           type: "json_schema",
           name: options.schemaName,
           strict: true,
           schema: adaptedSchema,
-        },
-      };
+        };
+      }
+      payload["text"] = textObj;
+    } else if (options.grammar) {
+      payload["guided_grammar"] = options.grammar;
     } else {
       payload["response_format"] = {
         type: "json_schema",
@@ -318,390 +256,82 @@ export function buildProviderWirePayload(options: {
   } else if (options.provider === ProviderName.ANTHROPIC) {
     payload["output_config"] = { format: { type: "json_schema", schema: adaptedSchema } };
   } else if (options.provider === ProviderName.GEMINI) {
+    const genCfg: Record<string, unknown> = {};
+    if ("maxOutputTokens" in payload) {
+      genCfg["maxOutputTokens"] = payload["maxOutputTokens"];
+      delete payload["maxOutputTokens"];
+    }
+    if ("temperature" in payload) {
+      genCfg["temperature"] = payload["temperature"];
+      delete payload["temperature"];
+    }
+    if ("top_p" in payload) {
+      genCfg["topP"] = payload["top_p"];
+      delete payload["top_p"];
+    }
+    genCfg["responseMimeType"] = "application/json";
+    genCfg["responseSchema"] = adaptedSchema;
+    payload["generationConfig"] = genCfg;
     payload["response_mime_type"] = "application/json";
     payload["response_schema"] = adaptedSchema;
+  } else if (options.grammar) {
+    payload["guided_grammar"] = options.grammar;
   }
   return payload;
-}
-
-export function stripThinkTags(text: string): [string, string] {
-  const thoughts = text.match(THINK_BLOCK_RE) ?? [];
-  const cleaned = text.replace(THINK_BLOCK_RE, "").trim();
-  return [cleaned, thoughts.join("\n").trim()];
 }
 
 export function hasUnterminatedString(text: string): boolean {
   return hasUnterminatedJsonString(text);
 }
 
-function extractFirstJsonCandidate(text: string): string {
-  const fence = CODE_FENCE_RE.exec(text);
-  const candidate = fence ? (fence[1] ?? "").trim() : text.trim();
-  if (candidate.startsWith('"')) {
-    const leadingStr = extractBalancedJsonPrefix(candidate);
-    if (leadingStr !== null) {
-      let inner = leadingStr.slice(1, -1).trim();
-      try {
-        const parsed = strictJsonParse(leadingStr);
-        if (typeof parsed === "string") {
-          inner = parsed.trim();
-        }
-      } catch {
-        // fall back to raw inner check for repairable escapes
-      }
-      if (
-        (inner.startsWith("{") && inner.endsWith("}")) ||
-        (inner.startsWith("[") && inner.endsWith("]"))
-      ) {
-        return candidate;
-      }
-    }
-    if (candidate.endsWith('"')) {
-      return candidate;
-    }
-  }
-  for (let i = 0; i < candidate.length; i += 1) {
-    const ch = candidate[i];
-    if (ch === "{" || ch === "[") {
-      return candidate.slice(i);
-    }
-  }
-  return candidate;
-}
-
-function extractBalancedJsonPrefix(text: string): string | null {
-  const first = text[0];
-  if (first === '"') {
-    let escaped = false;
-    for (let i = 1; i < text.length; i += 1) {
-      const ch = text[i]!;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        return text.slice(0, i + 1);
-      }
-    }
-    return null;
-  }
-  if (first !== "{" && first !== "[") {
-    return null;
-  }
-  let depth = 0;
-  let inStr = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (inStr) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-    } else if (ch === "{" || ch === "[") {
-      depth += 1;
-    } else if (ch === "}" || ch === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return text.slice(0, i + 1);
-      }
-    }
-  }
-  return null;
-}
-
-function strictJsonParse(raw: string): unknown {
-  // JS JSON.parse natively rejects NaN, Infinity, and -Infinity per RFC 8259
-  return JSON.parse(raw) as unknown;
-}
-
-function rawDecodeFirstJson(raw: string): unknown {
-  const prefix = extractBalancedJsonPrefix(raw);
-  if (prefix !== null) {
-    return strictJsonParse(prefix);
-  }
-  return strictJsonParse(raw);
-}
-
 export function safeJsonParseAndRepair(
   rawText: string,
-  options: { expectedKeys?: ReadonlySet<string> | null } = {},
+  options: {
+    expectedKeys?: ReadonlySet<string> | null;
+    allowSingleQuotedLiteralFallback?: boolean;
+  } = {},
 ): [unknown, boolean, string] {
-  const [cleaned, thinking] = stripThinkTags(rawText);
-  const candidate = extractFirstJsonCandidate(cleaned);
-
-  if (hasUnterminatedString(candidate)) {
-    throw new LengthTruncatedError(
-      "Unterminated JSON string detected; refusing blind jsonrepair to prevent silent truncation.",
-      { partialText: candidate },
-    );
-  }
-
-  let val: unknown;
-  let repaired = false;
   try {
-    val = strictJsonParse(candidate);
-  } catch {
-    repaired = true;
-    try {
-      val = rawDecodeFirstJson(candidate);
-    } catch {
-      const fixed = stripTrailingCommasOutsideStrings(
-        candidate.replace(INVALID_LATEX_ESC_RE, "\\\\"),
-      );
-      try {
-        val = rawDecodeFirstJson(fixed);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new SchemaValidationError(`JSON parse failed after safe repair: ${msg}`, {
-          violations: [msg],
-        });
-      }
+    return coreSafeJsonParseAndRepair(rawText, options);
+  } catch (err) {
+    if (err instanceof TruncatedStructuredOutputError) {
+      throw new LengthTruncatedError(err.message, { partialText: err.partial_text });
     }
-  }
-
-  // Unwrap double-encoded JSON string
-  if (typeof val === "string") {
-    const inner = val.trim();
-    if (
-      (inner.startsWith("{") && inner.endsWith("}")) ||
-      (inner.startsWith("[") && inner.endsWith("]"))
-    ) {
-      if (hasUnterminatedString(inner)) {
-        throw new LengthTruncatedError("Double-encoded JSON has unterminated string.", {
-          partialText: inner,
-        });
-      }
-      try {
-        val = strictJsonParse(inner);
-        repaired = true;
-      } catch {
-        // leave as string
-      }
+    if (err instanceof StructuredContractError) {
+      throw new SchemaValidationError(err.message, { violations: err.violations });
     }
+    throw err;
   }
-
-  // Dropped-key guard
-  if (options.expectedKeys && val && typeof val === "object" && !Array.isArray(val)) {
-    const rec = val as Record<string, unknown>;
-    const missing = [...options.expectedKeys].filter((k) => !(k in rec)).sort();
-    if (missing.length > 0) {
-      throw new SchemaValidationError(
-        `Missing required keys after parse: ${JSON.stringify(missing)}`,
-        { violations: missing.map((k) => `missing:${k}`) },
-      );
-    }
-  }
-
-  return [val, repaired, thinking];
-}
-
-export function rejectBoolAsNumber(
-  data: Record<string, unknown>,
-  options: { numericFields: ReadonlySet<string> },
-): string[] {
-  const violations: string[] = [];
-  for (const key of options.numericFields) {
-    if (key in data && typeof data[key] === "boolean") {
-      violations.push(
-        `Field '${key}' got boolean ${String(data[key])} where numeric value is required.`,
-      );
-    }
-  }
-  return violations;
-}
-
-export interface TypedSchemaContract<T extends Record<string, unknown>> {
-  readonly name: string;
-  readonly zodSchema: ZodType<T>;
-  readonly jsonSchema: Record<string, unknown>;
-  readonly strictNumericFields?: ReadonlySet<string>;
-}
-
-export function isOptionalSchema(schema: Record<string, unknown>): boolean {
-  if (schema["nullable"] === true) {
-    return true;
-  }
-  const t = schema["type"];
-  if (Array.isArray(t) && t.includes("null")) {
-    return true;
-  }
-  for (const comb of ["anyOf", "oneOf"]) {
-    const branches = schema[comb];
-    if (
-      Array.isArray(branches) &&
-      branches.some(
-        (b) => b && typeof b === "object" && (b as Record<string, unknown>)["type"] === "null",
-      )
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function validateTypedPayload<T extends Record<string, unknown>>(
   data: unknown,
   contract: TypedSchemaContract<T>,
 ): T {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    throw new SchemaValidationError(
-      `Expected JSON object for ${contract.name}, got ${typeof data}`,
-      { violations: ["top_level_not_object"] },
-    );
-  }
-  const rec = data as Record<string, unknown>;
-
-  // Auto-detect numeric fields from JSON schema (including nullable anyOf/oneOf unions, excluding boolean unions) + explicit strictNumericFields
-  const numericFields = new Set<string>(contract.strictNumericFields ?? []);
-  const props = contract.jsonSchema["properties"];
-  const branchAllowsType = (b: unknown, target: string): boolean => {
-    if (!b || typeof b !== "object") return false;
-    const bt = (b as Record<string, unknown>)["type"];
-    if (bt === target) return true;
-    if (Array.isArray(bt)) return bt.includes(target);
-    return false;
-  };
-  if (props && typeof props === "object" && !Array.isArray(props)) {
-    for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
-      if (v && typeof v === "object") {
-        const propObj = v as Record<string, unknown>;
-        const t = propObj["type"];
-        if (t === "integer" || t === "number") {
-          numericFields.add(k);
-        } else if (
-          Array.isArray(t) &&
-          (t.includes("integer") || t.includes("number")) &&
-          !t.includes("boolean")
-        ) {
-          numericFields.add(k);
-        } else {
-          let hasNumericBranch = false;
-          let hasBooleanBranch = false;
-          for (const comb of ["anyOf", "oneOf"]) {
-            const branches = propObj[comb];
-            if (Array.isArray(branches)) {
-              for (const b of branches) {
-                if (branchAllowsType(b, "integer") || branchAllowsType(b, "number")) {
-                  hasNumericBranch = true;
-                }
-                if (branchAllowsType(b, "boolean")) {
-                  hasBooleanBranch = true;
-                }
-              }
-            }
-          }
-          if (hasNumericBranch && !hasBooleanBranch) {
-            numericFields.add(k);
-          }
-        }
-      }
+  try {
+    return coreValidateTypedPayload(data, contract);
+  } catch (err) {
+    if (err instanceof StructuredContractError) {
+      throw new SchemaValidationError(err.message, { violations: err.violations });
     }
+    throw err;
   }
-  if (numericFields.size > 0) {
-    const boolErrs = rejectBoolAsNumber(rec, { numericFields });
-    if (boolErrs.length > 0) {
-      throw new SchemaValidationError(boolErrs.join("; "), { violations: boolErrs });
-    }
-  }
-
-  const parsed = contract.zodSchema.safeParse(rec);
-  if (!parsed.success) {
-    const errs = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`);
-    throw new SchemaValidationError(`Zod validation failed: ${errs.join("; ")}`, {
-      violations: errs,
-    });
-  }
-  return parsed.data;
 }
 
-export function normalizeToolArguments(rawArgs: unknown): Record<string, unknown> {
-  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-    return { ...(rawArgs as Record<string, unknown>) };
-  }
-  if (typeof rawArgs === "string") {
-    const [parsed] = safeJsonParseAndRepair(rawArgs);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new SchemaValidationError("Normalized tool arguments must be a JSON object");
+export function normalizeToolArguments(
+  rawArgs: unknown,
+  options: { allowSingleQuotedLiteralFallback?: boolean } = {},
+): Record<string, unknown> {
+  try {
+    return coreNormalizeToolArguments(rawArgs, options);
+  } catch (err) {
+    if (err instanceof TruncatedStructuredOutputError) {
+      throw new LengthTruncatedError(err.message, { partialText: err.partial_text });
     }
-    return parsed as Record<string, unknown>;
-  }
-  throw new SchemaValidationError(`Unsupported tool_arguments type: ${typeof rawArgs}`);
-}
-
-export class SchemaFlowPostGuards {
-  public readonly valid_ids: ReadonlySet<string> | null;
-  public readonly id_field: string | null;
-  public readonly arithmetic_check: ((payload: Record<string, unknown>) => string | null) | null;
-  public readonly state_sequence_check:
-    | ((payload: Record<string, unknown>) => string | null)
-    | null;
-  public readonly source_corpus: string | null;
-  public readonly evidence_field: string | null;
-
-  public constructor(
-    options: {
-      validIds?: ReadonlySet<string> | null;
-      idField?: string | null;
-      arithmeticCheck?: ((payload: Record<string, unknown>) => string | null) | null;
-      stateSequenceCheck?: ((payload: Record<string, unknown>) => string | null) | null;
-      sourceCorpus?: string | null;
-      evidenceField?: string | null;
-    } = {},
-  ) {
-    this.valid_ids = options.validIds ?? null;
-    this.id_field = options.idField ?? null;
-    this.arithmetic_check = options.arithmeticCheck ?? null;
-    this.state_sequence_check = options.stateSequenceCheck ?? null;
-    this.source_corpus = options.sourceCorpus ?? null;
-    this.evidence_field = options.evidenceField ?? null;
-  }
-
-  public check(payload: Record<string, unknown>): string[] {
-    const violations: string[] = [];
-    if (this.valid_ids && this.id_field) {
-      const val = payload[this.id_field];
-      if (val !== undefined && val !== null && !this.valid_ids.has(String(val))) {
-        violations.push(
-          `EXISTENCE_404: '${this.id_field}'=${JSON.stringify(val)} not found in authoritative registry.`,
-        );
-      }
+    if (err instanceof StructuredContractError) {
+      throw new SchemaValidationError(err.message, { violations: err.violations });
     }
-    if (this.arithmetic_check) {
-      const err = this.arithmetic_check(payload);
-      if (err !== null) {
-        violations.push(`ARITHMETIC_MISMATCH: ${err}`);
-      }
-    }
-    if (this.state_sequence_check) {
-      const err = this.state_sequence_check(payload);
-      if (err !== null) {
-        violations.push(`STATE_SEQUENCE_INVALID: ${err}`);
-      }
-    }
-    if (this.source_corpus !== null && this.evidence_field !== null) {
-      const ev = payload[this.evidence_field];
-      if (typeof ev === "string" && ev.trim() && !this.source_corpus.includes(ev.trim())) {
-        violations.push(
-          `UNGROUNDED_QUOTE: '${this.evidence_field}' not verbatim in source document.`,
-        );
-      } else if (Array.isArray(ev)) {
-        for (let idx = 0; idx < ev.length; idx += 1) {
-          const quote = ev[idx];
-          if (typeof quote === "string" && quote.trim() && !this.source_corpus.includes(quote.trim())) {
-            violations.push(`UNGROUNDED_QUOTE[${idx}]: quote not verbatim in source document.`);
-          }
-        }
-      }
-    }
-    return violations;
+    throw err;
   }
 }
 
@@ -712,6 +342,16 @@ export interface StructuredCallResult<T extends Record<string, unknown>> {
   readonly repairs_used: number;
   readonly thinking_trace: string;
   readonly post_guard_ok: boolean;
+}
+
+export interface SelfConsistencyStructuredResult<T extends Record<string, unknown>> {
+  readonly winner: T;
+  readonly agreement_ratio: number;
+  readonly valid_samples: number;
+  readonly total_samples: number;
+  readonly api_calls_used: number;
+  readonly shared_prefill_used: boolean;
+  readonly candidates: readonly T[];
 }
 
 export class StructuredOutputPipeline {
@@ -735,16 +375,28 @@ export class StructuredOutputPipeline {
     userPrompt: string;
     contract: TypedSchemaContract<T>;
     reasoningEffort?: string;
+    textVerbosity?: "low" | "medium" | "high" | null;
+    repetitionPenalty?: number | null;
     serviceTier?: ServiceTier;
     maxTokens?: number;
     postGuards?: SchemaFlowPostGuards | null;
     enforceEvidenceFirst?: boolean;
+    recursiveFieldOrder?: boolean;
+    enforceStrictSchemaLint?: boolean;
+    enforceAbstentionSchema?: boolean;
     providerOptions?: Record<string, unknown> | null;
+    allowSingleQuotedLiteralFallback?: boolean | null;
     tenantId?: string;
   }): Promise<StructuredCallResult<T>> {
+    if (options.repetitionPenalty != null && options.repetitionPenalty > 1.05) {
+      throw new SchemaValidationError(
+        `High repetition_penalty=${options.repetitionPenalty} (>1.05) is forbidden for strict structured JSON output.`,
+        { violations: [`high_repetition_penalty:${options.repetitionPenalty}`] },
+      );
+    }
     const rawSchema = options.contract.jsonSchema;
     if (options.enforceEvidenceFirst) {
-      const orderIssues = validateFieldOrdering(rawSchema);
+      const orderIssues = validateFieldOrdering(rawSchema, { recursive: options.recursiveFieldOrder });
       if (orderIssues.length > 0) {
         throw new SchemaValidationError(orderIssues.join("; "), { violations: orderIssues });
       }
@@ -752,13 +404,35 @@ export class StructuredOutputPipeline {
 
     const transformer = new JsonSchemaTransformer();
     const adapted = transformer.transform(rawSchema, { provider: options.provider });
+    if (options.enforceStrictSchemaLint && options.provider !== ProviderName.GEMINI) {
+      const lintIssues = lintStrictSchema(adapted);
+      if (lintIssues.length > 0) {
+        throw new SchemaValidationError(lintIssues.join("; "), { violations: lintIssues });
+      }
+    }
+    if (options.enforceAbstentionSchema) {
+      const absIssues = lintAbstentionCapableSchema(adapted);
+      if (absIssues.length > 0) {
+        throw new SchemaValidationError(absIssues.join("; "), { violations: absIssues });
+      }
+    }
     const effort = options.reasoningEffort ?? "none";
     const mode = negotiateStructuredMode({
       provider: options.provider,
       model: options.model,
       reasoningEnabled: effort !== "none",
     });
+    const enableLiteralFallback =
+      options.allowSingleQuotedLiteralFallback !== undefined &&
+      options.allowSingleQuotedLiteralFallback !== null
+        ? options.allowSingleQuotedLiteralFallback
+        : mode === "prompted_repair";
     const safeOpts = toolFreeSettings(options.providerOptions);
+    if (options.textVerbosity != null) safeOpts["text_verbosity"] = options.textVerbosity;
+    if (options.repetitionPenalty != null) safeOpts["repetition_penalty"] = options.repetitionPenalty;
+
+    const caps = resolveModelCapabilities(options.provider, options.model);
+    const effTemp = caps.supports_temperature ? 0.0 : null;
 
     let curUserPrompt = options.userPrompt;
     let curMaxTokens = Math.max(16, options.maxTokens ?? 512);
@@ -767,9 +441,6 @@ export class StructuredOutputPipeline {
     let lastViolations: readonly string[] = [];
 
     for (;;) {
-      const isReasoning = ["gpt-5", "o1", "o3", "o4"].some((k) =>
-        options.model.toLowerCase().includes(k),
-      );
       const resp = await this.gateway.invoke({
         provider: options.provider,
         model: options.model,
@@ -778,7 +449,7 @@ export class StructuredOutputPipeline {
         jsonSchema: adapted,
         schemaName: options.contract.name,
         strictSchema: mode === "native_strict",
-        temperature: isReasoning ? null : 0.0,
+        temperature: effTemp,
         maxTokens: curMaxTokens,
         reasoningEffort: mode === "no_think" ? "none" : effort,
         serviceTier: options.serviceTier ?? ServiceTier.STANDARD,
@@ -813,9 +484,13 @@ export class StructuredOutputPipeline {
         let rawObj: unknown;
         let thinking = "";
         if (resp.tool_arguments !== null && resp.tool_arguments !== undefined) {
-          rawObj = normalizeToolArguments(resp.tool_arguments);
+          rawObj = normalizeToolArguments(resp.tool_arguments, {
+            allowSingleQuotedLiteralFallback: enableLiteralFallback,
+          });
         } else {
-          const [obj, , think] = safeJsonParseAndRepair(resp.text);
+          const [obj, , think] = safeJsonParseAndRepair(resp.text, {
+            allowSingleQuotedLiteralFallback: enableLiteralFallback,
+          });
           rawObj = obj;
           thinking = think;
         }
@@ -863,6 +538,265 @@ export class StructuredOutputPipeline {
       }
     }
   }
+
+  public async extractWithGrammar(options: {
+    provider: ProviderName;
+    model: string;
+    systemPrompt: string;
+    userPrompt: string;
+    grammar: string;
+    grammarMode?: "lark_cfg" | "guided_grammar";
+    textVerbosity?: "low" | "medium" | "high" | null;
+    repetitionPenalty?: number | null;
+    reasoningEffort?: string;
+    serviceTier?: ServiceTier;
+    maxTokens?: number;
+    validator?: ((output: string) => string | null) | null;
+    providerOptions?: Record<string, unknown> | null;
+    tenantId?: string;
+  }): Promise<readonly [string, RawModelResponse]> {
+    if (!options.grammar.trim()) {
+      throw new SchemaValidationError("Grammar definition must be non-empty.", {
+        violations: ["empty_grammar"],
+      });
+    }
+    if (options.repetitionPenalty != null && options.repetitionPenalty > 1.05) {
+      throw new SchemaValidationError(
+        `High repetition_penalty=${options.repetitionPenalty} (>1.05) is forbidden under grammar-constrained generation.`,
+        { violations: [`high_repetition_penalty:${options.repetitionPenalty}`] },
+      );
+    }
+    const safeOpts = toolFreeSettings(options.providerOptions);
+    safeOpts["grammar"] = options.grammar;
+    safeOpts["grammar_mode"] = options.grammarMode ?? "lark_cfg";
+    if (options.textVerbosity !== undefined && options.textVerbosity !== null) {
+      safeOpts["text_verbosity"] = options.textVerbosity;
+    } else if (options.textVerbosity === undefined) {
+      safeOpts["text_verbosity"] = "low";
+    }
+    if (options.repetitionPenalty != null) safeOpts["repetition_penalty"] = options.repetitionPenalty;
+
+    const caps = resolveModelCapabilities(options.provider, options.model);
+    const effTemp = caps.supports_temperature ? 0.0 : null;
+    let curPrompt = options.userPrompt;
+    let curMaxTokens = Math.max(16, options.maxTokens ?? 512);
+    let repairsUsed = 0;
+    let lengthEscalations = 0;
+
+    for (;;) {
+      const resp = await this.gateway.invoke({
+        provider: options.provider,
+        model: options.model,
+        systemPrompt: options.systemPrompt,
+        userPrompt: curPrompt,
+        jsonSchema: null,
+        strictSchema: false,
+        temperature: effTemp,
+        maxTokens: curMaxTokens,
+        reasoningEffort: options.reasoningEffort ?? "none",
+        serviceTier: options.serviceTier ?? ServiceTier.STANDARD,
+        providerOptions: safeOpts,
+        toolFree: true,
+        tenantId: options.tenantId,
+      });
+      if (
+        resp.stop_reason === StopReason.REFUSAL ||
+        resp.stop_reason === StopReason.CONTENT_FILTER
+      ) {
+        throw new ModelRefusalError(
+          `Model refused grammar request (${resp.stop_reason}): ${resp.text.slice(0, 200)}`,
+          { refusalReason: resp.stop_reason },
+        );
+      }
+      if (resp.stop_reason === StopReason.LENGTH) {
+        if (lengthEscalations < this.max_length_escalations) {
+          lengthEscalations += 1;
+          curMaxTokens = Math.min(curMaxTokens * 2, 16_384);
+          continue;
+        }
+        throw new LengthTruncatedError(
+          `Grammar-constrained output truncated at max_tokens=${curMaxTokens}.`,
+          { partialText: resp.text },
+        );
+      }
+      const visible = stripThinkAndHarmonyChannels(resp.text).visible_text.trim();
+      const err = options.validator ? options.validator(visible) : null;
+      if (err === null) {
+        return [visible, resp] as const;
+      }
+      if (repairsUsed >= this.max_repair_retries) {
+        throw new SchemaValidationError(`Grammar output failed validator: ${err}`, {
+          violations: [err],
+        });
+      }
+      repairsUsed += 1;
+      curPrompt = `${options.userPrompt}\n\n[VIOLATION] ${err} | [FIX] Emit strictly valid output matching the grammar.`;
+    }
+  }
+
+  public async extractSelfConsistent<T extends Record<string, unknown>>(options: {
+    provider: ProviderName;
+    model: string;
+    systemPrompt: string;
+    userPrompt: string;
+    contract: TypedSchemaContract<T>;
+    n?: number;
+    temperature?: number;
+    textVerbosity?: "low" | "medium" | "high" | null;
+    reasoningEffort?: string;
+    serviceTier?: ServiceTier;
+    maxTokens?: number;
+    postGuards?: SchemaFlowPostGuards | null;
+    enforceEvidenceFirst?: boolean;
+    providerOptions?: Record<string, unknown> | null;
+    tenantId?: string;
+  }): Promise<SelfConsistencyStructuredResult<T>> {
+    const n = options.n ?? 3;
+    const temperature = options.temperature ?? 0.7;
+    if (temperature <= 0.0) {
+      throw new TerminalBusinessError(
+        "Self-consistency structured voting requires temperature > 0.0 (recommended 0.6~0.8).",
+        { errorCode: "ZERO_TEMP_VOTING_FORBIDDEN" },
+      );
+    }
+    if (n < 2 || n > 16) {
+      throw new TerminalBusinessError(
+        `Self-consistency voting requires 2 <= n <= 16 (got ${n}).`,
+        { errorCode: "INVALID_VOTE_N" },
+      );
+    }
+    const rawSchema = options.contract.jsonSchema;
+    if (options.enforceEvidenceFirst) {
+      const orderIssues = validateFieldOrdering(rawSchema);
+      if (orderIssues.length > 0) {
+        throw new SchemaValidationError(orderIssues.join("; "), { violations: orderIssues });
+      }
+    }
+    const adapted = new JsonSchemaTransformer().transform(rawSchema, { provider: options.provider });
+    const effort = options.reasoningEffort ?? "none";
+    const mode = negotiateStructuredMode({
+      provider: options.provider,
+      model: options.model,
+      reasoningEnabled: effort !== "none",
+    });
+    const safeOpts = toolFreeSettings(options.providerOptions);
+    safeOpts["n"] = n;
+    safeOpts["text_verbosity"] = options.textVerbosity !== undefined ? options.textVerbosity : "low";
+
+    const firstResp = await this.gateway.invoke({
+      provider: options.provider,
+      model: options.model,
+      systemPrompt: options.systemPrompt,
+      userPrompt: options.userPrompt,
+      jsonSchema: adapted,
+      schemaName: options.contract.name,
+      strictSchema: mode === "native_strict",
+      temperature,
+      maxTokens: Math.max(16, options.maxTokens ?? 512),
+      reasoningEffort: mode === "no_think" ? "none" : effort,
+      serviceTier: options.serviceTier ?? ServiceTier.STANDARD,
+      providerOptions: safeOpts,
+      toolFree: true,
+      tenantId: options.tenantId,
+    });
+    if (
+      firstResp.stop_reason === StopReason.REFUSAL ||
+      firstResp.stop_reason === StopReason.CONTENT_FILTER
+    ) {
+      throw new ModelRefusalError(
+        `Model refused self-consistency request (${firstResp.stop_reason}).`,
+        { refusalReason: firstResp.stop_reason },
+      );
+    }
+
+    let rawTexts: string[];
+    let apiCallsUsed = 1;
+    let sharedPrefillUsed = false;
+    const cands = firstResp.candidate_texts ?? [];
+    if (cands.length >= 2) {
+      rawTexts = cands.slice(0, n);
+      sharedPrefillUsed = true;
+    } else {
+      rawTexts = [firstResp.text];
+      const singleOpts = { ...safeOpts };
+      delete singleOpts["n"];
+      const extras = await Promise.all(
+        Array.from({ length: n - 1 }, () =>
+          this.gateway.invoke({
+            provider: options.provider,
+            model: options.model,
+            systemPrompt: options.systemPrompt,
+            userPrompt: options.userPrompt,
+            jsonSchema: adapted,
+            schemaName: options.contract.name,
+            strictSchema: mode === "native_strict",
+            temperature,
+            maxTokens: Math.max(16, options.maxTokens ?? 512),
+            reasoningEffort: mode === "no_think" ? "none" : effort,
+            serviceTier: options.serviceTier ?? ServiceTier.STANDARD,
+            providerOptions: singleOpts,
+            toolFree: true,
+            tenantId: options.tenantId,
+          }),
+        ),
+      );
+      apiCallsUsed += extras.length;
+      for (const ex of extras) {
+        if (
+          ex.stop_reason !== StopReason.REFUSAL &&
+          ex.stop_reason !== StopReason.CONTENT_FILTER &&
+          ex.stop_reason !== StopReason.LENGTH
+        ) {
+          rawTexts.push(ex.text);
+        }
+      }
+    }
+
+    const parsedModels: T[] = [];
+    const canonicalMap = new Map<string, T>();
+    const counts = new Map<string, number>();
+    for (const rawTxt of rawTexts) {
+      try {
+        const [obj] = safeJsonParseAndRepair(rawTxt, {
+          allowSingleQuotedLiteralFallback: mode === "prompted_repair",
+        });
+        const modelObj = validateTypedPayload(obj, options.contract);
+        if (options.postGuards && options.postGuards.check(modelObj).length > 0) {
+          continue;
+        }
+        const sortedKeys = Object.keys(modelObj).sort();
+        const canon = JSON.stringify(modelObj, sortedKeys);
+        parsedModels.push(modelObj);
+        if (!canonicalMap.has(canon)) canonicalMap.set(canon, modelObj);
+        counts.set(canon, (counts.get(canon) ?? 0) + 1);
+      } catch {
+        continue;
+      }
+    }
+    if (parsedModels.length === 0) {
+      throw new SchemaValidationError(
+        `All ${rawTexts.length} self-consistency samples failed schema/post-guard validation.`,
+        { violations: ["all_samples_invalid"] },
+      );
+    }
+    let winCanon = "";
+    let winCount = -1;
+    for (const [k, cnt] of counts.entries()) {
+      if (cnt > winCount) {
+        winCount = cnt;
+        winCanon = k;
+      }
+    }
+    return Object.freeze({
+      winner: canonicalMap.get(winCanon)!,
+      agreement_ratio: Number((winCount / parsedModels.length).toFixed(4)),
+      valid_samples: parsedModels.length,
+      total_samples: rawTexts.length,
+      api_calls_used: apiCallsUsed,
+      shared_prefill_used: sharedPrefillUsed,
+      candidates: Object.freeze(parsedModels),
+    });
+  }
 }
 
 export async function* parseJsonlStream<T extends Record<string, unknown>>(
@@ -884,15 +818,6 @@ export async function* parseJsonlStream<T extends Record<string, unknown>>(
       yield [lineNo, null, err instanceof Error ? err.message : String(err)];
     }
   }
-}
-
-export function safeExtractNonFalsy<T = unknown>(
-  payload: Record<string, unknown>,
-  key: string,
-  defaultValue: T,
-): T {
-  const val = payload[key];
-  return val !== undefined && val !== null ? (val as T) : defaultValue;
 }
 
 export function isFiniteScore(value: unknown): boolean {

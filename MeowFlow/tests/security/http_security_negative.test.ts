@@ -9,8 +9,8 @@ import {
   OAuthResourceConfig,
   PolicyDeniedError,
   WorkflowBlockedError,
-  createApp,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("HTTP security negative tests", () => {
   it("blocks untrusted Host, anonymous runs, wrong RFC 8707 audience, and unauthorized kill-switch", async () => {

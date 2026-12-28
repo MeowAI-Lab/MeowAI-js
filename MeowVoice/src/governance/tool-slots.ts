@@ -140,10 +140,16 @@ export class ConcurrentToolSlotPool {
   public readonly floor = new DeliveryFloor();
   public readonly emitted_fillers: string[] = [];
   private readonly _max_emitted_fillers = 2_000;
+  private readonly _max_cache_entries: number;
+  private readonly _revision_cache = new Map<string, Record<string, unknown>>();
+  private _cache_hits = 0;
 
-  public constructor(options: { max_concurrency?: number; filler_delay_ms?: number } = {}) {
+  public constructor(
+    options: { max_concurrency?: number; filler_delay_ms?: number; max_cache_entries?: number } = {},
+  ) {
     this.max_concurrency = Math.max(1, options.max_concurrency ?? 4);
     this.filler_delay_ms = options.filler_delay_ms ?? 1200;
+    this._max_cache_entries = Math.max(16, options.max_cache_entries ?? 256);
     this._semaphore = new AsyncSemaphore(this.max_concurrency);
   }
 
@@ -187,7 +193,7 @@ export class ConcurrentToolSlotPool {
     return true;
   }
 
-  /** Run tool asynchronously; emit filler if duration exceeds `filler_delay_ms`. */
+  /** Run tool asynchronously with optional per-revision cache & filler trigger. */
   public async runWithFiller(input: {
     tool_call_id: string;
     tool_name: string;
@@ -195,7 +201,31 @@ export class ConcurrentToolSlotPool {
     taskFn: () => Promise<Record<string, unknown>>;
     filler_text?: string;
     on_filler?: ((text: string) => Promise<void>) | null;
+    revision?: number | null;
+    cache_key?: string | null;
   }): Promise<[boolean, ToolDeliveryItem]> {
+    const fullCacheKey =
+      input.revision != null && input.cache_key != null
+        ? `${input.tool_name}::${input.revision}::${input.cache_key}`
+        : null;
+    if (fullCacheKey && this._revision_cache.has(fullCacheKey)) {
+      this._cache_hits += 1;
+      const cached: Record<string, unknown> = {
+        ...this._revision_cache.get(fullCacheKey)!,
+        _cache_hit: true,
+      };
+      const summary = String(
+        cached["summary"] || cached["answer"] || `工具 ${input.tool_name} 已命中缓存`,
+      );
+      return this.floor.submitResult({
+        tool_call_id: input.tool_call_id,
+        tool_name: input.tool_name,
+        priority: input.priority,
+        spoken_summary: summary,
+        raw_result: cached,
+      });
+    }
+
     const fillerText = input.filler_text ?? "正在为您后台核对系统数据，请稍候两秒。";
     await this.acquire(input.tool_call_id);
 
@@ -235,6 +265,14 @@ export class ConcurrentToolSlotPool {
         result = first.res;
       }
 
+      if (fullCacheKey && !result["stale_discarded"]) {
+        if (this._revision_cache.size >= this._max_cache_entries) {
+          const oldest = this._revision_cache.keys().next().value;
+          if (oldest !== undefined) this._revision_cache.delete(oldest);
+        }
+        this._revision_cache.set(fullCacheKey, { ...result });
+      }
+
       const summary = String(
         result["summary"] || result["answer"] || `工具 ${input.tool_name} 已完成`,
       );
@@ -251,6 +289,10 @@ export class ConcurrentToolSlotPool {
       }
       this.release(input.tool_call_id);
     }
+  }
+
+  public get cache_hits(): number {
+    return this._cache_hits;
   }
 
   public get active_count(): number {

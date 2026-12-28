@@ -8,7 +8,14 @@
  * - Explicit env selector (`MEOWGATE_BATCH_PROVIDER_MODE=scripted|http`, default `scripted`).
  */
 
-import { MeowGateError, TerminalBusinessError, TransientInfraError } from "../../domain/errors.js";
+import { safeJsonParseAndRepair, validateUrlSsrfAsync } from "@meowai/core";
+
+import {
+  MeowGateError,
+  PolicyDeniedError,
+  TerminalBusinessError,
+  TransientInfraError,
+} from "../../domain/errors.js";
 import {
   type BatchItemRequest,
   type BatchItemResult,
@@ -22,6 +29,27 @@ import type { ProviderBatchProtocol } from "../../domain/protocols.js";
 import { ScriptedBatchProvider } from "../../testing/scripted.js";
 
 export type BatchFetchLike = typeof fetch;
+
+export const PROVIDER_BATCH_LIMITS: Readonly<Record<string, readonly [number, number]>> =
+  Object.freeze({
+    [ProviderName.OPENAI]: [50_000, 200 * 1024 * 1024] as const,
+    [ProviderName.ANTHROPIC]: [100_000, 256 * 1024 * 1024] as const,
+    [ProviderName.GEMINI]: [10_000, 20 * 1024 * 1024] as const,
+  });
+
+function parseBatchItemJson(content: string): Record<string, unknown> {
+  try {
+    const [parsed] = safeJsonParseAndRepair(content, {
+      allowSingleQuotedLiteralFallback: false,
+    });
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { text: content, parsed };
+  } catch {
+    return { text: content };
+  }
+}
 
 const MAX_REMOTE_BATCH_IDS = 10_000;
 
@@ -78,12 +106,132 @@ function isReasoningSeriesModel(model: string): boolean {
   return /(?:^|[-/])o[134](?:$|-)/.test(low) || low.includes("gpt-5");
 }
 
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "::1" ||
+    host === "::" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host === "0:0:0:0:0:0:0:0"
+  ) {
+    return true;
+  }
+  // IPv6 private/link-local/mapped ranges
+  if (host.includes(":")) {
+    if (
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe8") ||
+      host.startsWith("fe9") ||
+      host.startsWith("fea") ||
+      host.startsWith("feb")
+    ) {
+      return true;
+    }
+    if (host.startsWith("::ffff:")) {
+      const mapped = host.slice("::ffff:".length);
+      if (isPrivateOrLocalHostname(mapped)) return true;
+    }
+    return false;
+  }
+  // IPv4 literal check
+  const parts = host.split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const octets = parts.map((p) => Number.parseInt(p, 10));
+    if (octets.some((o) => o < 0 || o > 255)) return true;
+    const [a, b] = octets as [number, number, number, number];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+export function validateBatchBaseUrl(
+  rawUrl: string,
+  options: { allowInsecureHttp?: boolean; enforceSsrfGuard?: boolean } = {},
+): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new PolicyDeniedError(`Invalid batch provider baseUrl: '${rawUrl}'.`, {
+      ruleId: "INVALID_BATCH_BASE_URL",
+    });
+  }
+  if (parsed.username || parsed.password) {
+    throw new PolicyDeniedError("Batch provider baseUrl must not embed userinfo credentials.", {
+      ruleId: "BATCH_BASE_URL_USERINFO_FORBIDDEN",
+    });
+  }
+  const allowInsecure = options.allowInsecureHttp ?? false;
+  if (parsed.protocol !== "https:" && !(allowInsecure && parsed.protocol === "http:")) {
+    throw new PolicyDeniedError(
+      `Batch provider baseUrl must use https: (got '${parsed.protocol}').`,
+      { ruleId: "BATCH_BASE_URL_HTTPS_REQUIRED" },
+    );
+  }
+  const enforceSsrf = options.enforceSsrfGuard ?? true;
+  if (enforceSsrf && isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new PolicyDeniedError(
+      `Batch provider baseUrl targets private/local host '${parsed.hostname}' (SSRF blocked).`,
+      { ruleId: "BATCH_BASE_URL_SSRF_BLOCKED" },
+    );
+  }
+  return rawUrl.replace(/\/+$/, "");
+}
+
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
+
+function hasControlChar(str: string): boolean {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function assertSafePathSegment(seg: string, label = "path segment"): string {
+  if (
+    !seg ||
+    seg === "." ||
+    seg === ".." ||
+    seg.includes("/") ||
+    seg.includes("\\") ||
+    hasControlChar(seg) ||
+    ENCODED_TRAVERSAL_RE.test(seg)
+  ) {
+    throw new PolicyDeniedError(`Unsafe ${label} rejected (path traversal blocked): '${seg}'.`, {
+      ruleId: "BATCH_PATH_TRAVERSAL_BLOCKED",
+    });
+  }
+  return seg;
+}
+
+function encodeSinglePathSegment(seg: string, label = "path segment"): string {
+  return encodeURIComponent(assertSafePathSegment(seg, label));
+}
+
 function encodePathSegments(pathStr: string): string {
-  return pathStr
-    .split("/")
-    .filter((seg) => seg.length > 0)
-    .map((seg) => encodeURIComponent(seg))
-    .join("/");
+  if (!pathStr || hasControlChar(pathStr) || pathStr.includes("\\")) {
+    throw new PolicyDeniedError(`Unsafe batch path rejected: '${pathStr}'.`, {
+      ruleId: "BATCH_PATH_TRAVERSAL_BLOCKED",
+    });
+  }
+  const segments = pathStr.split("/").filter((seg) => seg.length > 0);
+  if (segments.length === 0) {
+    throw new PolicyDeniedError("Empty batch path rejected.", {
+      ruleId: "BATCH_PATH_TRAVERSAL_BLOCKED",
+    });
+  }
+  return segments.map((seg) => encodeSinglePathSegment(seg, "path segment")).join("/");
 }
 
 async function raiseForHttpError(provider: string, resp: Response): Promise<void> {
@@ -134,7 +282,11 @@ async function fetchJsonNoRedirect(
   url: string,
   init: RequestInit,
   timeoutSeconds: number,
+  enforceSsrfGuard = true,
 ): Promise<Record<string, unknown>> {
+  if (enforceSsrfGuard && fetchImpl === fetch) {
+    await validateUrlSsrfAsync(url);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
   try {
@@ -161,7 +313,11 @@ async function fetchTextNoRedirect(
   url: string,
   init: RequestInit,
   timeoutSeconds: number,
+  enforceSsrfGuard = true,
 ): Promise<string> {
+  if (enforceSsrfGuard && fetchImpl === fetch) {
+    await validateUrlSsrfAsync(url);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
   try {
@@ -188,7 +344,11 @@ async function fetchVoidNoRedirect(
   url: string,
   init: RequestInit,
   timeoutSeconds: number,
+  enforceSsrfGuard = true,
 ): Promise<void> {
+  if (enforceSsrfGuard && fetchImpl === fetch) {
+    await validateUrlSsrfAsync(url);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutSeconds * 1000));
   try {
@@ -215,6 +375,7 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
   private readonly baseUrl: string;
   private readonly timeoutSeconds: number;
   private readonly fetchImpl: BatchFetchLike;
+  private readonly enforceSsrfGuard: boolean;
   private readonly remoteIds = new Map<string, string>();
 
   public constructor(options: {
@@ -222,9 +383,15 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     baseUrl?: string;
     timeoutSeconds?: number;
     fetchImpl?: BatchFetchLike;
+    enforceSsrfGuard?: boolean;
+    allowInsecureHttp?: boolean;
   }) {
     this.apiKey = options.apiKey;
-    this.baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.enforceSsrfGuard = options.enforceSsrfGuard ?? true;
+    this.baseUrl = validateBatchBaseUrl(options.baseUrl ?? "https://api.openai.com/v1", {
+      enforceSsrfGuard: this.enforceSsrfGuard,
+      allowInsecureHttp: options.allowInsecureHttp ?? false,
+    });
     this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
@@ -333,9 +500,10 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "openai",
-      `${this.baseUrl}/batches/${encodeURIComponent(remoteId)}`,
+      `${this.baseUrl}/batches/${encodeSinglePathSegment(remoteId, "remote_batch_id")}`,
       { method: "GET", headers: this.authHeaders() },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
@@ -368,9 +536,25 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     options: { forceError?: boolean } = {},
   ): BatchItemResult[] {
     const parsedResults: BatchItemResult[] = [];
-    for (const line of rawText.split(/\r?\n/)) {
+    const lines = rawText.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx]!;
       if (!line.trim()) continue;
-      const row = JSON.parse(line) as Record<string, unknown>;
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(line) as Record<string, unknown>;
+      } catch (parseErr) {
+        parsedResults.push(
+          createBatchItemResult({
+            item_id: `malformed_line_${idx}`,
+            ok: false,
+            error_code: "MALFORMED_BATCH_JSONL",
+            error_message: parseErr instanceof Error ? parseErr.message : String(parseErr),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const itemId = String(row["custom_id"] ?? "");
       const err = row["error"] as Record<string, unknown> | null | undefined;
       if (err && Object.keys(err).length > 0) {
@@ -407,18 +591,48 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       const choices = Array.isArray(body["choices"])
         ? (body["choices"] as Array<Record<string, unknown>>)
         : [];
-      const firstMsg = (choices[0]?.["message"] as Record<string, unknown> | undefined) ?? {};
-      const content = String(firstMsg["content"] ?? "");
-      let parsed: Record<string, unknown>;
-      try {
-        const maybe = JSON.parse(content) as unknown;
-        parsed =
-          maybe && typeof maybe === "object" && !Array.isArray(maybe)
-            ? (maybe as Record<string, unknown>)
-            : { text: content };
-      } catch {
-        parsed = { text: content };
+      if (choices.length === 0) {
+        parsedResults.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "EMPTY_CHOICES",
+            error_message: "OpenAI batch item returned empty choices array.",
+            dlq: true,
+          }),
+        );
+        continue;
       }
+      const firstChoice = choices[0]!;
+      const firstMsg = (firstChoice["message"] as Record<string, unknown> | undefined) ?? {};
+      const refusal = typeof firstMsg["refusal"] === "string" ? firstMsg["refusal"].trim() : "";
+      const finishReason = String(firstChoice["finish_reason"] ?? "").toLowerCase();
+      if (refusal || finishReason === "content_filter" || finishReason === "refusal") {
+        parsedResults.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "MODEL_REFUSAL",
+            error_message: refusal || `OpenAI batch item blocked (finish_reason=${finishReason}).`,
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      if (finishReason === "length") {
+        parsedResults.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "OUTPUT_TRUNCATED",
+            error_message: "OpenAI batch item output truncated (finish_reason=length).",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      const content = String(firstMsg["content"] ?? "");
+      const parsed = parseBatchItemJson(content);
       parsedResults.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
     }
     return parsedResults;
@@ -445,9 +659,10 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       const rawText = await fetchTextNoRedirect(
         this.fetchImpl,
         "openai",
-        `${this.baseUrl}/files/${encodeURIComponent(outputFileId)}/content`,
+        `${this.baseUrl}/files/${encodeSinglePathSegment(outputFileId, "output_file_id")}/content`,
         { method: "GET", headers: this.authHeaders() },
         this.timeoutSeconds,
+        this.enforceSsrfGuard,
       );
       for (const item of OpenAIBatchHttpAdapter.parseOpenAiBatchJsonl(rawText)) {
         results.push(item);
@@ -459,9 +674,10 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
       const rawErrText = await fetchTextNoRedirect(
         this.fetchImpl,
         "openai",
-        `${this.baseUrl}/files/${encodeURIComponent(errorFileId)}/content`,
+        `${this.baseUrl}/files/${encodeSinglePathSegment(errorFileId, "error_file_id")}/content`,
         { method: "GET", headers: this.authHeaders() },
         this.timeoutSeconds,
+        this.enforceSsrfGuard,
       );
       for (const item of OpenAIBatchHttpAdapter.parseOpenAiBatchJsonl(rawErrText, {
         forceError: true,
@@ -481,9 +697,10 @@ export class OpenAIBatchHttpAdapter implements ProviderBatchProtocol {
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "openai",
-      `${this.baseUrl}/batches/${encodeURIComponent(remoteId)}/cancel`,
+      `${this.baseUrl}/batches/${encodeSinglePathSegment(remoteId, "remote_batch_id")}/cancel`,
       { method: "POST", headers: this.authHeaders() },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     return Object.freeze({
@@ -509,6 +726,7 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
   private readonly maxTokens: number;
   private readonly timeoutSeconds: number;
   private readonly fetchImpl: BatchFetchLike;
+  private readonly enforceSsrfGuard: boolean;
   private readonly remoteIds = new Map<string, string>();
 
   public constructor(options: {
@@ -518,9 +736,15 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
     maxTokens?: number;
     timeoutSeconds?: number;
     fetchImpl?: BatchFetchLike;
+    enforceSsrfGuard?: boolean;
+    allowInsecureHttp?: boolean;
   }) {
     this.apiKey = options.apiKey;
-    this.baseUrl = (options.baseUrl ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    this.enforceSsrfGuard = options.enforceSsrfGuard ?? true;
+    this.baseUrl = validateBatchBaseUrl(options.baseUrl ?? "https://api.anthropic.com/v1", {
+      enforceSsrfGuard: this.enforceSsrfGuard,
+      allowInsecureHttp: options.allowInsecureHttp ?? false,
+    });
     this.anthropicVersion = options.anthropicVersion ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 1024;
     this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
@@ -604,9 +828,10 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "anthropic",
-      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}`,
+      `${this.baseUrl}/messages/batches/${encodeSinglePathSegment(remoteId, "remote_batch_id")}`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     const succeeded = Number(counts["succeeded"] ?? 0);
@@ -632,15 +857,32 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
     const rawText = await fetchTextNoRedirect(
       this.fetchImpl,
       "anthropic",
-      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}/results`,
+      `${this.baseUrl}/messages/batches/${encodeSinglePathSegment(remoteId, "remote_batch_id")}/results`,
       { method: "GET", headers: this.headers() },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
 
     const results: BatchItemResult[] = [];
-    for (const line of rawText.split(/\r?\n/)) {
+    const lines = rawText.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx]!;
       if (!line.trim()) continue;
-      const row = JSON.parse(line) as Record<string, unknown>;
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(line) as Record<string, unknown>;
+      } catch (parseErr) {
+        results.push(
+          createBatchItemResult({
+            item_id: `malformed_line_${idx}`,
+            ok: false,
+            error_code: "MALFORMED_BATCH_JSONL",
+            error_message: parseErr instanceof Error ? parseErr.message : String(parseErr),
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const itemId = String(row["custom_id"] ?? "");
       const resObj = (row["result"] as Record<string, unknown> | undefined) ?? {};
       if (resObj["type"] !== "succeeded") {
@@ -657,6 +899,31 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
         continue;
       }
       const msg = (resObj["message"] as Record<string, unknown> | undefined) ?? {};
+      const stopReason = String(msg["stop_reason"] ?? "").toLowerCase();
+      if (stopReason === "refusal") {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "MODEL_REFUSAL",
+            error_message: "Anthropic batch item refused (stop_reason=refusal).",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      if (stopReason === "max_tokens") {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "OUTPUT_TRUNCATED",
+            error_message: "Anthropic batch item output truncated (stop_reason=max_tokens).",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const blocks = Array.isArray(msg["content"]) ? msg["content"] : [];
       const textParts = blocks
         .filter(
@@ -664,17 +931,20 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
             Boolean(b) && typeof b === "object" && (b as Record<string, unknown>)["type"] === "text",
         )
         .map((b) => String(b["text"] ?? ""));
-      const joined = textParts.join("\n");
-      let parsed: Record<string, unknown>;
-      try {
-        const maybe = JSON.parse(joined) as unknown;
-        parsed =
-          maybe && typeof maybe === "object" && !Array.isArray(maybe)
-            ? (maybe as Record<string, unknown>)
-            : { text: joined };
-      } catch {
-        parsed = { text: joined };
+      if (textParts.length === 0) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "EMPTY_RESPONSE",
+            error_message: "Anthropic batch item returned no text blocks.",
+            dlq: true,
+          }),
+        );
+        continue;
       }
+      const joined = textParts.join("\n");
+      const parsed = parseBatchItemJson(joined);
       results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
     }
     return results;
@@ -685,9 +955,10 @@ export class AnthropicBatchHttpAdapter implements ProviderBatchProtocol {
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "anthropic",
-      `${this.baseUrl}/messages/batches/${encodeURIComponent(remoteId)}/cancel`,
+      `${this.baseUrl}/messages/batches/${encodeSinglePathSegment(remoteId, "remote_batch_id")}/cancel`,
       { method: "POST", headers: this.headers() },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
     const counts = (data["request_counts"] as Record<string, unknown> | undefined) ?? {};
     const total = Object.values(counts).reduce<number>(
@@ -715,6 +986,7 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
   private readonly baseUrl: string;
   private readonly timeoutSeconds: number;
   private readonly fetchImpl: BatchFetchLike;
+  private readonly enforceSsrfGuard: boolean;
   private readonly remoteNames = new Map<string, string>();
 
   public constructor(options: {
@@ -722,11 +994,18 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
     baseUrl?: string;
     timeoutSeconds?: number;
     fetchImpl?: BatchFetchLike;
+    enforceSsrfGuard?: boolean;
+    allowInsecureHttp?: boolean;
   }) {
     this.apiKey = options.apiKey;
-    this.baseUrl = (
-      options.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta"
-    ).replace(/\/+$/, "");
+    this.enforceSsrfGuard = options.enforceSsrfGuard ?? true;
+    this.baseUrl = validateBatchBaseUrl(
+      options.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta",
+      {
+        enforceSsrfGuard: this.enforceSsrfGuard,
+        allowInsecureHttp: options.allowInsecureHttp ?? false,
+      },
+    );
     this.timeoutSeconds = options.timeoutSeconds ?? 60.0;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
@@ -771,9 +1050,10 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
     const data = await fetchJsonNoRedirect(
       this.fetchImpl,
       "gemini",
-      `${this.baseUrl}/models/${encodeURIComponent(normalizedModel)}:batchGenerateContent`,
+      `${this.baseUrl}/models/${encodeSinglePathSegment(normalizedModel, "model")}:batchGenerateContent`,
       { method: "POST", headers: this.headers(), body: JSON.stringify(payload) },
       this.timeoutSeconds,
+      this.enforceSsrfGuard,
     );
 
     const remoteName = String(data["name"] ?? `batches/${params.batchId}`);
@@ -874,25 +1154,87 @@ export class GeminiBatchHttpAdapter implements ProviderBatchProtocol {
         continue;
       }
       const respRow = (row["response"] as Record<string, unknown> | undefined) ?? {};
+      const promptFeedback =
+        (respRow["promptFeedback"] as Record<string, unknown> | undefined) ?? {};
+      const blockReason = String(promptFeedback["blockReason"] ?? "").toUpperCase();
+      if (blockReason && blockReason !== "BLOCK_REASON_UNSPECIFIED") {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "MODEL_REFUSAL",
+            error_message: `Gemini batch item blocked (blockReason=${blockReason}).`,
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const cands = Array.isArray(respRow["candidates"])
         ? (respRow["candidates"] as Array<Record<string, unknown>>)
-        : [{}];
+        : [];
+      if (cands.length === 0) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "EMPTY_CANDIDATES",
+            error_message: "Gemini batch item returned no candidates.",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      const finishReason = String(cands[0]?.["finishReason"] ?? "").toUpperCase();
+      if (
+        finishReason === "SAFETY" ||
+        finishReason === "RECITATION" ||
+        finishReason === "PROHIBITED_CONTENT" ||
+        finishReason === "BLOCKLIST" ||
+        finishReason === "SPII" ||
+        finishReason === "REFUSAL"
+      ) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "MODEL_REFUSAL",
+            error_message: `Gemini batch item refused (finishReason=${finishReason}).`,
+            dlq: true,
+          }),
+        );
+        continue;
+      }
+      if (finishReason === "MAX_TOKENS") {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "OUTPUT_TRUNCATED",
+            error_message: "Gemini batch item output truncated (finishReason=MAX_TOKENS).",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const content = (cands[0]?.["content"] as Record<string, unknown> | undefined) ?? {};
       const parts = Array.isArray(content["parts"]) ? content["parts"] : [];
+      if (parts.length === 0) {
+        results.push(
+          createBatchItemResult({
+            item_id: itemId,
+            ok: false,
+            error_code: "EMPTY_RESPONSE",
+            error_message: "Gemini batch item returned empty content parts.",
+            dlq: true,
+          }),
+        );
+        continue;
+      }
       const joined = parts
         .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === "object")
         .map((p) => String(p["text"] ?? ""))
         .join("\n");
-      let parsed: Record<string, unknown>;
-      try {
-        const maybe = JSON.parse(joined) as unknown;
-        parsed =
-          maybe && typeof maybe === "object" && !Array.isArray(maybe)
-            ? (maybe as Record<string, unknown>)
-            : { text: joined };
-      } catch {
-        parsed = { text: joined };
-      }
+      const parsed = parseBatchItemJson(joined);
       results.push(createBatchItemResult({ item_id: itemId, ok: true, data: parsed }));
     }
     return results;

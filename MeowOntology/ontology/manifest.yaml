@@ -1,0 +1,9 @@
+pack_id: core-enterprise-template
+ontology_version: "1.0.0"
+name: "Enterprise Generic Ontology Meta-Template"
+description: "Domain-agnostic 5-file ontology-as-code meta-template for multi-tenant deployments."
+owner: "platform-governance"
+created_at: "2026-01-01T00:00:00.000Z"
+metadata:
+  schema_format: "meowontology-pack-v1"
+  domain_neutral: true

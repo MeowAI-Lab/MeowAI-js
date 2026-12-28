@@ -85,6 +85,17 @@ export interface PinnedKeyRecord {
 
 export class PinnedKeyRegistry {
   private readonly keys = new Map<string, PinnedKeyRecord>();
+  private readonly fingerprintToRole = new Map<string, PinnedKeyRole>();
+
+  private static computeKeyFingerprint(publicKey: KeyObject): string {
+    if (publicKey.type !== "public" || publicKey.asymmetricKeyType !== "ed25519") {
+      throw new ReceiptVerificationError(
+        "PinnedKeyRegistry only accepts Ed25519 public keys.",
+      );
+    }
+    const der = publicKey.export({ type: "spki", format: "der" });
+    return crypto.createHash("sha256").update(der).digest("hex");
+  }
 
   public registerKey(options: {
     keyId: string;
@@ -93,6 +104,20 @@ export class PinnedKeyRegistry {
     expiresAt?: Date | null;
     revoked?: boolean;
   }): void {
+    const existing = this.keys.get(options.keyId);
+    if (existing?.revoked) {
+      throw new ReceiptVerificationError(
+        `Cannot overwrite revoked key_id ${JSON.stringify(options.keyId)}.`,
+      );
+    }
+    const fp = PinnedKeyRegistry.computeKeyFingerprint(options.publicKey);
+    const boundRole = this.fingerprintToRole.get(fp);
+    if (boundRole && boundRole !== options.role) {
+      throw new ReceiptVerificationError(
+        `Separation of Duties (SoD) violation: Ed25519 public key is already bound to role ${JSON.stringify(boundRole)} and cannot be reused for ${JSON.stringify(options.role)}.`,
+      );
+    }
+    this.fingerprintToRole.set(fp, options.role);
     this.keys.set(
       options.keyId,
       Object.freeze({
@@ -149,7 +174,7 @@ export const SignedReceiptSchema = z
     tenant_id: z.string().min(1),
     idempotency_key: z.string().min(1),
     expected_version: z.number().int().min(1),
-    payload_sha256: z.string().length(64),
+    payload_sha256: z.string().regex(/^[0-9a-f]{64}$/),
     issued_at: z.string(),
     expires_at: z.string(),
     signature_b64: z.string().min(1),
@@ -249,6 +274,25 @@ export function createApprovalTicket(input: {
   };
 }
 
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_ISSUED_AT_SKEW_MS = 60_000;
+
+function decodeStrictEd25519Sig(rawSig: string): Buffer {
+  let buf: Buffer;
+  if (STRICT_BASE64_RE.test(rawSig) && rawSig.length % 4 === 0) {
+    buf = Buffer.from(rawSig, "base64");
+  } else if (STRICT_BASE64URL_RE.test(rawSig)) {
+    buf = Buffer.from(rawSig, "base64url");
+  } else {
+    throw new ReceiptVerificationError("Malformed Ed25519 signature encoding.");
+  }
+  if (buf.length !== 64) {
+    throw new ReceiptVerificationError("Invalid Ed25519 signature length (expected 64 bytes).");
+  }
+  return buf;
+}
+
 export function verifyReceipt(
   receipt: SignedReceipt,
   options: {
@@ -265,20 +309,41 @@ export function verifyReceipt(
     );
   }
   const { ticket } = options;
+  const providedShaBuf = Buffer.from(receipt.payload_sha256, "utf8");
+  const expectedShaBuf = Buffer.from(ticket.payload_sha256, "utf8");
+  const shaMatches =
+    providedShaBuf.length === expectedShaBuf.length &&
+    crypto.timingSafeEqual(providedShaBuf, expectedShaBuf);
   if (
     receipt.ticket_id !== ticket.ticket_id ||
     receipt.tenant_id !== ticket.tenant_id ||
     receipt.idempotency_key !== ticket.idempotency_key ||
     receipt.expected_version !== ticket.expected_version ||
-    receipt.payload_sha256 !== ticket.payload_sha256
+    !shaMatches
   ) {
     throw new ReceiptVerificationError("Receipt payload binding does not match approval ticket.");
   }
 
   const refNow = options.now ?? new Date();
+  const issuedAt = new Date(receipt.issued_at);
   const expiresAt = new Date(receipt.expires_at);
+  if (Number.isNaN(issuedAt.getTime())) {
+    throw new ReceiptVerificationError(
+      `Receipt ${JSON.stringify(options.expectedSchema)} has invalid issued_at timestamp.`,
+    );
+  }
   if (Number.isNaN(expiresAt.getTime()) || refNow.getTime() > expiresAt.getTime()) {
     throw new ReceiptVerificationError(`Receipt ${JSON.stringify(options.expectedSchema)} has expired.`);
+  }
+  if (issuedAt.getTime() > expiresAt.getTime()) {
+    throw new ReceiptVerificationError(
+      `Receipt ${JSON.stringify(options.expectedSchema)} issued_at exceeds expires_at.`,
+    );
+  }
+  if (issuedAt.getTime() > refNow.getTime() + MAX_ISSUED_AT_SKEW_MS) {
+    throw new ReceiptVerificationError(
+      `Receipt ${JSON.stringify(options.expectedSchema)} issued_at is in the future.`,
+    );
   }
 
   const pub = options.registry.requireValidKey(receipt.key_id, {
@@ -287,7 +352,7 @@ export function verifyReceipt(
   });
 
   try {
-    const sigBytes = Buffer.from(receipt.signature_b64, "base64");
+    const sigBytes = decodeStrictEd25519Sig(receipt.signature_b64);
     const ok = crypto.verify(
       null,
       canonicalizeJcs(receiptSignablePayload(receipt)),
@@ -418,6 +483,24 @@ export class ApprovalManager {
     });
   }
 
+  public async rejectTicket(ctx: RequestContext, ticketId: string): Promise<ApprovalTicket> {
+    return this.withLock(async () => {
+      const ticket = this.tickets.get(`${ctx.tenant_id}\0${ticketId}`);
+      if (!ticket) {
+        throw new ReceiptVerificationError(
+          `Approval ticket ${JSON.stringify(ticketId)} not found in tenant scope.`,
+        );
+      }
+      if (ticket.status === "EXECUTED") {
+        throw new ReceiptVerificationError(
+          `Cannot reject already EXECUTED approval ticket ${JSON.stringify(ticketId)}.`,
+        );
+      }
+      ticket.status = "REJECTED";
+      return ticket;
+    });
+  }
+
   public async resumeApproval(
     ctx: RequestContext,
     options: {
@@ -441,6 +524,7 @@ export class ApprovalManager {
 
       this.control.assertWriteAllowed(ticket.action_type);
 
+      // Verify dual-authority Ed25519 signatures BEFORE returning any result (including deduplicated EXECUTED)
       const refNow = options.now ?? new Date();
       verifyReceipt(options.humanReceipt, {
         registry: this.registry,
@@ -459,6 +543,12 @@ export class ApprovalManager {
 
       if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
         return { ...ticket.execution_result, deduplicated: true };
+      }
+
+      if (ticket.status !== "PENDING") {
+        throw new ReceiptVerificationError(
+          `Approval ticket ${JSON.stringify(options.ticketId)} is not PENDING (status=${ticket.status}).`,
+        );
       }
 
       const expMs = ticket.expires_at.getTime();

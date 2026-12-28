@@ -4,26 +4,57 @@ set -euo pipefail
 # MeowAI-js Business-Kit Local Dev Launcher (Zero-Docker Offline Mode)
 #
 # Usage:
-#   ./scripts/dev_up.sh <kit> [--no-console]
+#   ./scripts/dev_up.sh <kit|service1,service2,...> [--no-console]
 #
-# Kits:
-#   kb       : MeowWiki (:8020) + MeowRAG (:8000) + MeowConsole (:3000/:3001)
-#   sop      : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowConsole (:3000/:3001)
+# Presets:
+#   kb       : MeowWiki (:8020) + MeowOntology (:8050) + MeowRAG (:8000) + MeowConsole (:3000/:3001)
+#   ontology : MeowOntology (:8050) + MeowConsole (:3000/:3001)
+#   sop      : MeowWiki (:8020) + MeowOntology (:8050) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowConsole (:3000/:3001)
 #   gate     : MeowGate (:8095) + MeowConsole (:3000/:3001)
 #   harness  : MeowWiki (:8020) + MeowGate (:8095) + MeowHarness (:8090) + MeowConsole (:3000/:3001)
 #   voice    : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowVoice (:8030) + MeowConsole (:3000/:3001)
 #   hub      : MeowHarness (:8090) + MeowHub-Proxy (:8041) + MeowHub (:8040) + MeowConsole (:3000/:3001)
-#   all      : All 7 Node/TS backends + MeowHub Proxy (:8041) + MeowConsole (:3000/:3001)
+#   all      : All 8 Node/TS backends + MeowHub Proxy (:8041) + MeowConsole (:3000/:3001)
+#
+# Custom subset examples:
+#   ./scripts/dev_up.sh meowwiki,meowontology,meowconsole
+#   ./scripts/dev_up.sh meowharness --no-console
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="${ROOT_DIR}/.meow-runtime"
 mkdir -p "${RUNTIME_DIR}"
+
+# Load .env if present without overwriting already-set environment variables
+if [[ -f "${ROOT_DIR}/.env" ]]; then
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[2]}"
+      val="${BASH_REMATCH[3]}"
+      if [[ "${val}" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "${val}" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      fi
+      if [[ -z "${!key+x}" ]]; then
+        export "${key}=${val}"
+      fi
+    fi
+  done < "${ROOT_DIR}/.env"
+fi
+
 export MEOW_ALLOWED_HOSTS="${MEOW_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,host.docker.internal}"
+export MEOWWIKI_URL="${MEOWWIKI_URL:-http://127.0.0.1:8020}"
+export MEOWONTOLOGY_URL="${MEOWONTOLOGY_URL:-http://127.0.0.1:8050}"
+export MEOWHUB_EGRESS_PROXY_URL="${MEOWHUB_EGRESS_PROXY_URL:-http://127.0.0.1:8041}"
 
 KIT="${1:-kb}"
 START_CONSOLE=true
+NO_CONSOLE_FLAG=false
 if [[ "${2:-}" == "--no-console" ]]; then
   START_CONSOLE=false
+  NO_CONSOLE_FLAG=true
 fi
 
 is_port_open() {
@@ -120,6 +151,9 @@ start_by_key() {
     meowwiki)
       start_service "meowwiki" "MeowWiki" 8020 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8020
       ;;
+    meowontology)
+      start_service "meowontology" "MeowOntology" 8050 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8050
+      ;;
     meowflow)
       start_service "meowflow" "MeowFlow" 8010 "/healthz" node dist/cli.js serve 127.0.0.1 8010
       ;;
@@ -132,6 +166,9 @@ start_by_key() {
     meowvoice)
       start_service "meowvoice" "MeowVoice" 8030 "/healthz" node dist/cli.js serve --host 127.0.0.1 --port 8030
       ;;
+    meowhub-proxy)
+      start_service "meowhub-proxy" "MeowHub" 8041 "/healthz" node dist/cli.js serve-proxy --host 127.0.0.1 --port 8041
+      ;;
     meowhub)
       # Dependency order: zero-credential egress proxy (:8041) before control plane (:8040)
       start_service "meowhub-proxy" "MeowHub" 8041 "/healthz" node dist/cli.js serve-proxy --host 127.0.0.1 --port 8041
@@ -140,7 +177,10 @@ start_by_key() {
     meowconsole)
       # Dependency order: outer MCP Apps sandbox proxy (:3001) before Next.js control plane (:3000)
       start_service "meowconsole-sandbox" "MeowConsole" 3001 "/healthz" node sandbox-proxy/server.mjs
-      start_service "meowconsole" "MeowConsole" 3000 "/api/ops/health" npm run dev
+      start_service "meowconsole" "MeowConsole" 3000 "/api/ops/health" \
+        env MEOWONTOLOGY_URL="${MEOWONTOLOGY_URL:-http://127.0.0.1:8050}" \
+            MEOWCONSOLE_ENABLED_BACKENDS="${MEOWCONSOLE_ENABLED_BACKENDS:-${AUTO_ENABLED_BACKENDS:-}}" \
+        npm run dev
       ;;
     *)
       echo "Unknown service key: $1" >&2
@@ -151,10 +191,13 @@ start_by_key() {
 
 case "${KIT}" in
   kb)
-    SERVICES=(meowwiki meowrag)
+    SERVICES=(meowwiki meowontology meowrag)
+    ;;
+  ontology)
+    SERVICES=(meowontology)
     ;;
   sop)
-    SERVICES=(meowwiki meowrag meowgate meowflow)
+    SERVICES=(meowwiki meowontology meowrag meowgate meowflow)
     ;;
   gate)
     SERVICES=(meowgate)
@@ -169,13 +212,56 @@ case "${KIT}" in
     SERVICES=(meowharness meowhub)
     ;;
   all)
-    SERVICES=(meowwiki meowrag meowgate meowflow meowharness meowvoice meowhub)
+    SERVICES=(meowwiki meowontology meowrag meowgate meowflow meowharness meowvoice meowhub)
     ;;
   *)
-    echo "Unknown kit '${KIT}'. Choose from: kb | sop | gate | harness | voice | hub | all" >&2
-    exit 1
+    # Support arbitrary comma-separated service lists, e.g. meowwiki,meowontology,meowconsole
+    IFS=',' read -r -a RAW_CUSTOM <<< "${KIT}"
+    SERVICES=()
+    for item in "${RAW_CUSTOM[@]}"; do
+      item="$(printf '%s' "${item}" | tr '[:upper:]' '[:lower:]' | xargs)"
+      case "${item}" in
+        meowwiki|meowontology|meowrag|meowgate|meowflow|meowharness|meowvoice|meowhub-proxy|meowhub)
+          already=false
+          for existing in "${SERVICES[@]}"; do
+            if [[ "${existing}" == "${item}" ]]; then
+              already=true
+              break
+            fi
+          done
+          if [[ "${already}" == "false" ]]; then
+            SERVICES+=("${item}")
+          fi
+          ;;
+        meowconsole)
+          if [[ "${NO_CONSOLE_FLAG}" != "true" ]]; then
+            START_CONSOLE=true
+          fi
+          ;;
+        "")
+          ;;
+        *)
+          echo "Unknown kit or service '${item}'. Choose preset (kb|ontology|sop|gate|harness|voice|hub|all) or comma-separated services." >&2
+          exit 1
+          ;;
+      esac
+    done
+    if [[ ${#SERVICES[@]} -eq 0 && "${START_CONSOLE}" != "true" ]]; then
+      echo "No valid services specified in '${KIT}'." >&2
+      exit 1
+    fi
     ;;
 esac
+
+# Auto-derive MEOWCONSOLE_ENABLED_BACKENDS for subset kits when not explicitly set
+AUTO_ENABLED_BACKENDS=""
+for svc in "${SERVICES[@]}"; do
+  case "${svc}" in
+    meowrag|meowwiki|meowontology|meowflow|meowharness|meowgate|meowvoice|meowhub)
+      AUTO_ENABLED_BACKENDS="${AUTO_ENABLED_BACKENDS:+${AUTO_ENABLED_BACKENDS},}${svc}"
+      ;;
+  esac
+done
 
 for svc in "${SERVICES[@]}"; do
   start_by_key "${svc}"

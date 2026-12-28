@@ -565,8 +565,11 @@ export class IngestionWorker {
     }
   }
 
-  public listDlq(): Array<Record<string, unknown>> {
-    return this.queue.dlq.map((job) => ({
+  public listDlq(tenantId?: string | null): Array<Record<string, unknown>> {
+    const items = tenantId
+      ? this.queue.dlq.filter((job) => job.tenant_id === tenantId)
+      : this.queue.dlq;
+    return items.map((job) => ({
       job_id: job.job_id,
       tenant_id: job.tenant_id,
       doc_id: job.doc_id,
@@ -574,14 +577,35 @@ export class IngestionWorker {
       filename: job.filename,
       attempts: job.attempts,
       max_attempts: job.max_attempts,
-      last_error: job.last_error,
+      last_error: job.last_error
+        ? job.last_error.split(/\r?\n/)[0]!.slice(0, 200)
+        : null,
       raw_blob_uri: job.raw_blob_uri,
     }));
   }
 
-  public async replayDlqJob(jobId: string): Promise<Record<string, unknown> | null> {
+  public async replayDlqJob(
+    ctxOrJobId: RequestContext | string,
+    maybeJobId?: string,
+  ): Promise<Record<string, unknown> | null> {
+    const ctx = typeof ctxOrJobId === "string" ? null : ctxOrJobId;
+    const jobId = typeof ctxOrJobId === "string" ? ctxOrJobId : (maybeJobId ?? "");
+    if (!jobId) return null;
+
+    if (ctx) {
+      const target = this.queue.dlq.find((j) => j.job_id === jobId);
+      if (!target || target.tenant_id !== ctx.tenant_id) {
+        return null;
+      }
+    }
+
     const job = this.queue.popDlqJob(jobId);
     if (!job) return null;
+    if (ctx && job.tenant_id !== ctx.tenant_id) {
+      // Defensive restore if concurrent mutation occurred
+      this.queue.dlq.push(job);
+      return null;
+    }
     if (job.raw_bytes.length === 0 && job.raw_blob_uri && this.dlqBlobStore) {
       const restored = await this.dlqBlobStore.getAsset(job.tenant_id, `dlq_${job.job_id}`);
       if (restored) {

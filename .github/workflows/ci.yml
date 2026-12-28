@@ -1,7 +1,10 @@
-name: MeowAI-js 9-Repo Enterprise CI
+name: MeowAI-js 10-Repo Enterprise CI
 
 permissions:
   contents: read
+
+env:
+  RUN_LIVE_API_CALLS: "false"
 
 on:
   push:
@@ -40,9 +43,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Audit Node production dependencies across all 9 repos
+      - name: Audit Node production dependencies across all 10 repos
         run: |
-          for repo in MeowCore MeowRAG MeowWiki MeowFlow MeowHarness MeowGate MeowVoice MeowHub MeowConsole; do
+          for repo in MeowCore MeowRAG MeowWiki MeowOntology MeowFlow MeowHarness MeowGate MeowVoice MeowHub MeowConsole; do
             if [ ! -f "${repo}/package.json" ] || [ ! -f "${repo}/package-lock.json" ]; then
               echo "[FAIL] Missing package.json or package-lock.json in ${repo}" >&2
               exit 1
@@ -61,6 +64,11 @@ jobs:
           node-version: "24"
       - name: Install & build MeowCore
         working-directory: MeowCore
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Install & build MeowHarness
+        working-directory: MeowHarness
         run: |
           npm ci --no-audit --no-fund
           npm run build
@@ -83,6 +91,9 @@ jobs:
           - repo: MeowWiki
             peers: "pg@^8.14.0 ioredis@^5.6.0"
             verify_imports: "pg ioredis"
+          - repo: MeowOntology
+            peers: "pg@^8.15.0"
+            verify_imports: "pg"
           - repo: MeowFlow
             peers: "pg@^8.15.0 ioredis@^5.6.0"
             verify_imports: "pg ioredis"
@@ -131,6 +142,7 @@ jobs:
           - MeowCore
           - MeowRAG
           - MeowWiki
+          - MeowOntology
           - MeowFlow
           - MeowHarness
           - MeowGate

@@ -9,9 +9,12 @@ metadata:
   labels:
     app: meowrag-api
 spec:
-  # Multi-replica HA requires DATABASE_URL (PostgreSQL 16) + REDIS_URL in `meowrag-secrets`.
-  # Use replicas: 1 if running embedded SQLite mode.
-  replicas: 2
+  # Default single-replica mode safely uses the ReadWriteOnce PVC with Recreate strategy
+  # to prevent Multi-Attach deadlocks. For multi-replica HA (replicas >= 2), configure
+  # DATABASE_URL (PostgreSQL 16) + REDIS_URL and switch the /data volume to emptyDir.
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: meowrag-api
@@ -20,12 +23,15 @@ spec:
       labels:
         app: meowrag-api
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: meowrag-api
           image: ghcr.io/your-org/meowrag:0.1.0 # Pin immutable tag/digest; NEVER use :latest
@@ -104,7 +110,12 @@ spec:
     - Egress
   egress:
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -129,6 +140,13 @@ spec:
         - protocol: TCP
           port: 8020
     - to:
+        - podSelector:
+            matchLabels:
+              app: meowontology
+      ports:
+        - protocol: TCP
+          port: 8050
+    - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
@@ -136,6 +154,9 @@ spec:
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 0.0.0.0/8
       ports:
         - protocol: TCP
           port: 443

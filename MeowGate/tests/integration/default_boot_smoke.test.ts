@@ -5,7 +5,9 @@
 import { MeowBaseSettings } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
-import { GateSettings, createApp, issueGateBearerToken, runCli } from "../../src/index.js";
+import { runCli } from "../../src/cli.js";
+import { GateSettings } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 describe("Default boot smoke test", () => {
   it("boots cleanly with default app, docker host, repeated /v1/route and CLI info", async () => {

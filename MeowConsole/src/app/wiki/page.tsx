@@ -16,11 +16,14 @@ import {
   BookMarked,
   CheckCircle2,
   Download,
+  Edit3,
   Lock,
   Network,
 } from "lucide-react";
 import type { WikiWorkbenchSnapshot } from "@/shared/protocol";
+import { buildExportBlobPayload, triggerSafeBlobDownload } from "@/shared/safe-blob-export";
 import { SignInGate } from "@/components/auth/SignInGate";
+import { InPlaceMarginAdvisor } from "@/components/interaction/InPlaceMarginAdvisor";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
 import { useTheme } from "@/components/ThemeProvider";
@@ -38,6 +41,8 @@ function WikiWorkbenchContent({ initialSlug }: { readonly initialSlug: string })
   const [activeSlug, setActiveSlug] = useState(initialSlug);
   const [viewTab, setViewTab] = useState<ViewTab>("page");
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [inPlaceReviewOpen, setInPlaceReviewOpen] = useState(false);
+  const [inPlaceDraft, setInPlaceDraft] = useState("");
 
   const loadAll = useCallback(async () => {
     const authRes = await fetch("/api/auth/persona");
@@ -157,7 +162,15 @@ function WikiWorkbenchContent({ initialSlug }: { readonly initialSlug: string })
     });
     if (res.ok) {
       const md = await res.text();
-      setExportStatus(`已编译反导出 enterprise-wiki-SKILL.md（${md.length} 字节，含反劫持 USE FOR / DO NOT USE FOR 边界）。`);
+      const blobPayload = buildExportBlobPayload({
+        filename: "enterprise-wiki-SKILL.md",
+        format: "markdown",
+        content: md,
+      });
+      const downloaded = triggerSafeBlobDownload(blobPayload);
+      setExportStatus(
+        `已编译并${downloaded ? "触发下载" : "生成"} ${blobPayload.filename}（${blobPayload.byteLength} 字节，含反劫持 USE FOR / DO NOT USE FOR 边界）。`,
+      );
     }
   }
 
@@ -290,6 +303,20 @@ function WikiWorkbenchContent({ initialSlug }: { readonly initialSlug: string })
                       <code className="text-[11px] text-slate-400">{activePage.slug}</code>
                     </div>
                     <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        data-testid="wiki-inplace-review-toggle"
+                        onClick={() => {
+                          if (!inPlaceReviewOpen) {
+                            setInPlaceDraft(activePage.markdown);
+                          }
+                          setInPlaceReviewOpen((v) => !v);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-950/40 px-2 py-0.5 text-amber-200 hover:bg-amber-900/50"
+                      >
+                        <Edit3 className="h-3 w-3" aria-hidden="true" />
+                        <span>{inPlaceReviewOpen ? "关闭原位审校" : "原位冲突审校 (In-Place)"}</span>
+                      </button>
                       {activePage.humanLocked && (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-950 px-2 py-0.5 text-amber-300">
                           <Lock className="h-3 w-3" aria-hidden="true" />
@@ -298,10 +325,32 @@ function WikiWorkbenchContent({ initialSlug }: { readonly initialSlug: string })
                       )}
                     </div>
                   </div>
-                  <SafeMarkdown
-                    markdown={activePage.markdown}
-                    onSelectWikilink={(slug) => setActiveSlug(slug)}
-                  />
+                  {inPlaceReviewOpen ? (
+                    <div className="space-y-2.5">
+                      <textarea
+                        rows={10}
+                        data-testid="wiki-inplace-textarea"
+                        value={inPlaceDraft}
+                        onChange={(e) => setInPlaceDraft(e.target.value)}
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100"
+                      />
+                      <InPlaceMarginAdvisor
+                        content={inPlaceDraft}
+                        onApplyLineFix={(lineNo, fixedLine) => {
+                          const lines = inPlaceDraft.split("\n");
+                          if (lineNo >= 1 && lineNo <= lines.length) {
+                            lines[lineNo - 1] = fixedLine;
+                            setInPlaceDraft(lines.join("\n"));
+                          }
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <SafeMarkdown
+                      markdown={activePage.markdown}
+                      onSelectWikilink={(slug) => setActiveSlug(slug)}
+                    />
+                  )}
                   <div className="grid grid-cols-1 gap-2 border-t border-slate-800 pt-3 text-xs sm:grid-cols-2">
                     <div>
                       <div className="mb-1 text-[11px] text-slate-400">出链 (Outlinks)</div>

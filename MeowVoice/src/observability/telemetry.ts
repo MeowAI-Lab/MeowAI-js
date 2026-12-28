@@ -65,7 +65,7 @@ export class VoiceTelemetryCollector {
       throw new Error("VoiceTelemetryCollector requires privacy_mode='metadata_only'");
     }
     this.privacy_mode = privacyMode;
-    this.max_spans = Math.max(1, options.maxSpans ?? 5_000);
+    this.max_spans = Math.max(1, options.maxSpans ?? 2_000);
   }
 
   public recordSpan(input: {
@@ -105,6 +105,7 @@ export class VoiceTelemetryCollector {
       attributes: {
         "session.id": input.session_id,
         "turn.id": input.waterfall.turn_id,
+        "voice.engine_mode": input.waterfall.engine_mode,
         "voice.vad_endpointing_ms": input.waterfall.vad_endpointing_ms,
         "voice.stt_ms": input.waterfall.stt_ms,
         "voice.rag_wiki_tool_ms": input.waterfall.rag_wiki_tool_ms,
@@ -112,7 +113,11 @@ export class VoiceTelemetryCollector {
         "voice.tts_ttfa_ms": input.waterfall.tts_ttfa_ms,
         "voice.transport_jitter_ms": input.waterfall.transport_jitter_ms,
         "voice.e2e_turn_latency_ms": input.waterfall.e2e_turn_latency_ms,
+        "voice.target_e2e_ms": input.waterfall.target_e2e_ms,
         "voice.within_800ms_sla": input.waterfall.within_800ms_sla,
+        "voice.within_sla": input.waterfall.within_sla,
+        "voice.breached_stages": [...input.waterfall.breached_stages],
+        "voice.async_backend_ms": input.waterfall.async_backend_ms,
       },
     });
   }

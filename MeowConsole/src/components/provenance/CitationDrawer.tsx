@@ -19,13 +19,24 @@ import {
   BookOpen,
   CheckCircle2,
   Database,
+  Edit3,
   FileText,
   Scale,
   Trash2,
   X,
 } from "lucide-react";
 import type { CitationRecord, ConflictRecord, MemoryItem } from "@/shared/citation-types";
-import { verifyVerbatimQuote } from "@/shared/security-guards";
+import {
+  inspectTrojanSourceBiDi,
+  sanitizeTerminalOutput,
+  verifyVerbatimQuote,
+} from "@/shared/security-guards";
+
+export interface SpillBlobSummary {
+  readonly uri: string;
+  readonly sizeBytes: number;
+  readonly preview: string;
+}
 
 interface CitationDrawerProps {
   readonly open: boolean;
@@ -35,6 +46,7 @@ interface CitationDrawerProps {
   readonly onSelectHandle: (handle: string) => void;
   readonly conflicts: ConflictRecord[];
   readonly memories: MemoryItem[];
+  readonly spills?: SpillBlobSummary[];
   readonly spillPreview: { readonly uri: string; readonly content: string } | null;
   readonly csrfToken: string;
   readonly onRefreshProvenance: () => void;
@@ -48,12 +60,15 @@ export function CitationDrawer({
   onSelectHandle,
   conflicts,
   memories,
+  spills = [],
   spillPreview,
   csrfToken,
   onRefreshProvenance,
 }: CitationDrawerProps) {
   const [tab, setTab] = useState<"citations" | "conflicts" | "memories" | "spill">("citations");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editingMemoryDraft, setEditingMemoryDraft] = useState("");
 
   if (!open) return null;
 
@@ -82,6 +97,21 @@ export function CitationDrawer({
     }
   }
 
+  async function updateMemory(memoryId: string) {
+    const trimmed = editingMemoryDraft.trim();
+    if (!trimmed) return;
+    const res = await fetch("/api/provenance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
+      body: JSON.stringify({ action: "update_memory", memoryId, content: trimmed }),
+    });
+    if (res.ok) {
+      setEditingMemoryId(null);
+      setStatusMsg(`已行内纠错记忆 ${memoryId} 并持久化更新。`);
+      onRefreshProvenance();
+    }
+  }
+
   async function forgetMemory(memoryId: string) {
     const res = await fetch("/api/provenance", {
       method: "POST",
@@ -95,15 +125,36 @@ export function CitationDrawer({
     }
   }
 
+  async function forgetSpill(spillUri: string) {
+    const res = await fetch("/api/provenance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
+      body: JSON.stringify({ action: "forget_spill", spillUri }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { receiptId: string; purgedTargets?: string[] };
+      setStatusMsg(
+        `已级联清除文件/Spill 载荷（回执：${data.receiptId}，清除项：${(data.purgedTargets ?? []).join(", ")}）。`,
+      );
+      onRefreshProvenance();
+    }
+  }
+
   async function forgetAllMemories() {
     const res = await fetch("/api/provenance", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
-      body: JSON.stringify({ action: "forget_all_memories" }),
+      body: JSON.stringify({ action: "forget_all_memories", includeSpills: true }),
     });
     if (res.ok) {
-      const data = (await res.json()) as { deletedCount: number; receiptId: string };
-      setStatusMsg(`已清空全部 ${data.deletedCount} 条长期记忆（回执：${data.receiptId}）。`);
+      const data = (await res.json()) as {
+        deletedCount: number;
+        deletedSpillCount?: number;
+        receiptId: string;
+      };
+      setStatusMsg(
+        `已级联物理清空 ${data.deletedCount} 条长期记忆与 ${data.deletedSpillCount ?? 0} 份缓存载荷（RTBF 回执：${data.receiptId}）。`,
+      );
       onRefreshProvenance();
     }
   }
@@ -188,10 +239,48 @@ export function CitationDrawer({
                   <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
                     <div>
                       <div className="text-sm font-semibold text-white">{activeCitation.title}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-400">
-                        {activeCitation.sectionPath} · {activeCitation.lineRange ?? `P.${activeCitation.pageNo ?? 1}`}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                        <span>
+                          {activeCitation.sectionPath} · {activeCitation.lineRange ?? `P.${activeCitation.pageNo ?? 1}`}
+                        </span>
+                        {activeCitation.locationType && (
+                          <code
+                            data-testid="citation-location-type"
+                            className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300"
+                          >
+                            {activeCitation.locationType}
+                            {activeCitation.locationType === "char_location" &&
+                            activeCitation.charStart !== undefined &&
+                            activeCitation.charEnd !== undefined
+                              ? ` [${activeCitation.charStart}:${activeCitation.charEnd}]`
+                              : activeCitation.locationType === "content_block_location" &&
+                                  activeCitation.blockStart !== undefined
+                                ? ` [#${activeCitation.blockStart}${activeCitation.blockEnd !== undefined ? `-${activeCitation.blockEnd}` : ""}]`
+                                : ""}
+                          </code>
+                        )}
                       </div>
                     </div>
+
+                    {/* Stale / Low-Confidence PreBoostScore Human Verification Warning */}
+                    {(activeCitation.staleWarning ||
+                      (activeCitation.preBoostScore !== undefined &&
+                        activeCitation.preBoostScore < 0.6)) && (
+                      <div
+                        role="alert"
+                        data-testid="citation-stale-or-low-confidence-alert"
+                        className="flex items-center gap-1.5 rounded-lg border border-amber-500/60 bg-amber-950/50 px-2.5 py-1.5 text-[11px] text-amber-100"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                        <span>
+                          <strong>待人工复核：</strong>
+                          {activeCitation.staleWarning ? "该证据源已标记数据陈旧；" : ""}
+                          {activeCitation.preBoostScore !== undefined && activeCitation.preBoostScore < 0.6
+                            ? `原始 PreBoostScore (${activeCitation.preBoostScore.toFixed(2)}) 低于 0.60 底线，请人工核对原文。`
+                            : "请确认原文是否仍为最新生效版本。"}
+                        </span>
+                      </div>
+                    )}
 
                     {/* Verbatim Quote Verification Badge */}
                     {(() => {
@@ -282,15 +371,60 @@ export function CitationDrawer({
                       </div>
                     )}
 
-                    {/* Raw Markdown Context */}
-                    {activeCitation.sourceContent && (
-                      <div>
-                        <div className="mb-1 text-[11px] text-slate-400">授权原文上下文 ({activeCitation.lineRange})</div>
-                        <pre className="whitespace-pre-wrap rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-300">
-                          {activeCitation.sourceContent}
-                        </pre>
-                      </div>
-                    )}
+                    {/* Raw Markdown Context (ANSI/OSC 52 & Trojan Source BiDi sanitized + char_location <mark> highlight) */}
+                    {activeCitation.sourceContent && (() => {
+                      const cleaned = sanitizeTerminalOutput(activeCitation.sourceContent);
+                      const hasValidCharRange =
+                        typeof activeCitation.charStart === "number" &&
+                        typeof activeCitation.charEnd === "number" &&
+                        activeCitation.charStart >= 0 &&
+                        activeCitation.charEnd > activeCitation.charStart &&
+                        activeCitation.charEnd <= cleaned.length;
+                      const fullBidi = inspectTrojanSourceBiDi(cleaned);
+                      const beforeSlice = hasValidCharRange
+                        ? inspectTrojanSourceBiDi(cleaned.slice(0, activeCitation.charStart)).escapedDisplay
+                        : "";
+                      const markSlice = hasValidCharRange
+                        ? inspectTrojanSourceBiDi(
+                            cleaned.slice(activeCitation.charStart, activeCitation.charEnd),
+                          ).escapedDisplay
+                        : "";
+                      const afterSlice = hasValidCharRange
+                        ? inspectTrojanSourceBiDi(cleaned.slice(activeCitation.charEnd)).escapedDisplay
+                        : "";
+                      return (
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-400">
+                            授权原文上下文 ({activeCitation.lineRange ?? activeCitation.locationType ?? "chunk"})
+                          </div>
+                          {fullBidi.hasDanger && (
+                            <div
+                              role="alert"
+                              data-testid="citation-bidi-alert"
+                              className="mb-1 rounded border border-rose-500/50 bg-rose-950/50 px-2 py-1 text-[10px] text-rose-200"
+                            >
+                              检出 BiDi 控制字符（{fullBidi.findings.map((f) => f.codePoint).join(", ")}），已转义。
+                            </div>
+                          )}
+                          <pre className="whitespace-pre-wrap rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-300">
+                            {hasValidCharRange ? (
+                              <>
+                                {beforeSlice}
+                                <mark
+                                  data-testid="citation-char-highlight"
+                                  className="rounded bg-amber-400/30 px-0.5 text-amber-100 ring-1 ring-amber-400/60"
+                                >
+                                  {markSlice}
+                                </mark>
+                                {afterSlice}
+                              </>
+                            ) : (
+                              fullBidi.escapedDisplay
+                            )}
+                          </pre>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </>
@@ -360,16 +494,17 @@ export function CitationDrawer({
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-slate-300">
                 <Database className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                <span>长期记忆透明管理 (RTBF)</span>
+                <span>长期记忆与缓存隐私面板 (RTBF)</span>
               </span>
-              {memories.length > 0 && (
+              {(memories.length > 0 || spills.length > 0) && (
                 <button
                   type="button"
+                  data-testid="privacy-clear-all-btn"
                   onClick={forgetAllMemories}
                   className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-950/40 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-900/60"
                 >
                   <Trash2 className="h-3 w-3" aria-hidden="true" />
-                  <span>一键物理清空</span>
+                  <span>一键级联物理清空</span>
                 </button>
               )}
             </div>
@@ -377,35 +512,125 @@ export function CitationDrawer({
               <p className="text-slate-400">当前无已存储的长期用户记忆。</p>
             ) : (
               memories.map((m) => (
-                <div key={m.memoryId} className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
-                  <div className="flex items-center justify-between">
+                <div
+                  key={m.memoryId}
+                  data-testid={`memory-card-${m.memoryId}`}
+                  className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-900/70 p-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
                     <code className="text-sky-300">{m.scope}:{m.key}</code>
-                    <button
-                      type="button"
-                      onClick={() => forgetMemory(m.memoryId)}
-                      className="text-[11px] text-rose-300 hover:underline"
-                    >
-                      物理遗忘
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid={`memory-edit-btn-${m.memoryId}`}
+                        onClick={() => {
+                          setEditingMemoryId(m.memoryId);
+                          setEditingMemoryDraft(m.content);
+                        }}
+                        className="inline-flex items-center gap-0.5 text-[11px] text-sky-300 hover:underline"
+                      >
+                        <Edit3 className="h-3 w-3" aria-hidden="true" />
+                        <span>行内纠错</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`memory-forget-btn-${m.memoryId}`}
+                        onClick={() => forgetMemory(m.memoryId)}
+                        className="text-[11px] text-rose-300 hover:underline"
+                      >
+                        物理遗忘
+                      </button>
+                    </div>
                   </div>
-                  <p className="leading-relaxed text-slate-200">{m.content}</p>
+                  {editingMemoryId === m.memoryId ? (
+                    <div className="space-y-1.5">
+                      <textarea
+                        rows={2}
+                        data-testid={`memory-edit-input-${m.memoryId}`}
+                        value={editingMemoryDraft}
+                        onChange={(e) => setEditingMemoryDraft(e.target.value)}
+                        className="w-full rounded border border-sky-500/50 bg-slate-950 p-1.5 text-xs text-white"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditingMemoryId(null)}
+                          className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`memory-save-btn-${m.memoryId}`}
+                          onClick={() => void updateMemory(m.memoryId)}
+                          className="rounded bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500"
+                        >
+                          保存修改
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="leading-relaxed text-slate-200">{m.content}</p>
+                  )}
                   <div className="text-[10px] text-slate-500">
                     来源会话: {m.sourceSessionId} {m.humanLocked ? "· 🔒 人工锁定" : ""}
                   </div>
                 </div>
               ))
             )}
+
+            {/* Uploaded Files / Spill Cache Cascade Purge Section */}
+            {spills.length > 0 && (
+              <div className="space-y-1.5 border-t border-slate-800 pt-2.5">
+                <div className="text-[11px] font-semibold text-slate-300">
+                  已暂存 Spill / 上传文件载荷 ({spills.length})
+                </div>
+                {spills.map((sp) => (
+                  <div
+                    key={sp.uri}
+                    data-testid={`privacy-spill-item-${sp.uri}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-[10px] text-sky-300">{sp.uri}</div>
+                      <div className="text-[10px] text-slate-500">{sp.sizeBytes} bytes</div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`privacy-spill-delete-${sp.uri}`}
+                      onClick={() => void forgetSpill(sp.uri)}
+                      className="shrink-0 rounded border border-rose-500/40 px-2 py-0.5 text-[10px] text-rose-300 hover:bg-rose-950/60"
+                    >
+                      级联物理清理
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
-        {activeTab === "spill" && spillPreview && (
-          <div className="space-y-2">
-            <div className="font-mono text-[11px] text-sky-300">{spillPreview.uri}</div>
-            <pre className="whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-900 p-2.5 font-mono text-[11px] text-slate-200">
-              {spillPreview.content}
-            </pre>
-          </div>
-        )}
+        {activeTab === "spill" && spillPreview && (() => {
+          const cleanedSpill = sanitizeTerminalOutput(spillPreview.content);
+          const bidiSpill = inspectTrojanSourceBiDi(cleanedSpill);
+          return (
+            <div className="space-y-2">
+              <div className="font-mono text-[11px] text-sky-300">{spillPreview.uri}</div>
+              {bidiSpill.hasDanger && (
+                <div
+                  role="alert"
+                  data-testid="spill-bidi-alert"
+                  className="rounded border border-rose-500/50 bg-rose-950/50 px-2 py-1 text-[10px] text-rose-200"
+                >
+                  Spill 载荷检出不可见 BiDi 字符（{bidiSpill.findings.map((f) => f.codePoint).join(", ")}），已安全转义。
+                </div>
+              )}
+              <pre className="whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-900 p-2.5 font-mono text-[11px] text-slate-200">
+                {bidiSpill.escapedDisplay}
+              </pre>
+            </div>
+          );
+        })()}
       </div>
     </aside>
   );

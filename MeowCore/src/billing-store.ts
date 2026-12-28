@@ -199,6 +199,7 @@ export class SqliteTeamFinOpsStore {
     dedupToken?: string | null;
     spanKind?: string;
     enforceBudget?: boolean;
+    inTransaction?: boolean;
   }): [LedgerEntry | null, boolean, string | null] {
     const spanKind = params.spanKind ?? "SERVER";
     if (spanKind.toUpperCase() !== "SERVER") {
@@ -225,13 +226,18 @@ export class SqliteTeamFinOpsStore {
       .add(Rational.of(Math.max(0, outputTokens), 1_000_000).mul(price.output_per_1m));
 
     const token = params.dedupToken || `ddp_${crypto.randomBytes(6).toString("hex")}`;
-    this.db.exec("BEGIN IMMEDIATE");
+    const manageTx = !params.inTransaction;
+    if (manageTx) {
+      this.db.exec("BEGIN IMMEDIATE");
+    }
     try {
       const existing = this.db
         .prepare("SELECT * FROM finops_ledger_entries WHERE dedup_token = ?")
         .get(token) as RawLedgerRow | undefined;
       if (existing) {
-        this.db.exec("COMMIT");
+        if (manageTx) {
+          this.db.exec("COMMIT");
+        }
         return [SqliteTeamFinOpsStore.rowToEntry(existing), false, null];
       }
 
@@ -305,13 +311,17 @@ export class SqliteTeamFinOpsStore {
           entry.recorded_at,
         );
 
-      this.db.exec("COMMIT");
+      if (manageTx) {
+        this.db.exec("COMMIT");
+      }
       return [entry, softWarn, downgradeTo];
     } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore rollback error if transaction already aborted
+      if (manageTx) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // ignore rollback error if transaction already aborted
+        }
       }
       throw err;
     }
@@ -388,29 +398,59 @@ export class SqliteTeamFinOpsStore {
     outputTokens?: number;
     reasoningTokens?: number;
   }): LedgerEntry | null {
-    const row = this.db
-      .prepare("SELECT status FROM finops_reservations WHERE reservation_id = ?")
-      .get(params.reservationId) as { status: string } | undefined;
-    if (!row) {
-      throw new Error(`UNKNOWN_RESERVATION:${params.reservationId}`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT status, org_id, team_id, model_id FROM finops_reservations WHERE reservation_id = ?",
+        )
+        .get(params.reservationId) as
+        | { status: string; org_id: string; team_id: string; model_id: string }
+        | undefined;
+      if (!row) {
+        throw new Error(`UNKNOWN_RESERVATION:${params.reservationId}`);
+      }
+      if (row.status !== "held") {
+        this.db.exec("COMMIT");
+        return null;
+      }
+      if (
+        row.org_id !== params.attribution.org_id ||
+        row.team_id !== params.attribution.team_id ||
+        (row.model_id && params.attribution.model_id && row.model_id !== params.attribution.model_id)
+      ) {
+        throw new Error(
+          `RESERVATION_CONTEXT_MISMATCH:${params.reservationId} expected=${row.org_id}/${row.team_id}/${row.model_id}`,
+        );
+      }
+      const [entry] = this.recordLlmUsage({
+        attribution: params.attribution,
+        inputUncachedTokens: params.inputUncachedTokens,
+        cacheWriteTokens: params.cacheWriteTokens,
+        cacheReadTokens: params.cacheReadTokens,
+        outputTokens: params.outputTokens,
+        reasoningTokens: params.reasoningTokens,
+        dedupToken: `res_commit_${params.reservationId}`,
+        enforceBudget: false,
+        inTransaction: true,
+      });
+      if (entry !== null) {
+        this.db
+          .prepare(
+            "UPDATE finops_reservations SET status = 'committed', updated_at = ? WHERE reservation_id = ? AND status = 'held'",
+          )
+          .run(utcNowIso(), params.reservationId);
+      }
+      this.db.exec("COMMIT");
+      return entry;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
     }
-    if (row.status !== "held") {
-      return null;
-    }
-    const [entry] = this.recordLlmUsage({
-      attribution: params.attribution,
-      inputUncachedTokens: params.inputUncachedTokens,
-      cacheWriteTokens: params.cacheWriteTokens,
-      cacheReadTokens: params.cacheReadTokens,
-      outputTokens: params.outputTokens,
-      reasoningTokens: params.reasoningTokens,
-      dedupToken: `res_commit_${params.reservationId}`,
-      enforceBudget: false,
-    });
-    this.db
-      .prepare("UPDATE finops_reservations SET status = 'committed', updated_at = ? WHERE reservation_id = ?")
-      .run(utcNowIso(), params.reservationId);
-    return entry;
   }
 
   public lockReservationFailClosed(reservationId: string, reason = "upstream_timeout"): boolean {

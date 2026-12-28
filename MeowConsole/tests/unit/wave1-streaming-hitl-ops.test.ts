@@ -255,11 +255,11 @@ describe("Wave 1: Real Two-Step SSE, Premature EOF Guard, HITL Backend Resume & 
       backendBroadcast: Array<{ kind: string; ok: boolean; status: number }>;
     };
     expect(json.ok).toBe(true);
-    expect(json.backendBroadcast).toHaveLength(7);
+    expect(json.backendBroadcast).toHaveLength(8);
     expect(urls.every((u) => u.endsWith("/v1/admin/kill-switch"))).toBe(true);
     expect(json.allBackendsAcked).toBe(false);
     expect(json.backendBroadcast.find((b) => b.kind === "meowgate")?.ok).toBe(false);
-    expect(json.backendBroadcast.filter((b) => b.ok)).toHaveLength(6);
+    expect(json.backendBroadcast.filter((b) => b.ok)).toHaveLength(7);
   });
 
   it("J3: settles MeowHub replay SSE cleanly, registers upstream approval_required tickets, and forwards abort/steer", async () => {

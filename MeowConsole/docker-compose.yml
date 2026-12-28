@@ -23,6 +23,7 @@ services:
       MEOWGATE_URL: http://host.docker.internal:8095
       MEOWVOICE_URL: http://host.docker.internal:8030
       MEOWHUB_URL: http://host.docker.internal:8040
+      MEOWONTOLOGY_URL: http://host.docker.internal:8050
     depends_on:
       sandbox-proxy:
         condition: service_healthy
@@ -30,6 +31,10 @@ services:
 
   sandbox-proxy:
     image: node:24-alpine
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
     working_dir: /app
     volumes:
       - ./sandbox-proxy:/app/sandbox-proxy:ro

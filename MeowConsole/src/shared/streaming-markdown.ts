@@ -43,6 +43,11 @@ export type MarkdownBlock =
       readonly blockedDirectives: string[];
       readonly unclosed: boolean;
     }
+  | {
+      readonly kind: "echarts";
+      readonly code: string;
+      readonly unclosed: boolean;
+    }
   | { readonly kind: "math_block"; readonly latex: string; readonly unclosed: boolean }
   | { readonly kind: "blockquote"; readonly tokens: InlineToken[] }
   | { readonly kind: "list"; readonly ordered: boolean; readonly items: InlineToken[][] }
@@ -50,7 +55,7 @@ export type MarkdownBlock =
   | { readonly kind: "hr" };
 
 const INLINE_PATTERN =
-  /(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\[\[\s*[^\]|]+(?:\|[^\]]+)?\s*\]\]|\[\s*chunk:\/\/\d+\s*\]|`[^`\n]+`|\*\*[^*\n]+\*\*|\$[^$\n]+\$|\*[^*\n]+\*)/g;
+  /(!\[[^\]]*\]\([^)\s]+(?:\([^)]*\)[^)\s]*)*\)|\[[^\]]+\]\([^)\s]+(?:\([^)]*\)[^)\s]*)*\)|\[\[\s*[^\]|]+(?:\|[^\]]+)?\s*\]\]|\[\s*chunk:\/\/\d+\s*\]|`[^`\n]+`|\*\*[^*\n]+\*\*|\$[^$\n]+\$|\*[^*\n]+\*)/g;
 
 export function parseInlineTokens(
   raw: string,
@@ -183,6 +188,8 @@ export function parseStreamingMarkdown(
           blockedDirectives: norm.blockedDirectives,
           unclosed: !closed,
         });
+      } else if (lang === "echarts") {
+        blocks.push({ kind: "echarts", code, unclosed: !closed });
       } else {
         blocks.push({ kind: "code", language: lang || "text", code, unclosed: !closed });
       }

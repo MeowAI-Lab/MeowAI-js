@@ -11,8 +11,14 @@ import path from "node:path";
 import { resolveContainedPath } from "@meowai/core";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../domain/errors.js";
-import { type ToolResult, createToolCall, createToolResult } from "../domain/models.js";
-import type { SandboxRuntimeProtocol, ToolProtocol } from "../domain/protocols.js";
+import {
+  PermissionTier,
+  type Principal,
+  type ToolResult,
+  createToolCall,
+  createToolResult,
+} from "../domain/models.js";
+import { type SandboxRuntimeProtocol, type ToolProtocol, ToolSpec } from "../domain/protocols.js";
 import type { CapabilityBus } from "../harness/bus.js";
 import {
   type RunContext,
@@ -89,7 +95,11 @@ export class PendingStartJournal {
 
   public recordPendingSync(sandboxId: string, metadata: Record<string, unknown>): void {
     fs.mkdirSync(this.journal_dir, { recursive: true });
-    const payload = { sandbox_id: sandboxId, ...metadata };
+    const payload = {
+      sandbox_id: sandboxId,
+      started_at: Date.now() / 1000,
+      ...metadata,
+    };
     this.inMemory.set(sandboxId, payload);
     const target = this.entryPath(sandboxId);
     const tmp = `${target}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -130,6 +140,32 @@ export class PendingStartJournal {
 
   public async listOrphans(): Promise<Array<Record<string, unknown>>> {
     return this.listOrphansSync();
+  }
+
+  public async reapExpiredOrphans(
+    destroyFn: (sandboxId: string, metadata: Record<string, unknown>) => Promise<boolean> | boolean,
+    options: { ttlSeconds?: number; nowEpoch?: number } = {},
+  ): Promise<string[]> {
+    const cutoff = Math.max(0.0, options.ttlSeconds ?? 1800.0);
+    const now = options.nowEpoch ?? Date.now() / 1000;
+    const reaped: string[] = [];
+    for (const entry of await this.listOrphans()) {
+      const sbxId = String(entry["sandbox_id"] ?? "");
+      if (!sbxId) continue;
+      const startedAt = Number(entry["started_at"] ?? 0);
+      if (now - startedAt < cutoff) continue;
+      let destroyed = false;
+      try {
+        destroyed = Boolean(await destroyFn(sbxId, { ...entry }));
+      } catch {
+        destroyed = false;
+      }
+      if (destroyed) {
+        await this.clear(sbxId);
+        reaped.push(sbxId);
+      }
+    }
+    return reaped;
   }
 }
 
@@ -704,7 +740,7 @@ export class StandbyPrewarmPool {
   }
 }
 
-export type MicroVMProvider = "gvisor" | "firecracker" | "e2b" | "modal" | "k8s_pod";
+export type MicroVMProvider = "gvisor" | "firecracker" | "e2b" | "modal" | "daytona" | "k8s_pod";
 
 export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
   public readonly provider: MicroVMProvider;
@@ -750,8 +786,20 @@ export class MicroVMSandboxBackend implements SandboxRuntimeProtocol {
         ingress: [],
         egress: [
           {
-            to: [{ ipBlock: { cidr: "10.96.0.10/32" } }],
-            ports: [{ protocol: "UDP", port: 53 }],
+            to: [
+              {
+                namespaceSelector: {
+                  matchLabels: { "kubernetes.io/metadata.name": "kube-system" },
+                },
+                podSelector: {
+                  matchLabels: { "k8s-app": "kube-dns" },
+                },
+              },
+            ],
+            ports: [
+              { protocol: "UDP", port: 53 },
+              { protocol: "TCP", port: 53 },
+            ],
           },
         ],
       },
@@ -838,11 +886,34 @@ export class InProcessPTCSandbox {
     }
   }
 
+  public static assertPtcAutoLoopAllowed(tool: ToolProtocol): void {
+    const spec = tool.spec;
+    if (spec.allow_in_ptc === false) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids tool '${spec.name}' (allow_in_ptc=false).`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+    if (spec.permission_tier === PermissionTier.L3_FORBIDDEN) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids L3 tool '${spec.name}'; destructive actions cannot execute inside batch loops.`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+    if (spec.permission_tier === PermissionTier.L2_HIGH_RISK_WRITE && spec.allow_in_ptc !== true) {
+      throw new PolicyDeniedError(
+        `PTC auto-loop forbids approval-gated L2 tool '${spec.name}'; run outside PTC with explicit human approval.`,
+        { ruleId: "PTC_APPROVAL_TOOL_FORBIDDEN" },
+      );
+    }
+  }
+
   public async invokeHostTool(options: {
     ctx: RunContext<unknown>;
     toolName: string;
     arguments: Record<string, unknown>;
     idempotencyKey?: string | null;
+    insideAutoLoop?: boolean;
   }): Promise<ToolResult> {
     const tool = this.toolMap.get(options.toolName);
     if (!tool) {
@@ -855,6 +926,9 @@ export class InProcessPTCSandbox {
         }),
         is_error: true,
       });
+    }
+    if (options.insideAutoLoop) {
+      InProcessPTCSandbox.assertPtcAutoLoopAllowed(tool);
     }
     const req = createToolExecutionRequest({
       call: createToolCall({
@@ -893,18 +967,281 @@ export class InProcessPTCSandbox {
     reducer: (results: ToolResult[]) => Record<string, unknown>;
   }): Promise<Record<string, unknown>> {
     const results: ToolResult[] = [];
+    let rawCharsExcluded = 0;
     for (const [toolName, args] of options.steps) {
       const res = await this.invokeHostTool({
         ctx: options.ctx,
         toolName,
         arguments: args,
+        insideAutoLoop: true,
       });
+      rawCharsExcluded += JSON.stringify(res.envelope.toJSON()).length;
       results.push(res);
     }
+    const reduced = options.reducer(results);
+    const summaryChars = JSON.stringify(reduced).length;
+    const savingsPct =
+      rawCharsExcluded > 0
+        ? Number(Math.max(0, (1 - summaryChars / rawCharsExcluded) * 100).toFixed(2))
+        : 0;
     return {
       response_inclusion: "excluded",
       steps_executed: results.length,
-      reduced_output: options.reducer(results),
+      reduced_output: reduced,
+      raw_chars_excluded: rawCharsExcluded,
+      summary_chars: summaryChars,
+      estimated_token_savings_pct: savingsPct,
+    };
+  }
+
+  public async runCodeactProgram(options: {
+    ctx: RunContext<unknown>;
+    code: string;
+    inputs?: Record<string, unknown>;
+    maxToolCalls?: number;
+    timeoutSeconds?: number;
+  }): Promise<Record<string, unknown>> {
+    if (/\b(?:process|require|import|eval|Function|__proto__|constructor|prototype)\b/.test(options.code)) {
+      throw new PolicyDeniedError(
+        "CodeAct snippet contains forbidden sandbox escape identifier.",
+        { ruleId: "CODEACT_FORBIDDEN_IDENTIFIER" },
+      );
+    }
+    if (/\bwhile\s*\(/.test(options.code)) {
+      throw new PolicyDeniedError(
+        "CodeAct 'while' loops are forbidden in-process to prevent infinite CPU DoS; use bounded 'for'.",
+        { ruleId: "CODEACT_UNBOUNDED_LOOP_DENY" },
+      );
+    }
+    const powMatch = /\*\*\s*(\d+)/.exec(options.code);
+    if (powMatch && Number(powMatch[1]) > 64) {
+      throw new PolicyDeniedError(
+        `CodeAct huge exponentiation (** ${powMatch[1]}) blocked to prevent CPU/memory DoS.`,
+        { ruleId: "CODEACT_DOS_EXPONENT_DENY" },
+      );
+    }
+    const maxCalls = options.maxToolCalls ?? 100;
+    const timeoutMs = Math.max(100, Math.round((options.timeoutSeconds ?? 5.0) * 1000));
+    const stdoutLines: string[] = [];
+    let callCount = 0;
+    let rawCharsExcluded = 0;
+
+    const callTool = async (
+      toolName: string,
+      args: Record<string, unknown> = {},
+    ): Promise<unknown> => {
+      callCount += 1;
+      if (callCount > maxCalls) {
+        throw new PolicyDeniedError(`PTC max_tool_calls limit (${maxCalls}) exceeded.`, {
+          ruleId: "PTC_CALL_CAP_EXCEEDED",
+        });
+      }
+      const res = await this.invokeHostTool({
+        ctx: options.ctx,
+        toolName,
+        arguments: { ...args },
+        insideAutoLoop: true,
+      });
+      rawCharsExcluded += JSON.stringify(res.envelope.toJSON()).length;
+      if (res.is_error || !res.envelope.ok) {
+        throw new Error(`${res.envelope.error_code ?? "TOOL_ERROR"}: ${res.envelope.hint ?? ""}`);
+      }
+      return res.envelope.data;
+    };
+
+    const sanitizedInputs = JSON.parse(JSON.stringify(options.inputs ?? {})) as Record<
+      string,
+      unknown
+    >;
+
+    // Execute CodeAct in an isolated child Node process (no node:vm, zero host objects,
+    // minimal environment, 128MB heap limit, and hard SIGKILL timeout).
+    const workerBootstrap = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const pendingCalls = new Map();
+let nextCallId = 0;
+let started = false;
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+const print = (...args) => {
+  send({ type: "print", line: args.map((a) => String(a)).join(" ") });
+};
+const call_tool = (toolName, args = {}) => {
+  const id = ++nextCallId;
+  return new Promise((resolve, reject) => {
+    pendingCalls.set(id, { resolve, reject });
+    send({ type: "tool_call", id, toolName: String(toolName), args: args && typeof args === "object" ? args : {} });
+  });
+};
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.type === "tool_result") {
+    const p = pendingCalls.get(msg.id);
+    if (!p) return;
+    pendingCalls.delete(msg.id);
+    if (msg.ok) p.resolve(msg.data);
+    else p.reject(new Error(String(msg.error || "TOOL_ERROR")));
+    return;
+  }
+  if (msg.type === "init" && !started) {
+    started = true;
+    try {
+      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+      const fn = new AsyncFunction("inputs", "call_tool", "print", "let result = null;\\n" + msg.code + "\\nreturn result;");
+      const resultVal = await fn(msg.inputs, call_tool, print);
+      send({ type: "done", result: resultVal === undefined ? null : resultVal });
+      process.exit(0);
+    } catch (err) {
+      send({ type: "error", message: err && err.message ? String(err.message) : String(err) });
+      process.exit(1);
+    }
+  }
+});
+`;
+
+    const resultVal = await new Promise<unknown>((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ["--max-old-space-size=128", "-e", workerBootstrap],
+        {
+          env: {
+            PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+            NODE_OPTIONS: "",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+      let settled = false;
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      let fatalHostError: Error | null = null;
+      const finish = (err: Error | null, val?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const timer = setTimeout(() => {
+        finish(
+          new PolicyDeniedError(`CodeAct program timed out after ${timeoutMs / 1000}s.`, {
+            ruleId: "CODEACT_TIMEOUT",
+          }),
+        );
+      }, timeoutMs);
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (stderrBuf.length < 4096) {
+          stderrBuf += chunk.toString("utf8");
+        }
+      });
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        let nlIdx: number;
+        while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (!line) continue;
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (msg["type"] === "print") {
+            stdoutLines.push(String(msg["line"] ?? ""));
+          } else if (msg["type"] === "tool_call") {
+            const callId = Number(msg["id"]);
+            const tName = String(msg["toolName"] ?? "");
+            const tArgs =
+              msg["args"] && typeof msg["args"] === "object" && !Array.isArray(msg["args"])
+                ? (msg["args"] as Record<string, unknown>)
+                : {};
+            void callTool(tName, tArgs).then(
+              (data) => {
+                if (!settled && child.stdin.writable) {
+                  child.stdin.write(
+                    `${JSON.stringify({ type: "tool_result", id: callId, ok: true, data })}\n`,
+                  );
+                }
+              },
+              (err: unknown) => {
+                if (err instanceof PolicyDeniedError) {
+                  fatalHostError = err;
+                  finish(err);
+                  return;
+                }
+                if (!settled && child.stdin.writable) {
+                  child.stdin.write(
+                    `${JSON.stringify({
+                      type: "tool_result",
+                      id: callId,
+                      ok: false,
+                      error: err instanceof Error ? err.message : String(err),
+                    })}\n`,
+                  );
+                }
+              },
+            );
+          } else if (msg["type"] === "done") {
+            finish(null, msg["result"] ?? null);
+          } else if (msg["type"] === "error") {
+            finish(new Error(String(msg["message"] ?? "CodeAct worker error")));
+          }
+        }
+      });
+
+      child.on("error", (err) => {
+        finish(err);
+      });
+
+      child.on("exit", (code) => {
+        if (!settled) {
+          if (fatalHostError) {
+            finish(fatalHostError);
+          } else {
+            finish(
+              new Error(
+                `CodeAct isolated worker exited unexpectedly (code=${String(code)}): ${stderrBuf.trim()}`,
+              ),
+            );
+          }
+        }
+      });
+
+      child.stdin.write(
+        `${JSON.stringify({ type: "init", code: options.code, inputs: sanitizedInputs })}\n`,
+      );
+    });
+    const stdoutSummary = stdoutLines.join("\n");
+    const summaryChars = JSON.stringify({
+      stdout_summary: stdoutSummary,
+      result: resultVal,
+    }).length;
+    const savingsPct =
+      rawCharsExcluded > 0
+        ? Number(Math.max(0, (1 - summaryChars / rawCharsExcluded) * 100).toFixed(2))
+        : 0;
+    return {
+      ok: true,
+      response_inclusion: "excluded",
+      steps_executed: callCount,
+      stdout_summary: stdoutSummary,
+      result: resultVal,
+      raw_chars_excluded: rawCharsExcluded,
+      summary_chars: summaryChars,
+      estimated_token_savings_pct: savingsPct,
     };
   }
 }
@@ -922,7 +1259,7 @@ export interface CloudSandboxClientLike {
 }
 
 export class CloudSandboxBackendAdapter implements SandboxRuntimeProtocol {
-  public readonly provider: "e2b" | "modal" | "k8s_pod";
+  public readonly provider: "e2b" | "modal" | "daytona" | "k8s_pod";
   public readonly sandbox_id: string;
   private readonly client: CloudSandboxClientLike | null;
   private readonly journal: PendingStartJournal | null;
@@ -931,7 +1268,7 @@ export class CloudSandboxBackendAdapter implements SandboxRuntimeProtocol {
   private steps = 0;
 
   public constructor(options: {
-    provider?: "e2b" | "modal" | "k8s_pod";
+    provider?: "e2b" | "modal" | "daytona" | "k8s_pod";
     sandboxId?: string;
     client?: CloudSandboxClientLike | null;
     journal?: PendingStartJournal | null;
@@ -1043,6 +1380,112 @@ export class CloudSandboxBackendAdapter implements SandboxRuntimeProtocol {
       });
     }
     return cli.exportFile({ sessionId: this.sessionId, relPath });
+  }
+}
+
+export interface EphemeralSandboxLike {
+  readonly backend_name?: string;
+  readonly sandbox_id?: string;
+  readonly leased_vm_id?: string | null;
+  reset(): Promise<Record<string, unknown>>;
+  execShell(
+    argv: readonly string[],
+    options?: { cwd?: string; timeoutSeconds?: number },
+  ): Promise<Record<string, unknown>>;
+  close(): Promise<void>;
+}
+
+export class ManagedSandboxTool implements ToolProtocol {
+  public readonly spec: ToolSpec;
+  private readonly sandboxFactory: () => EphemeralSandboxLike;
+  private readonly journal: PendingStartJournal | null;
+  private readonly defaultTimeout: number;
+  private invocationSeq = 0;
+
+  public constructor(options: {
+    sandboxFactory: () => EphemeralSandboxLike;
+    name?: string;
+    description?: string;
+    journal?: PendingStartJournal | null;
+    defaultTimeoutSeconds?: number;
+    permissionTier?: PermissionTier;
+  }) {
+    this.sandboxFactory = options.sandboxFactory;
+    this.journal = options.journal ?? null;
+    this.defaultTimeout = Math.max(0.5, options.defaultTimeoutSeconds ?? 30.0);
+    this.spec = new ToolSpec({
+      name: options.name ?? "sandbox_exec",
+      description:
+        options.description ??
+        "Execute an isolated zero-credential command inside an ephemeral sandbox with guaranteed cleanup.",
+      input_schema: {
+        type: "object",
+        properties: {
+          command: { type: "string" },
+          timeout_seconds: { type: "number", minimum: 0.5, maximum: 300.0 },
+        },
+        required: ["command"],
+        additionalProperties: false,
+      },
+      strict: false,
+      permission_tier: options.permissionTier ?? PermissionTier.L2_HIGH_RISK_WRITE,
+      mutates_workspace: false,
+      is_egress: false,
+      allow_in_ptc: false,
+    });
+  }
+
+  public async execute(options: {
+    arguments: Record<string, unknown>;
+    principal: Principal;
+    idempotencyKey?: string | null;
+  }): Promise<ToolResultEnvelope> {
+    const cmdText = String(options.arguments["command"] ?? "").trim();
+    if (!cmdText) {
+      return ToolResultEnvelope.failure({
+        errorCode: "EMPTY_SANDBOX_COMMAND",
+        hint: "Provide a non-empty command string.",
+        idempotencyKey: options.idempotencyKey ?? null,
+      });
+    }
+    const argv = cmdText.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((t) => t.replace(/^["']|["']$/g, "")) ?? [cmdText];
+    const timeoutSeconds = Number(options.arguments["timeout_seconds"] ?? this.defaultTimeout);
+    this.invocationSeq += 1;
+    const sandbox = this.sandboxFactory();
+    const sbxId =
+      sandbox.sandbox_id ??
+      sandbox.leased_vm_id ??
+      `ephemeral_${options.principal.tenant_id}_${this.invocationSeq}`;
+    if (this.journal !== null) {
+      await this.journal.recordPending(sbxId, {
+        tool: this.spec.name,
+        tenant_id: options.principal.tenant_id,
+        backend: sandbox.backend_name ?? "unknown",
+      });
+    }
+    let out: Record<string, unknown>;
+    try {
+      await sandbox.reset();
+      out = await sandbox.execShell(argv, { timeoutSeconds });
+    } finally {
+      try {
+        await sandbox.close();
+      } finally {
+        if (this.journal !== null) {
+          await this.journal.clear(sbxId);
+        }
+      }
+    }
+
+    if (Number(out["exit_code"] ?? 1) !== 0) {
+      return ToolResultEnvelope.failure({
+        errorCode: "SANDBOX_NONZERO_EXIT",
+        hint: `Sandbox exited with code ${String(out["exit_code"])}: ${String(out["stderr"] ?? "").slice(0, 200)}`,
+        data: out,
+        idempotencyKey: options.idempotencyKey ?? null,
+      });
+    }
+    return ToolResultEnvelope.success(out, { idempotencyKey: options.idempotencyKey ?? null });
   }
 }
 

@@ -12,6 +12,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js"
+    },
+    "./server": {
+      "types": "./dist/server-entry.d.ts",
+      "import": "./dist/server-entry.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp-entry.d.ts",
+      "import": "./dist/mcp-entry.js"
     }
   },
   "files": [
@@ -25,7 +37,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests --max-warnings=0",
     "test": "vitest run",
     "start": "node dist/cli.js serve 127.0.0.1 8010",
     "ci": "npm run typecheck && npm run lint && npm run test && npm run build"
@@ -42,8 +54,12 @@
     "ioredis": "^5.6.0"
   },
   "peerDependenciesMeta": {
-    "pg": { "optional": true },
-    "ioredis": { "optional": true }
+    "pg": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "^9.24.0",

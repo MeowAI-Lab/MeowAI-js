@@ -84,14 +84,14 @@ describe("Phase 3 Dual-Protocol Integration (REST+SSE & MCP)", () => {
       });
       expect(badOrigin.statusCode).toBe(403);
 
-      // 3. RFC 8707 `aud` mismatch rejected with 401
+      // 3. RFC 8707 `aud` mismatch rejected with 403 Forbidden (OAUTH_AUD_MISMATCH)
       const badAud = await app.inject({
         method: "POST",
         url: "/v1/query",
         headers: { host: "localhost", authorization: `Bearer ${wrongAudToken}` },
         payload: { question: "ERR-SYS-402" },
       });
-      expect(badAud.statusCode).toBe(401);
+      expect(badAud.statusCode).toBe(403);
 
       // 4. Sync query + Session tracking + lossless `fork_session`
       const qResp = await app.inject({

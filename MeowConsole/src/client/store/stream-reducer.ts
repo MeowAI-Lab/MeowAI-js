@@ -11,6 +11,10 @@
  * - Flags LLMWiki/LightRAG `reasoningOnlyEmptyAnswer` when thinking emitted tokens but final text is empty!
  */
 
+import {
+  A2UIOperationSchema,
+  applyA2UIOperations,
+} from "@/shared/a2ui-validator";
 import type { CitationRecord, ConflictRecord } from "@/shared/citation-types";
 import type { ApprovalTicketView } from "@/shared/crypto-types";
 import {
@@ -23,7 +27,11 @@ import {
   type UIMessage,
   type UIMessagePart,
 } from "@/shared/protocol";
-import { stripOrphanChunkHandles } from "@/shared/security-guards";
+import {
+  sanitizeInlineCiteTags,
+  stripOrphanChunkHandles,
+} from "@/shared/security-guards";
+import { mergeSharedStatePatch } from "@/shared/shared-state-bridge";
 
 export interface StreamingRunState {
   readonly runId: string;
@@ -35,6 +43,7 @@ export interface StreamingRunState {
   readonly seenSeqs: ReadonlySet<number>;
   readonly observedTextBytes: number;
   readonly gapDetected: boolean;
+  readonly sharedState: Record<string, unknown>;
   readonly message: UIMessage;
 }
 
@@ -54,6 +63,7 @@ export function createInitialRunState(params: {
     seenSeqs: new Set<number>(),
     observedTextBytes: 0,
     gapDetected: false,
+    sharedState: {},
     message: {
       id: `msg_asst_${params.runId}`,
       role: "assistant",
@@ -69,6 +79,17 @@ export function createInitialRunState(params: {
       needsHumanVerification: false,
       degradedBadges: [],
     },
+  };
+}
+
+/** Merge a bidirectional AG-UI or MCP App context state patch into live run state safely. */
+export function applySharedStateUpdate(
+  state: StreamingRunState,
+  patch: Record<string, unknown>,
+): StreamingRunState {
+  return {
+    ...state,
+    sharedState: mergeSharedStatePatch(state.sharedState, patch),
   };
 }
 
@@ -167,11 +188,47 @@ export function normalizeCitationRecord(
         ? "wiki_page"
         : "rag_chunk";
 
-  const pageNoRaw = raw.pageNo ?? raw.page_no;
+  const pageNoRaw = raw.pageNo ?? raw.page_no ?? raw.start_page_number;
   const pageNo =
     typeof pageNoRaw === "number" && Number.isInteger(pageNoRaw) && pageNoRaw > 0
       ? pageNoRaw
       : undefined;
+
+  const charStartRaw = raw.charStart ?? raw.char_start ?? raw.start_char_index;
+  const charEndRaw = raw.charEnd ?? raw.char_end ?? raw.end_char_index;
+  const charStart =
+    typeof charStartRaw === "number" && Number.isInteger(charStartRaw) && charStartRaw >= 0
+      ? charStartRaw
+      : undefined;
+  const charEnd =
+    typeof charEndRaw === "number" && Number.isInteger(charEndRaw) && charEndRaw >= 0
+      ? charEndRaw
+      : undefined;
+
+  const blockStartRaw = raw.blockStart ?? raw.block_start ?? raw.start_block_index;
+  const blockEndRaw = raw.blockEnd ?? raw.block_end ?? raw.end_block_index;
+  const blockStart =
+    typeof blockStartRaw === "number" && Number.isInteger(blockStartRaw) && blockStartRaw >= 0
+      ? blockStartRaw
+      : undefined;
+  const blockEnd =
+    typeof blockEndRaw === "number" && Number.isInteger(blockEndRaw) && blockEndRaw >= 0
+      ? blockEndRaw
+      : undefined;
+
+  const rawLocType = raw.locationType ?? raw.location_type ?? raw.type;
+  const locationType: CitationRecord["locationType"] =
+    rawLocType === "char_location" ||
+    rawLocType === "page_location" ||
+    rawLocType === "content_block_location"
+      ? rawLocType
+      : charStart !== undefined && charEnd !== undefined
+        ? "char_location"
+        : blockStart !== undefined
+          ? "content_block_location"
+          : pageNo !== undefined
+            ? "page_location"
+            : undefined;
 
   return {
     handle,
@@ -185,7 +242,7 @@ export function normalizeCitationRecord(
           ? raw.section_path
           : undefined,
     verbatimQuote: String(
-      raw.verbatimQuote ?? raw.verbatim_quote ?? raw.quote ?? raw.excerpt ?? "",
+      raw.verbatimQuote ?? raw.verbatim_quote ?? raw.quote ?? raw.excerpt ?? raw.cited_text ?? "",
     ),
     sourceContent:
       typeof raw.sourceContent === "string"
@@ -201,6 +258,11 @@ export function normalizeCitationRecord(
           : undefined,
     pageNo,
     lineRange,
+    locationType,
+    charStart,
+    charEnd,
+    blockStart,
+    blockEnd,
     bboxVisuallyVerified: Boolean(
       raw.bboxVisuallyVerified ?? raw.bbox_visually_verified ?? false,
     ),
@@ -263,6 +325,7 @@ export function applyCanonicalStreamEvent(
   let nextRevision = Math.max(state.activeRevision, ev.revision);
   let observedTextBytes = state.observedTextBytes;
   let gapDetected = state.gapDetected;
+  let sharedState = state.sharedState;
   const parts: UIMessagePart[] = state.message.parts.map((p) => ({ ...p }));
   let citations = [...state.message.citations];
   let conflicts = [...state.message.conflicts];
@@ -355,20 +418,39 @@ export function applyCanonicalStreamEvent(
     }
 
     case "text_delta": {
-      const partId = `${ev.runId}:${String(payload.partId ?? "0")}`;
+      const phase: "commentary" | "final" =
+        payload.phase === "commentary" ? "commentary" : "final";
+      const basePartId = String(payload.partId ?? (phase === "commentary" ? "commentary" : "0"));
+      const partId = `${ev.runId}:${basePartId}`;
       const delta = String(payload.delta ?? "");
       observedTextBytes += utf8ByteLength(delta);
       if (ev.textBytes > 0 && ev.textBytes !== observedTextBytes) {
         gapDetected = true;
       }
       const idx = parts.findIndex((p) => p.type === "text" && p.partId === partId);
+      const buildInspectedPages = (): ReadonlySet<string> => {
+        const set = new Set<string>();
+        for (const c of citations) {
+          if (c.bboxVisuallyVerified && c.docId && c.pageNo !== undefined) {
+            set.add(`${c.docId}:${c.pageNo}`);
+          }
+        }
+        return set;
+      };
       if (idx !== -1) {
         const cur = parts[idx]!;
         if (cur.type === "text") {
-          parts[idx] = { ...cur, text: cur.text + delta };
+          const nextText = cur.text + delta;
+          const sanitizedText = nextText.includes("<cite")
+            ? sanitizeInlineCiteTags(nextText, buildInspectedPages()).sanitized
+            : nextText;
+          parts[idx] = { ...cur, text: sanitizedText };
         }
       } else {
-        parts.push({ type: "text", partId, text: delta, phase: "final" });
+        const sanitizedDelta = delta.includes("<cite")
+          ? sanitizeInlineCiteTags(delta, buildInspectedPages()).sanitized
+          : delta;
+        parts.push({ type: "text", partId, text: sanitizedDelta, phase });
       }
       break;
     }
@@ -405,6 +487,17 @@ export function applyCanonicalStreamEvent(
                 ? (payload.argsRedacted as Record<string, unknown>)
                 : {},
             truncated: false,
+            ...(payload.mcpApp && typeof payload.mcpApp === "object"
+              ? {
+                  mcpApp: payload.mcpApp as UIMessagePart & { type: "tool" } extends {
+                    tool: infer T;
+                  }
+                    ? T extends { mcpApp?: infer M }
+                      ? M
+                      : never
+                    : never,
+                }
+              : {}),
           },
         });
       }
@@ -568,28 +661,150 @@ export function applyCanonicalStreamEvent(
       break;
     }
 
-    case "a2ui_surface": {
-      parts.push({
-        type: "a2ui",
-        surfaceId: String(payload.surfaceId ?? `surf_${ev.seq}`),
-        payload: payload.payload,
-      });
+    case "a2ui_surface":
+    case "async_task_card": {
+      const surfaceId = String(payload.surfaceId ?? `surf_${ev.seq}`);
+      const incomingPayload = payload.payload ?? payload.card ?? payload;
+      const rawOps = Array.isArray(payload.operations)
+        ? payload.operations
+        : incomingPayload &&
+            typeof incomingPayload === "object" &&
+            !Array.isArray(incomingPayload) &&
+            Array.isArray((incomingPayload as Record<string, unknown>).operations)
+          ? ((incomingPayload as Record<string, unknown>).operations as unknown[])
+          : null;
+      const existingIdx = parts.findIndex(
+        (p) => p.type === "a2ui" && p.surfaceId === surfaceId,
+      );
+
+      if (existingIdx !== -1 && rawOps && rawOps.length > 0) {
+        const validOps = rawOps
+          .map((o) => A2UIOperationSchema.safeParse(o))
+          .filter((r) => r.success)
+          .map((r) => r.data);
+        const existingPart = parts[existingIdx]!;
+        if (existingPart.type === "a2ui" && validOps.length > 0) {
+          const patched = applyA2UIOperations(existingPart.payload, validOps);
+          parts[existingIdx] = {
+            type: "a2ui",
+            surfaceId,
+            payload: patched.surface,
+          };
+          break;
+        }
+      }
+
+      if (existingIdx !== -1) {
+        parts[existingIdx] = {
+          type: "a2ui",
+          surfaceId,
+          payload: incomingPayload,
+        };
+      } else {
+        parts.push({
+          type: "a2ui",
+          surfaceId,
+          payload: incomingPayload,
+        });
+      }
       break;
     }
 
     case "echo_brief": {
-      parts.push({
+      const briefId = String(payload.briefId ?? payload.brief_id ?? `brief_${ev.seq}`);
+      const verbatimQuotes = Array.isArray(payload.verbatimQuotes)
+        ? (payload.verbatimQuotes as string[])
+        : Array.isArray(payload.verbatim_quotes)
+          ? (payload.verbatim_quotes as string[])
+          : [];
+      const modelInferences = Array.isArray(payload.modelInferences)
+        ? (payload.modelInferences as string[])
+        : Array.isArray(payload.model_inferences)
+          ? (payload.model_inferences as string[])
+          : payload.extracted_fields && typeof payload.extracted_fields === "object" && !Array.isArray(payload.extracted_fields)
+            ? Object.entries(payload.extracted_fields as Record<string, unknown>).map(
+                ([k, v]) => `${k}: ${String(v)}`,
+              )
+            : [];
+      const proposedGoal = String(
+        payload.proposedGoal ?? payload.proposed_goal ?? payload.proposed_action ?? "",
+      );
+      const constraints = Array.isArray(payload.constraints)
+        ? (payload.constraints as string[])
+        : [];
+      const openQuestions = Array.isArray(payload.openQuestions)
+        ? (payload.openQuestions as string[])
+        : Array.isArray(payload.open_questions)
+          ? (payload.open_questions as string[])
+          : [];
+      const revisionsDetected = Array.isArray(payload.revisionsDetected)
+        ? (payload.revisionsDetected as string[])
+        : Array.isArray(payload.revisions_detected)
+          ? (payload.revisions_detected as string[])
+          : [];
+      const confirmed = Boolean(payload.confirmed ?? false);
+      const confirmedAt =
+        typeof payload.confirmedAt === "string" ? payload.confirmedAt : undefined;
+      const revisedInput =
+        typeof payload.revisedInput === "string" ? payload.revisedInput : undefined;
+      const nextBrief: UIMessagePart = {
         type: "echo-brief",
-        briefId: String(payload.briefId ?? `brief_${ev.seq}`),
-        verbatimQuotes: Array.isArray(payload.verbatimQuotes)
-          ? (payload.verbatimQuotes as string[])
-          : [],
-        modelInferences: Array.isArray(payload.modelInferences)
-          ? (payload.modelInferences as string[])
-          : [],
-        proposedGoal: String(payload.proposedGoal ?? ""),
-        confirmed: false,
-      });
+        briefId,
+        verbatimQuotes,
+        modelInferences,
+        proposedGoal,
+        constraints,
+        openQuestions,
+        revisionsDetected,
+        confirmed,
+        ...(confirmedAt ? { confirmedAt } : {}),
+        ...(revisedInput ? { revisedInput } : {}),
+      };
+      const existingIdx = parts.findIndex(
+        (p) => p.type === "echo-brief" && p.briefId === briefId,
+      );
+      if (existingIdx !== -1) {
+        parts[existingIdx] = nextBrief;
+      } else {
+        parts.push(nextBrief);
+      }
+      if (!confirmed) {
+        nextTurnState = "awaiting_followup";
+      }
+      break;
+    }
+
+    case "artifact_updated": {
+      const artifactId = String(payload.artifactId ?? payload.artifact_id ?? "");
+      if (artifactId) {
+        const rawKind = String(payload.kind ?? "markdown");
+        const kind: "table" | "sql" | "report" | "markdown" | "code" =
+          rawKind === "table" ||
+          rawKind === "sql" ||
+          rawKind === "report" ||
+          rawKind === "code"
+            ? rawKind
+            : "markdown";
+        const refPart: UIMessagePart = {
+          type: "artifact-ref",
+          artifactId,
+          title: String(payload.title ?? artifactId),
+          kind,
+          version:
+            typeof payload.version === "number" && Number.isInteger(payload.version) && payload.version > 0
+              ? payload.version
+              : 1,
+          summary: typeof payload.summary === "string" ? payload.summary : undefined,
+        };
+        const existingIdx = parts.findIndex(
+          (p) => p.type === "artifact-ref" && p.artifactId === artifactId,
+        );
+        if (existingIdx !== -1) {
+          parts[existingIdx] = refPart;
+        } else {
+          parts.push(refPart);
+        }
+      }
       break;
     }
 
@@ -656,16 +871,29 @@ export function applyCanonicalStreamEvent(
           }
         }
       }
-      // Check WeKnora orphan handles on final text parts when citations exist
-      if (citations.length > 0) {
-        const served = new Set(citations.map((c) => c.handle));
-        for (let i = 0; i < parts.length; i += 1) {
-          const cur = parts[i]!;
-          if (cur.type === "text") {
-            const check = stripOrphanChunkHandles(cur.text, served);
+      // Strip hallucinated <cite box=.../> tags for uninspected PDF pages AND orphan [chunk://N] handles!
+      const visuallyInspectedPages = new Set<string>();
+      for (const c of citations) {
+        if (c.bboxVisuallyVerified && c.docId && c.pageNo !== undefined) {
+          visuallyInspectedPages.add(`${c.docId}:${c.pageNo}`);
+        }
+      }
+      const served = citations.length > 0 ? new Set(citations.map((c) => c.handle)) : null;
+      for (let i = 0; i < parts.length; i += 1) {
+        const cur = parts[i]!;
+        if (cur.type === "text") {
+          let nextText = cur.text;
+          if (nextText.includes("<cite")) {
+            nextText = sanitizeInlineCiteTags(nextText, visuallyInspectedPages).sanitized;
+          }
+          if (served) {
+            const check = stripOrphanChunkHandles(nextText, served);
             if (check.strippedHandles.length > 0) {
-              parts[i] = { ...cur, text: check.cleaned };
+              nextText = check.cleaned;
             }
+          }
+          if (nextText !== cur.text) {
+            parts[i] = { ...cur, text: nextText };
           }
         }
       }
@@ -714,9 +942,140 @@ export function applyCanonicalStreamEvent(
       break;
     }
 
-    case "plan_updated":
+    case "mcp_progress": {
+      const progressId = String(payload.progressId ?? payload.progress_id ?? `prog_${ev.seq}`);
+      const entry = {
+        progressId,
+        toolName: typeof payload.toolName === "string" ? payload.toolName : undefined,
+        progress: Number(payload.progress ?? 0) || 0,
+        total:
+          typeof payload.total === "number" && payload.total > 0 ? payload.total : undefined,
+        etaSeconds:
+          typeof payload.etaSeconds === "number" && payload.etaSeconds >= 0
+            ? payload.etaSeconds
+            : undefined,
+        message: String(payload.message ?? ""),
+        backgroundable: payload.backgroundable !== false,
+      };
+      const idx = parts.findIndex(
+        (p) => p.type === "mcp-progress" && p.progress.progressId === progressId,
+      );
+      if (idx !== -1) {
+        parts[idx] = { type: "mcp-progress", progress: entry };
+      } else {
+        parts.push({ type: "mcp-progress", progress: entry });
+      }
+      break;
+    }
+
+    case "mcp_elicit": {
+      const elicitId = String(payload.elicitId ?? payload.elicit_id ?? `elicit_${ev.seq}`);
+      const rawFields = Array.isArray(payload.fields) ? payload.fields : [];
+      const fields = rawFields
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+        .map((f, i) => ({
+          key: String(f.key ?? f.name ?? `field_${i + 1}`),
+          label: String(f.label ?? f.title ?? f.key ?? `参数 ${i + 1}`),
+          required: Boolean(f.required ?? false),
+          placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
+        }));
+      const entry = {
+        elicitId,
+        toolName: typeof payload.toolName === "string" ? payload.toolName : undefined,
+        prompt: String(payload.prompt ?? "请补充继续执行所需信息"),
+        fields,
+        responded: Boolean(payload.responded ?? false),
+        responseSummary:
+          typeof payload.responseSummary === "string" ? payload.responseSummary : undefined,
+      };
+      const idx = parts.findIndex(
+        (p) => p.type === "mcp-elicit" && p.elicit.elicitId === elicitId,
+      );
+      if (idx !== -1) {
+        parts[idx] = { type: "mcp-elicit", elicit: entry };
+      } else {
+        parts.push({ type: "mcp-elicit", elicit: entry });
+      }
+      if (!entry.responded) {
+        nextTurnState = "awaiting_followup";
+      }
+      break;
+    }
+
+    case "plan_updated": {
+      type PlanStep = {
+        stepId: string;
+        label: string;
+        status: "pending" | "running" | "completed" | "failed";
+        detail?: string;
+      };
+      const normalizeStatus = (raw: unknown): PlanStep["status"] => {
+        const s = String(raw ?? "").toLowerCase();
+        if (s === "completed" || s === "done" || s === "node_completed") return "completed";
+        if (s === "running" || s === "in_progress" || s === "node_started") return "running";
+        if (s === "failed" || s === "error") return "failed";
+        return "pending";
+      };
+
+      const existingIdx = parts.findIndex((p) => p.type === "plan");
+      const currentSteps: PlanStep[] =
+        existingIdx !== -1 && parts[existingIdx]?.type === "plan"
+          ? [...parts[existingIdx]!.steps]
+          : [];
+
+      if (Array.isArray(payload.steps)) {
+        const nextSteps: PlanStep[] = [];
+        for (let i = 0; i < payload.steps.length; i += 1) {
+          const item = payload.steps[i];
+          if (typeof item === "string") {
+            nextSteps.push({ stepId: `step_${i + 1}`, label: item, status: "pending" });
+          } else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            nextSteps.push({
+              stepId: String(rec.stepId ?? rec.id ?? `step_${i + 1}`),
+              label: String(rec.label ?? rec.title ?? rec.name ?? `步骤 ${i + 1}`),
+              status: normalizeStatus(rec.status),
+              detail: typeof rec.detail === "string" ? rec.detail : undefined,
+            });
+          }
+        }
+        if (nextSteps.length > 0) {
+          if (existingIdx !== -1) parts[existingIdx] = { type: "plan", steps: nextSteps };
+          else parts.push({ type: "plan", steps: nextSteps });
+        }
+      } else {
+        const nodeId = String(payload.node ?? payload.node_id ?? payload.step_id ?? payload.stage ?? `step_${ev.seq}`);
+        const label = String(payload.label ?? payload.node ?? payload.stage ?? nodeId);
+        const status = normalizeStatus(payload.status ?? payload.stage);
+        const detail = typeof payload.summary === "string" ? payload.summary : undefined;
+        const stepIdx = currentSteps.findIndex((s) => s.stepId === nodeId);
+        const stepObj: PlanStep = { stepId: nodeId, label, status, ...(detail ? { detail } : {}) };
+        if (stepIdx !== -1) currentSteps[stepIdx] = stepObj;
+        else currentSteps.push(stepObj);
+        if (existingIdx !== -1) parts[existingIdx] = { type: "plan", steps: currentSteps };
+        else parts.push({ type: "plan", steps: currentSteps });
+      }
+      break;
+    }
+
+    case "state_delta": {
+      const patchObj =
+        payload.statePatch && typeof payload.statePatch === "object" && !Array.isArray(payload.statePatch)
+          ? (payload.statePatch as Record<string, unknown>)
+          : payload.shared_state &&
+              typeof payload.shared_state === "object" &&
+              !Array.isArray(payload.shared_state)
+            ? (payload.shared_state as Record<string, unknown>)
+            : payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)
+              ? (payload.state as Record<string, unknown>)
+              : null;
+      if (patchObj) {
+        sharedState = mergeSharedStatePatch(sharedState, patchObj);
+      }
+      break;
+    }
+
     case "text_end":
-    case "state_delta":
       break;
   }
 
@@ -729,6 +1088,7 @@ export function applyCanonicalStreamEvent(
     seenSeqs: nextSeen,
     observedTextBytes,
     gapDetected,
+    sharedState,
     message: {
       ...state.message,
       parts,

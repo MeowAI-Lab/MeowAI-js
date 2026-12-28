@@ -1,0 +1,51 @@
+# Stage 7 Gate 1: Headless CI Dual-Job Separation of Duties Template
+# IRON LAW: NEVER combine LLM API_KEY + `contents: write` in the same untrusted PR job!
+
+name: Headless Agent Dual-Job Isolated CI
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  agent-analyze-readonly:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 pinned commit SHA
+
+      - name: Run headless agent inside isolated config dir with stdin closed
+        env:
+          MEOWHUB_LLM_API_KEY: ${{ secrets.MEOWHUB_READONLY_CI_API_KEY }}
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/isolated-agent-config
+          RUN_LIVE_API_CALLS: "false"
+        run: |
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          meowhub scan-skills --dir ./skills </dev/null
+          meowhub run-once --prompt "Audit PR diff and write suggested patch" </dev/null > proposal.json
+
+      - name: Upload proposed patch artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 pinned commit SHA
+        with:
+          name: agent-proposed-patch
+          path: proposal.json
+
+  apply-approved-patch:
+    needs: [agent-analyze-readonly]
+    runs-on: ubuntu-latest
+    environment: production-pr-approvers
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Download reviewed artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0 pinned commit SHA
+        with:
+          name: agent-proposed-patch
+      - name: Verify human approval and apply deterministically (NO LLM execution here)
+        run: echo "Verified artifact ready for deterministic apply"

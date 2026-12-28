@@ -84,7 +84,7 @@ describe("Wave 2 SQLite WAL persistence across restarts", () => {
           runId: run1Id,
           lastEventId: 0,
         });
-        expect(eventsBefore.some((e) => e.event_type === "interrupt_required")).toBe(true);
+        expect(eventsBefore.some((e) => e.event_type === "approval_required")).toBe(true);
 
         const resumed = await svc2.aresumeRun({
           principal,

@@ -116,17 +116,50 @@ export function createApp(
     return reply.code(statusCode).send({ detail });
   });
 
-  // Install HTTP rate-limiting & metrics FIRST so unauthenticated /mcp floods are rate-limited (429).
-  installStandardHttpGovernance(app, {
-    serviceName: "MeowFlow",
-    maxRequestsPerMinute: options.rateLimitRpm ?? null,
-    redisUrl: options.redisUrl ?? process.env["MEOWFLOW_REDIS_URL"] ?? null,
-    environment: svc.environment,
-    killSwitchProvider: () => svc.control_plane.level,
-  });
+  // Preserve raw request body buffer for application/json so HMAC webhook endpoints
+  // verify signatures over the exact incoming HTTP bytes (never re-serialized JSON!).
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "buffer" },
+    (request, body: Buffer, done) => {
+      (request as FastifyRequest & { rawBody?: Buffer }).rawBody = body;
+      if (body.length === 0) {
+        done(null, {});
+        return;
+      }
+      try {
+        done(null, JSON.parse(body.toString("utf8")));
+      } catch (err) {
+        const parseErr = err instanceof Error ? err : new Error("Invalid JSON body");
+        (parseErr as Error & { statusCode?: number }).statusCode = 400;
+        done(parseErr);
+      }
+    },
+  );
 
-  // DNS Rebinding Guard: fail-closed on missing, empty, malformed, or untrusted Host headers.
+  // Unified DNS Rebinding Host + CORS Origin Guard BEFORE rate-limit/auth/routes.
   // Exempts GET /healthz & GET /readyz for Kubernetes kubelet Pod-IP probes.
+  const allowedOrigins = new Set<string>([
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://meowconsole:3000",
+    "http://localhost:8010",
+    "http://127.0.0.1:8010",
+    "http://meowflow:8010",
+    "https://meowflow.local",
+  ]);
+  const extraCorsOrigins = (
+    process.env["MEOWFLOW_CORS_ALLOWED_ORIGINS"] ??
+    process.env["MEOW_CORS_ALLOWED_ORIGINS"] ??
+    ""
+  )
+    .split(",")
+    .map((s) => s.trim().toLowerCase().replace(/\/+$/, ""))
+    .filter(Boolean);
+  for (const origin of extraCorsOrigins) {
+    allowedOrigins.add(origin);
+  }
+
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const reqPath = request.url.split("?")[0] ?? "/";
     const isKubeProbe =
@@ -141,7 +174,34 @@ export function createApp(
         .code(403)
         .send(`Forbidden Host header '${hostName || "<missing>"}' (DNS Rebinding Guard)`);
     }
+    const rawOrigin =
+      typeof request.headers["origin"] === "string" ? request.headers["origin"].trim() : "";
+    if (rawOrigin) {
+      const normalizedOrigin = rawOrigin.toLowerCase().replace(/\/+$/, "");
+      if (!allowedOrigins.has(normalizedOrigin)) {
+        return reply
+          .code(403)
+          .send(`Forbidden Origin header '${rawOrigin}' (CORS / DNS Rebinding Guard)`);
+      }
+      reply.header("Access-Control-Allow-Origin", rawOrigin);
+      reply.header("Vary", "Origin");
+      reply.header("Access-Control-Allow-Credentials", "true");
+      reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Meow-Tenant-Id, X-Meow-Signature, X-Meow-Timestamp, X-Meow-Turn-Id, X-Meow-Call-Id, X-MeowFlow-Signature, X-MeowFlow-Timestamp, X-MeowFlow-Turn-Id, X-MeowFlow-Call-Id, Last-Event-ID, traceparent");
+      reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      if (request.method.toUpperCase() === "OPTIONS") {
+        return reply.code(204).send();
+      }
+    }
     return undefined;
+  });
+
+  // Install HTTP rate-limiting & metrics AFTER Host/Origin guard so unauthenticated /mcp floods are rate-limited (429).
+  installStandardHttpGovernance(app, {
+    serviceName: "MeowFlow",
+    maxRequestsPerMinute: options.rateLimitRpm ?? null,
+    redisUrl: options.redisUrl ?? process.env["MEOWFLOW_REDIS_URL"] ?? null,
+    environment: svc.environment,
+    killSwitchProvider: () => svc.control_plane.level,
   });
 
   registerMcpBearerAuthHook(app, {

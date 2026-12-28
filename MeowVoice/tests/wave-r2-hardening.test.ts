@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 
 import { createApp } from "../src/api/app.js";
+import { signMcpWriteApproval } from "../src/api/mcp-server.js";
 import { EngineMode, RuntimeProfile, VoiceSettings } from "../src/config.js";
 import { ExternalDstStore } from "../src/context/dst-store.js";
 import { VoiceDomainConfig } from "../src/domain-config.js";
@@ -371,7 +372,11 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
     const rt = new MeowVoiceRuntime(settings);
     const app = createApp(rt);
 
-    const callMcpKillSwitch = async (token: string, humanApproved: boolean) => {
+    const callMcpKillSwitch = async (
+      token: string,
+      humanApproved: boolean,
+      cryptoApproval?: { approval_hmac: string; approval_expires_at: string },
+    ) => {
       const resp = await app.inject({
         method: "POST",
         url: "/mcp",
@@ -390,6 +395,7 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
               level: "global_kill",
               reason: "test_rbac",
               human_approved: humanApproved,
+              ...(cryptoApproval ?? {}),
             },
           },
         },
@@ -420,7 +426,7 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
       expect(engAttempt.result?.content?.[0]?.text).toContain("ADMIN_ROLE_REQUIRED");
       expect(rt.kill_switch.state.level).toBe(KillSwitchLevel.NORMAL);
 
-      // 3. Signed admin without human_approved=true gets approval_required with lowercase `true`
+      // 3. Signed admin with bare self-reported human_approved=true (no cryptographic HMAC) is rejected fail-closed
       const adminSigned = issueSignedBearerToken({
         secret: hmacSecret,
         tenantId: "t1",
@@ -428,14 +434,22 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
         roles: ["admin"],
         audience: "meowvoice",
       });
-      const unapprovedAdmin = await callMcpKillSwitch(adminSigned, false);
+      const unapprovedAdmin = await callMcpKillSwitch(adminSigned, true);
+      expect(unapprovedAdmin.result?.isError).toBe(true);
       const unapprovedText = unapprovedAdmin.result?.content?.[0]?.text ?? "";
-      expect(unapprovedText).toContain("human_approved=true");
-      expect(unapprovedText).not.toContain("human_approved=True");
+      expect(unapprovedText).toContain("CRYPTO_APPROVAL_REQUIRED");
       expect(rt.kill_switch.state.level).toBe(KillSwitchLevel.NORMAL);
 
-      // 4. Signed admin with human_approved=true succeeds
-      const okAdmin = await callMcpKillSwitch(adminSigned, true);
+      // 4. Signed admin with valid cryptographic approval_hmac succeeds
+      const signedApproval = signMcpWriteApproval(settings.hitl_hmac_secret, {
+        tool_name: "voice_set_kill_switch",
+        tenant_id: "t1",
+        canonical_fields: ["global_kill", "test_rbac"],
+      });
+      const okAdmin = await callMcpKillSwitch(adminSigned, true, {
+        approval_hmac: signedApproval.approval_hmac,
+        approval_expires_at: signedApproval.approval_expires_at,
+      });
       expect(okAdmin.result?.isError).toBeFalsy();
       expect(rt.kill_switch.state.level).toBe(KillSwitchLevel.GLOBAL_KILL);
     } finally {
@@ -789,7 +803,7 @@ describe("Wave R2 Hardening — P0 Security, P1 Reliability/Leaks & P2 Native Id
     process.env["MEOWWIKI_JWT_SECRET"] = "W7$kP9mR2xQ4nT8vL3jF6cZ1yH5bN0dE";
     process.env["MEOWRAG_JWT_SECRET"] = "R6#jN8lQ3wP5mS9uK2hE7bY1xG4aM0cF";
     process.env["MEOWGATE_HMAC_SECRET"] = "G5@hM7kP2vN4lR8tJ9gD6aX1wF3zL0bQ";
-    process.env["MEOWFLOW_BEARER_TOKEN"] = "F4!gL6jN9uM3kQ7sH8fC5zW1vE2yK0aP";
+    process.env["MEOWFLOW_HMAC_SECRET"] = "F4!gL6jN9uM3kQ7sH8fC5zW1vE2yK0aP";
 
     const calls: Array<{ url: string; headers: Record<string, string>; redirect?: string }> = [];
     const failingWriteFetch: typeof fetch = async (input, init) => {

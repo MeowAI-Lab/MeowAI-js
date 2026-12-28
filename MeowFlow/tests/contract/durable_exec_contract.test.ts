@@ -244,4 +244,48 @@ describe.each(BACKEND_KINDS)("DurableExecutionBackend contract (%s)", (kind) => 
       cleanup();
     }
   });
+
+  it("maintains join-edge, deferred queue & patched() parity across all backends", async () => {
+    const { backend, cleanup } = makeBackend(kind);
+    try {
+      const env = DeterministicEnv.deterministic({ namespace: "c4" });
+      const schema = new StateSchema([
+        new LastValue("branch", ""),
+        new LastValue("joined", false),
+      ]);
+      const g = new StateGraph(schema);
+      g.addNode("left", async (_s, ctx) => {
+        const flag = await ctx.patched("contract_v2");
+        return { branch: `v2=${String(flag)}` };
+      });
+      g.addNode("right", (_s, ctx) => {
+        const cmd = ctx.interrupt({ gate: "right" });
+        return { branch: `right:${cmd.decision}` };
+      });
+      g.addNode("join_node", () => ({ joined: true }), { defer: true });
+      g.addEdge(START, "left").addEdge(START, "right");
+      g.addEdge(["left", "right"], "join_node");
+      g.addEdge("join_node", END);
+      const compiled = g.compile({ runtime: backend, env });
+
+      const paused = await compiled.ainvoke({}, { threadId: "contract_join_1" });
+      expect(paused.status).toBe("interrupted");
+      expect(paused.state["joined"]).toBe(false);
+
+      const resumed = await compiled.aresume(
+        createResumeCommand({
+          ticket_id: String(paused.pending_interrupt!["ticket_id"]),
+          decision: ApprovalDecisionType.APPROVE,
+        }),
+        { threadId: "contract_join_1" },
+      );
+      expect(resumed.status).toBe("completed");
+      expect(resumed.state["joined"]).toBe(true);
+      expect(
+        await backend.hasPatch({ threadId: "contract_join_1", changeId: "contract_v2" }),
+      ).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
 });

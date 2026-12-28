@@ -251,15 +251,14 @@ export function createStatelessMcpServer(
         "Deterministic L0 ingress guardrail checking NFKC control tokens, prompt injection, fail-closed PII, and markdown/image exfiltration.",
       inputSchema: {
         text: z.string(),
-        fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
       },
       annotations: READONLY_TOOL_ANNOTATIONS,
     },
-    async ({ text, fail_mode }) => {
+    async ({ text }) => {
       const [verdict, tp] = await sidecar.guardIngress({
         text,
         principal: effectivePrincipal,
-        failMode: fail_mode,
+        failMode: FailMode.CLOSED,
       });
       return toolResult({ traceparent: tp, verdict });
     },

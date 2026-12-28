@@ -1,0 +1,98 @@
+name: MeowWiki Nightly Dream (Dual-Job Isolated)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run dream in dry-run mode without opening a PR"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Job 1: Isolated Read-Only Dream Sandbox (zero write permissions to repository)
+  dream-sandbox:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build MeowCore and MeowWiki
+        run: |
+          if [ -d "MeowCore" ] && [ -f "MeowCore/package.json" ]; then
+            npm --prefix MeowCore ci --no-audit --no-fund
+            npm --prefix MeowCore run build
+          fi
+          TARGET="."
+          if [ -d "MeowWiki" ] && [ -f "MeowWiki/package.json" ]; then
+            TARGET="MeowWiki"
+          fi
+          cd "${TARGET}"
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Run isolated Wiki Dream & Lint verification
+        run: |
+          TARGET="."
+          if [ -d "MeowWiki" ] && [ -f "MeowWiki/package.json" ]; then
+            TARGET="MeowWiki"
+          fi
+          cd "${TARGET}"
+          mkdir -p artifacts
+          node dist/cli.js dream --dry-run > artifacts/dream-report.json
+          node dist/cli.js lint > artifacts/lint-report.json
+      - name: Upload verified Dream artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiki-dream-artifacts
+          path: |
+            artifacts/dream-report.json
+            artifacts/lint-report.json
+            MeowWiki/artifacts/dream-report.json
+            MeowWiki/artifacts/lint-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Job 2: Gated PR Publisher (runs only after Job 1 succeeds and dry_run is false)
+  publish-pr:
+    needs: dream-sandbox
+    if: ${{ github.event_name == 'schedule' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Dream artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wiki-dream-artifacts
+          path: dream-artifacts
+      - name: Validate artifact integrity before PR creation
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const candidates = [
+              "dream-artifacts/lint-report.json",
+              "dream-artifacts/MeowWiki/artifacts/lint-report.json",
+              "dream-artifacts/artifacts/lint-report.json",
+            ];
+            const found = candidates.find((p) => fs.existsSync(p));
+            if (!found) {
+              console.error("Missing lint-report.json artifact; aborting PR publish.");
+              process.exit(1);
+            }
+            const report = JSON.parse(fs.readFileSync(found, "utf8"));
+            if (report.healthy === false) {
+              console.error("Wiki lint reported unhealthy state; refusing to open Dream PR.");
+              process.exit(1);
+            }
+            console.log("Dream artifacts verified healthy; ready for gated PR workflow.");
+          '

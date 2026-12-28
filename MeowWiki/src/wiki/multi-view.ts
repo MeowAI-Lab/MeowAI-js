@@ -2,6 +2,10 @@
  * Multi-View Compilation (RAGFlow 5 views), Semantic Dedup Allowlist & Codex Anti-ASI06 Pollution Gate.
  */
 
+import fsp from "node:fs/promises";
+
+import YAML from "yaml";
+
 import { MeowWikiError } from "../domain/errors.js";
 import type { WikiPageRecord } from "./models.js";
 import { normalizeMermaidSyntax } from "./write-guards.js";
@@ -49,22 +53,86 @@ export function assertCleanWritebackSession(options: {
 export class NotDuplicatesAllowlist {
   private readonly pairs = new Set<string>();
 
+  public constructor(initialPairs: ReadonlyArray<readonly [string, string]> = []) {
+    for (const [a, b] of initialPairs) {
+      this.markNotDuplicate(a, b);
+    }
+  }
+
   private static norm(slugA: string, slugB: string): string {
-    return slugA <= slugB ? `${slugA}\0${slugB}` : `${slugB}\0${slugA}`;
+    const a = slugA.trim().replace(/^\/+|\/+$/g, "");
+    const b = slugB.trim().replace(/^\/+|\/+$/g, "");
+    return a <= b ? `${a}\0${b}` : `${b}\0${a}`;
   }
 
   public markNotDuplicate(slugA: string, slugB: string): void {
-    this.pairs.add(NotDuplicatesAllowlist.norm(slugA, slugB));
+    const a = slugA.trim();
+    const b = slugB.trim();
+    if (a && b && a !== b) {
+      this.pairs.add(NotDuplicatesAllowlist.norm(a, b));
+    }
+  }
+
+  public addPair(slugA: string, slugB: string): void {
+    this.markNotDuplicate(slugA, slugB);
   }
 
   public isAllowedDistinct(slugA: string, slugB: string): boolean {
     return this.pairs.has(NotDuplicatesAllowlist.norm(slugA, slugB));
   }
 
+  public isAllowed(slugA: string, slugB: string): boolean {
+    return this.isAllowedDistinct(slugA, slugB);
+  }
+
+  public get size(): number {
+    return this.pairs.size;
+  }
+
   public filterCandidates(pairs: ReadonlyArray<readonly [string, string]>): Array<[string, string]> {
     return pairs
       .filter(([a, b]) => !this.isAllowedDistinct(a, b))
       .map(([a, b]) => [a, b]);
+  }
+
+  public static fromYaml(rawYaml: string): NotDuplicatesAllowlist {
+    const allowlist = new NotDuplicatesAllowlist();
+    if (!rawYaml.trim()) {
+      return allowlist;
+    }
+    const parsed: unknown = YAML.parse(rawYaml, { maxAliasCount: 0 });
+    if (!parsed || typeof parsed !== "object") {
+      return allowlist;
+    }
+    const pairsRaw = Array.isArray(parsed)
+      ? parsed
+      : (parsed as Record<string, unknown>)["pairs"] ??
+        (parsed as Record<string, unknown>)["not_duplicates"];
+    if (!Array.isArray(pairsRaw)) {
+      return allowlist;
+    }
+    for (const item of pairsRaw) {
+      if (Array.isArray(item) && item.length >= 2) {
+        const a = String(item[0] ?? "").trim();
+        const b = String(item[1] ?? "").trim();
+        if (a && b) allowlist.markNotDuplicate(a, b);
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const a = String(obj["a"] ?? obj["slug_a"] ?? "").trim();
+        const b = String(obj["b"] ?? obj["slug_b"] ?? "").trim();
+        if (a && b) allowlist.markNotDuplicate(a, b);
+      }
+    }
+    return allowlist;
+  }
+
+  public static async fromFile(filePath: string): Promise<NotDuplicatesAllowlist> {
+    try {
+      const content = await fsp.readFile(filePath, "utf8");
+      return NotDuplicatesAllowlist.fromYaml(content);
+    } catch {
+      return new NotDuplicatesAllowlist();
+    }
   }
 }
 

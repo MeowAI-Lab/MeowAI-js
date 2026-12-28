@@ -4,6 +4,8 @@
 
 import crypto from "node:crypto";
 
+import { ReflectionLessonLedger } from "@meowai/core";
+
 import { type Message, VerifierStatus } from "../../domain/models.js";
 import {
   type VerifierProtocol,
@@ -48,25 +50,38 @@ export type VerifierCheckFn = (
 export class MandatoryVerifierGate implements VerifierProtocol {
   private readonly checkFn: VerifierCheckFn;
   public readonly max_reflections: number;
+  public readonly max_same_failure: number;
   public readonly require_only_when_mutated: boolean;
   public attempts = 0;
   public same_failure_streak = 0;
-  private lastFailureSig = "";
+  public readonly ledger: ReflectionLessonLedger;
 
   public constructor(options: {
     checkFn: VerifierCheckFn;
     maxReflections?: number;
+    maxSameFailure?: number;
     requireOnlyWhenMutated?: boolean;
   }) {
     this.checkFn = options.checkFn;
     this.max_reflections = options.maxReflections ?? 3;
+    this.max_same_failure = Math.max(1, Math.trunc(options.maxSameFailure ?? 3));
     this.require_only_when_mutated = options.requireOnlyWhenMutated ?? true;
+    this.ledger = new ReflectionLessonLedger({ maxSameFailure: this.max_same_failure });
   }
 
   public resetRunState(): void {
     this.attempts = 0;
     this.same_failure_streak = 0;
-    this.lastFailureSig = "";
+    this.ledger.reset();
+  }
+
+  public spawnForRun(): MandatoryVerifierGate {
+    return new MandatoryVerifierGate({
+      checkFn: this.checkFn,
+      maxReflections: this.max_reflections,
+      maxSameFailure: this.max_same_failure,
+      requireOnlyWhenMutated: this.require_only_when_mutated,
+    });
   }
 
   public async verify(options: {
@@ -112,22 +127,28 @@ export class MandatoryVerifierGate implements VerifierProtocol {
       });
     }
 
-    if (summary === this.lastFailureSig) {
-      this.same_failure_streak += 1;
-    } else {
-      this.lastFailureSig = summary;
-      this.same_failure_streak = 1;
-    }
+    const rec = this.ledger.recordFailure({
+      stage: "mandatory_verifier",
+      violation: summary,
+      fix: fixHint,
+    });
+    this.same_failure_streak = rec.same_failure_streak;
 
-    // Never fake success on limit!
-    if (this.attempts > this.max_reflections) {
+    // Never fake success on limit! Hard-cap both total reflections AND repeated identical failures (2-3 turns).
+    if (this.attempts > this.max_reflections || rec.cap_reached) {
+      const prefix = rec.cap_reached
+        ? `Repeated identical verifier error cap (${this.max_same_failure}x) reached`
+        : `Reflection cap (${this.max_reflections}) exhausted`;
       return createVerifierResult({
         status: VerifierStatus.LIMIT,
         passed: false,
-        summary: `Reflection cap (${this.max_reflections}) exhausted: ${summary}`,
+        summary: `${prefix}: ${summary}`,
         feedback_prompt: "",
         evidence: {
           attempts: this.attempts,
+          same_failure_streak: this.same_failure_streak,
+          same_failure_cap_reached: rec.cap_reached,
+          condensed_lessons: [...rec.condensed_lessons],
           context_rot_renewal_advised: this.same_failure_streak >= 2,
         },
       });
@@ -135,7 +156,7 @@ export class MandatoryVerifierGate implements VerifierProtocol {
 
     const renewal =
       this.same_failure_streak >= 2
-        ? " [CONTEXT_ROT_HINT: Same failure repeated >2x; switch strategy or refresh context.]"
+        ? " [CONTEXT_ROT_HINT: Same failure repeated >=2x; switch strategy or refresh context.]"
         : "";
     return createVerifierResult({
       status: VerifierStatus.BLOCK,
@@ -145,6 +166,7 @@ export class MandatoryVerifierGate implements VerifierProtocol {
       evidence: {
         attempts: this.attempts,
         same_failure_streak: this.same_failure_streak,
+        condensed_lessons: [...rec.condensed_lessons],
       },
     });
   }

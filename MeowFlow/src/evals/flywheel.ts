@@ -3,9 +3,22 @@
  */
 
 import {
+  type EvalTrialOutcome,
+  type GoldenEvalCase,
+  type GoldenEvalReport,
+  GoldenEvalRunner,
   exactPassAtK as corePassAtK,
+  incidentToGoldenCase,
   runFourVerifierProbes as coreRunFourVerifierProbes,
 } from "@meowai/core";
+
+export {
+  type EvalTrialOutcome,
+  type GoldenEvalCase,
+  type GoldenEvalReport,
+  GoldenEvalRunner,
+  incidentToGoldenCase,
+};
 
 export function passAtK(n: number, c: number, k: number): number {
   if (n <= 0 || k <= 0 || k > n) {
@@ -274,5 +287,130 @@ export function evaluateHarnessGapAndRatchet(options: {
     l3_prod_harness_score: options.l3Score,
     harness_gap: gap,
     ratchet_decision: decision,
+  });
+}
+
+export interface FailedTraceSample {
+  readonly trace_id: string;
+  readonly node_sequence: readonly string[];
+  readonly failed_node?: string | null;
+  readonly plugin_roles?: Record<string, string> | null;
+}
+
+export interface NodeAttribution {
+  readonly node_id: string;
+  readonly suspect_score: number;
+  readonly proximity: number;
+  readonly frequency: number;
+  readonly bridge: number;
+  readonly role: number;
+  readonly occurrences: number;
+}
+
+export interface RootCauseAttributionReport {
+  readonly total_traces: number;
+  readonly attributions: readonly NodeAttribution[];
+  readonly top_suspect: string | null;
+}
+
+const CRITICAL_ROLE_WEIGHTS: Readonly<Record<string, number>> = Object.freeze({
+  verifier: 1.0,
+  policy: 0.95,
+  tool: 0.9,
+  gateway: 0.85,
+  compaction: 0.8,
+  router: 0.75,
+});
+
+export class MacroEvalAttributor {
+  public static attributeFailures(
+    traces: readonly FailedTraceSample[],
+    options: { topK?: number } = {},
+  ): RootCauseAttributionReport {
+    const total = traces.length;
+    if (total === 0) {
+      return Object.freeze({ total_traces: 0, attributions: Object.freeze([]), top_suspect: null });
+    }
+
+    const freqCounts = new Map<string, number>();
+    const proxSums = new Map<string, number>();
+    const bridgeCounts = new Map<string, number>();
+    const roleWeights = new Map<string, number>();
+
+    for (const sample of traces) {
+      const seq = [...sample.node_sequence];
+      if (seq.length === 0) continue;
+      const targetIdx =
+        sample.failed_node != null && seq.includes(sample.failed_node)
+          ? seq.indexOf(sample.failed_node)
+          : seq.length - 1;
+      const seenInTrace = new Set<string>();
+      const roles = sample.plugin_roles ?? {};
+      for (let idx = 0; idx < seq.length; idx += 1) {
+        const nodeId = seq[idx]!;
+        if (seenInTrace.has(nodeId)) continue;
+        seenInTrace.add(nodeId);
+        freqCounts.set(nodeId, (freqCounts.get(nodeId) ?? 0) + 1);
+        const dist = Math.abs(targetIdx - idx);
+        proxSums.set(nodeId, (proxSums.get(nodeId) ?? 0.0) + 1.0 / (1.0 + dist));
+        if (idx > 0 && idx < seq.length - 1) {
+          bridgeCounts.set(nodeId, (bridgeCounts.get(nodeId) ?? 0) + 1);
+        }
+        const roleLabel = String(roles[nodeId] ?? "").trim().toLowerCase();
+        const w = CRITICAL_ROLE_WEIGHTS[roleLabel] ?? 0.5;
+        roleWeights.set(nodeId, Math.max(roleWeights.get(nodeId) ?? 0.5, w));
+      }
+    }
+
+    const ranked: NodeAttribution[] = [];
+    for (const [nodeId, count] of freqCounts.entries()) {
+      const frequency = count / total;
+      const proximity = (proxSums.get(nodeId) ?? 0.0) / count;
+      const bridge = (bridgeCounts.get(nodeId) ?? 0) / total;
+      const role = roleWeights.get(nodeId) ?? 0.5;
+      const score = computeSuspectScore({ proximity, frequency, bridge, role });
+      ranked.push(
+        Object.freeze({
+          node_id: nodeId,
+          suspect_score: score,
+          proximity: Number(proximity.toFixed(4)),
+          frequency: Number(frequency.toFixed(4)),
+          bridge: Number(bridge.toFixed(4)),
+          role: Number(role.toFixed(4)),
+          occurrences: count,
+        }),
+      );
+    }
+    ranked.sort((a, b) => {
+      if (b.suspect_score !== a.suspect_score) return b.suspect_score - a.suspect_score;
+      if (b.occurrences !== a.occurrences) return b.occurrences - a.occurrences;
+      return a.node_id.localeCompare(b.node_id);
+    });
+    const topK = Math.max(1, Math.trunc(options.topK ?? 5));
+    const top = Object.freeze(ranked.slice(0, topK));
+    return Object.freeze({
+      total_traces: total,
+      attributions: top,
+      top_suspect: top.length > 0 ? top[0]!.node_id : null,
+    });
+  }
+}
+
+export async function runThreeTierFidelityEval(options: {
+  l1ToolEval: () => Promise<number>;
+  l2LoopEval: () => Promise<number>;
+  l3ProdHarnessEval: () => Promise<number>;
+  baselineL3Score: number;
+  maxAllowedRegression?: number;
+}): Promise<HarnessGapReport> {
+  const l1 = Math.max(0.0, Math.min(1.0, Number(await options.l1ToolEval())));
+  const l2 = Math.max(0.0, Math.min(1.0, Number(await options.l2LoopEval())));
+  const l3 = Math.max(0.0, Math.min(1.0, Number(await options.l3ProdHarnessEval())));
+  return evaluateHarnessGapAndRatchet({
+    l1Score: l1,
+    l2Score: l2,
+    l3Score: l3,
+    baselineL3Score: options.baselineL3Score,
+    maxAllowedRegression: options.maxAllowedRegression ?? 0.0,
   });
 }

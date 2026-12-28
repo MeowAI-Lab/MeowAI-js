@@ -2,19 +2,93 @@
 
 :root {
   color-scheme: dark;
+  --surface-canvas: #020617;
+  --surface-panel: #0f172a;
+  --surface-elevated: #1e293b;
+  --border-subtle: #1e293b;
+  --border-strong: #334155;
+  --ink-primary: #f1f5f9;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #94a3b8;
+  --accent-info: #38bdf8;
+  --accent-ok: #34d399;
+  --accent-warn: #fbbf24;
+  --accent-danger: #fb7185;
 }
 
 html[data-theme="light"] {
   color-scheme: light;
+  --surface-canvas: #f8fafc;
+  --surface-panel: #ffffff;
+  --surface-elevated: #f1f5f9;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #64748b;
+  --accent-info: #0284c7;
+  --accent-ok: #059669;
+  --accent-warn: #d97706;
+  --accent-danger: #e11d48;
 }
 
 body {
-  background-color: #020617;
-  color: #e2e8f0;
+  background-color: var(--surface-canvas);
+  color: var(--ink-primary);
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 
-html[data-theme="light"] body {
-  background-color: #f8fafc;
-  color: #0f172a;
+/* Light-theme semantic readability overrides for high-density dark-first utility cards */
+html[data-theme="light"] .bg-slate-950,
+html[data-theme="light"] .bg-slate-950\/95,
+html[data-theme="light"] .bg-slate-950\/90,
+html[data-theme="light"] .bg-slate-950\/80 {
+  background-color: var(--surface-canvas);
+}
+
+html[data-theme="light"] .bg-slate-900,
+html[data-theme="light"] .bg-slate-900\/90,
+html[data-theme="light"] .bg-slate-900\/80,
+html[data-theme="light"] .bg-slate-900\/70,
+html[data-theme="light"] .bg-slate-900\/60,
+html[data-theme="light"] .bg-slate-900\/50 {
+  background-color: var(--surface-panel);
+}
+
+html[data-theme="light"] .bg-slate-800,
+html[data-theme="light"] .bg-slate-800\/80 {
+  background-color: var(--surface-elevated);
+}
+
+html[data-theme="light"] .border-slate-800,
+html[data-theme="light"] .border-slate-700,
+html[data-theme="light"] .border-slate-700\/80 {
+  border-color: var(--border-strong);
+}
+
+html[data-theme="light"] .text-white,
+html[data-theme="light"] .text-slate-100 {
+  color: var(--ink-primary);
+}
+
+html[data-theme="light"] .text-slate-200,
+html[data-theme="light"] .text-slate-300 {
+  color: var(--ink-secondary);
+}
+
+html[data-theme="light"] .text-slate-400,
+html[data-theme="light"] .text-slate-500 {
+  color: var(--ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

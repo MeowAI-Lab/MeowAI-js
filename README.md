@@ -3,33 +3,37 @@
 `MeowAI-js` 是一套面向生产环境的 **全栈 TypeScript Strict / Node.js 24+ 企业级 AI 服务模板套件**（9 大独立模板 + 1 个共享工程底座，共 10 仓），覆盖 **前端交互控制面、实时音视频网关、多 Harness 统一托管平台、编排与纯 Harness 执行层、System-1 高频网关、独立知识与本体层（RAG + LLM Wiki + Ontology）以及共享工程底座**。
 
 所有模板均遵循以下核心架构原则：
-- **全栈同构 TypeScript Strict → 标准 ESM JS**：全部 10 仓统一采用 TypeScript 严格模式（`strict: true`, `noUncheckedIndexedAccess: true`）与 **Zod v4** 契约校验，编译产出标准 Node ESM `.js` + `.d.ts`；HTTP / SSE / WebSocket 服务端统一采用 **Fastify v5**（+ `@fastify/websocket` / `ws`）；MCP 统一采用官方 **`@modelcontextprotocol/sdk`**；零 Docker 本地持久化统一采用 **Node.js 24+ 内置 `node:sqlite` (`DatabaseSync` WAL + FTS5)**，生产按服务能力无缝切换 PostgreSQL 16（`MeowRAG` / `MeowWiki` / `MeowFlow`，支持 `pgvector` + FTS + RLS）与 Redis 8（分布式限流 / 状态 / 审批同步；`--profile infra` 另附带可选 MinIO 对象存储容器供业务扩展）。
-- **单仓独立可用（ADR-001）**：全部 10 个目录均保持独立 `package.json` + `package-lock.json`；后端服务仅通过 `"@meowai/core": "file:../MeowCore"` 引用 Layer-0 共享底座，严禁任何跨兄弟包静态/动态 `import` 或 `require`（由 `scripts/check_domain_purity.mjs` 在 CI 强制校验）。
-- **统一密码学黄金契约与运维接口**：`MeowCore` 与 `MeowConsole` 共享标准黄金测试向量 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json)，确保 RFC 8785 UTF-16 JCS、SHA-256、无状态 HMAC-SHA256 UI Challenge 与 Ed25519 双权威回执前后端逐字节一致；全部后端统一暴露 `GET /healthz`，核心服务统一暴露 `GET /readyz`、`GET /metrics`、`POST /v1/admin/kill-switch` 与 Bearer 保护的 `/mcp`。整体工程设计、安全红线与协议规范详见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- **全栈同构 TypeScript Strict → 标准 ESM 子路径懒加载 SDK**：全部 10 仓统一采用 TypeScript 严格模式（`strict: true`, `noUncheckedIndexedAccess: true`）、`eslint --max-warnings=0` + `@typescript-eslint/no-explicit-any: "error"` 与 **Zod v4** 契约校验；全部 8 个业务仓通过 `package.json` `"exports"` 提供 `"."` / `"./sdk"` / `"./server"` / `"./mcp"`（`MeowHarness` 另含 `"./browser"`）标准子路径与异步懒加载 `loadServer()`/`loadMcpServer()`，引用原子组件零拉起 `fastify` / `@modelcontextprotocol/sdk`；HTTP/SSE/WS 统一采用 **Fastify v5**，MCP 采用官方 **`@modelcontextprotocol/sdk`**（`MeowOntology` 另含零重依赖纯 Node `mcp-stdio`），零 Docker 本地持久化采用 **Node.js 24+ 内置 `node:sqlite` (`DatabaseSync` WAL + FTS5)**，生产无缝切换 PostgreSQL 16（`MeowRAG` / `MeowWiki` / `MeowOntology` / `MeowFlow`，全表 `FORCE ROW LEVEL SECURITY`）与 Redis 8。
+- **单仓独立可用与 4 层级自由组合（ADR-001）**：全部 10 个目录均保持独立 `package.json` + `package-lock.json`，业务仓之间 **0 行跨兄弟包 import**（仅依赖 `@meowai/core`）；支持 **整体 10 仓套件 → 任意子集（`docker compose --profile <svc>` / `dev_up.sh a,b,c` + `MEOWCONSOLE_ENABLED_BACKENDS`）→ 一键拆仓（`scripts/export_template.mjs`）→ 原子组件 ESM 子路径 SDK（`@meowai/<pkg>/sdk`）** 四级自由组合。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/TEMPLATE_COMPOSITION_GUIDE.md](docs/TEMPLATE_COMPOSITION_GUIDE.md)。
+- **统一密码学黄金契约、5 大标准访问面与 11 进程真机联调**：`MeowCore` 与 `MeowConsole` 双端加载校验 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json)（含 RFC 8785 ES2015 浮点、无状态 HMAC 挑战字与 Ed25519 双权威回执）及 [agui_wire.schema.json](MeowCore/contracts/agui_wire.schema.json)；全套件对齐 5 大访问面（CLI/REPL/`-p`、REST+SSE/ACP 1.0、MCP HTTP `/mcp` + `mcp-stdio`、可选 `browser-slot`、5 页 35 路由前端控制面）与 `GET /healthz`/`/readyz`/`/metrics`/`POST /v1/admin/kill-switch`。
 
 ---
 
 ## 1. 一分钟快速上手
 
 ```bash
-# 1. 初始化并构建全部 9 仓环境（需要 Node.js >= 24）
+# 1. 初始化并构建全部 10 仓环境（需要 Node.js >= 24）
 make bootstrap
 
-# 2. 一键全量 9 仓 CI 验证（Purity Gate + Eval Gate + tsc + eslint + vitest + build）
+# 2. 一键全量 10 仓 CI 与 11 进程真机跨仓验证（Purity Gate + Eval Gate + tsc + eslint --max-warnings=0 + vitest + build）
 make verify
+make smoke-live      # 11 进程真机冒烟（8 CLI + 8/8 后端 + 8/8 MCP + 8/8 Kill-Switch）
+make test-live-mesh  # 11 进程零 Mock 跨仓契约网状联调（29/29 全绿）
 
-# 3. 按业务场景一键本地联调（零 Docker）
-make up-kb        # 知识库套件：MeowRAG (:8000) + MeowWiki (:8020) + MeowConsole (:3000)
-make up-sop       # 严肃审批套件：Gate + Flow + RAG + Wiki + Console
-make up-gate      # System-1 套件：MeowGate (:8095) + MeowConsole (:3000)
-make up-harness   # 纯 Harness 套件：Harness (:8090) + Gate + Wiki + Console
+# 3. 按业务场景或任意自定义子集一键本地联调（零 Docker）
+make up-kb        # 知识库套件：MeowRAG (:8000) + MeowWiki (:8020) + MeowOntology (:8050) + MeowConsole (:3000/:3001)
+make up-sop       # 严肃审批套件：Gate + Flow + RAG + Wiki + Ontology + Console (:3000/:3001)
+make up-gate      # System-1 套件：MeowGate (:8095) + MeowConsole (:3000/:3001)
+make up-harness   # 纯 Harness 套件：Harness (:8090) + Gate + Wiki + Console (:3000/:3001)
 make up-voice     # 实时音视频套件：Voice (:8030) + Gate + RAG + Wiki + Flow + Console (:3000/:3001)
-make up-hub       # 多 Harness 平台套件：Hub (:8040/:8041) + Harness (:8090) + Console
+make up-hub       # 多 Harness 平台套件：Hub (:8040/:8041) + Harness (:8090) + Console (:3000/:3001)
+./scripts/dev_up.sh meowwiki,meowontology,meowconsole  # 任意逗号子集组合（自动推导 MEOWCONSOLE_ENABLED_BACKENDS）
 make status       # 查看全部端口 /healthz 状态
 make down         # 一键优雅停机
 
-# 4. 生产容器化按需组合启动（共享 PostgreSQL 16 pgvector + Redis 8 + 可选 MinIO）
+# 4. 生产容器化按需组合启动（全部非必需兄弟依赖均为 required: false，支持 8 个单服务 profile 自由拼装）
 cp .env.example .env
+docker compose --profile rag --profile harness up --build
 # 若启用 `--profile infra`，请在 `.env` 中取消注释 `COMPOSE_DATABASE_URL` 与 `COMPOSE_REDIS_URL`
 docker compose --profile infra --profile kb up --build
 ```
@@ -65,7 +69,7 @@ flowchart TB
         Core["@meowai/core (TypeScript 共享库 + JCS/HMAC 黄金契约)<br/>JCS/HMAC/Ed25519/AES-GCM · IMDSv6 SSRF & 8-Enc DLP · Rational FinOps<br/>OTel 隐私/ReattachedTrace · 5-Tier OPA & 3 级 Kill Switch · AG-UI · pass^k"]
     end
 
-    Console -->|"AG-UI SSE / REST / 加密 HITL"| Gate & Flow & Harness & RAG & Wiki & Voice & Hub
+    Console -->|"AG-UI SSE / REST / 加密 HITL"| Gate & Flow & Harness & RAG & Wiki & Ontology & Voice & Hub
     Voice -->|"热路径并发槽"| RAG & Wiki
     Voice -->|"高危写操作 / L2 审批"| Flow & Gate
     Hub -->|"HarnessV1 / ACP 托管"| Harness & Flow
@@ -86,12 +90,12 @@ flowchart TB
 | 仓库 | NPM 包名 | 默认端口 | 核心定位 | 统一健康探针 | 统一 Kill Switch |
 | --- | --- | --- | --- | --- | --- |
 | [`MeowCore`](./MeowCore) | `@meowai/core` | —（库） | 跨仓加密/SSRF/DLP/FinOps/OTel/OPA/协议/Eval 底座 | — | 提供 `StandardKillSwitchController` |
-| [`MeowConsole`](./MeowConsole) | `meowconsole` | `:3000` / `:3001` | 统一流式交互壳 + 加密 HITL 审批台 + Ops 熔断控制面 | `/api/ops/health` | 统一向后端下发 `{level, reason}` |
-| [`MeowRAG`](./MeowRAG) | `@meowai/rag` | `:8000` | 企业级文档解析、混合检索（BM25+向量+精排+GraphRAG+Text2SQL）、原子中台 API、Agentic RAG + MCP + 9 命令 CLI（Stages 1–9 全量对齐） | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
-| [`MeowWiki`](./MeowWiki) | `@meowai/wiki` | `:8020` | 独立零 RAG 企业 LLM Wiki + Obsidian Vault + `SKILL.md` | `GET /healthz` | `POST /v1/admin/kill-switch` |
-| [`MeowOntology`](./MeowOntology) | `@meowai/ontology` | `:8050` | 独立企业业务本体底座：对象类型/实例、有向关系遍历、确定性因果规则、L1/L2 动作校验与 Text2SQL Schema 导出 | `GET /healthz` | 动作层 Fail-Closed HITL 预检门禁 |
-| [`MeowFlow`](./MeowFlow) | `@meowai/flow` | `:8010` | 确定性状态图编排 + 持久化检查点 + 可插拔 Harness | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
-| [`MeowHarness`](./MeowHarness) | `@meowai/harness` | `:8090` | 极简 `while` 循环 + 沙箱/压缩/Hooks/PlanMode/Verifier | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
+| [`MeowConsole`](./MeowConsole) | `meowconsole` | `:3000` / `:3001` | 5 页（`/` `/inbox` `/wiki` `/ontology` `/ops`）8 后端 35 路由控制面 + 加密 HITL + `/api/components` + `MEOWCONSOLE_ENABLED_BACKENDS` 子集裁剪 | `/api/ops/health` | 统一向后端下发 `{level, reason}` |
+| [`MeowRAG`](./MeowRAG) | `@meowai/rag` | `:8000` | 企业级文档解析、混合检索（BM25+向量+精排+GraphRAG+Text2SQL 公式同步）、原子中台 API、Agentic RAG + MCP + CLI（`query -p`/`info`/`search`/`grep`） | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
+| [`MeowWiki`](./MeowWiki) | `@meowai/wiki` | `:8020` | 独立零 RAG 企业 LLM Wiki（>500 页二级 `sub-index/`、L2 语义巡检 + `NotDuplicatesAllowlist`、`supersedePage`、5 拆分技能 + `.agent/hooks/`、Obsidian `_dashboard.md` + `SKILL.md`） | `GET /healthz` | `POST /v1/admin/kill-switch` |
+| [`MeowOntology`](./MeowOntology) | `@meowai/ontology` | `:8050` | Ontology-as-Code 5 文件 YAML 静态编译器、Glossary/Taxonomy、双时序 KG（`as_of`/`InvalidationAgent`）、Medoid 实体解析、Hub-Damping、OBO/Ed25519 双签动作、PG16 `FORCE RLS` + CDC/DLQ + HTTP `/mcp` & 纯 Node `mcp-stdio` | `GET /healthz` | `POST /v1/admin/kill-switch` + 动作层 Fail-Closed HITL 预检门禁 |
+| [`MeowFlow`](./MeowFlow) | `@meowai/flow` | `:8010` | 确定性状态图编排 + 持久化检查点 + 跨 Agent `SharedOntologyRegistry` + `chat` REPL + 原子组件 REST/MCP | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
+| [`MeowHarness`](./MeowHarness) | `@meowai/harness` | `:8090` | 极简 `while` 循环 + 8 大载具全对称 + ACP 1.0 双模闭环（`/acp/sessions*`/`/acp/rpc`）+ `browser-slot.ts` 端到端接线 + `chat` REPL | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
 | [`MeowGate`](./MeowGate) | `@meowai/gate` | `:8095` | 零循环路由、Strict JSON 抽取、50% 批处理与低成本裁判 | `GET /healthz`（兼容 `/v1/health`） | `POST /v1/admin/kill-switch` |
 | [`MeowVoice`](./MeowVoice) | `@meowai/voice` | `:8030` | WebRTC/SIP-PSTN、S2S/Cascade/双脑、VAD 抢断与 PCI 合规 | `GET /healthz` | `POST /v1/admin/kill-switch` |
 | [`MeowHub`](./MeowHub) | `@meowai/hub` | `:8040` / `:8041` | 7 种 HarnessV1 适配器 + 零凭据代理 + 团队账单/SCIM | `GET /healthz` | `POST /v1/admin/kill-switch` |
@@ -111,16 +115,14 @@ flowchart TB
 
 ---
 
-## 5. 单仓独立抽离指南
+## 5. 单仓独立抽离与自由组合指南
 
-若需将某个模板（例如 `MeowRAG`）单独复制到新业务仓库部署：
-1. 将该模板目录拷贝至新仓库；
-2. 将 `package.json` 中的本地路径依赖：
-   ```json
-   "@meowai/core": "file:../MeowCore"
-   ```
-   替换为私有 npm Registry 版本或 Git Tag：
-   ```json
-   "@meowai/core": "git+https://github.com/<your-org>/MeowCore.git#v0.1.0"
-   ```
-3. 执行 `npm install && npm run build` 即可零改动独立运行。
+推荐使用纯 Node 标准库一键抽离脚本直接导出任意单模板或子集组合（自动打包所选模板 + `MeowCore` + 精简 `docker-compose.yml` + 自动写入 `MEOWCONSOLE_ENABLED_BACKENDS` 的 `.env.example`）：
+
+```bash
+node scripts/export_template.mjs \
+  --templates MeowHarness,MeowOntology,MeowConsole \
+  --out ../my-agent-repo
+```
+
+如需手动抽离，将 `package.json` 中的 `"@meowai/core": "file:../MeowCore"` 替换为私有 npm Registry 版本或 Git Tag 后执行 `npm install && npm run build` 即可。完整四层级组合与 ESM 子路径懒加载 SDK 说明见 [docs/TEMPLATE_COMPOSITION_GUIDE.md](docs/TEMPLATE_COMPOSITION_GUIDE.md)。

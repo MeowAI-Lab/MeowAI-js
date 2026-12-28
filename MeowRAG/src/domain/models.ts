@@ -66,6 +66,10 @@ export function createDocument(input: DocumentInput): Document {
   if (!input.tenant_id) throw new Error("Document.tenant_id required");
   if (!input.title) throw new Error("Document.title required");
   if (!input.content) throw new Error("Document.content required");
+  const version = input.version ?? 1;
+  if (!Number.isFinite(version) || !Number.isInteger(version) || version < 1) {
+    throw new RangeError(`Document.version must be a positive finite integer, got ${String(version)}`);
+  }
   return {
     doc_id: input.doc_id,
     tenant_id: input.tenant_id,
@@ -73,11 +77,11 @@ export function createDocument(input: DocumentInput): Document {
     category: input.category ?? "general",
     content: input.content,
     acl_roles: new Set(input.acl_roles ?? ["public"]),
-    version: input.version ?? 1,
+    version,
     updated_at: input.updated_at ?? new Date(),
     content_hash: input.content_hash || computeSha256(input.content),
     status: input.status ?? ContentStatus.READY,
-    taint_level: input.taint_level ?? TaintLevel.TRUSTED,
+    taint_level: input.taint_level ?? TaintLevel.UNTRUSTED,
     metadata: { ...(input.metadata ?? {}) },
   };
 }
@@ -126,6 +130,22 @@ export function createChunk(input: ChunkInput): Chunk {
   if (!input.chunk_id || !input.doc_id || !input.tenant_id || !input.content) {
     throw new Error("Chunk requires chunk_id, doc_id, tenant_id, content");
   }
+  const rawStart = input.start_line ?? 1;
+  if (!Number.isFinite(rawStart)) {
+    throw new RangeError(`Chunk.start_line must be a finite number, got ${String(rawStart)}`);
+  }
+  const startLine = Math.max(1, Math.trunc(rawStart));
+  const rawEnd = input.end_line ?? startLine;
+  if (!Number.isFinite(rawEnd)) {
+    throw new RangeError(`Chunk.end_line must be a finite number, got ${String(rawEnd)}`);
+  }
+  const endLine = Math.max(1, Math.trunc(rawEnd));
+  if (endLine < startLine) {
+    throw new RangeError(`Chunk.end_line (${endLine}) must be >= start_line (${startLine})`);
+  }
+  if (input.page_no !== undefined && input.page_no !== null && !Number.isFinite(input.page_no)) {
+    throw new RangeError(`Chunk.page_no must be a finite number or null, got ${String(input.page_no)}`);
+  }
   return {
     chunk_id: input.chunk_id,
     doc_id: input.doc_id,
@@ -135,14 +155,14 @@ export function createChunk(input: ChunkInput): Chunk {
     section_path: input.section_path ?? "",
     content: input.content,
     index_text: input.index_text ?? "",
-    start_line: Math.max(1, input.start_line ?? 1),
-    end_line: Math.max(1, input.end_line ?? 1),
+    start_line: startLine,
+    end_line: endLine,
     page_no: input.page_no ?? null,
     acl_roles: new Set(input.acl_roles ?? ["public"]),
     updated_at: input.updated_at ?? new Date(),
     content_hash: input.content_hash || computeSha256(input.content),
     embedding: input.embedding ?? null,
-    taint_level: input.taint_level ?? TaintLevel.TRUSTED,
+    taint_level: input.taint_level ?? TaintLevel.UNTRUSTED,
     metadata: { ...(input.metadata ?? {}) },
   };
 }
@@ -160,6 +180,9 @@ export function createRetrievedEvidence(input: {
   source_engine?: string;
   artifact_hash?: string;
 }): RetrievedEvidence {
+  if (typeof input.score !== "number" || !Number.isFinite(input.score)) {
+    throw new RangeError(`RetrievedEvidence.score must be a finite number, got ${String(input.score)}`);
+  }
   const raw = `${input.chunk.tenant_id}:${input.chunk.doc_id}:${input.chunk.chunk_id}:${input.chunk.content_hash}`;
   return {
     chunk: input.chunk,
@@ -255,7 +278,7 @@ export function createToolResult(input: {
     truncated: input.truncated ?? false,
     spill_uri: input.spill_uri ?? null,
     next_cursor: input.next_cursor ?? null,
-    taint_level: input.taint_level ?? TaintLevel.TRUSTED,
+    taint_level: input.taint_level ?? TaintLevel.UNTRUSTED,
     evidence_items: input.evidence_items ?? [],
   };
 }
@@ -316,14 +339,24 @@ export class TokenUsage {
     cache_creation_input_tokens?: number;
     reasoning_tokens?: number;
   } = {}) {
-    this.input_tokens = Math.max(0, Math.trunc(input.input_tokens ?? 0));
-    this.output_tokens = Math.max(0, Math.trunc(input.output_tokens ?? 0));
-    this.cache_read_input_tokens = Math.max(0, Math.trunc(input.cache_read_input_tokens ?? 0));
-    this.cache_creation_input_tokens = Math.max(
-      0,
-      Math.trunc(input.cache_creation_input_tokens ?? 0),
+    const toNonNegFiniteInt = (val: number | undefined, field: string): number => {
+      const resolved = val ?? 0;
+      if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
+        throw new RangeError(`TokenUsage.${field} must be a finite number, got ${String(resolved)}`);
+      }
+      return Math.max(0, Math.trunc(resolved));
+    };
+    this.input_tokens = toNonNegFiniteInt(input.input_tokens, "input_tokens");
+    this.output_tokens = toNonNegFiniteInt(input.output_tokens, "output_tokens");
+    this.cache_read_input_tokens = toNonNegFiniteInt(
+      input.cache_read_input_tokens,
+      "cache_read_input_tokens",
     );
-    this.reasoning_tokens = Math.max(0, Math.trunc(input.reasoning_tokens ?? 0));
+    this.cache_creation_input_tokens = toNonNegFiniteInt(
+      input.cache_creation_input_tokens,
+      "cache_creation_input_tokens",
+    );
+    this.reasoning_tokens = toNonNegFiniteInt(input.reasoning_tokens, "reasoning_tokens");
     Object.freeze(this);
   }
 

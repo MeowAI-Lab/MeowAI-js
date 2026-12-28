@@ -199,6 +199,12 @@ export interface EngineTurnOutput {
   readonly engine_kind: string;
   readonly llm_ttft_ms: number;
   readonly tts_ttfa_ms: number;
+  readonly stt_ms?: number;
+  readonly fast_mode?: boolean;
+  readonly thinking_directive?: Record<string, unknown> | null;
+  readonly input_tokens?: number;
+  readonly output_tokens?: number;
+  readonly reasoning_tokens?: number;
 }
 
 export interface RealtimeVoiceEngine {

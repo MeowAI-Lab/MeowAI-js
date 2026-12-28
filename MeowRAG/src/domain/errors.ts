@@ -29,12 +29,21 @@ export class MeowRAGError extends Error {
 }
 
 export class AuthContextError extends MeowRAGError {
-  public override readonly code = "AUTH_CONTEXT_MISSING";
+  public override readonly code: string;
+  public readonly statusCode: number;
 
-  public constructor(message = "Verified RequestContext is required.") {
+  public constructor(
+    message = "Verified RequestContext is required.",
+    options: { statusCode?: number; code?: string } = {},
+  ) {
     super(message, {
-      safePublicMessage: "Authentication context is missing or invalid.",
+      safePublicMessage:
+        options.statusCode === 403
+          ? "Token audience or authorization scope is not permitted for this resource."
+          : "Authentication context is missing or invalid.",
     });
+    this.code = options.code ?? "AUTH_CONTEXT_MISSING";
+    this.statusCode = options.statusCode ?? 401;
   }
 }
 

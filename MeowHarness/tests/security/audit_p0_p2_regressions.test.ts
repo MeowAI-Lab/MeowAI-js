@@ -47,12 +47,12 @@ import {
   ToolSpec,
   UnpricedModelError,
   UsageMetrics,
-  createApp,
   createMessage,
   createModelResponse,
   createToolCall,
   createToolResult,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 import { buildZipBuffer } from "../archive-helpers.js";
 
 class HighRiskReleaseTool implements ToolProtocol {
@@ -285,7 +285,7 @@ describe("MeowHarness second-pass audit P0/P1/P2 regressions", () => {
     };
     const settings = HarnessSettings.fromEnv(prodEnv);
     expect(settings.environment).toBe("production");
-    const svc = new MeowHarnessService({ settings, envVars: prodEnv });
+    const svc = new MeowHarnessService({ settings, envVars: prodEnv, allowInMemoryInProd: true });
     const app = createApp(svc);
 
     try {
@@ -312,9 +312,9 @@ describe("MeowHarness second-pass audit P0/P1/P2 regressions", () => {
       });
       expect(blockedHost.statusCode).toBe(403);
 
-      // /metrics requires Bearer token in production (proving `environment` passed to installStandardHttpGovernance)
+      // /metrics fails closed with 503 when MEOW_METRICS_BEARER_TOKEN is not configured in production
       const metricsNoAuth = await app.inject({ method: "GET", url: "/metrics" });
-      expect(metricsNoAuth.statusCode).toBe(401);
+      expect(metricsNoAuth.statusCode).toBe(503);
 
       // MEOWHARNESS_DEV_TOKEN is NOT accepted in production
       const devTokProd = await app.inject({

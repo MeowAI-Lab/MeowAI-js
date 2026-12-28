@@ -307,7 +307,7 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
     if (!confused.ok) expect(confused.code).toBe("CONFUSED_DEPUTY_DIGEST_MISMATCH");
   });
 
-  it("issues signed HttpOnly session tokens and enforces Zero Token Passthrough across all 7 backends", () => {
+  it("issues signed HttpOnly session tokens and enforces Zero Token Passthrough across all 8 backends", () => {
     const { token, principal } = createSignedSessionToken("admin");
     expect(verifySignedSessionToken(token)?.userId).toBe("ops_admin");
     const tampered = token.endsWith("00")

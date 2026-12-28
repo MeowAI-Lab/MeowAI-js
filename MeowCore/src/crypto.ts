@@ -90,7 +90,11 @@ export function b64urlDecode(encoded: string): Buffer {
   if (!B64URL_RE.test(encoded) || encoded.length % 4 === 1) {
     throw new Error("INVALID_BASE64URL: padding or illegal character detected");
   }
-  return Buffer.from(encoded, "base64url");
+  const buf = Buffer.from(encoded, "base64url");
+  if (buf.toString("base64url") !== encoded) {
+    throw new Error("INVALID_BASE64URL: non-canonical padding bits detected");
+  }
+  return buf;
 }
 
 export function issueHmacUiChallenge(
@@ -343,6 +347,68 @@ export class PinnedKeyRegistry {
     });
     return reg;
   }
+
+  public static fromEd25519KeyMaterial(input: {
+    approverPrivateKeyMaterial: string;
+    agentPrivateKeyMaterial: string;
+    approverKeyId?: string;
+    agentKeyId?: string;
+  }): PinnedKeyRegistry {
+    const parsePrivateKey = (raw: string, label: string): KeyObject => {
+      const cleaned = raw.trim();
+      if (!cleaned) {
+        throw new Error(`FAIL_CLOSED_PINNED_KEY_MISSING:${label}`);
+      }
+      if (cleaned.includes("BEGIN")) {
+        const normalized = cleaned.includes("\\n") ? cleaned.replace(/\\n/g, "\n") : cleaned;
+        const priv = crypto.createPrivateKey(normalized);
+        if (priv.asymmetricKeyType !== "ed25519") {
+          throw new Error(`FAIL_CLOSED_PINNED_KEY_NOT_ED25519:${label}`);
+        }
+        return priv;
+      }
+      const rawBytes = b64urlDecode(cleaned);
+      if (rawBytes.byteLength !== 32) {
+        throw new Error(`FAIL_CLOSED_PINNED_KEY_INVALID_LENGTH:${label}`);
+      }
+      // RFC 8410 Ed25519 PKCS#8 DER prefix for a 32-byte private key seed
+      const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+      return crypto.createPrivateKey({
+        key: Buffer.concat([pkcs8Prefix, rawBytes]),
+        format: "der",
+        type: "pkcs8",
+      });
+    };
+
+    const approverPriv = parsePrivateKey(input.approverPrivateKeyMaterial, "approver");
+    const agentPriv = parsePrivateKey(input.agentPrivateKeyMaterial, "agent");
+    const approverPub = crypto.createPublicKey(approverPriv);
+    const agentPub = crypto.createPublicKey(agentPriv);
+    if (
+      approverPub.export({ type: "spki", format: "der" }).equals(
+        agentPub.export({ type: "spki", format: "der" }),
+      )
+    ) {
+      throw new Error(
+        "FAIL_CLOSED_PINNED_KEY_SEPARATION_VIOLATION: approver and agent keys must differ",
+      );
+    }
+
+    const reg = new PinnedKeyRegistry();
+    reg.register({
+      key_id: input.approverKeyId ?? "approver-ed25519-k1",
+      role: "human_approver",
+      public_key: approverPub,
+      private_key: approverPriv,
+    });
+    reg.register({
+      key_id: input.agentKeyId ?? "agent-ed25519-k1",
+      role: "agent_executor",
+      public_key: agentPub,
+      private_key: agentPriv,
+    });
+    return reg;
+  }
 }
 
 export interface SignedExecutionReceipt {
@@ -436,6 +502,10 @@ export function verifyDualAuthorityReceipt(
     expectedActionDigest: string;
     expectedPlanHash: string;
     expectedPolicyVersion: string;
+    expectedReceiptType?: ReceiptType | null;
+    expectedOrgId?: string | null;
+    expectedTicketId?: string | null;
+    expectedIdempotencyKey?: string | null;
     now?: Date | null;
   },
 ): [boolean, string] {
@@ -444,6 +514,31 @@ export function verifyDualAuthorityReceipt(
     receipt.receipt_type !== "agent.action.v1"
   ) {
     return [false, "INVALID_RECEIPT_TYPE"];
+  }
+  if (
+    options.expectedReceiptType != null &&
+    receipt.receipt_type !== options.expectedReceiptType
+  ) {
+    return [false, "RECEIPT_TYPE_MISMATCH"];
+  }
+  if (
+    options.expectedOrgId != null &&
+    (!receipt.org_id || !timingSafeEqualStr(receipt.org_id, options.expectedOrgId))
+  ) {
+    return [false, "RECEIPT_ORG_MISMATCH"];
+  }
+  if (
+    options.expectedTicketId != null &&
+    (!receipt.ticket_id || !timingSafeEqualStr(receipt.ticket_id, options.expectedTicketId))
+  ) {
+    return [false, "RECEIPT_TICKET_MISMATCH"];
+  }
+  if (
+    options.expectedIdempotencyKey != null &&
+    (!receipt.idempotency_key ||
+      !timingSafeEqualStr(receipt.idempotency_key, options.expectedIdempotencyKey))
+  ) {
+    return [false, "RECEIPT_IDEMPOTENCY_MISMATCH"];
   }
   const role: KeyRole =
     receipt.receipt_type === "human.approval.v1" ? "human_approver" : "agent_executor";

@@ -1,0 +1,186 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowhub-session-gateway
+  labels:
+    app: meowhub-gateway
+    app.kubernetes.io/part-of: meowai
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowhub-gateway
+  template:
+    metadata:
+      labels:
+        app: meowhub-gateway
+        app.kubernetes.io/part-of: meowai
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 180
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: meowhub-control
+          image: meowai/meowhub:0.1.0
+          ports:
+            - containerPort: 8040
+          env:
+            - name: PORT
+              value: "8040"
+            - name: MEOWHUB_ENVIRONMENT
+              value: "production"
+            - name: MEOWHUB_PROFILE
+              value: "production"
+            - name: MEOWHUB_HOSTING_TIER
+              value: "tier3_k8s_pod_per_session"
+            - name: STANDBY_POOL_SIZE
+              value: "4"
+            - name: MEOWHUB_REQUIRE_STRONG_SANDBOX_IN_PROD
+              value: "true"
+            - name: RUN_LIVE_API_CALLS
+              value: "false"
+            - name: MEOWHUB_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: database-url
+            - name: MEOWHUB_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: redis-url
+            - name: MEOWHUB_HMAC_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: hmac-signing-secret
+            - name: MEOWHUB_HITL_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: hitl-hmac-secret
+            - name: MEOWHUB_VAULT_MASTER_KEY_HEX
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: vault-master-key-hex
+            - name: MEOWHUB_ADMIN_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: admin-bearer-token
+            - name: MEOWHUB_SCIM_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: scim-bearer-token
+            - name: MEOWHUB_WEBHOOK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: webhook-signing-secret
+            - name: MEOWHUB_METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: metrics-bearer-token
+            - name: MEOWHUB_ED25519_PRIVATE_KEY_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: meowhub-secrets
+                  key: ed25519-private-key-pem
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: session-local
+              mountPath: /data/sessions
+            - name: skills-ro
+              mountPath: /skills
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8040
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health?check=readiness
+              port: 8040
+            periodSeconds: 10
+      volumes:
+        - name: session-local
+          emptyDir: {}
+        - name: skills-ro
+          persistentVolumeClaim:
+            claimName: meowhub-skills-ro-pvc
+            readOnly: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: meowhub-pod-per-session-standby
+  labels:
+    app: meowhub-session-pod
+    meowhub.io/one-shot: "true"
+template:
+  metadata:
+    labels:
+      app: meowhub-session-pod
+      meowhub.io/one-shot: "true"
+  spec:
+    runtimeClassName: gvisor
+    restartPolicy: Never
+    automountServiceAccountToken: false
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      fsGroup: 10001
+    containers:
+      - name: harness-session
+        image: meowai/meowhub-harness-base:0.1.0
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        env:
+          - name: MEOWHUB_EGRESS_PROXY_URL
+            value: "http://meowhub-egress-proxy.meowhub-system.svc.cluster.local:8041"
+          - name: MEOWHUB_EGRESS_FORWARD_URL
+            value: "http://meowhub-egress-proxy.meowhub-system.svc.cluster.local:8041/proxy/forward"
+          - name: MEOWHUB_SESSION_WORKSPACE_DIR
+            value: "/tmp/session-workspace"
+          - name: RUN_LIVE_API_CALLS
+            value: "false"
+        volumeMounts:
+          - name: session-workspace
+            mountPath: /tmp/session-workspace
+          - name: skills-ro
+            mountPath: /skills
+            readOnly: true
+          - name: tmp
+            mountPath: /tmp
+    volumes:
+      - name: session-workspace
+        emptyDir:
+          sizeLimit: 1Gi
+      - name: skills-ro
+        persistentVolumeClaim:
+          claimName: meowhub-skills-ro-pvc
+          readOnly: true
+      - name: tmp
+        emptyDir:
+          sizeLimit: 64Mi

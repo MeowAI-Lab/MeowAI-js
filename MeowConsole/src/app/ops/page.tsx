@@ -1,13 +1,14 @@
 "use client";
 
 /**
- * Admin 3-Level Emergency Stop-Loss, 7-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
+ * Admin 3-Level Emergency Stop-Loss, 8-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
  */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, RefreshCw, ShieldAlert } from "lucide-react";
+import { Activity, Download, RefreshCw, ShieldAlert } from "lucide-react";
 import { formatMicroUsd, parseFractionOrDecimalToMicroUsd } from "@/shared/cost-math";
 import type { KillSwitchLevel } from "@/shared/protocol";
+import { triggerSafeBlobDownload } from "@/shared/safe-blob-export";
 import type { BackendHealthStatus } from "@/server/adapters/backend-adapters";
 import type { FeedbackScoreRecord, GenAiSpanRecord } from "@/server/telemetry/otel";
 import { SignInGate } from "@/components/auth/SignInGate";
@@ -40,6 +41,39 @@ export default function OpsControlPage() {
   const [probing, setProbing] = useState(false);
   const [capInputUsd, setCapInputUsd] = useState("5.00");
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [traceFilter, setTraceFilter] = useState<string>("");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const t = new URLSearchParams(window.location.search).get("trace") ?? "";
+      if (t) {
+        const timer = setTimeout(() => setTraceFilter(t), 0);
+        return () => clearTimeout(timer);
+      }
+    }
+    return undefined;
+  }, []);
+
+  async function handleExportGoldenEvalJsonl() {
+    setActionMsg(null);
+    try {
+      const res = await fetch("/api/telemetry/eval-export");
+      if (!res.ok) {
+        setActionMsg(`[HTTP ${res.status}] 导出黄金评测集失败。`);
+        return;
+      }
+      const content = await res.text();
+      triggerSafeBlobDownload({
+        filename: "meowconsole-golden-eval.jsonl",
+        mimeType: "application/x-ndjson",
+        content,
+        byteLength: new TextEncoder().encode(content).length,
+      });
+      setActionMsg("已按 metadata_only 安全模式导出黄金评测集 JSONL（零 PII / 零原始 Prompt）。");
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "导出黄金评测集网络异常。");
+    }
+  }
 
   const loadAll = useCallback(async (probe = false) => {
     setProbing(probe);
@@ -215,15 +249,26 @@ export default function OpsControlPage() {
               需要右上角切换至 <strong>运维管理员 (admin)</strong> 角色方可变更止损开关（非 admin 调用返回 HTTP 403）。
             </p>
           </div>
-          <button
-            type="button"
-            disabled={probing}
-            onClick={() => void loadAll(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>探测 7 大后端实况</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="ops-export-eval-jsonl-btn"
+              onClick={() => void handleExportGoldenEvalJsonl()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>一键导出黄金评测集 (JSONL)</span>
+            </button>
+            <button
+              type="button"
+              disabled={probing}
+              onClick={() => void loadAll(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} aria-hidden="true" />
+              <span>探测 8 大后端实况</span>
+            </button>
+          </div>
         </div>
 
         {actionMsg && (
@@ -366,7 +411,7 @@ export default function OpsControlPage() {
               </div>
             </section>
 
-            {/* 7-Backend Health Probe Matrix */}
+            {/* 8-Backend Health Probe Matrix */}
             {data.backends.length > 0 && (
               <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <h2 className="mb-3 text-sm font-semibold text-white">7 大兄弟后端实况探针</h2>
@@ -388,46 +433,145 @@ export default function OpsControlPage() {
                     </div>
                   ))}
                 </div>
+                {(() => {
+                  const voice = data.backends.find((b) => b.kind === "meowvoice");
+                  const dash = voice?.details?.voice_dashboard as
+                    | {
+                        kpis?: Record<string, number>;
+                        failover_breaker?: { s2s_circuit_open?: boolean; total_failovers?: number };
+                        batch_qa?: { queued_tasks?: number; batch_discount_ratio?: number };
+                      }
+                    | undefined;
+                  if (!dash?.kpis) return null;
+                  const k = dash.kpis;
+                  return (
+                    <div
+                      data-testid="ops-voice-kpi-panel"
+                      className="mt-4 rounded-xl border border-sky-500/30 bg-slate-950/90 p-3"
+                    >
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-sky-300">
+                        <span>MeowVoice 实时全双工 6 大生死 KPI & 三档降级状态</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          S2S 熔断: {dash.failover_breaker?.s2s_circuit_open ? "OPEN→Cascade" : "CLOSED"} ·
+                          离线 Batch QA (5折): {dash.batch_qa?.queued_tasks ?? 0} 条
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[11px] sm:grid-cols-6">
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">p90 / p99 TTFT</div>
+                          <div className="mt-0.5 text-emerald-300">
+                            {k.p90_ttft_ms ?? 0} / {k.p99_ttft_ms ?? 0}ms
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">Barge-in P90</div>
+                          <div className="mt-0.5 text-sky-300">{k.barge_in_p90_ms ?? 0}ms</div>
+                        </div>
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">哑巴故障率</div>
+                          <div className="mt-0.5 text-amber-300">
+                            {((k.mute_glitch_rate ?? 0) * 100).toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">丢包 / 抖动 P90</div>
+                          <div className="mt-0.5 text-slate-200">
+                            {k.p90_packet_loss_pct ?? 0}% / {k.p90_jitter_ms ?? 0}ms
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">stale 丢弃率</div>
+                          <div className="mt-0.5 text-slate-200">
+                            {((k.stale_discard_rate ?? 0) * 100).toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-slate-900 p-2">
+                          <div className="text-[10px] text-slate-400">全成本 ($/min)</div>
+                          <div className="mt-0.5 text-emerald-300">
+                            ${(k.avg_cost_per_minute_usd ?? 0).toFixed(4)}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
             )}
 
             {/* OTel GenAI Spans + Feedbacks */}
-            <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <h2 className="mb-2 text-sm font-semibold text-sky-300">
-                  OTel GenAI Spans（metadata_only · 流式 UNSET 不误报）
-                </h2>
-                <div className="mb-2 font-mono text-[10px] text-slate-500">
-                  Current W3C traceparent: {data.traceparent}
-                </div>
-                <div className="space-y-1.5">
-                  {data.spans.length === 0 ? (
-                    <p className="text-slate-400">发起一次流式对话后即可在此查看 W3C Span 记录。</p>
-                  ) : (
-                    data.spans.map((s) => (
-                      <div key={s.spanId} className="rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
-                        <span className="text-sky-300">{s.operation}</span> [{s.backend}] · status={s.status} ·
-                        alert={String(s.alertTriggered)} · cost={formatMicroUsd(BigInt(s.costMicroUsd))} · TTFT={s.ttftMs ?? 0}ms
-                      </div>
-                    ))
-                  )}
-                </div>
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-[11px] text-slate-400" htmlFor="ops-trace-filter">
+                  按 trace_id 精准联查 Span 与反馈：
+                </label>
+                <input
+                  id="ops-trace-filter"
+                  data-testid="ops-trace-filter-input"
+                  type="search"
+                  value={traceFilter}
+                  onChange={(e) => setTraceFilter(e.target.value)}
+                  placeholder="输入 trace_id 前缀或点击审批卡 Trace 链接…"
+                  className="w-72 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-white"
+                />
+                {traceFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setTraceFilter("")}
+                    className="rounded border border-slate-700 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800"
+                  >
+                    清除过滤
+                  </button>
+                )}
               </div>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+                  <h2 className="mb-2 text-sm font-semibold text-sky-300">
+                    OTel GenAI Spans（metadata_only · 流式 UNSET 不误报）
+                  </h2>
+                  <div className="mb-2 font-mono text-[10px] text-slate-500">
+                    Current W3C traceparent: {data.traceparent}
+                  </div>
+                  <div className="space-y-1.5">
+                    {(() => {
+                      const q = traceFilter.trim().toLowerCase();
+                      const filteredSpans = q
+                        ? data.spans.filter((s) => s.traceId.toLowerCase().includes(q))
+                        : data.spans;
+                      return filteredSpans.length === 0 ? (
+                        <p className="text-slate-400">暂无匹配 Span 记录。</p>
+                      ) : (
+                        filteredSpans.map((s) => (
+                          <div key={s.spanId} className="rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
+                            <span className="text-sky-300">{s.operation}</span> [{s.backend}] · trace={s.traceId.slice(0, 10)} · status={s.status} ·
+                            alert={String(s.alertTriggered)} · cost={formatMicroUsd(BigInt(s.costMicroUsd))} · TTFT={s.ttftMs ?? 0}ms
+                          </div>
+                        ))
+                      );
+                    })()}
+                  </div>
+                </div>
 
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <h2 className="mb-2 text-sm font-semibold text-amber-300">
-                  评测飞轮反馈采集（显式点赞/踩 + 审批拒绝原因）
-                </h2>
-                <div className="space-y-1.5">
-                  {data.feedbacks.length === 0 ? (
-                    <p className="text-slate-400">在工作台点赞/点踩或在审批收件箱拒绝工单后将自动关联 trace_id 入库。</p>
-                  ) : (
-                    data.feedbacks.map((f, i) => (
-                      <div key={i} className="rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
-                        [{f.kind}] score={f.score} · trace={f.traceId.slice(0, 10)} · {f.reason ?? "ok"}
-                      </div>
-                    ))
-                  )}
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
+                  <h2 className="mb-2 text-sm font-semibold text-amber-300">
+                    评测飞轮反馈采集（显式点赞/踩 + 隐式挫败 + 人工改稿 + 审批拒绝）
+                  </h2>
+                  <div className="space-y-1.5">
+                    {(() => {
+                      const q = traceFilter.trim().toLowerCase();
+                      const filteredFbs = q
+                        ? data.feedbacks.filter((f) => f.traceId.toLowerCase().includes(q))
+                        : data.feedbacks;
+                      return filteredFbs.length === 0 ? (
+                        <p className="text-slate-400">暂无匹配反馈记录。</p>
+                      ) : (
+                        filteredFbs.map((f, i) => (
+                          <div key={i} className="rounded-lg bg-slate-950 p-2 font-mono text-[11px]">
+                            [{f.kind}] score={f.score} · trace={f.traceId.slice(0, 10)} · {f.reason ?? "ok"}
+                          </div>
+                        ))
+                      );
+                    })()}
+                  </div>
                 </div>
               </div>
             </section>

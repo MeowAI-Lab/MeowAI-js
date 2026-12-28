@@ -28,8 +28,48 @@
 
     let verifiedHostOrigin = null;
     let innerFrame = null;
+    let activeMountNonce = null;
+    let mountGen = 0;
     const mountEl = document.getElementById("mount");
     const errEl = document.getElementById("guard-error");
+
+    function generateMountNonce() {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function normalizeSafeExternalLink(rawUrl) {
+      if (typeof rawUrl !== "string") return null;
+      if (/[\u0000-\u001F\u007F\\]/.test(rawUrl)) return null;
+      const cleaned = rawUrl.trim();
+      if (!cleaned) return null;
+      if (cleaned.startsWith("/")) {
+        if (cleaned.startsWith("//") || cleaned.startsWith("/\\")) return null;
+        try {
+          const base = verifiedHostOrigin || "https://same-origin.invalid";
+          const resolved = new URL(cleaned, base);
+          const expectedOrigin = new URL(base).origin;
+          if (resolved.origin !== expectedOrigin || resolved.pathname.startsWith("//")) {
+            return null;
+          }
+          return resolved.pathname + resolved.search + resolved.hash;
+        } catch {
+          return null;
+        }
+      }
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol !== "https:") return null;
+        return parsed.toString();
+      } catch {
+        return null;
+      }
+    }
+
+    function isSafeExternalLink(rawUrl) {
+      return normalizeSafeExternalLink(rawUrl) !== null;
+    }
 
     function showError(msg) {
       errEl.style.display = "block";
@@ -75,8 +115,6 @@
         "noscript",
         "noframes",
         "style",
-        "script",
-        "template",
       ]);
       const len = html.length;
       let i = 0;
@@ -87,11 +125,30 @@
         const lt = html.indexOf("<", i);
         if (lt === -1) break;
 
-        // Skip HTML comments <!-- ... -->
+        // Any non-whitespace text before <head> implicitly opens <body> in HTML5;
+        // stop immediately and prepend CSP before the text!
+        if (html.slice(i, lt).trim() !== "") {
+          break;
+        }
+
+        // Skip HTML5 comments including abrupt-closing `<!-->`, `<!--->`, and `--!>`
         if (html.startsWith("<!--", lt)) {
-          const endComment = html.indexOf("-->", lt + 4);
-          if (endComment === -1) break;
-          i = endComment + 3;
+          if (html.startsWith("<!-->", lt)) {
+            i = lt + 5;
+            continue;
+          }
+          if (html.startsWith("<!--->", lt)) {
+            i = lt + 6;
+            continue;
+          }
+          const endStd = html.indexOf("-->", lt + 4);
+          const endBang = html.indexOf("--!>", lt + 4);
+          if (endStd === -1 && endBang === -1) break;
+          if (endBang !== -1 && (endStd === -1 || endBang < endStd)) {
+            i = endBang + 4;
+          } else {
+            i = endStd + 3;
+          }
           continue;
         }
 
@@ -123,8 +180,7 @@
           nameEnd += 1;
         }
         if (nameEnd === nameStart) {
-          i = lt + 1;
-          continue;
+          break;
         }
         const tagName = html.slice(nameStart, nameEnd).toLowerCase();
 
@@ -152,13 +208,13 @@
           if (tagName === "html" && htmlOpenEnd === -1) {
             htmlOpenEnd = tagEnd;
           }
-          // Stop searching once <body> or any body-opening element is encountered:
-          // browsers ignore CSP <meta> tags placed inside <body>, so fall through to prepend before <body>!
+          // Stop searching once <body>, <script>, <template>, or any body-opening element is encountered:
+          // browsers ignore CSP <meta> tags placed inside <body> or inert <template>, and <script> must never run before CSP!
           if (tagName === "body" || tagName === "plaintext" || !headAllowedTags.has(tagName)) {
             break;
           }
           if (rawTextTags.has(tagName)) {
-            const closeRe = new RegExp("<\\/" + tagName + "(?:\\s[^>]*)?>", "gi");
+            const closeRe = new RegExp("<\\/" + tagName + "(?:[\\s/][^>]*)?>", "gi");
             closeRe.lastIndex = tagEnd;
             const closeMatch = closeRe.exec(html);
             if (!closeMatch) {
@@ -192,12 +248,16 @@
         if (!msg || typeof msg !== "object") return;
 
         if (msg.method === "sandbox/mount" && msg.params) {
-          const { html, expectedSha256, theme } = msg.params;
+          const { html, expectedSha256, theme, mountNonce } = msg.params;
           if (typeof html !== "string" || typeof expectedSha256 !== "string") {
             showError("Malformed mount payload.");
             return;
           }
+          const myMountGen = ++mountGen;
           const actualSha256 = await sha256Hex(html);
+          if (myMountGen !== mountGen) {
+            return;
+          }
           if (actualSha256 !== expectedSha256.toLowerCase()) {
             showError("MCP App SHA-256 Rug-Pull mismatch! Expected " + expectedSha256.slice(0, 12) + ", got " + actualSha256.slice(0, 12));
             window.parent.postMessage({
@@ -207,20 +267,32 @@
             }, verifiedHostOrigin);
             return;
           }
+          const nextNonce = typeof mountNonce === "string" && mountNonce.trim() ? mountNonce.trim() : generateMountNonce();
+          activeMountNonce = nextNonce;
           errEl.style.display = "none";
           mountEl.innerHTML = "";
-          innerFrame = document.createElement("iframe");
+          const frame = document.createElement("iframe");
+          innerFrame = frame;
           // STRICT MINIMUM SANDBOX: allow-scripts ONLY (opaque null origin!)
-          innerFrame.setAttribute("sandbox", "allow-scripts");
-          innerFrame.setAttribute("referrerpolicy", "no-referrer");
-          innerFrame.srcdoc = injectInnerCsp(html);
-          innerFrame.addEventListener("load", () => {
-            if (innerFrame && innerFrame.contentWindow && theme) {
-              innerFrame.contentWindow.postMessage({ jsonrpc: "2.0", method: "ui/theme", params: { theme } }, "*");
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.setAttribute("referrerpolicy", "no-referrer");
+          frame.srcdoc = injectInnerCsp(html);
+          frame.addEventListener("load", () => {
+            if (myMountGen === mountGen && frame.contentWindow) {
+              frame.contentWindow.postMessage(
+                { jsonrpc: "2.0", method: "ui/init", params: { mountNonce: nextNonce, theme: theme || "dark" } },
+                "*",
+              );
+              if (theme) {
+                frame.contentWindow.postMessage({ jsonrpc: "2.0", method: "ui/theme", params: { theme } }, "*");
+              }
             }
           });
-          mountEl.appendChild(innerFrame);
-          window.parent.postMessage({ jsonrpc: "2.0", method: "sandbox/mounted", params: { sha256: actualSha256 } }, verifiedHostOrigin);
+          mountEl.appendChild(frame);
+          window.parent.postMessage(
+            { jsonrpc: "2.0", method: "sandbox/mounted", params: { sha256: actualSha256, mountNonce: nextNonce } },
+            verifiedHostOrigin,
+          );
           return;
         }
 
@@ -236,15 +308,96 @@
         const msg = event.data;
         if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
 
-        if (msg.method === "ui/resize" && msg.params && typeof msg.params.height === "number") {
+        // Mandatory mountNonce verification on every inner-frame RPC (anti-stale-frame replay)
+        if (
+          !activeMountNonce ||
+          !msg.params ||
+          typeof msg.params !== "object" ||
+          Array.isArray(msg.params) ||
+          typeof msg.params.mountNonce !== "string" ||
+          msg.params.mountNonce !== activeMountNonce
+        ) {
+          return;
+        }
+
+        if (msg.method === "ui/resize" && typeof msg.params.height === "number" && Number.isFinite(msg.params.height)) {
           const clamped = Math.max(160, Math.min(920, Math.round(msg.params.height)));
           innerFrame.style.height = clamped + "px";
-          window.parent.postMessage({ jsonrpc: "2.0", method: "ui/resize", params: { height: clamped } }, verifiedHostOrigin);
+          window.parent.postMessage({ jsonrpc: "2.0", method: "ui/resize", params: { height: clamped, mountNonce: activeMountNonce } }, verifiedHostOrigin);
+          return;
+        }
+
+        if (msg.method === "ui/update-model-context") {
+          const summary = typeof msg.params.summary === "string" ? msg.params.summary.slice(0, 4000) : "";
+          const rawPatch =
+            msg.params.contextPatch &&
+            typeof msg.params.contextPatch === "object" &&
+            !Array.isArray(msg.params.contextPatch)
+              ? msg.params.contextPatch
+              : {};
+          let serializedPatch = "";
+          try {
+            serializedPatch = JSON.stringify(rawPatch);
+          } catch {
+            return;
+          }
+          if (serializedPatch.length <= 8192) {
+            window.parent.postMessage(
+              {
+                jsonrpc: "2.0",
+                id: msg.id,
+                method: "ui/update-model-context",
+                params: { summary, contextPatch: rawPatch, mountNonce: activeMountNonce },
+              },
+              verifiedHostOrigin,
+            );
+          }
+          return;
+        }
+
+        if (msg.method === "ui/open-link" && typeof msg.params.url === "string") {
+          const safeUrl = normalizeSafeExternalLink(msg.params.url);
+          if (safeUrl) {
+            window.parent.postMessage(
+              {
+                jsonrpc: "2.0",
+                id: msg.id,
+                method: "ui/open-link",
+                params: { url: safeUrl, mountNonce: activeMountNonce },
+              },
+              verifiedHostOrigin,
+            );
+          } else {
+            innerFrame.contentWindow.postMessage(
+              {
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32602, message: "Blocked unsafe URL protocol in ui/open-link." },
+              },
+              "*",
+            );
+          }
           return;
         }
 
         if (msg.method === "mcp/callTool") {
-          window.parent.postMessage(msg, verifiedHostOrigin);
+          const toolName = typeof msg.params.name === "string" ? msg.params.name.slice(0, 128) : "";
+          const args =
+            msg.params.arguments &&
+            typeof msg.params.arguments === "object" &&
+            !Array.isArray(msg.params.arguments)
+              ? msg.params.arguments
+              : {};
+          if (!toolName) return;
+          window.parent.postMessage(
+            {
+              jsonrpc: "2.0",
+              id: msg.id,
+              method: "mcp/callTool",
+              params: { name: toolName, arguments: args, mountNonce: activeMountNonce },
+            },
+            verifiedHostOrigin,
+          );
         }
       }
     });

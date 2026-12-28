@@ -51,6 +51,17 @@ export class TenantAccessDeniedError extends MeowWikiError {
   }
 }
 
+export class AudienceMismatchError extends TenantAccessDeniedError {
+  public override readonly code = "TOKEN_AUD_MISMATCH";
+  public readonly statusCode = 403;
+
+  public constructor(message = "Token audience (RFC 8707 aud) mismatch.") {
+    super(message, {
+      safePublicMessage: "Token audience (RFC 8707 aud) mismatch.",
+    });
+  }
+}
+
 export class WikiWriteForbiddenError extends TenantAccessDeniedError {
   public override readonly code = "WIKI_WRITE_FORBIDDEN";
 

@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { Readable } from "node:stream";
 
-import { StandardKillSwitchLevel, normalizeKillSwitchLevel } from "@meowai/core";
+import { StandardKillSwitchLevel } from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
@@ -51,6 +51,7 @@ import { SQLGuardViolationError } from "../../retrieval/sql-track.js";
 import { stripInvisibleControls } from "../../security/injection.js";
 import {
   BearerAuthVerifier,
+  DOCUMENT_WRITE_ROLES,
   buildProtectedResourceMetadata,
 } from "../auth.js";
 import { createSessionTurn, type ServiceContainer } from "../container.js";
@@ -248,6 +249,7 @@ const KillSwitchPayloadSchema = z
     reason: z.string().default(""),
     updated_by: z.string().max(128).nullable().optional().default(null),
     shed_lanes: z.array(z.string().min(1).max(64)).max(64).nullable().optional().default(null),
+    shed_tools: z.array(z.string().min(1).max(64)).max(64).nullable().optional().default(null),
   })
   .strict();
 
@@ -263,12 +265,21 @@ const MemoriesQuerySchema = z
   })
   .strict();
 
-const SheddingPayloadSchema = z
-  .object({
-    tool_name: z.string().min(1).max(64),
-    shed: z.boolean(),
-  })
-  .strict();
+const SheddingPayloadSchema = z.union([
+  z
+    .object({
+      tool_name: z.string().min(1).max(64),
+      shed: z.boolean(),
+      reason: z.string().max(512).optional().default(""),
+    })
+    .strict(),
+  z
+    .object({
+      shedded_tools: z.array(z.string().min(1).max(64)).max(64),
+      reason: z.string().max(512).optional().default(""),
+    })
+    .strict(),
+]);
 
 const SessionsQuerySchema = z.object({
   limit: z
@@ -379,14 +390,6 @@ export function registerRestRoutes(
     const header = typeof raw === "string" ? raw : null;
     return authVerifier.verifyAuthorizationHeader(header);
   };
-
-  const DOCUMENT_WRITE_ROLES: ReadonlySet<string> = new Set([
-    "admin",
-    "editor",
-    "writer",
-    "ops",
-    "engineer",
-  ]);
 
   const requireAdmin = (request: FastifyRequest): RequestContext => {
     const ctx = getAuthCtx(request);
@@ -954,22 +957,30 @@ export function registerRestRoutes(
   // Admin Runtime Stop-Loss Controls (Kill Switch & Capability Shedding)
   // ------------------------------------------------------------------
   app.post("/v1/admin/kill-switch", async (request: FastifyRequest, reply: FastifyReply) => {
-    requireAdmin(request);
+    const ctx = requireAdmin(request);
     const body = KillSwitchPayloadSchema.parse(request.body ?? {});
-    let resolved: StandardKillSwitchLevel;
+    let state;
     try {
-      resolved = normalizeKillSwitchLevel({ level: body.level, active: body.active });
+      state = container.control_plane.updateKillSwitch({
+        level: body.level,
+        active: body.active,
+        reason: body.reason || undefined,
+        updatedBy: body.updated_by ?? ctx.user_id,
+        shedLanes: body.shed_lanes,
+        shedTools: body.shed_tools,
+      });
     } catch (err) {
       return reply.code(400).send({ detail: err instanceof Error ? err.message : String(err) });
     }
-    container.control_plane.setKillSwitchLevel(resolved, body.reason || resolved, {
-      shedLanes: body.shed_lanes,
-    });
     return {
-      level: resolved,
-      active: resolved !== StandardKillSwitchLevel.NORMAL,
+      ok: true,
+      service: "MeowRAG",
+      level: state.level,
+      active: state.active,
       kill_switch_active: container.control_plane.kill_switch_active,
       reason: container.control_plane.kill_switch_reason,
+      updated_by: state.updated_by,
+      updated_at: state.updated_at,
       shedded_tools: [...container.control_plane.shedded_tools].sort(),
     };
   });
@@ -977,30 +988,59 @@ export function registerRestRoutes(
   app.post("/v1/admin/shedding", async (request: FastifyRequest) => {
     requireAdmin(request);
     const body = SheddingPayloadSchema.parse(request.body ?? {});
-    if (body.shed) {
+    if ("shedded_tools" in body) {
+      container.control_plane.setSheddedTools(body.shedded_tools);
+    } else if (body.shed) {
       container.control_plane.shedTool(body.tool_name);
     } else {
       container.control_plane.restoreTool(body.tool_name);
     }
-    return { shedded_tools: [...container.control_plane.shedded_tools].sort() };
+    return {
+      shedded_tools: [...container.control_plane.shedded_tools].sort(),
+      reason: body.reason || undefined,
+    };
   });
 
   app.get("/v1/admin/ingestion/dlq", async (request: FastifyRequest) => {
-    requireAdmin(request);
-    return { dlq: container.ingestion_worker.listDlq() };
+    const ctx = requireAdmin(request);
+    const rawItems = container.ingestion_worker.listDlq(ctx.tenant_id);
+    const sanitized = await Promise.all(
+      rawItems.map(async (item) => ({
+        job_id: item["job_id"],
+        tenant_id: item["tenant_id"],
+        doc_id: item["doc_id"],
+        title: (await container.pii_gateway.redactForHumanUi(String(item["title"] ?? "")))
+          .redacted_text,
+        filename: item["filename"],
+        attempts: item["attempts"],
+        max_attempts: item["max_attempts"],
+        last_error_code: item["last_error"]
+          ? String(item["last_error"]).split(":")[0]?.trim().slice(0, 64) || "INGESTION_FAILED"
+          : null,
+      })),
+    );
+    return { dlq: sanitized };
   });
 
   app.post(
     "/v1/admin/ingestion/dlq/:job_id/replay",
     async (request: FastifyRequest, reply: FastifyReply) => {
-      requireAdmin(request);
+      const ctx = requireAdmin(request);
       container.control_plane.assertWriteAllowed();
       const { job_id } = request.params as { job_id: string };
-      const res = await container.ingestion_worker.replayDlqJob(job_id);
+      const res = await container.ingestion_worker.replayDlqJob(ctx, job_id);
       if (res === null) {
         return reply.code(404).send({ detail: "DLQ job not found." });
       }
-      return res;
+      if (res["action"] === "indexed") {
+        await container.router.invalidateTenantAsync(ctx.tenant_id);
+      }
+      return {
+        job_id: res["job_id"],
+        doc_id: res["doc_id"],
+        action: res["action"],
+        chunks: res["chunks"],
+      };
     },
   );
 
@@ -1367,7 +1407,9 @@ export function registerRestRoutes(
         }
         return out;
       });
-      container.sql_track.registerReadonlyTable(body.sql_table_name, colTypes, scopedRows);
+      container.sql_track.registerReadonlyTable(body.sql_table_name, colTypes, scopedRows, {
+        tenantId: ctx.tenant_id,
+      });
       sqlRegistered = true;
     }
 

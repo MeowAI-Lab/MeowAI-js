@@ -103,6 +103,7 @@ export class CoreModelSlotRegistry {
 
 const INCOMPATIBLE_OPTION_KEYS = new Set([
   "cache_control",
+  "cache-control",
   "cache_breakpoints",
   "cache_point_indices",
   "ttl_order",
@@ -111,6 +112,12 @@ const INCOMPATIBLE_OPTION_KEYS = new Set([
   "single_chunk_filler",
   "anthropic-beta",
   "x-session-affinity",
+  "x-openai-organization",
+  "thinking_signature",
+  "encrypted_reasoning",
+  "encrypted_content",
+  "thought_signature",
+  "verbosity",
 ]);
 
 export function cleanOptionsForFallback(
@@ -126,6 +133,47 @@ export function cleanOptionsForFallback(
     }
   }
   return [cleaned, stripped];
+}
+
+export function cleanMessagesForFallback(
+  messages: ReadonlyArray<Record<string, unknown>>,
+  targetProvider = "",
+): Array<Record<string, unknown>> {
+  const targetLow = targetProvider.trim().toLowerCase();
+  return messages.map((raw) => {
+    const msg: Record<string, unknown> = { ...raw };
+    if (Array.isArray(msg["reasoning_blocks"])) {
+      const kept = (msg["reasoning_blocks"] as unknown[]).filter((b) => {
+        if (!b || typeof b !== "object" || Array.isArray(b)) return false;
+        const rec = b as Record<string, unknown>;
+        if (rec["redacted"]) return false;
+        return !targetLow || String(rec["provider"] ?? "").toLowerCase() === targetLow;
+      });
+      if (kept.length > 0) {
+        msg["reasoning_blocks"] = kept;
+      } else {
+        delete msg["reasoning_blocks"];
+      }
+    }
+    delete msg["thought_signature"];
+    delete msg["thinking_signature"];
+    delete msg["encrypted_content"];
+    delete msg["raw_assistant_blocks"];
+    delete msg["pause_turn_continuation"];
+    if (Array.isArray(msg["tool_calls"])) {
+      const validTcs = (msg["tool_calls"] as unknown[]).filter((tc) => {
+        if (!tc || typeof tc !== "object" || Array.isArray(tc)) return false;
+        const rec = tc as Record<string, unknown>;
+        return !rec["malformed_json"] && !rec["truncated"];
+      });
+      if (validTcs.length > 0) {
+        msg["tool_calls"] = validTcs;
+      } else {
+        delete msg["tool_calls"];
+      }
+    }
+    return msg;
+  });
 }
 
 export function validateToolCallPairing(
@@ -153,6 +201,55 @@ export function validateToolCallPairing(
     orphan_call_ids: orphanCalls,
     orphan_result_ids: orphanResults,
   };
+}
+
+export const CONTINUATION_PROMPT =
+  "<system-reminder>Your previous response hit the max_tokens output limit. " +
+  "Continue strictly from where you stopped without repeating prior text.</system-reminder>";
+
+export const LAST_CALL_CONVERGENCE_REMINDER =
+  "<system-reminder>Last-call budget warning: only 1 tool round remains before forced wrap-up. " +
+  "Avoid exploratory calls and converge on verified evidence.</system-reminder>";
+
+export const WRAP_UP_FINAL_REMINDER =
+  "<system-reminder>Tool budget exhausted (tool_choice=none). Produce a clear, grounded final " +
+  "summary strictly based on verified evidence already gathered; do not fabricate unverified results.</system-reminder>";
+
+export function repairToolCallPairingMessages(
+  messages: ReadonlyArray<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const seenResults = new Set<string>();
+  for (const msg of messages) {
+    if (String(msg["role"] ?? "") === "tool") {
+      const cid = String(msg["tool_call_id"] ?? msg["call_id"] ?? "");
+      if (cid) seenResults.add(cid);
+    }
+  }
+  const repaired: Array<Record<string, unknown>> = [];
+  for (const msg of messages) {
+    repaired.push({ ...msg });
+    if (String(msg["role"] ?? "") === "assistant" && Array.isArray(msg["tool_calls"])) {
+      for (const rawTc of msg["tool_calls"] as unknown[]) {
+        if (!rawTc || typeof rawTc !== "object" || Array.isArray(rawTc)) continue;
+        const tc = rawTc as Record<string, unknown>;
+        const cid = String(tc["id"] ?? tc["call_id"] ?? "");
+        const fnObj = tc["function"] as Record<string, unknown> | undefined;
+        const tname = String(tc["name"] ?? fnObj?.["name"] ?? "unknown_tool");
+        if (cid && !seenResults.has(cid)) {
+          seenResults.add(cid);
+          repaired.push({
+            role: "tool",
+            tool_call_id: cid,
+            name: tname,
+            content:
+              '{"status":"error","ok":false,"error_code":"ORPHAN_TOOL_CALL_REPAIRED",' +
+              '"hint":"Prior turn ended before tool completed; inspect state before retrying."}',
+          });
+        }
+      }
+    }
+  }
+  return repaired;
 }
 
 export interface FallbackDecision {

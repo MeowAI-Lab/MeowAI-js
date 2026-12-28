@@ -25,13 +25,16 @@ import {
   BearerAuthError,
   BudgetExceededError,
   buildWebRequestFromFastify,
+  escapeSseData,
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
   KillSwitchPayloadSchema,
   makeBearerAdminPreHandler,
   normalizeKillSwitchLevel,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   resolveAllowedHosts,
+  sseResponseHeaders,
   StandardKillSwitchLevel,
   timingSafeEqualStr,
   UnpricedModelError,
@@ -46,6 +49,8 @@ import { HubSettings } from "../config.js";
 import { CrossHarnessBenchmarkRunner } from "../evaluation/benchmark.js";
 import { AuthzDeniedError } from "../governance/auth-scim.js";
 import { HarnessCapabilityError } from "../harnesses/base.js";
+import { ServiceDrainingError } from "../lifecycle.js";
+import { registerTraceparentHook } from "../observability/otel-pipeline.js";
 import {
   HarnessKind,
   KillSwitchLevel,
@@ -54,19 +59,43 @@ import {
 } from "../models.js";
 import { HostedSessionNotFoundError, MeowHubRuntime } from "../runtime.js";
 import { VERSION } from "../version.js";
+import { registerA2aRoutes } from "./a2a-router.js";
+import { registerAtomicRoutes } from "./atomic-router.js";
+import { registerHostingRoutes } from "./hosting-router.js";
+import { registerInvocationsRoutes } from "./invocations-host.js";
+import { registerMcpGatewayRoutes } from "./mcp-gateway-router.js";
+import { registerModelGatewayRoutes } from "./model-gateway-router.js";
+import { registerObservabilityRoutes } from "./observability-router.js";
+import { registerOrgAdminRoutes } from "./org-admin-router.js";
+import { registerReleaseRoutes } from "./release-router.js";
 import { buildMcpServer, type HubCallerPrincipal } from "./mcp-server.js";
+import {
+  buildOauthProtectedResourceMetadata,
+  type NorthboundAuthContext,
+  registerCredentialLocationGuardHook,
+  registerNorthboundSecurityHeadersHook,
+} from "./northbound-guards.js";
+import { registerResponsesRoutes } from "./responses-host.js";
+import {
+  registerTriggersAsyncRoutes,
+  type WebhookDeliveryHook,
+} from "./triggers-async.js";
 
 const CreateHostedSessionRequestSchema = z.object({
   principal_id: z.string().optional(),
   org_id: z.string().optional(),
   team_id: z.string().optional(),
   project_id: z.string().default("default-project"),
+  app_id: z.string().default("default-app"),
+  workspace_id: z.string().default("ws-default"),
   harness_kind: z.enum(HarnessKind).default(HarnessKind.CLAUDE_CODE),
   permission_tier: z.enum(UnifiedPermissionTier).default(UnifiedPermissionTier.STRICT_ASK),
   model_id: z.string().default(""),
-  sandbox_backend: z.enum(SandboxBackendKind).default(SandboxBackendKind.LOCAL_ISOLATED),
+  sandbox_backend: z.enum(SandboxBackendKind).optional(),
   prompt: z.string().nullable().optional(),
   query: z.string().nullable().optional(),
+  conversation_id: z.string().nullable().optional(),
+  hot_switch_from_harness: z.enum(HarnessKind).nullable().optional(),
 });
 
 const PromptRequestSchema = z.object({
@@ -99,6 +128,7 @@ export interface MeowHubControlApp extends FastifyInstance {
 export interface CreateControlAppOptions {
   rateLimitRpm?: number | null;
   allowedHosts?: readonly string[] | null;
+  webhookDeliveryHook?: WebhookDeliveryHook | null;
 }
 
 function extractHostName(rawHost: string | undefined): string {
@@ -241,18 +271,54 @@ export function createControlApp(
   const app = Fastify({ logger: false }) as unknown as MeowHubControlApp;
   app.decorate("runtime", rt);
 
-  if (ownsRuntime) {
-    app.addHook("onClose", async () => {
-      rt.close();
-    });
-  }
+  // 1. Traceparent FIRST so 400/403/413/429 responses always echo W3C traceparent
+  registerTraceparentHook(app);
+
+  // 2. Explicit CORS allowlist BEFORE rate-limit/body-limit/guards so OPTIONS preflight
+  //    never consumes rate-limit quota and 400/413/429 responses preserve CORS headers
+  const normalizedCorsOrigins = new Set(
+    rt.settings.cors_allowed_origins.map((o) => o.trim().toLowerCase().replace(/\/+$/, "")),
+  );
+  const allowWildcardOrigin =
+    !rt.settings.cors_allow_credentials && normalizedCorsOrigins.has("*");
+  app.addHook("onRequest", async (request, reply) => {
+    const rawOrigin =
+      typeof request.headers["origin"] === "string" ? request.headers["origin"] : null;
+    const normOrigin = rawOrigin ? rawOrigin.trim().toLowerCase().replace(/\/+$/, "") : "";
+    if (rawOrigin && (allowWildcardOrigin || (normOrigin && normalizedCorsOrigins.has(normOrigin)))) {
+      if (allowWildcardOrigin) {
+        reply.header("Access-Control-Allow-Origin", "*");
+      } else {
+        reply.header("Access-Control-Allow-Origin", rawOrigin.trim());
+        reply.header("Vary", "Origin");
+      }
+      if (rt.settings.cors_allow_credentials) {
+        reply.header("Access-Control-Allow-Credentials", "true");
+      }
+      reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      reply.header(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Org-Id, X-Audience, X-Request-ID, Last-Event-ID, traceparent, Mcp-Session-Id",
+      );
+      if (request.method === "OPTIONS") {
+        return reply.code(204).send();
+      }
+    }
+    return undefined;
+  });
+
+  registerStreamingBodyLimitHook(app, {
+    maxBodyBytes: rt.settings.max_request_body_bytes,
+  });
+  registerCredentialLocationGuardHook(app);
+  registerNorthboundSecurityHeadersHook(app);
 
   const allowedHosts = resolveAllowedHosts(rt.settings.service_name, {
     extraHosts: ["meowhub", ...(options.allowedHosts ?? [])],
     envVars: ["MEOWHUB_ALLOWED_HOSTS", "MEOW_ALLOWED_HOSTS"],
   });
 
-  // Fail-closed Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
+  // 3. Fail-closed Host & Origin allowlist guard (anti-DNS-rebinding), exempting ONLY K8s /healthz & /readyz
   app.addHook("onRequest", async (request, reply) => {
     const pathOnly = (request.url ?? "").split("?", 1)[0];
     if (
@@ -265,6 +331,27 @@ export function createControlApp(
     const hostName = extractHostName(rawHost);
     if (!hostName || !allowedHosts.has(hostName)) {
       return reply.code(403).send({ detail: "UNTRUSTED_HOST_HEADER" });
+    }
+    const rawOrigin = request.headers["origin"];
+    if (typeof rawOrigin === "string") {
+      const cleanedOrigin = rawOrigin.trim().toLowerCase().replace(/\/+$/, "");
+      let originOk =
+        allowWildcardOrigin ||
+        Boolean(cleanedOrigin && cleanedOrigin !== "null" && normalizedCorsOrigins.has(cleanedOrigin));
+      if (!originOk && cleanedOrigin && cleanedOrigin !== "null") {
+        try {
+          const parsedUrl = new URL(cleanedOrigin);
+          const oHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
+          originOk =
+            (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") &&
+            allowedHosts.has(oHost);
+        } catch {
+          originOk = false;
+        }
+      }
+      if (!originOk) {
+        return reply.code(403).send({ detail: "DNS_REBINDING_ORIGIN_BLOCKED" });
+      }
     }
     return undefined;
   });
@@ -343,40 +430,16 @@ export function createControlApp(
   const verifyMcpBearer = (auth: string | null): HubCallerPrincipal =>
     authenticateBearerHeader(rt, auth);
 
+  const trustedProxiesSet =
+    rt.settings.trusted_proxies.length > 0 ? new Set(rt.settings.trusted_proxies) : null;
+
   installStandardHttpGovernance(app, {
     serviceName: rt.settings.service_name,
     environment: rt.settings.environment,
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
     redisUrl: rt.settings.redis_url,
     killSwitchProvider: () => rt.kill_switch.state.level,
-  });
-
-  // Explicit CORS allowlist (never '*' with credentials!)
-  const allowedOrigins = new Set(rt.settings.cors_allowed_origins);
-  const allowWildcardOrigin = !rt.settings.cors_allow_credentials && allowedOrigins.has("*");
-  app.addHook("onRequest", async (request, reply) => {
-    const origin =
-      typeof request.headers["origin"] === "string" ? request.headers["origin"] : null;
-    if (origin && (allowWildcardOrigin || allowedOrigins.has(origin))) {
-      if (allowWildcardOrigin) {
-        reply.header("Access-Control-Allow-Origin", "*");
-      } else {
-        reply.header("Access-Control-Allow-Origin", origin);
-        reply.header("Vary", "Origin");
-      }
-      if (rt.settings.cors_allow_credentials) {
-        reply.header("Access-Control-Allow-Credentials", "true");
-      }
-      reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE");
-      reply.header(
-        "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Org-Id, Last-Event-ID",
-      );
-      if (request.method === "OPTIONS") {
-        return reply.code(204).send();
-      }
-    }
-    return undefined;
+    trustedProxies: trustedProxiesSet,
   });
 
   registerMcpBearerAuthHook(app, {
@@ -384,24 +447,83 @@ export function createControlApp(
     requireAuth: true,
   });
 
-  app.get("/healthz", async () => ({
-    status: "ok",
-    service: rt.settings.service_name,
-    version: VERSION,
-    profile: rt.settings.profile,
-    egress_proxy_port: rt.settings.egress_proxy_port,
-    kill_switch: rt.kill_switch.state.level,
-    zero_data_retention: rt.settings.zero_data_retention,
-    inference_geo: rt.settings.inference_geo,
-    supported_harnesses: Object.values(HarnessKind),
-    siblings: rt.mcp_gateway.siblingUrls(),
-  }));
+  app.get("/.well-known/oauth-protected-resource", async () => {
+    // Align RFC 9728 `resource` directly with RFC 8707 `aud` ("meowhub")
+    return buildOauthProtectedResourceMetadata({
+      serviceName: rt.settings.service_name,
+      resourceUrl: "meowhub",
+    });
+  });
+
+  app.get<{ Querystring: { check?: string } }>("/health", async (request, reply) => {
+    const isKillGlobal = rt.kill_switch.state.level === KillSwitchLevel.GLOBAL_KILL;
+    const isDraining = rt.shutdown.isDraining;
+    const ready = !isKillGlobal && !isDraining;
+    const reason = isDraining
+      ? `draining:${rt.shutdown.drainReason}`
+      : isKillGlobal
+        ? "kill_switch_global_kill"
+        : "ready";
+    const payload = {
+      status: ready ? "ok" : "degraded",
+      liveness: "ok",
+      readiness: ready ? "ready" : "not_ready",
+      ready,
+      draining: isDraining,
+      reason,
+      inflight: {
+        streams: rt.shutdown.activeStreams,
+        turns: rt.shutdown.activeTurns,
+        total: rt.shutdown.totalInflight,
+      },
+      service: rt.settings.service_name,
+      version: VERSION,
+      port: rt.settings.control_port,
+      state_backend: rt.state_store.backendName,
+    };
+    const check = (request.query.check ?? "").trim().toLowerCase();
+    if (check === "readiness" && !ready) {
+      return reply.code(503).send(payload);
+    }
+    return payload;
+  });
+
+  app.get("/healthz", async () => {
+    const bundle = rt.buildReleaseBundle();
+    return {
+      status: "ok",
+      service: rt.settings.service_name,
+      version: VERSION,
+      profile: rt.settings.profile,
+      draining: rt.shutdown.isDraining,
+      egress_proxy_port: rt.settings.egress_proxy_port,
+      kill_switch: rt.kill_switch.state.level,
+      zero_data_retention: rt.settings.zero_data_retention,
+      inference_geo: rt.settings.inference_geo,
+      supported_harnesses: Object.values(HarnessKind),
+      siblings: rt.mcp_gateway.siblingUrls(),
+      release_bundle: bundle,
+    };
+  });
 
   app.get("/readyz", async (_request, reply) => {
+    if (rt.shutdown.isDraining) {
+      return reply.code(503).send({
+        status: "not_ready",
+        ready: false,
+        draining: true,
+        reason: `draining:${rt.shutdown.drainReason}`,
+        inflight: rt.shutdown.totalInflight,
+        service: rt.settings.service_name,
+        version: VERSION,
+        kill_switch: rt.kill_switch.state.level,
+      });
+    }
     if (rt.kill_switch.state.level === KillSwitchLevel.GLOBAL_KILL) {
       return reply.code(503).send({
         status: "not_ready",
         ready: false,
+        draining: false,
         reason: "kill_switch_global_kill",
         service: rt.settings.service_name,
         version: VERSION,
@@ -411,6 +533,7 @@ export function createControlApp(
     return {
       status: "ready",
       ready: true,
+      draining: false,
       service: rt.settings.service_name,
       version: VERSION,
       kill_switch: rt.kill_switch.state.level,
@@ -418,6 +541,9 @@ export function createControlApp(
   });
 
   app.post("/v1/sessions", { preHandler: [requireApiAuth] }, async (request, reply) => {
+    if (rt.shutdown.isDraining) {
+      return reply.code(503).send({ detail: `SERVICE_DRAINING:${rt.shutdown.drainReason}` });
+    }
     const parsed = CreateHostedSessionRequestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ detail: parsed.error.message });
@@ -461,18 +587,32 @@ export function createControlApp(
         org_id: effectiveOrgId,
         team_id: effectiveTeamId,
         project_id: req.project_id,
+        app_id: req.app_id,
+        workspace_id: req.workspace_id,
         harness_kind: req.harness_kind,
         permission_tier: req.permission_tier,
         model_id: req.model_id,
         sandbox_backend: req.sandbox_backend,
+        conversation_id: req.conversation_id ?? null,
+        hot_switch_from_harness: req.hot_switch_from_harness ?? null,
       });
     } catch (err) {
+      if (err instanceof ServiceDrainingError) {
+        return reply.code(503).send({ detail: err.message });
+      }
       if (
         err instanceof AuthzDeniedError ||
         err instanceof HarnessCapabilityError ||
         (err instanceof Error && err.name === "AuthzDeniedError")
       ) {
         return reply.code(403).send({ detail: err.message });
+      }
+      if (
+        err instanceof Error &&
+        (err.message.startsWith("RATE_LIMITED:") ||
+          err.message.startsWith("DRF_NOISY_NEIGHBOR_LIMIT:"))
+      ) {
+        return reply.code(429).header("Retry-After", "1").send({ detail: err.message });
       }
       return reply.code(503).send({ detail: err instanceof Error ? err.message : String(err) });
     }
@@ -521,7 +661,7 @@ export function createControlApp(
 
   app.get<{
     Params: { session_id: string };
-    Querystring: { since_seq?: string };
+    Querystring: { since_seq?: string; limit?: string };
   }>(
     "/v1/sessions/:session_id/history",
     { preHandler: [requireApiAuth] },
@@ -538,46 +678,208 @@ export function createControlApp(
         }
         sinceSeq = parsedSeq;
       }
+      let limit = 500;
+      if (request.query.limit !== undefined) {
+        const rawLim = String(request.query.limit).trim();
+        if (!/^\d+$/.test(rawLim)) {
+          return reply.code(422).send({ detail: `INVALID_LIMIT:${rawLim}` });
+        }
+        const parsedLim = Number.parseInt(rawLim, 10);
+        if (parsedLim < 1 || parsedLim > 2000) {
+          return reply.code(422).send({ detail: `INVALID_LIMIT:${rawLim}` });
+        }
+        limit = parsedLim;
+      }
       const caller = getCaller(request);
       try {
-        const rec = rt.requireSession(request.params.session_id);
-        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
-          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
-        }
-        const frames = rt.readHistory(request.params.session_id, { since_seq: sinceSeq });
-        return { session_id: request.params.session_id, since_seq: sinceSeq, frames };
+        const frames = rt.readHistory(request.params.session_id, {
+          since_seq: sinceSeq,
+          org_id: caller.is_admin ? null : caller.org_id,
+          limit,
+        });
+        return { session_id: request.params.session_id, since_seq: sinceSeq, limit, frames };
       } catch (err) {
         if (err instanceof HostedSessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
+        }
+        if (err instanceof AuthzDeniedError) {
+          return reply.code(403).send({ detail: err.message });
         }
         throw err;
       }
     },
   );
 
-  app.get<{ Params: { session_id: string } }>(
+  app.get<{
+    Params: { session_id: string };
+    Querystring: {
+      wire_format?: string;
+      follow?: string;
+      heartbeat_seconds?: string;
+      idle_timeout_seconds?: string;
+    };
+  }>(
     "/v1/sessions/:session_id/stream",
     { preHandler: [requireApiAuth] },
     async (request, reply) => {
+      if (rt.shutdown.isDraining) {
+        return reply.code(503).send({ detail: `SERVICE_DRAINING:${rt.shutdown.drainReason}` });
+      }
       const caller = getCaller(request);
       const rawLast = request.headers["last-event-id"];
       const lastStr = typeof rawLast === "string" ? rawLast.trim() : "";
       const afterSeq = /^\d+$/.test(lastStr) ? Number.parseInt(lastStr, 10) : 0;
+      const wireFormat =
+        request.query.wire_format === "agui_v1" ? ("agui_v1" as const) : ("console" as const);
+      const follow = request.query.follow === "true" || request.query.follow === "1";
+      const minHbSec = rt.settings.is_non_dev ? 1 : 0.02;
+      const minIdleSec = rt.settings.is_non_dev ? 5 : 0.05;
+      const hbSec = Math.min(
+        60,
+        Math.max(
+          minHbSec,
+          request.query.heartbeat_seconds !== undefined &&
+            Number.isFinite(Number(request.query.heartbeat_seconds)) &&
+            Number(request.query.heartbeat_seconds) > 0
+            ? Number(request.query.heartbeat_seconds)
+            : rt.settings.northbound_timeouts.sse_heartbeat_interval_s,
+        ),
+      );
+      const idleSec = Math.min(
+        300,
+        Math.max(
+          minIdleSec,
+          request.query.idle_timeout_seconds !== undefined &&
+            Number.isFinite(Number(request.query.idle_timeout_seconds)) &&
+            Number(request.query.idle_timeout_seconds) > 0
+            ? Number(request.query.idle_timeout_seconds)
+            : rt.settings.northbound_timeouts.chunk_idle_timeout_s,
+        ),
+      );
+
       try {
-        const rec = rt.requireSession(request.params.session_id);
-        if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
-          return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
+        const initialFrames = rt.readHistory(request.params.session_id, {
+          since_seq: afterSeq,
+          org_id: caller.is_admin ? null : caller.org_id,
+        });
+        const hdrs = sseResponseHeaders();
+        if (!follow) {
+          const sseBody = await rt.shutdown.trackStream(async () =>
+            initialFrames.map((ev) => rt.formatSingleAguiFrame(ev, { wire_format: wireFormat })).join(""),
+          );
+          for (const [k, v] of Object.entries(hdrs)) {
+            reply.header(k, v);
+          }
+          return reply.code(200).type("text/event-stream").send(sseBody);
         }
-        const sseBody = rt.formatAguiSse(request.params.session_id, { after_seq: afterSeq });
-        return reply
-          .code(200)
-          .type("text/event-stream")
-          .header("Cache-Control", "no-cache")
-          .header("X-Accel-Buffering", "no")
-          .send(sseBody);
+
+        // True streaming SSE via reply.hijack() + reply.raw.write() with disconnect cleanup
+        await rt.shutdown.trackStream(async () => {
+          reply.hijack();
+          const outHeaders: Record<string, string> = {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            ...hdrs,
+          };
+          for (const [hk, hv] of Object.entries(reply.getHeaders())) {
+            if (hv !== undefined && !(hk.toLowerCase() in outHeaders)) {
+              outHeaders[hk] = Array.isArray(hv) ? hv.join(", ") : String(hv);
+            }
+          }
+          reply.raw.writeHead(200, outHeaders);
+
+          let lastSeq = afterSeq;
+          let sawTerminal = false;
+          for (const ev of initialFrames) {
+            lastSeq = Math.max(lastSeq, ev.seq);
+            reply.raw.write(rt.formatSingleAguiFrame(ev, { wire_format: wireFormat }));
+            if (
+              ev.frame_type === "durable" &&
+              (ev.payload["event"] === "run_completed" || ev.payload["event"] === "run_aborted")
+            ) {
+              sawTerminal = true;
+            }
+          }
+          if (sawTerminal || rt.shutdown.isDraining || request.raw.destroyed || reply.raw.writableEnded) {
+            if (!reply.raw.writableEnded) reply.raw.end();
+            return;
+          }
+
+          const hbMs = Math.max(10, Math.round(hbSec * 1000));
+          const idleMs = Math.max(20, Math.round(idleSec * 1000));
+          await new Promise<void>((resolve) => {
+            let lastDataTs = Date.now();
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearInterval(hbTimer);
+              clearInterval(idleTimer);
+              request.raw.off("close", finish);
+              reply.raw.off("close", finish);
+              unsub();
+              if (!reply.raw.writableEnded) {
+                reply.raw.end();
+              }
+              resolve();
+            };
+            const unsub = rt.subscribeSessionStream(request.params.session_id, (ev) => {
+              if (done || ev.seq <= lastSeq) return;
+              lastSeq = ev.seq;
+              lastDataTs = Date.now();
+              if (!reply.raw.writableEnded) {
+                reply.raw.write(rt.formatSingleAguiFrame(ev, { wire_format: wireFormat }));
+              }
+              if (
+                ev.frame_type === "durable" &&
+                (ev.payload["event"] === "run_completed" || ev.payload["event"] === "run_aborted")
+              ) {
+                finish();
+              }
+            });
+            request.raw.on("close", finish);
+            reply.raw.on("close", finish);
+            const hbTimer = setInterval(() => {
+              if (done || rt.shutdown.isDraining || reply.raw.writableEnded) {
+                finish();
+                return;
+              }
+              if (Date.now() - lastDataTs < idleMs) {
+                reply.raw.write(": keepalive\n\n");
+              }
+            }, hbMs);
+            hbTimer.unref();
+            const idleTimer = setInterval(() => {
+              const elapsed = Date.now() - lastDataTs;
+              if (done || rt.shutdown.isDraining || reply.raw.writableEnded) {
+                finish();
+                return;
+              }
+              if (elapsed >= idleMs) {
+                const evName = wireFormat === "agui_v1" ? "RUN_ERROR" : "error";
+                const errJson = escapeSseData(
+                  JSON.stringify({
+                    run_id: request.params.session_id,
+                    code: "CHUNK_IDLE_TIMEOUT",
+                    idle_seconds: Number((elapsed / 1000).toFixed(3)),
+                  }),
+                );
+                reply.raw.write(`event: ${evName}\ndata: ${errJson}\n\n`);
+                finish();
+              }
+            }, Math.min(hbMs, Math.max(10, Math.floor(idleMs / 3))));
+            idleTimer.unref();
+          });
+        });
+        return;
       } catch (err) {
+        if (err instanceof ServiceDrainingError) {
+          return reply.code(503).send({ detail: err.message });
+        }
         if (err instanceof HostedSessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
+        }
+        if (err instanceof AuthzDeniedError) {
+          return reply.code(403).send({ detail: err.message });
         }
         throw err;
       }
@@ -588,6 +890,9 @@ export function createControlApp(
     "/v1/sessions/:session_id/prompt",
     { preHandler: [requireApiAuth] },
     async (request, reply) => {
+      if (rt.shutdown.isDraining) {
+        return reply.code(503).send({ detail: `SERVICE_DRAINING:${rt.shutdown.drainReason}` });
+      }
       const parsed = PromptRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
@@ -603,6 +908,12 @@ export function createControlApp(
           trigger_prod_release_approval: parsed.data.trigger_prod_release_approval,
         });
       } catch (err) {
+        if (err instanceof ServiceDrainingError) {
+          return reply.code(503).send({ detail: err.message });
+        }
+        if (err instanceof AuthzDeniedError) {
+          return reply.code(403).send({ detail: err.message });
+        }
         if (err instanceof HostedSessionNotFoundError || err instanceof UnpricedModelError) {
           return reply.code(404).send({ detail: err.message });
         }
@@ -634,12 +945,14 @@ export function createControlApp(
         if (!caller.is_admin && rec.attribution.org_id !== caller.org_id) {
           return reply.code(403).send({ detail: "CROSS_ORG_ACCESS_DENIED" });
         }
-        const cursor = rec.handle.doSuspendTurn();
-        rec.status = "suspended";
+        const cursor = rt.suspendSession(request.params.session_id);
         return { session_id: request.params.session_id, suspended_cursor_seq: cursor };
       } catch (err) {
         if (err instanceof HostedSessionNotFoundError) {
           return reply.code(404).send({ detail: err.message });
+        }
+        if (err instanceof Error && err.message.startsWith("SESSION_NOT_ACTIVE:")) {
+          return reply.code(409).send({ detail: err.message });
         }
         throw err;
       }
@@ -673,6 +986,7 @@ export function createControlApp(
           hmac_signature: parsed.data.hmac_signature,
           presented_args: parsed.data.presented_args ?? null,
           approver_principal_id: caller.principal_id,
+          allow_admin_override: caller.is_admin,
         });
       } catch (err) {
         if (err instanceof HostedSessionNotFoundError) {
@@ -778,10 +1092,15 @@ export function createControlApp(
         return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
       }
       const lv = HUB_KS_MAP[stdLv];
-      const st = rt.kill_switch.setLevel(lv, parsed.data.reason || "ops_console");
+      const st = rt.kill_switch.setLevel(lv, parsed.data.reason || "ops_console", "ops", {
+        shed_tools: parsed.data.shed_tools ?? [],
+        shed_lanes: parsed.data.shed_lanes ?? [],
+      });
       return {
         level: st.level,
         reason: st.reason,
+        shed_tools: [...st.shed_tools],
+        shed_lanes: [...st.shed_lanes],
         allow_high_risk_writes: st.allowHighRiskWrites(),
         allow_new_sandboxes: st.allowNewSandboxes(),
         allow_any_execution: st.allowAnyExecution(),
@@ -799,6 +1118,73 @@ export function createControlApp(
       return reply.code(422).send({ detail: parsed.error.message });
     }
     return new CrossHarnessBenchmarkRunner(rt.settings).runMatrix({ trials: parsed.data.trials });
+  });
+
+  const authContext: NorthboundAuthContext = {
+    requireApiAuth,
+    getCaller,
+    tryAuthenticateHeader: (authHeader) => {
+      try {
+        return authenticateBearerHeader(rt, authHeader);
+      } catch {
+        return null;
+      }
+    },
+    ensureCallerPrincipal: (caller, teamId) => {
+      if (caller.auth_scheme === "signed_bearer") {
+        rt.ensureSignedBearerPrincipal({
+          principal_id: caller.principal_id,
+          org_id: caller.org_id,
+          team_id: teamId ?? caller.team_id ?? "platform-team",
+          roles: caller.roles,
+        });
+      }
+    },
+  };
+
+  if (rt.settings.enable_atomic_apis) {
+    registerAtomicRoutes(app, rt, authContext);
+  }
+  registerResponsesRoutes(app, rt, authContext);
+  const { dispatcher, cronScheduler } = registerTriggersAsyncRoutes(app, rt, authContext, {
+    webhookDeliveryHook: options.webhookDeliveryHook ?? null,
+  });
+  registerInvocationsRoutes(app, rt, authContext, dispatcher);
+  registerA2aRoutes(app, rt, authContext);
+  registerHostingRoutes(app, rt, authContext);
+  registerModelGatewayRoutes(app, rt, authContext);
+  registerMcpGatewayRoutes(app, rt, authContext);
+  registerOrgAdminRoutes(app, rt, requireAdmin);
+  registerObservabilityRoutes(app, rt, authContext, requireAdmin);
+  registerReleaseRoutes(app, rt, requireAdmin);
+
+  const bgTimers: NodeJS.Timeout[] = [];
+  if (rt.settings.enable_background_hosting_loops) {
+    const reapMs = Math.max(50, Math.floor(rt.settings.sandbox_reap_interval_s * 1000));
+    const reapTimer = setInterval(() => {
+      rt.reaper.reapExpired();
+      void rt.sandbox_broker.reapStaleInstances();
+    }, reapMs);
+    reapTimer.unref();
+    bgTimers.push(reapTimer);
+    bgTimers.push(
+      rt.pod_gateway.startBackgroundReplenishTimer(
+        Math.max(0.1, Math.min(rt.settings.sandbox_reap_interval_s, 10.0)),
+      ),
+    );
+  }
+
+  app.addHook("onClose", async () => {
+    for (const timer of bgTimers) {
+      clearInterval(timer);
+    }
+    await rt.session_store.flushMirrors();
+    await dispatcher.waitAllJobs();
+    cronScheduler.close();
+    await rt.shutdown.drainAndFlush({ reason: "control_on_close" });
+    if (ownsRuntime) {
+      rt.close();
+    }
   });
 
   const mcpHandler = async (request: FastifyRequest, reply: FastifyReply) =>

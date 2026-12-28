@@ -2,6 +2,8 @@
  * Zero-framework-lock-in canonical domain models for MeowFlow.
  */
 
+import { intersectOnBehalfOfScopes } from "@meowai/core";
+
 import type { ToolResultEnvelope } from "./errors.js";
 
 export function rejectBoolAsInt(value: unknown, fieldName = "value"): number {
@@ -178,6 +180,19 @@ export class Principal {
       scopes,
       human_sponsor: this.human_sponsor ?? this.user_id,
       delegation_depth: nextDepth,
+      trust_score: this.trust_score,
+    });
+  }
+
+  public intersectOnBehalfOf(agentScopes: readonly string[]): Principal {
+    const effectiveScopes = intersectOnBehalfOfScopes(this.scopes, agentScopes);
+    return new Principal({
+      tenant_id: this.tenant_id,
+      user_id: this.user_id,
+      roles: this.roles,
+      scopes: effectiveScopes,
+      human_sponsor: this.human_sponsor,
+      delegation_depth: this.delegation_depth,
       trust_score: this.trust_score,
     });
   }

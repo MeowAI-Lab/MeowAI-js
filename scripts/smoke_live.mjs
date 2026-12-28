@@ -61,7 +61,7 @@ function mintConsoleSessionCookie(overrides = {}) {
     tenantId: overrides.tenantId ?? "tenant_default",
     userId: overrides.userId ?? "ops_admin",
     displayName: overrides.displayName ?? "Ops Admin",
-    roles: overrides.roles ?? ["admin", "approver", "engineer", "support", "sales"],
+    roles: overrides.roles ?? ["platform_admin", "admin", "approver", "engineer", "support", "sales"],
     csrfToken,
     issuedAt: now,
     expiresAt: now + 3600_000,
@@ -86,6 +86,7 @@ async function verifyCliSymlinks() {
   const checks = [
     ["meowrag", "MeowRAG/dist/cli.js", ["version"], "meowrag"],
     ["meowwiki", "MeowWiki/dist/cli.js", ["version"], "meowwiki"],
+    ["meowontology", "MeowOntology/dist/cli.js", ["info"], "MeowOntology"],
     ["meowgate", "MeowGate/dist/cli.js", ["version"], "meowgate"],
     ["meowflow", "MeowFlow/dist/cli.js", ["version"], "meowflow"],
     ["meowharness", "MeowHarness/dist/cli.js", ["info"], "MeowHarness"],
@@ -105,7 +106,7 @@ async function verifyCliSymlinks() {
         `CLI symlink ${binName} failed (status=${res.status}, stdout=${res.stdout}, stderr=${res.stderr})`,
       );
     }
-    console.log("[OK] All 7 CLI symlink invocations passed");
+    console.log("[OK] All 8 CLI symlink invocations passed");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -118,6 +119,10 @@ async function main() {
     process.env.MEOWRAG_JWT_SECRET ?? "meowrag-dev-only-hmac-secret-change-in-production-32b";
   const wikiSecret =
     process.env.MEOWWIKI_JWT_SECRET ?? "meowwiki-dev-only-hmac-secret-change-in-production-32b";
+  const ontologySecret =
+    process.env.MEOWONTOLOGY_JWT_SECRET ??
+    process.env.MEOW_HMAC_SECRET ??
+    "meowontology-dev-only-hmac-secret-change-in-production-32b";
   const gateSecret =
     process.env.MEOWGATE_HMAC_SECRET ?? "meowgate-dev-hmac-secret-must-be-32bytes-min!";
   const flowSecret =
@@ -154,7 +159,7 @@ async function main() {
       `Console unauthenticated ?probe=1 must fail closed 401, got ${unauthProbe.status}`,
     );
 
-    // 1. MeowConsole -> all 7 backends authenticated health probe
+    // 1. MeowConsole -> all 8 backends authenticated health probe
     const { cookie, csrfToken } = mintConsoleSessionCookie();
     const healthRes = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/health?probe=1", {
       headers: { cookie },
@@ -162,11 +167,11 @@ async function main() {
     assert(healthRes.status === 200, `Console /api/ops/health?probe=1 returned ${healthRes.status}`);
     const healthJson = await healthRes.json();
     const backends = healthJson.backends ?? [];
-    assert(backends.length === 7, `Expected 7 backends in /api/ops/health, got ${backends.length}`);
+    assert(backends.length === 8, `Expected 8 backends in /api/ops/health, got ${backends.length}`);
     for (const b of backends) {
       assert(b.online === true, `Backend ${b.kind} reported offline by Console`);
     }
-    console.log("[OK] MeowConsole (:3000/:3001) confirmed 7/7 backends online + unauth ?probe=1 blocked");
+    console.log("[OK] MeowConsole (:3000/:3001) confirmed 8/8 backends online + unauth ?probe=1 blocked");
 
     // 1b. Live negative security & K8s probe checks (auth 401, CSRF 403, Wiki write RBAC 403, Pod-IP /readyz 200)
     const unauthVoice = await fetchWithTimeout("http://127.0.0.1:8030/v1/sessions", {
@@ -218,9 +223,10 @@ async function main() {
     );
     console.log("[OK] Live negative auth/CSRF/RBAC gates passed (Voice/Hub/Proxy 401, Console CSRF 403, Wiki RBAC 403)");
 
-    // 2. Real cross-process authenticated calls to all 7 backends (using signed v1.* tokens for Gate/Flow/Harness!)
+    // 2. Real cross-process authenticated calls to all 8 backends
     const ragJwt = mintHs256Jwt(ragSecret, "https://meowrag.local/api");
     const wikiJwt = mintHs256Jwt(wikiSecret, "https://meowwiki.local/api");
+    const ontologyJwt = mintHs256Jwt(ontologySecret, "https://meowontology.local/api");
     const gateTok = issueSignedBearerToken({
       secret: gateSecret,
       tenantId: "tenant_default",
@@ -275,6 +281,13 @@ async function main() {
     });
     assert(wikiRes.status === 200, `MeowWiki /v1/wiki/query status=${wikiRes.status}`);
     console.log("[OK] MeowWiki (:8020) authenticated query passed");
+
+    // 2b2. MeowOntology GET /v1/ontology/version
+    const ontoRes = await fetchWithTimeout("http://127.0.0.1:8050/v1/ontology/version", {
+      headers: { Authorization: `Bearer ${ontologyJwt}` },
+    });
+    assert(ontoRes.status === 200, `MeowOntology /v1/ontology/version status=${ontoRes.status}`);
+    console.log("[OK] MeowOntology (:8050) authenticated version endpoint passed");
 
     // 2c. MeowGate POST /v1/route with signed v1.* Bearer
     const gateRes = await fetchWithTimeout("http://127.0.0.1:8095/v1/route", {
@@ -386,10 +399,11 @@ async function main() {
     assert(proxyAudit.status === 200, `MeowHub-Proxy authenticated /proxy/audit status=${proxyAudit.status}`);
     console.log("[OK] MeowConsole engineer -> MeowHub (:8040/:8041) real cross-service run + JIT principal passed");
 
-    // 3. Real POST /mcp with Accept: */* across ALL 7 backends (proves zero 406 errors!)
+    // 3. Real POST /mcp with Accept: */* across ALL 8 backends (proves zero 406 errors!)
     const mcpTargets = [
       ["MeowRAG", "http://127.0.0.1:8000/mcp", `Bearer ${ragJwt}`],
       ["MeowWiki", "http://127.0.0.1:8020/mcp", `Bearer ${wikiJwt}`],
+      ["MeowOntology", "http://127.0.0.1:8050/mcp", `Bearer ${ontologyJwt}`],
       ["MeowGate", "http://127.0.0.1:8095/mcp", `Bearer ${gateTok}`],
       ["MeowFlow", "http://127.0.0.1:8010/mcp", `Bearer ${flowTok}`],
       ["MeowHarness", "http://127.0.0.1:8090/mcp", `Bearer ${harnessTok}`],
@@ -417,9 +431,9 @@ async function main() {
       });
       assert(r.status === 200, `${name} POST /mcp with Accept: */* returned ${r.status}`);
     }
-    console.log("[OK] All 7 backends POST /mcp accepted Accept: */* with HTTP 200");
+    console.log("[OK] All 8 backends POST /mcp accepted Accept: */* with HTTP 200");
 
-    // 4. Real MeowConsole Kill Switch broadcast -> all 7 backends ack 200, then restore normal!
+    // 4. Real MeowConsole Kill Switch broadcast -> all 8 backends ack 200, then restore normal!
     for (const level of ["tool_shedding", "normal"]) {
       const ksRes = await fetchWithTimeout("http://127.0.0.1:3000/api/ops/control", {
         method: "POST",
@@ -434,7 +448,7 @@ async function main() {
       assert(ksRes.status === 200, `Console kill_switch(${level}) returned ${ksRes.status}`);
       const ksData = await ksRes.json();
       const results = ksData.backendBroadcast ?? [];
-      assert(results.length === 7, `Expected 7 broadcast acks, got ${results.length}`);
+      assert(results.length === 8, `Expected 8 broadcast acks, got ${results.length}`);
       for (const ack of results) {
         assert(
           ack.ok === true,
@@ -442,7 +456,7 @@ async function main() {
         );
       }
     }
-    console.log("[OK] MeowConsole 7-backend Kill Switch broadcast & recovery passed 7/7");
+    console.log("[OK] MeowConsole 8-backend Kill Switch broadcast & recovery passed 8/8");
 
     console.log("============================================================");
     console.log("ALL_LIVE_CROSS_SERVICE_SMOKE_CHECKS_PASSED");

@@ -5,15 +5,14 @@
 
 import { describe, expect, it } from "vitest";
 
+import { runCli } from "../../src/cli.js";
 import {
   ProviderName,
   buildDefaultSidecar,
-  createApp,
   createBatchItemRequest,
   createPrincipal,
-  issueGateBearerToken,
-  runCli,
 } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 const VALID_INVOICE = [
   "发票号: INV-2026-001",

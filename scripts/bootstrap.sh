@@ -50,7 +50,7 @@ bootstrap_ts_repo() {
 # Layer 0 MUST be built first so file:../MeowCore links resolve dist/index.js
 bootstrap_ts_repo "MeowCore"
 
-for repo in MeowRAG MeowWiki MeowFlow MeowHarness MeowGate MeowVoice MeowHub MeowConsole; do
+for repo in MeowRAG MeowWiki MeowOntology MeowFlow MeowHarness MeowGate MeowVoice MeowHub MeowConsole; do
   bootstrap_ts_repo "${repo}"
 done
 

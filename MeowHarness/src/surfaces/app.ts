@@ -66,11 +66,14 @@ export function createApp(
     options.allowedHosts !== undefined && options.allowedHosts !== null
       ? options.allowedHosts
       : resolveAllowedHosts("meowharness");
+  const maxBodyBytes = options.maxBodyBytes ?? 2 * 1024 * 1024;
+  const corsAllowedOrigins = svc.settings.cors_allowed_origins ?? [];
+  const corsAllowCredentials = Boolean(svc.settings.cors_allow_credentials);
 
-  const app = Fastify({ logger: false }) as unknown as MeowHarnessApp;
+  const app = Fastify({ logger: false, bodyLimit: maxBodyBytes }) as unknown as MeowHarnessApp;
   app.decorate("service", svc);
 
-  // Register standard HTTP governance FIRST so unauthenticated /mcp floods hit 429 rate-limiting.
+  // 1. Register standard HTTP governance FIRST so unauthenticated /mcp floods hit 429 rate-limiting.
   const metricsBearerToken =
     (
       process.env["MEOWHARNESS_METRICS_BEARER_TOKEN"] ??
@@ -86,40 +89,83 @@ export function createApp(
     redisUrl: options.redisUrl ?? process.env["REDIS_URL"] ?? null,
   });
 
-  registerStreamingBodyLimitHook(app, {
-    maxBodyBytes: options.maxBodyBytes ?? 2 * 1024 * 1024,
-  });
+  // 2. Streaming body limit hook synchronized with Fastify bodyLimit.
+  registerStreamingBodyLimitHook(app, { maxBodyBytes });
 
-  // DNS Rebinding Guard: reject missing/empty or untrusted Host headers on all REST & MCP endpoints (fail-closed),
-  // while exempting GET /healthz and GET /readyz for Kubernetes kubelet Pod-IP probes.
+  // 3. Unified Host (DNS Rebinding) & CORS/Origin Guard:
+  //    - Strict Host parsing via URL (rejects `@`, path, whitespace, non-numeric port).
+  //    - Exempts GET /healthz & GET /readyz for Kubernetes kubelet Pod-IP probes.
+  //    - Enforces Origin allowlist & sets CORS headers consistently before auth.
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const reqPath = (request.url.split("?")[0] ?? "").trim();
-    if (
-      request.method.toUpperCase() === "GET" &&
-      (reqPath === "/healthz" || reqPath === "/readyz")
-    ) {
-      return undefined;
-    }
-    const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
-    let hostName = "";
-    if (rawHost.startsWith("[")) {
-      const closeIdx = rawHost.indexOf("]");
-      if (closeIdx > 1) {
-        const rest = rawHost.slice(closeIdx + 1);
-        if (rest === "" || /^:\d+$/.test(rest)) {
-          hostName = rawHost.slice(1, closeIdx).trim().toLowerCase();
+    const method = request.method.toUpperCase();
+    const isKubeProbe = method === "GET" && (reqPath === "/healthz" || reqPath === "/readyz");
+
+    if (!isKubeProbe) {
+      const rawHost =
+        typeof request.headers["host"] === "string" ? request.headers["host"].trim() : "";
+      let hostName = "";
+      if (
+        rawHost &&
+        !/[\s/@?#\\]/.test(rawHost)
+      ) {
+        try {
+          const parsed = new URL(`http://${rawHost}`);
+          if (parsed.username === "" && parsed.password === "" && parsed.pathname === "/") {
+            hostName = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+          }
+        } catch {
+          hostName = "";
         }
       }
-    } else if (rawHost) {
-      const colonIdx = rawHost.indexOf(":");
-      hostName = (colonIdx === -1 ? rawHost : rawHost.slice(0, colonIdx)).trim().toLowerCase();
+      if (!hostName || !effectiveHosts.has(hostName)) {
+        return reply.code(403).send(`Forbidden Host '${hostName || "<missing>"}'`);
+      }
     }
-    if (!hostName || !effectiveHosts.has(hostName)) {
-      return reply.code(403).send(`Forbidden Host '${hostName || "<missing>"}'`);
+
+    const rawOrigin =
+      typeof request.headers["origin"] === "string" ? request.headers["origin"].trim() : "";
+    if (rawOrigin) {
+      let originAllowed = false;
+      if (corsAllowedOrigins.includes("*")) {
+        originAllowed = true;
+      } else if (corsAllowedOrigins.length > 0) {
+        originAllowed = corsAllowedOrigins.includes(rawOrigin);
+      } else {
+        try {
+          const originUrl = new URL(rawOrigin);
+          const originHost = originUrl.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+          originAllowed = effectiveHosts.has(originHost);
+        } catch {
+          originAllowed = false;
+        }
+      }
+      if (!originAllowed) {
+        return reply.code(403).send({
+          error: "FORBIDDEN_ORIGIN",
+          detail: `Origin '${rawOrigin}' is not allowed.`,
+        });
+      }
+      const allowOriginHeader =
+        corsAllowedOrigins.includes("*") && !corsAllowCredentials ? "*" : rawOrigin;
+      reply.header("Access-Control-Allow-Origin", allowOriginHeader);
+      reply.header("Vary", "Origin");
+      if (corsAllowCredentials && allowOriginHeader !== "*") {
+        reply.header("Access-Control-Allow-Credentials", "true");
+      }
+      if (method === "OPTIONS") {
+        reply.header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+        reply.header(
+          "Access-Control-Allow-Headers",
+          "Authorization,Content-Type,Last-Event-ID,traceparent,X-CSRF-Token",
+        );
+        return reply.code(204).send();
+      }
     }
     return undefined;
   });
 
+  // 4. MCP Bearer auth hook.
   registerMcpBearerAuthHook(app, {
     verifier: (auth) => svc.oauth.verify(auth),
     requireAuth: true,

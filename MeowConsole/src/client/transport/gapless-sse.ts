@@ -12,7 +12,66 @@ export interface GaplessSseOptions {
   readonly maxReconnectAttempts?: number;
   readonly chunkIdleTimeoutMs?: number;
   readonly onEvent: (event: CanonicalStreamEvent) => void;
+  readonly onCursorAdvance?: (lastEventId: number) => void;
   readonly onStatusChange?: (status: "connecting" | "live" | "reconnecting" | "closed" | "error") => void;
+}
+
+export interface PersistedActiveRunCursor {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly backend: CanonicalStreamEvent["backend"];
+  readonly streamUrl: string;
+  readonly lastEventId: number;
+  readonly updatedAt: number;
+}
+
+const ACTIVE_RUN_CURSOR_STORAGE_KEY = "meowconsole.active_run_cursor.v1";
+
+export function persistActiveRunCursor(cursor: PersistedActiveRunCursor): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(ACTIVE_RUN_CURSOR_STORAGE_KEY, JSON.stringify(cursor));
+  } catch {
+    // Ignore storage quota or privacy-mode failures cleanly
+  }
+}
+
+export function readActiveRunCursor(): PersistedActiveRunCursor | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_RUN_CURSOR_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedActiveRunCursor>;
+    if (
+      typeof parsed.runId === "string" &&
+      typeof parsed.sessionId === "string" &&
+      typeof parsed.backend === "string" &&
+      typeof parsed.streamUrl === "string" &&
+      typeof parsed.lastEventId === "number" &&
+      Number.isFinite(parsed.lastEventId)
+    ) {
+      return {
+        runId: parsed.runId,
+        sessionId: parsed.sessionId,
+        backend: parsed.backend as CanonicalStreamEvent["backend"],
+        streamUrl: parsed.streamUrl,
+        lastEventId: Math.max(0, Math.floor(parsed.lastEventId)),
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearActiveRunCursor(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(ACTIVE_RUN_CURSOR_STORAGE_KEY);
+  } catch {
+    // Ignore cleanly
+  }
 }
 
 /**
@@ -77,6 +136,7 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
       const decoder = new TextDecoder();
       let buffer = "";
       let dataLines: string[] = [];
+      let pendingFrameId = 0;
       let terminalReceived = false;
 
       try {
@@ -102,6 +162,8 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
           for (const rawLine of lines) {
             const line = rawLine.replace(/\r$/, "");
             if (line === "") {
+              const frameId = pendingFrameId;
+              pendingFrameId = 0;
               if (dataLines.length > 0) {
                 const joined = dataLines.join("\n");
                 dataLines = [];
@@ -109,10 +171,12 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
                   const parsedJson = JSON.parse(joined) as unknown;
                   const parsed = CanonicalStreamEventSchema.safeParse(parsedJson);
                   if (parsed.success) {
-                    if (parsed.data.seq > lastEventId) {
-                      lastEventId = parsed.data.seq;
+                    const effectiveId = Math.max(parsed.data.seq, frameId);
+                    if (effectiveId > lastEventId) {
+                      lastEventId = effectiveId;
                       // Cursor advanced -> reset retry budget! (Dify pattern)
                       consecutiveFailures = 0;
+                      opts.onCursorAdvance?.(lastEventId);
                     }
                     opts.onEvent(parsed.data);
                     if (
@@ -131,6 +195,13 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
             }
             if (line.startsWith(":")) {
               // Keepalive heartbeat `: ping` -> resets idle timer cleanly
+              continue;
+            }
+            if (line.startsWith("id:")) {
+              const idVal = Number.parseInt(line.slice(3).trim(), 10);
+              if (Number.isFinite(idVal) && idVal > 0) {
+                pendingFrameId = idVal;
+              }
               continue;
             }
             if (line.startsWith("data:")) {

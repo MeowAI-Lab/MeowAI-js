@@ -14,6 +14,7 @@ import {
   LogOut,
   MessageSquare,
   Moon,
+  Network,
   Shield,
   Sun,
   UserCheck,
@@ -63,6 +64,7 @@ export function TopNavBar({
     { href: "/", label: "流式工作台", icon: MessageSquare },
     { href: "/inbox", label: `审批收件箱 (${pendingApprovalCount})`, icon: Inbox },
     { href: "/wiki", label: "Wiki 图谱与多视图", icon: BookMarked },
+    { href: "/ontology", label: "本体治理", icon: Network },
     { href: "/ops", label: "运维止损与成本", icon: Activity },
   ];
 

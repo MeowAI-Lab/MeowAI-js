@@ -2,6 +2,8 @@
  * Orphan Sandbox Reaper, PTY ANSI/OSC-52 Sanitizer & Harbor Dual-Container Adversarial Verifier.
  */
 
+import type { PendingStartJournal } from "@meowai/core";
+
 import type { NetworkSandboxSession } from "./base.js";
 
 // eslint-disable-next-line no-control-regex
@@ -30,25 +32,55 @@ function nowMonotonicSeconds(): number {
  * Tracks every gateway-created sandbox via PendingStartJournal to prevent zombie cloud billing.
  */
 export class OrphanSandboxReaper {
+  private readonly journal: PendingStartJournal | null;
   private readonly _entries = new Map<string, PendingSandboxEntry>();
   private readonly _reaped_ids: string[] = [];
+
+  public constructor(options: { journal?: PendingStartJournal | null } = {}) {
+    this.journal = options.journal ?? null;
+  }
 
   public track(
     sandbox: NetworkSandboxSession,
     input: { session_id: string; ttl_seconds?: number; now_ts?: number | null },
   ): void {
     const ts = input.now_ts ?? nowMonotonicSeconds();
+    const ttl = input.ttl_seconds ?? 1800.0;
     this._entries.set(sandbox.sandbox_id, {
       sandbox_id: sandbox.sandbox_id,
       session_id: input.session_id,
       started_at: ts,
-      ttl_seconds: input.ttl_seconds ?? 1800.0,
+      ttl_seconds: ttl,
       sandbox_ref: sandbox,
     });
+    if (this.journal !== null) {
+      this.journal.recordPending(sandbox.sandbox_id, {
+        session_id: input.session_id,
+        ttl_seconds: ttl,
+      });
+    }
   }
 
   public untrack(sandboxId: string): void {
     this._entries.delete(sandboxId);
+    if (this.journal !== null) {
+      this.journal.markCleaned(sandboxId);
+    }
+  }
+
+  public recoverOrphans(): Array<Record<string, unknown>> {
+    if (this.journal === null) return [];
+    const snap = this.journal.snapshotEntries();
+    return Object.keys(snap)
+      .sort()
+      .map((sid) => ({ sandbox_id: sid, ...snap[sid]! }));
+  }
+
+  public markOrphanDestroyed(sandboxId: string): void {
+    this._reaped_ids.push(sandboxId);
+    if (this.journal !== null) {
+      this.journal.markCleaned(sandboxId);
+    }
   }
 
   public reapExpired(options: { now_ts?: number | null } = {}): string[] {
@@ -59,6 +91,9 @@ export class OrphanSandboxReaper {
         if (entry.sandbox_ref.destroyIfOwned()) {
           reaped.push(sbxId);
           this._reaped_ids.push(sbxId);
+          if (this.journal !== null) {
+            this.journal.markCleaned(sbxId);
+          }
         }
         this._entries.delete(sbxId);
       }
@@ -74,6 +109,9 @@ export class OrphanSandboxReaper {
         if (entry.sandbox_ref.destroyIfOwned()) {
           killed.push(sbxId);
           this._reaped_ids.push(sbxId);
+          if (this.journal !== null) {
+            this.journal.markCleaned(sbxId);
+          }
         }
         this._entries.delete(sbxId);
       }

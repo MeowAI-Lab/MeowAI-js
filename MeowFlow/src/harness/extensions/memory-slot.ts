@@ -6,6 +6,7 @@ import {
   SqliteTombstoneRecordStore,
   type StoredRecordRow,
   containsPlaintextCredential,
+  isEphemeralCompactionOrSpill,
 } from "@meowai/core";
 
 import { TerminalBusinessError } from "../../domain/errors.js";
@@ -122,6 +123,12 @@ export class DualTimelineMemoryStore {
       throw new TerminalBusinessError(
         "Plaintext credentials/secrets are forbidden in persistent memory.",
         { errorCode: "MEMORY_SECRET_FORBIDDEN" },
+      );
+    }
+    if (isEphemeralCompactionOrSpill(options.content)) {
+      throw new TerminalBusinessError(
+        "Single-session compaction summaries or spilled output pointers must not be stored in cross-session Memory.",
+        { errorCode: "MEMORY_EPHEMERAL_ARTIFACT_FORBIDDEN" },
       );
     }
     const lowered = options.content.toLowerCase();

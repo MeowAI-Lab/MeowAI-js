@@ -5,10 +5,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import {
+  type FeedbackKind,
   MeowSpanRecord,
   type OtlpHttpSpanExporter,
   Rational,
+  type TraceFeedbackRecord,
+  TraceFeedbackStore,
   formatW3cTraceparent,
+  isTruncationFinishReason,
   parseW3cTraceparent,
   sanitizeMetricLabel as coreSanitizeMetricLabel,
 } from "@meowai/core";
@@ -83,6 +87,7 @@ export type BillingSide = "SERVER" | "CLIENT";
 export interface GenAISpan {
   readonly trace_id: string;
   readonly span_id: string;
+  readonly parent_span_id: string | null;
   readonly operation_name: SpanOperationName;
   readonly status: SpanStatus;
   readonly is_streaming: boolean;
@@ -95,6 +100,7 @@ export interface GenAISpan {
 export function createGenAISpan(input: {
   trace_id: string;
   span_id: string;
+  parent_span_id?: string | null;
   operation_name: SpanOperationName;
   status?: SpanStatus;
   is_streaming?: boolean;
@@ -106,6 +112,7 @@ export function createGenAISpan(input: {
   return Object.freeze({
     trace_id: input.trace_id,
     span_id: input.span_id,
+    parent_span_id: input.parent_span_id ?? null,
     operation_name: input.operation_name,
     status: input.status ?? "OK",
     is_streaming: input.is_streaming ?? false,
@@ -118,6 +125,9 @@ export function createGenAISpan(input: {
 
 export function shouldAlertSpan(span: GenAISpan): boolean {
   if (span.status === "ERROR") {
+    return true;
+  }
+  if (isTruncationFinishReason(span.attributes)) {
     return true;
   }
   return span.attributes["gen_ai.response.finish_reason"] === StopReason.MAX_TOKENS;
@@ -163,10 +173,16 @@ export class TailSampler {
     this.rng = options.rng ?? new SeededRng(7);
   }
 
-  public keep(spans: readonly GenAISpan[]): boolean {
+  public keep(spans: readonly GenAISpan[], options: { negativeFeedback?: boolean } = {}): boolean {
+    if (options.negativeFeedback) {
+      return true;
+    }
     for (const s of spans) {
       if (
         shouldAlertSpan(s) ||
+        s.attributes["policy_blocked"] === true ||
+        s.attributes["over_budget"] === true ||
+        s.attributes["feedback.negative"] === true ||
         s.duration_ms >= this.slow_ms ||
         parseCostRational(s.cost_usd).gte(this.high_cost_usd)
       ) {
@@ -183,6 +199,7 @@ export class OTelGenAIRecorder {
   public readonly billing_side: BillingSide;
   public readonly content_mode: "metadata_only" | "full";
   public readonly sampler: TailSampler;
+  public readonly feedback_store: TraceFeedbackStore;
   public readonly spans: GenAISpan[] = [];
   public readonly flushed: GenAISpan[] = [];
   private readonly replayKeys = new Set<string>();
@@ -196,6 +213,7 @@ export class OTelGenAIRecorder {
       billingSide?: BillingSide;
       contentMode?: "metadata_only" | "full";
       sampler?: TailSampler | null;
+      feedbackStore?: TraceFeedbackStore | null;
     } = {},
   ) {
     this.allowed_models = new Set(
@@ -212,6 +230,18 @@ export class OTelGenAIRecorder {
     this.billing_side = options.billingSide ?? "SERVER";
     this.content_mode = options.contentMode ?? "metadata_only";
     this.sampler = options.sampler ?? new TailSampler();
+    this.feedback_store = options.feedbackStore ?? new TraceFeedbackStore();
+  }
+
+  public recordFeedback(input: {
+    traceId: string;
+    score: number;
+    kind?: FeedbackKind;
+    runId?: string;
+    tenantId?: string;
+    reason?: string;
+  }): TraceFeedbackRecord {
+    return this.feedback_store.record(input);
   }
 
   public record(span: GenAISpan, options: { replayKey?: string | null } = {}): boolean {
@@ -238,7 +268,8 @@ export class OTelGenAIRecorder {
 
   public forceFlush(): GenAISpan[] {
     if (this.spans.length === 0) return [];
-    const kept = this.sampler.keep(this.spans) ? [...this.spans] : [];
+    const hasNeg = this.spans.some((s) => this.feedback_store.hasNegativeFeedback(s.trace_id));
+    const kept = this.sampler.keep(this.spans, { negativeFeedback: hasNeg }) ? [...this.spans] : [];
     this.flushed.push(...kept);
     this.spans.length = 0;
     return kept;
@@ -257,6 +288,7 @@ export class OTelGenAIRecorder {
         new MeowSpanRecord({
           spanId: s.span_id,
           traceId: s.trace_id,
+          parentSpanId: s.parent_span_id,
           name: s.operation_name,
           kind: s.billing_side,
           status: s.status,

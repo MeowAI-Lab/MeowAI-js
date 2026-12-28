@@ -7,6 +7,7 @@
  */
 
 import { createRequire } from "node:module";
+import { isIP } from "node:net";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
@@ -53,6 +54,7 @@ export const DEFAULT_EXEMPT_OPS_PATHS: ReadonlySet<string> = new Set([
   "/health",
   "/v1/health",
   "/readyz",
+  "/ping",
   "/metrics",
   "/v1/metrics",
   "/.well-known/oauth-protected-resource",
@@ -603,7 +605,7 @@ export class TenantRateLimiter {
 export function extractRateLimitTenant(
   headers: Record<string, string | string[] | undefined>,
   clientHost?: string | null,
-  options: { trustTenantHeader?: boolean } = {},
+  options: { trustTenantHeader?: boolean; trustedProxies?: ReadonlySet<string> | null } = {},
 ): string {
   const lower: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
@@ -614,7 +616,24 @@ export function extractRateLimitTenant(
     const explicit = (lower["x-tenant-id"] || lower["x-org-id"] || "").trim();
     if (explicit) return explicit.slice(0, 128);
   }
-  return `ip:${(clientHost || "local").trim()}`;
+  const peer = (clientHost || "local").trim() || "local";
+  if (options.trustedProxies && options.trustedProxies.has(peer)) {
+    const rawXff = (lower["x-forwarded-for"] || "").trim();
+    if (rawXff) {
+      const hops = rawXff
+        .split(",")
+        .map((h) => h.trim())
+        .filter(Boolean);
+      for (let i = hops.length - 1; i >= 0; i -= 1) {
+        const hop = hops[i]!;
+        if (options.trustedProxies.has(hop)) continue;
+        if (isIP(hop) !== 0) {
+          return `ip:${hop}`;
+        }
+      }
+    }
+  }
+  return `ip:${peer}`;
 }
 
 interface FastifyGovernanceState {
@@ -797,7 +816,14 @@ export function mountMetricsRoute(
   app.get("/metrics", async (request, reply) => {
     if (expectedToken || requireAuthInProd) {
       if (!expectedToken) {
-        return reply.code(401).send({ detail: "METRICS_BEARER_TOKEN_NOT_CONFIGURED_IN_PROD" });
+        return reply.code(503).send({ detail: "METRICS_BEARER_TOKEN_NOT_CONFIGURED_IN_PROD" });
+      }
+      if (
+        requireAuthInProd &&
+        (expectedToken.length < 16 ||
+          /^(?:dev|test|changeme|placeholder|example|default)/i.test(expectedToken))
+      ) {
+        return reply.code(503).send({ detail: "METRICS_BEARER_TOKEN_WEAK_IN_PROD" });
       }
       const auth =
         typeof request.headers["authorization"] === "string"
@@ -839,6 +865,7 @@ export function installStandardHttpGovernance(
     exemptPaths?: ReadonlySet<string>;
     deferWebsocketRateLimit?: boolean;
     trustTenantHeader?: boolean;
+    trustedProxies?: ReadonlySet<string> | null;
   },
 ): [TenantRateLimiter, MeowMetricsRegistry] {
   let resolvedRpm: number;
@@ -880,8 +907,17 @@ export function installStandardHttpGovernance(
     const matchedUrl = request.routeOptions?.url;
     const routeBucket = matchedUrl ? normalizeRouteBucket(matchedUrl) : "__unmatched__";
     const upgradeHdr = request.headers["upgrade"];
-    const isWsUpgrade =
-      typeof upgradeHdr === "string" && upgradeHdr.trim().toLowerCase() === "websocket";
+    const connHdr = request.headers["connection"];
+    const isWsHeader =
+      typeof upgradeHdr === "string" &&
+      upgradeHdr.trim().toLowerCase() === "websocket" &&
+      typeof connHdr === "string" &&
+      connHdr.toLowerCase().includes("upgrade");
+    const isWsRoute =
+      matchedUrl !== undefined &&
+      (/(?:^|\/)(?:ws|websocket|realtime|media|stream)(?:\/|$)/i.test(matchedUrl) ||
+        Boolean((request.routeOptions?.config as unknown as Record<string, unknown> | undefined)?.["websocket"]));
+    const isWsUpgrade = isWsHeader && isWsRoute;
     if (isWsUpgrade && options.deferWebsocketRateLimit) {
       // Handler will perform WS-bucket check and close with WS 4429 (`RATE_LIMIT_EXCEEDED`)
       return;
@@ -890,6 +926,7 @@ export function installStandardHttpGovernance(
     if (!exemptPaths.has(reqPath)) {
       const rateLimitKey = extractRateLimitTenant(request.headers, request.ip || "local", {
         trustTenantHeader,
+        trustedProxies: options.trustedProxies ?? null,
       });
       const verdict = await limiter.check(rateLimitKey, routeBucket, method);
       if (!verdict.allowed) {

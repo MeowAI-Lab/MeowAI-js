@@ -3,9 +3,10 @@
  */
 
 import crypto from "node:crypto";
-import { timingSafeEqualStr } from "@meowai/core";
+import { intersectOnBehalfOfScopes, timingSafeEqualStr } from "@meowai/core";
 
 import { type HarnessKind, type PrincipalRecord, utcNowIso } from "../models.js";
+import type { HubStateStoreProtocol } from "../storage/protocol.js";
 
 export class AuthzDeniedError extends Error {
   public constructor(message: string) {
@@ -35,6 +36,7 @@ export const ROUTE_CAPABILITY_TABLE: Readonly<Record<string, string>> = Object.f
   "billing:read": "finops.billing.read",
   "admin:kill_switch": "ops.kill_switch.write",
   "admin:scim": "identity.scim.write",
+  "admin:org": "org.admin.write",
   "eval:run": "eval.benchmark.run",
 });
 
@@ -42,22 +44,37 @@ export const ROUTE_CAPABILITY_TABLE: Readonly<Record<string, string>> = Object.f
  * Zero-trust identity, Virtual Keys, Deny-by-Default RBAC & SCIM 2.0 instant kill switch.
  */
 export class EnterpriseIdentityAndScimManager {
+  private readonly _state_store: HubStateStoreProtocol | null;
   private readonly _principals = new Map<string, PrincipalRecord>();
   private readonly _virtual_keys = new Map<string, VirtualApiKey>();
   private readonly _hash_to_key_id = new Map<string, string>();
   private readonly _offboarding_log: Array<Record<string, unknown>> = [];
 
+  public constructor(options: { state_store?: HubStateStoreProtocol | null } = {}) {
+    this._state_store = options.state_store ?? null;
+  }
+
   public getPrincipal(principalId: string): PrincipalRecord | undefined {
+    if (this._state_store) {
+      const loaded = this._state_store.getPrincipal(principalId);
+      if (loaded) {
+        this._principals.set(principalId, loaded);
+        return loaded;
+      }
+    }
     return this._principals.get(principalId);
   }
 
   /** Upsert principal while honoring atomic `disabled` tombstone (anti-JIT-resurrection!). */
   public upsertPrincipal(principal: PrincipalRecord): PrincipalRecord {
-    const existing = this._principals.get(principal.principal_id);
-    const next: PrincipalRecord =
+    const existing = this.getPrincipal(principal.principal_id);
+    let next: PrincipalRecord =
       existing && existing.disabled
         ? { ...principal, disabled: true }
         : { ...principal };
+    if (this._state_store) {
+      next = this._state_store.upsertPrincipal(next);
+    }
     this._principals.set(next.principal_id, next);
     return next;
   }
@@ -66,7 +83,7 @@ export class EnterpriseIdentityAndScimManager {
     principal_id: string;
     vault_binding_ids?: readonly string[] | null;
   }): [string, VirtualApiKey] {
-    const principal = this._principals.get(input.principal_id);
+    const principal = this.getPrincipal(input.principal_id);
     if (!principal || principal.disabled) {
       throw new AuthzDeniedError(`PRINCIPAL_MISSING_OR_DISABLED:${input.principal_id}`);
     }
@@ -99,7 +116,7 @@ export class EnterpriseIdentityAndScimManager {
     if (vk.revoked || !timingSafeEqualStr(vk.token_hash, tokenHash)) {
       throw new AuthzDeniedError("VIRTUAL_KEY_REVOKED");
     }
-    const principal = this._principals.get(vk.principal_id);
+    const principal = this.getPrincipal(vk.principal_id);
     if (!principal || principal.disabled) {
       throw new AuthzDeniedError("PRINCIPAL_DISABLED_TOMBSTONE");
     }
@@ -116,6 +133,7 @@ export class EnterpriseIdentityAndScimManager {
       route_key: string;
       target_org_id: string;
       requested_harness?: HarnessKind | null;
+      agent_scopes?: readonly string[] | null;
     },
   ): void {
     if (principal.disabled) {
@@ -132,7 +150,11 @@ export class EnterpriseIdentityAndScimManager {
     if (!requiredCap) {
       throw new AuthzDeniedError(`UNMAPPED_ROUTE_DEFAULT_DENY:${input.route_key}`);
     }
-    if (!principal.capabilities.includes(requiredCap)) {
+    const effectiveCaps = intersectOnBehalfOfScopes(
+      principal.capabilities,
+      input.agent_scopes ?? null,
+    );
+    if (!effectiveCaps.includes(requiredCap)) {
       throw new AuthzDeniedError(`MISSING_CAPABILITY:${requiredCap}`);
     }
     if (
@@ -144,12 +166,18 @@ export class EnterpriseIdentityAndScimManager {
   }
 
   public rotatePasswordVersion(principalId: string): number {
-    const p = this._principals.get(principalId);
+    const p = this.getPrincipal(principalId);
     if (!p) {
       throw new Error(`Principal not found: ${principalId}`);
     }
-    p.password_version += 1;
-    return p.password_version;
+    const updated: PrincipalRecord = {
+      ...p,
+      password_version: p.password_version + 1,
+      updated_at: utcNowIso(),
+    };
+    const persisted = this._state_store ? this._state_store.upsertPrincipal(updated) : updated;
+    this._principals.set(principalId, persisted);
+    return persisted.password_version;
   }
 
   /** SCIM 2.0 Instant Offboarding Kill: tombstone + cascade to sponsored service accounts + revoke all keys/bindings + kill sandboxes. */
@@ -160,7 +188,7 @@ export class EnterpriseIdentityAndScimManager {
       on_kill_user_sandboxes?: ((principalId: string) => string[]) | null;
     } = {},
   ): Record<string, unknown> {
-    const p = this._principals.get(principalId);
+    const p = this.getPrincipal(principalId);
     if (!p) {
       throw new Error(`Principal not found: ${principalId}`);
     }
@@ -185,10 +213,11 @@ export class EnterpriseIdentityAndScimManager {
 
     const nowIso = utcNowIso();
     for (const pid of targets) {
-      const targetPrincipal = this._principals.get(pid);
+      const targetPrincipal = this.getPrincipal(pid);
       if (targetPrincipal) {
         targetPrincipal.disabled = true;
         targetPrincipal.updated_at = nowIso;
+        this._state_store?.setPrincipalDisabled(pid, true);
       }
     }
 

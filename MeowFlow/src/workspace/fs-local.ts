@@ -9,9 +9,16 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { splitLines } from "@meowai/core";
+import {
+  type CheckpointMetadata,
+  buildRewindBoundaryNotice,
+  decodeCursor,
+  encodeCursor,
+  splitLines,
+} from "@meowai/core";
 
-import { PolicyDeniedError, TerminalBusinessError } from "../domain/errors.js";
+import { PolicyDeniedError, TerminalBusinessError, ToolResultEnvelope } from "../domain/errors.js";
+import { type Message, createMessage, createToolResult } from "../domain/models.js";
 import { sha256Hex } from "../domain/ports.js";
 import type { WorkspaceFilesystemProtocol } from "../domain/protocols.js";
 import {
@@ -274,18 +281,30 @@ async function walkFilesRecursiveAsync(baseDir: string): Promise<string[]> {
 
 export class ThreadStateFileReadTracker {
   public readonly read_mtimes_ms: Record<string, number>;
+  public readonly read_sizes_bytes: Record<string, number>;
 
-  public constructor(readMtimesMs?: Record<string, number>) {
+  public constructor(
+    readMtimesMs?: Record<string, number>,
+    readSizesBytes?: Record<string, number>,
+  ) {
     this.read_mtimes_ms = { ...(readMtimesMs ?? {}) };
+    this.read_sizes_bytes = { ...(readSizesBytes ?? {}) };
   }
 
-  public markRead(relPath: string, mtimeMs: number): void {
+  public markRead(relPath: string, mtimeMs: number, sizeBytes?: number | null): void {
     this.read_mtimes_ms[relPath] = mtimeMs;
+    if (sizeBytes !== undefined && sizeBytes !== null) {
+      this.read_sizes_bytes[relPath] = sizeBytes;
+    }
   }
 
   public assertReadAndFresh(
     relPath: string,
-    options: { currentMtimeMs: number; expectedMtimeMs?: number | null },
+    options: {
+      currentMtimeMs: number;
+      currentSizeBytes?: number | null;
+      expectedMtimeMs?: number | null;
+    },
   ): void {
     if (!(relPath in this.read_mtimes_ms)) {
       throw new TerminalBusinessError(
@@ -309,14 +328,49 @@ export class ThreadStateFileReadTracker {
         },
       );
     }
+    if (
+      options.currentSizeBytes !== undefined &&
+      options.currentSizeBytes !== null &&
+      relPath in this.read_sizes_bytes &&
+      this.read_sizes_bytes[relPath] !== options.currentSizeBytes
+    ) {
+      throw new TerminalBusinessError(
+        `Optimistic lock conflict on '${relPath}': expected size ${this.read_sizes_bytes[relPath]} bytes, disk has ${options.currentSizeBytes} bytes.`,
+        {
+          errorCode: "FILE_MTIME_CONFLICT",
+          hint: `Re-read '${relPath}' to observe updated file size before retrying write/edit.`,
+        },
+      );
+    }
   }
 
   public exportState(): Record<string, number> {
     return { ...this.read_mtimes_ms };
   }
 
-  public static fromState(state: Record<string, number>): ThreadStateFileReadTracker {
-    return new ThreadStateFileReadTracker(state);
+  public exportSnapshot(): {
+    mtimes_ms: Record<string, number>;
+    sizes_bytes: Record<string, number>;
+  } {
+    return {
+      mtimes_ms: { ...this.read_mtimes_ms },
+      sizes_bytes: { ...this.read_sizes_bytes },
+    };
+  }
+
+  public static fromState(
+    state:
+      | Record<string, number>
+      | { mtimes_ms: Record<string, number>; sizes_bytes?: Record<string, number> },
+  ): ThreadStateFileReadTracker {
+    if ("mtimes_ms" in state && typeof state.mtimes_ms === "object" && state.mtimes_ms !== null) {
+      const snap = state as {
+        mtimes_ms: Record<string, number>;
+        sizes_bytes?: Record<string, number>;
+      };
+      return new ThreadStateFileReadTracker(snap.mtimes_ms, snap.sizes_bytes);
+    }
+    return new ThreadStateFileReadTracker(state as Record<string, number>);
   }
 }
 
@@ -419,7 +473,9 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     return [resolved, canonicalRel];
   }
 
-  private async readBytesNofollowAsync(target: string): Promise<readonly [Buffer, number]> {
+  private async readBytesNofollowAsync(
+    target: string,
+  ): Promise<readonly [Buffer, number, number]> {
     const nofollowFlag = fs.constants.O_NOFOLLOW ?? 0;
     const fh = await fsp.open(target, fs.constants.O_RDONLY | nofollowFlag);
     try {
@@ -435,7 +491,7 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
         );
       }
       const raw = await fh.readFile();
-      return [raw, statMtimeMs(st)];
+      return [raw, statMtimeMs(st), size];
     } finally {
       await fh.close();
     }
@@ -460,11 +516,38 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     for (const child of children) {
       if (child.isSymbolicLink()) continue;
       const full = path.join(target, child.name);
+      try {
+        assertPathContained(this._root, full);
+      } catch {
+        continue;
+      }
       const rel = toPosixRelative(this._root, full);
       if (isProtectedPath(rel)) continue;
       entries.push(child.isDirectory() ? `${rel}/` : rel);
     }
     return entries;
+  }
+
+  public async lsPaginated(
+    relPath = ".",
+    options: { cursor?: string | null; limit?: number } = {},
+  ): Promise<{
+    items: string[];
+    total: number;
+    has_more: boolean;
+    next_cursor: string | null;
+  }> {
+    const cap = Math.max(1, Math.min(200, options.limit ?? 200));
+    const offset = options.cursor != null ? decodeCursor(options.cursor) : 0;
+    const all = await this.ls(relPath);
+    const items = all.slice(offset, offset + cap);
+    const hasMore = offset + items.length < all.length;
+    return {
+      items,
+      total: all.length,
+      has_more: hasMore,
+      next_cursor: hasMore ? encodeCursor(offset + items.length) : null,
+    };
   }
 
   public async readFile(
@@ -483,13 +566,13 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     if (!targetStat.isFile()) {
       throw new Error(`Workspace file not found: ${rel}`);
     }
-    const [raw, mtimeMs] = await this.readBytesNofollowAsync(target);
-    this.read_tracker.markRead(rel, mtimeMs);
+    const [raw, mtimeMs, sizeBytes] = await this.readBytesNofollowAsync(target);
+    this.read_tracker.markRead(rel, mtimeMs, sizeBytes);
     const decoded = raw.toString("utf8");
     const lines = splitLines(decoded);
     const start = Math.max(0, offsetLine - 1);
     const end = Math.min(lines.length, start + Math.max(1, limitLines));
-    const header = `@@ lines ${start + 1}-${end} of ${lines.length} | mtime_ms=${mtimeMs} @@`;
+    const header = `@@ lines ${start + 1}-${end} of ${lines.length} | mtime_ms=${mtimeMs} | size_bytes=${sizeBytes} @@`;
     const numbered: string[] = [];
     for (let i = start; i < end; i += 1) {
       numbered.push(`${i + 1}: ${lines[i]!}`);
@@ -500,7 +583,12 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
   private async writeFileAsyncInternal(
     relPath: string,
     content: string,
-    expectedMtimeMs: number | null,
+    options: {
+      expectedMtimeMs?: number | null;
+      dryRun?: boolean;
+      maxFullOverwriteLines?: number | null;
+      forceFullRewrite?: boolean;
+    } = {},
   ): Promise<Record<string, unknown>> {
     const [target, rel] = await this.safeResolveAsync(relPath);
     let existingStat: fs.BigIntStats | null = null;
@@ -516,35 +604,70 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
         });
       }
       const currentMtime = statMtimeMs(existingStat);
+      const currentSize = Number(existingStat.size);
       this.read_tracker.assertReadAndFresh(rel, {
         currentMtimeMs: currentMtime,
-        expectedMtimeMs,
+        currentSizeBytes: currentSize,
+        expectedMtimeMs: options.expectedMtimeMs ?? null,
       });
+      if (
+        options.maxFullOverwriteLines != null &&
+        !options.forceFullRewrite
+      ) {
+        const [existingRaw] = await this.readBytesNofollowAsync(target);
+        const existingLineCount = splitLines(existingRaw.toString("utf8")).length;
+        if (existingLineCount > options.maxFullOverwriteLines) {
+          throw new TerminalBusinessError(
+            `Full rewrite blocked on '${rel}' (${existingLineCount} lines > ${options.maxFullOverwriteLines}).`,
+            {
+              errorCode: "FULL_OVERWRITE_TOO_LARGE",
+              hint: `Use edit_file/apply_patch for surgical edits on files >${options.maxFullOverwriteLines} lines, or pass force_full_rewrite=true intentionally.`,
+            },
+          );
+        }
+      }
+    }
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (options.dryRun) {
+      return {
+        path: rel,
+        dry_run: true,
+        sha256: sha256Hex(content),
+        bytes,
+        lines: splitLines(content).length,
+      };
     }
     await writeAtomicNoFollowAsync(target, content);
-    const newMtime = statMtimeMs(await fsp.lstat(target, { bigint: true }));
-    this.read_tracker.markRead(rel, newMtime);
+    const newStat = await fsp.lstat(target, { bigint: true });
+    const newMtime = statMtimeMs(newStat);
+    const newSize = Number(newStat.size);
+    this.read_tracker.markRead(rel, newMtime, newSize);
     return {
       path: rel,
       sha256: sha256Hex(content),
       mtime_ms: newMtime,
-      bytes: Buffer.byteLength(content, "utf8"),
+      bytes,
     };
   }
 
   public async writeFile(
     relPath: string,
     content: string,
-    options: { expectedMtimeMs?: number | null } = {},
+    options: {
+      expectedMtimeMs?: number | null;
+      dryRun?: boolean;
+      maxFullOverwriteLines?: number | null;
+      forceFullRewrite?: boolean;
+    } = {},
   ): Promise<Record<string, unknown>> {
-    return this.writeFileAsyncInternal(relPath, content, options.expectedMtimeMs ?? null);
+    return this.writeFileAsyncInternal(relPath, content, options);
   }
 
   public async editFile(
     relPath: string,
     oldText: string,
     newText: string,
-    options: { expectedMtimeMs?: number | null } = {},
+    options: { expectedMtimeMs?: number | null; dryRun?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const [target, rel] = await this.safeResolveAsync(relPath);
     let targetStat: fs.Stats;
@@ -556,9 +679,10 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
     if (!targetStat.isFile()) {
       throw new Error(`Workspace file not found: ${rel}`);
     }
-    const [raw, currentMtime] = await this.readBytesNofollowAsync(target);
+    const [raw, currentMtime, currentSize] = await this.readBytesNofollowAsync(target);
     this.read_tracker.assertReadAndFresh(rel, {
       currentMtimeMs: currentMtime,
+      currentSizeBytes: currentSize,
       expectedMtimeMs: options.expectedMtimeMs ?? null,
     });
     const text = raw.toString("utf8");
@@ -573,7 +697,10 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
       );
     }
     const updated = text.replace(oldText, () => newText);
-    return this.writeFileAsyncInternal(rel, updated, currentMtime);
+    return this.writeFileAsyncInternal(rel, updated, {
+      expectedMtimeMs: currentMtime,
+      dryRun: options.dryRun,
+    });
   }
 
   public async delete(relPath: string): Promise<boolean> {
@@ -593,9 +720,14 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
       return false;
     }
     const currentMtime = statMtimeMs(targetStat);
-    this.read_tracker.assertReadAndFresh(rel, { currentMtimeMs: currentMtime });
+    const currentSize = Number(targetStat.size);
+    this.read_tracker.assertReadAndFresh(rel, {
+      currentMtimeMs: currentMtime,
+      currentSizeBytes: currentSize,
+    });
     await fsp.unlink(target);
     delete this.read_tracker.read_mtimes_ms[rel];
+    delete this.read_tracker.read_sizes_bytes[rel];
     return true;
   }
 
@@ -668,6 +800,28 @@ export class LocalWorkspaceFilesystem implements WorkspaceFilesystemProtocol {
       }
       return matches.sort(compareCodePoint);
     }
+  }
+
+  public async globPaginated(
+    pattern: string,
+    options: { cursor?: string | null; limit?: number } = {},
+  ): Promise<{
+    items: string[];
+    total: number;
+    has_more: boolean;
+    next_cursor: string | null;
+  }> {
+    const cap = Math.max(1, Math.min(200, options.limit ?? 200));
+    const offset = options.cursor != null ? decodeCursor(options.cursor) : 0;
+    const all = await this.glob(pattern);
+    const items = all.slice(offset, offset + cap);
+    const hasMore = offset + items.length < all.length;
+    return {
+      items,
+      total: all.length,
+      has_more: hasMore,
+      next_cursor: hasMore ? encodeCursor(offset + items.length) : null,
+    };
   }
 
   public async grep(
@@ -834,21 +988,68 @@ export class VirtualStateFilesystem implements WorkspaceFilesystemProtocol {
   }
 }
 
-const MAX_WORKSPACE_SNAPSHOTS = 64;
+const DEFAULT_MAX_WORKSPACE_SNAPSHOTS = 32;
+const DEFAULT_SNAPSHOT_TTL_SECONDS = 86_400;
 
 export class WorkspaceCheckpointer {
   private readonly root: string;
+  public readonly max_snapshots: number;
+  public readonly ttl_seconds: number;
   private readonly snapshots = new Map<string, Map<string, Buffer>>();
   private readonly gitRefs = new Map<string, string>();
+  private readonly metadata = new Map<string, CheckpointMetadata>();
 
-  public constructor(root: string) {
+  public constructor(
+    root: string,
+    options: { maxSnapshots?: number; ttlSeconds?: number } = {},
+  ) {
     this.root = fs.realpathSync(path.resolve(root));
+    this.max_snapshots = Math.max(
+      1,
+      Math.trunc(options.maxSnapshots ?? DEFAULT_MAX_WORKSPACE_SNAPSHOTS),
+    );
+    this.ttl_seconds = Math.max(1, Number(options.ttlSeconds ?? DEFAULT_SNAPSHOT_TTL_SECONDS));
+  }
+
+  public pruneExpired(options: { nowEpochSeconds?: number } = {}): string[] {
+    const now = options.nowEpochSeconds ?? Date.now() / 1000;
+    const removed: string[] = [];
+    for (const [cid, meta] of [...this.metadata.entries()]) {
+      if (now - meta.created_at_epoch >= this.ttl_seconds) {
+        this.metadata.delete(cid);
+        this.snapshots.delete(cid);
+        this.gitRefs.delete(cid);
+        removed.push(cid);
+      }
+    }
+    return removed;
+  }
+
+  private evictIfFull(incomingId: string): void {
+    if (this.metadata.has(incomingId)) return;
+    while (this.metadata.size >= this.max_snapshots) {
+      const oldest = this.metadata.keys().next().value;
+      if (oldest === undefined) break;
+      this.metadata.delete(oldest);
+      this.snapshots.delete(oldest);
+      this.gitRefs.delete(oldest);
+    }
+  }
+
+  public listCheckpoints(): CheckpointMetadata[] {
+    return [...this.metadata.values()];
+  }
+
+  public getMetadata(checkpointId: string): CheckpointMetadata | null {
+    return this.metadata.get(checkpointId) ?? null;
   }
 
   private async isGitRepoAsync(): Promise<boolean> {
     try {
-      await fsp.access(path.join(this.root, ".git"));
-      return true;
+      const gitPath = path.join(this.root, ".git");
+      const st = await fsp.lstat(gitPath);
+      // Reject symlinks and .git files (gitdir: external path) fail-closed.
+      return st.isDirectory() && !st.isSymbolicLink();
     } catch {
       return false;
     }
@@ -865,49 +1066,122 @@ export class WorkspaceCheckpointer {
 
   private hardenedGitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     return {
-      ...process.env,
+      PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+      HOME: "/nonexistent",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_TERMINAL_PROMPT: "0",
+      GIT_ALLOW_PROTOCOL: "",
       ...extra,
     };
   }
 
-  private static hardenedGitArgs(args: readonly string[]): string[] {
-    return ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
+  private async collectFilterDisableArgs(): Promise<string[]> {
+    const out: string[] = [];
+    try {
+      const cfgPath = path.join(this.root, ".git", "config");
+      const st = await fsp.lstat(cfgPath);
+      if (!st.isFile() || st.isSymbolicLink()) return out;
+      const content = await fsp.readFile(cfgPath, "utf8");
+      const filterNames = new Set<string>(["lfs"]);
+      const re = /^\s*\[filter\s+"([^"]+)"\]/gim;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(content)) !== null) {
+        if (m[1]) filterNames.add(m[1]);
+      }
+      for (const name of filterNames) {
+        out.push(
+          "-c",
+          `filter.${name}.clean=`,
+          "-c",
+          `filter.${name}.smudge=`,
+          "-c",
+          `filter.${name}.process=`,
+        );
+      }
+    } catch {
+      // Ignore if .git/config cannot be read
+    }
+    return out;
   }
 
-  public async capture(checkpointId: string): Promise<string> {
+  private static hardenedGitArgs(args: readonly string[], extraConfig: readonly string[] = []): string[] {
+    return [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "protocol.file.allow=never",
+      "-c",
+      "core.symlinks=false",
+      "-c",
+      "diff.external=",
+      ...extraConfig,
+      ...args,
+    ];
+  }
+
+  public async capture(
+    checkpointId: string,
+    options: {
+      messageIndex?: number | null;
+      messageId?: string | null;
+      reason?: string;
+      nowEpochSeconds?: number;
+    } = {},
+  ): Promise<string> {
     WorkspaceCheckpointer.assertValidCheckpointId(checkpointId);
+    const now = options.nowEpochSeconds ?? Date.now() / 1000;
+    this.pruneExpired({ nowEpochSeconds: now });
+    this.evictIfFull(checkpointId);
+
     if (await this.isGitRepoAsync()) {
-      const indexFile = path.join(this.root, ".git", `meowflow_idx_${checkpointId}`);
+      const indexFile = path.join(
+        this.root,
+        ".git",
+        `meowflow_idx_${checkpointId}_${crypto.randomUUID()}`,
+      );
       const env = this.hardenedGitEnv({ GIT_INDEX_FILE: indexFile });
+      const filterArgs = await this.collectFilterDisableArgs();
       try {
         await execFileAsync(
           "git",
-          WorkspaceCheckpointer.hardenedGitArgs([
-            "add",
-            "-A",
-            "--",
-            ".",
-            ...GIT_PROTECTED_PATHSPECS,
-          ]),
+          WorkspaceCheckpointer.hardenedGitArgs(
+            ["add", "-A", "--", ".", ...GIT_PROTECTED_PATHSPECS],
+            filterArgs,
+          ),
           {
             cwd: this.root,
             env,
+            timeout: 30_000,
+            maxBuffer: 16 * 1024 * 1024,
           },
         );
         const { stdout } = await execFileAsync(
           "git",
-          WorkspaceCheckpointer.hardenedGitArgs(["write-tree"]),
+          WorkspaceCheckpointer.hardenedGitArgs(["write-tree"], filterArgs),
           {
             cwd: this.root,
             env,
             encoding: "utf8",
+            timeout: 30_000,
+            maxBuffer: 16 * 1024 * 1024,
           },
         );
         const tree = stdout.trim();
         this.gitRefs.set(checkpointId, tree);
+        this.metadata.set(
+          checkpointId,
+          Object.freeze({
+            checkpoint_id: checkpointId,
+            tree_or_hash: tree,
+            created_at_epoch: now,
+            message_index: options.messageIndex ?? null,
+            message_id: options.messageId ?? null,
+            reason: options.reason ?? "manual",
+          }),
+        );
         return tree;
       } finally {
         await fsp.unlink(indexFile).catch(() => {});
@@ -930,36 +1204,57 @@ export class WorkspaceCheckpointer {
       files.set(rel, bytes);
       hashes[rel] = sha256Hex(bytes);
     }
-    if (!this.snapshots.has(checkpointId) && this.snapshots.size >= MAX_WORKSPACE_SNAPSHOTS) {
-      const oldest = this.snapshots.keys().next().value;
-      if (oldest !== undefined) this.snapshots.delete(oldest);
-    }
+    const digest = sha256Hex(hashes);
     this.snapshots.set(checkpointId, files);
-    return sha256Hex(hashes);
+    this.metadata.set(
+      checkpointId,
+      Object.freeze({
+        checkpoint_id: checkpointId,
+        tree_or_hash: digest,
+        created_at_epoch: now,
+        message_index: options.messageIndex ?? null,
+        message_id: options.messageId ?? null,
+        reason: options.reason ?? "manual",
+      }),
+    );
+    return digest;
   }
 
-  public async restore(checkpointId: string): Promise<void> {
+  public async restore(
+    checkpointId: string,
+    options: { nowEpochSeconds?: number } = {},
+  ): Promise<Record<string, unknown>> {
     WorkspaceCheckpointer.assertValidCheckpointId(checkpointId);
+    this.pruneExpired({ nowEpochSeconds: options.nowEpochSeconds });
     const gitTree = this.gitRefs.get(checkpointId);
     if (gitTree && (await this.isGitRepoAsync())) {
-      const tempIdx = path.join(this.root, ".git", `meowflow_restore_${checkpointId}_${Date.now()}`);
+      const tempIdx = path.join(
+        this.root,
+        ".git",
+        `meowflow_restore_${checkpointId}_${crypto.randomUUID()}`,
+      );
       const env = this.hardenedGitEnv({ GIT_INDEX_FILE: tempIdx });
+      const filterArgs = await this.collectFilterDisableArgs();
       try {
         await execFileAsync(
           "git",
-          WorkspaceCheckpointer.hardenedGitArgs(["read-tree", "--reset", "-u", gitTree]),
+          WorkspaceCheckpointer.hardenedGitArgs(["read-tree", "--reset", "-u", gitTree], filterArgs),
           {
             cwd: this.root,
             env,
+            timeout: 30_000,
+            maxBuffer: 16 * 1024 * 1024,
           },
         );
         const { stdout } = await execFileAsync(
           "git",
-          WorkspaceCheckpointer.hardenedGitArgs(["ls-tree", "-r", "--name-only", gitTree]),
+          WorkspaceCheckpointer.hardenedGitArgs(["ls-tree", "-r", "--name-only", gitTree], filterArgs),
           {
             cwd: this.root,
             env,
             encoding: "utf8",
+            timeout: 30_000,
+            maxBuffer: 16 * 1024 * 1024,
           },
         );
         const capturedFiles = new Set(
@@ -978,11 +1273,14 @@ export class WorkspaceCheckpointer {
       } finally {
         await fsp.unlink(tempIdx).catch(() => {});
       }
-      return;
+      return {
+        restored: checkpointId,
+        ...buildRewindBoundaryNotice({ checkpointId, mode: "code_only" }),
+      };
     }
     const snapshot = this.snapshots.get(checkpointId);
     if (!snapshot) {
-      throw new Error(`Workspace checkpoint '${checkpointId}' not found`);
+      throw new Error(`Workspace checkpoint '${checkpointId}' not found or expired`);
     }
     for (const p of await walkFilesRecursiveAsync(this.root)) {
       const rel = toPosixRelative(this.root, p);
@@ -1010,5 +1308,170 @@ export class WorkspaceCheckpointer {
       }
       await writeAtomicNoFollowAsync(dest, content);
     }
+    return {
+      restored: checkpointId,
+      ...buildRewindBoundaryNotice({ checkpointId, mode: "code_only" }),
+    };
+  }
+}
+
+export type RewindMode =
+  | "both"
+  | "conversation_only"
+  | "code_only"
+  | "summarize_from_here"
+  | "summarize_from";
+
+function repairOrphanedToolCallsLocal(messages: readonly Message[]): Message[] {
+  const seenResultIds = new Set<string>();
+  for (const m of messages) {
+    if (m.tool_result !== null) {
+      seenResultIds.add(m.tool_result.call_id);
+    }
+  }
+  const repaired: Message[] = [];
+  for (const msg of messages) {
+    repaired.push(msg);
+    if (msg.role === "assistant" && msg.tool_calls.length > 0) {
+      for (const tc of msg.tool_calls) {
+        if (!seenResultIds.has(tc.call_id)) {
+          seenResultIds.add(tc.call_id);
+          repaired.push(
+            createMessage({
+              message_id: `repaired_${tc.call_id}`,
+              role: "tool",
+              content:
+                '{"status":"error","ok":false,"error_code":"ORPHAN_TOOL_CALL_REPAIRED"}',
+              tool_result: createToolResult({
+                call_id: tc.call_id,
+                tool_name: tc.name,
+                envelope: ToolResultEnvelope.failure({
+                  errorCode: "ORPHAN_TOOL_CALL_REPAIRED",
+                  hint: "Rewound across a pending tool call; inspect state before retrying.",
+                }),
+                is_error: true,
+              }),
+            }),
+          );
+        }
+      }
+    }
+  }
+  return repaired;
+}
+
+export class FourModeRewindController {
+  private readonly checkpointer: WorkspaceCheckpointer | null;
+
+  public constructor(options: { checkpointer?: WorkspaceCheckpointer | null } = {}) {
+    this.checkpointer = options.checkpointer ?? null;
+  }
+
+  private static resolveCutIndex(
+    messages: readonly Message[],
+    options: { upToMessageIndex?: number | null; upToMessageId?: string | null },
+  ): number {
+    if (options.upToMessageId != null) {
+      const idx = messages.findIndex((m) => m.message_id === options.upToMessageId);
+      if (idx < 0) {
+        throw new Error(`Rewind target message_id '${options.upToMessageId}' not found.`);
+      }
+      return idx;
+    }
+    if (options.upToMessageIndex != null) {
+      if (options.upToMessageIndex < 0 || options.upToMessageIndex >= messages.length) {
+        throw new Error(
+          `Rewind upToMessageIndex ${options.upToMessageIndex} out of bounds (0..${messages.length - 1}).`,
+        );
+      }
+      return options.upToMessageIndex;
+    }
+    return Math.max(0, messages.length - 1);
+  }
+
+  public async rewind(options: {
+    mode: RewindMode;
+    messages: readonly Message[];
+    upToMessageIndex?: number | null;
+    upToMessageId?: string | null;
+    checkpointId?: string | null;
+    summarizer?: ((dropped: readonly Message[]) => string) | null;
+  }): Promise<{
+    messages: Message[];
+    code_restored: boolean;
+    conversation_rewound: boolean;
+    summary_injected: boolean;
+    receipt: Record<string, unknown>;
+  }> {
+    const mode = options.mode;
+    const notice = buildRewindBoundaryNotice({
+      checkpointId: options.checkpointId ?? null,
+      mode,
+    });
+    if (mode === "code_only") {
+      if (!this.checkpointer || !options.checkpointId) {
+        throw new Error("code_only rewind requires both checkpointer and checkpointId.");
+      }
+      const restoreRes = await this.checkpointer.restore(options.checkpointId);
+      return {
+        messages: [...options.messages],
+        code_restored: true,
+        conversation_rewound: false,
+        summary_injected: false,
+        receipt: { ...notice, ...restoreRes, mode },
+      };
+    }
+
+    const cutIdx = FourModeRewindController.resolveCutIndex(options.messages, options);
+    let codeRestored = false;
+    let restoreExtra: Record<string, unknown> = {};
+    if (mode === "both") {
+      if (!this.checkpointer || !options.checkpointId) {
+        throw new Error("both rewind requires both checkpointer and checkpointId.");
+      }
+      restoreExtra = await this.checkpointer.restore(options.checkpointId);
+      codeRestored = true;
+    }
+
+    const kept = options.messages.slice(0, cutIdx + 1);
+    const dropped = options.messages.slice(cutIdx + 1);
+
+    if (mode === "summarize_from_here" || mode === "summarize_from") {
+      const summaryText = options.summarizer
+        ? options.summarizer(dropped)
+        : dropped
+            .map((m) => `[${m.role}] ${m.content.slice(0, 120)}`)
+            .join("\n") || "(no trailing turns to summarize)";
+      const nextMsgs = repairOrphanedToolCallsLocal([
+        ...kept,
+        createMessage({
+          message_id: `rewind_summary_${cutIdx}`,
+          role: "user",
+          content: `<rewind_summary from_index="${cutIdx}" dropped_messages="${dropped.length}">\n${summaryText}\n</rewind_summary>`,
+        }),
+      ]);
+      return {
+        messages: nextMsgs,
+        code_restored: false,
+        conversation_rewound: true,
+        summary_injected: true,
+        receipt: { ...notice, mode, cut_index: cutIdx, dropped_count: dropped.length },
+      };
+    }
+
+    const repaired = repairOrphanedToolCallsLocal(kept);
+    return {
+      messages: repaired,
+      code_restored: codeRestored,
+      conversation_rewound: true,
+      summary_injected: false,
+      receipt: {
+        ...notice,
+        ...restoreExtra,
+        mode,
+        cut_index: cutIdx,
+        dropped_count: dropped.length,
+      },
+    };
   }
 }

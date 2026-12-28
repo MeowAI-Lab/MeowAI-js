@@ -1,5 +1,5 @@
 # Cloud-Native Production Dockerfile for MeowHarness (:8090)
-# Build from MeowAI-js root: docker build -f MeowHarness/Dockerfile -t meowai/meowharness-js:latest .
+# Build from MeowAI-js root: docker build -f MeowHarness/Dockerfile -t meowai/meowharness-js:0.1.0 .
 
 FROM node:24-slim AS builder
 

@@ -1,0 +1,71 @@
+# Stage 6 Reference OpenTelemetry Collector Configuration:
+# Dual-layer PII/Secret Redaction + Tail-Based Sampling (100% Error/Slow/Truncation/Negative + 10% Routine)
+# Zero vendor lock-in: swap exporters freely (Tempo / ClickHouse / Jaeger / Internal Enterprise Sink).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  attributes/redact_sensitive:
+    actions:
+      - key: gen_ai.prompt
+        action: delete
+      - key: gen_ai.completion
+        action: delete
+      - key: authorization
+        action: delete
+      - key: api_key
+        action: delete
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 100
+    policies:
+      - name: retain-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: retain-max-tokens-truncation
+        type: string_attribute
+        string_attribute:
+          key: gen_ai.response.finish_reason
+          values: [max_tokens, length, incomplete]
+      - name: retain-guardrail-denials
+        type: string_attribute
+        string_attribute:
+          key: guardrail.action
+          values: [deny]
+      - name: retain-slow-traces
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: retain-negative-feedback
+        type: boolean_attribute
+        boolean_attribute:
+          key: feedback.negative
+          value: true
+      - name: sample-routine-10pct
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+  batch:
+    send_batch_size: 256
+    timeout: 2s
+
+exporters:
+  otlphttp/internal:
+    endpoint: http://internal-tempo.observability.svc.cluster.local:4318
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/redact_sensitive, tail_sampling, batch]
+      exporters: [otlphttp/internal]

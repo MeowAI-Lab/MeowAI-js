@@ -208,6 +208,9 @@ export class AudioStrippedControlBus {
     let sentSeq = lastEventId;
 
     try {
+      // Stage 1: Emit immediate SSE comment frame so reverse proxies & browsers flush headers immediately
+      yield ": ping\n\n";
+
       for (const historical of this.listEvents(sessionId, lastEventId)) {
         if (signal?.aborted) {
           return;
@@ -222,7 +225,7 @@ export class AudioStrippedControlBus {
           break;
         }
         if (res.timedOut) {
-          yield ": keep-alive\n\n";
+          yield ": ping\n\n";
           continue;
         }
         const item = res.value;

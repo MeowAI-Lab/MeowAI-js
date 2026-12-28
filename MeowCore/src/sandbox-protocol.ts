@@ -154,32 +154,107 @@ export async function runInIsolatedProcessGroup(
 
 export class PendingStartJournal {
   public readonly ledgerPath: string;
+  private entries = new Map<string, Record<string, unknown>>();
 
   public constructor(ledgerPath: string) {
     this.ledgerPath = path.resolve(ledgerPath);
     fs.mkdirSync(path.dirname(this.ledgerPath), { recursive: true, mode: 0o700 });
+    this.loadFromDisk();
   }
 
-  public recordPending(sandboxId: string): void {
-    const items = this.listPending();
-    if (!items.includes(sandboxId)) {
-      items.push(sandboxId);
-      fs.writeFileSync(this.ledgerPath, JSON.stringify(items, null, 2), { encoding: "utf8", mode: 0o600 });
+  private loadFromDisk(): void {
+    if (!fs.existsSync(this.ledgerPath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.ledgerPath, "utf8")) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          this.entries.set(String(id), { started_at: Date.now() / 1000 });
+        }
+      } else if (parsed !== null && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          this.entries.set(
+            k,
+            v !== null && typeof v === "object"
+              ? { ...(v as Record<string, unknown>) }
+              : { started_at: Date.now() / 1000 },
+          );
+        }
+      }
+    } catch {
+      this.entries.clear();
     }
+  }
+
+  private flush(): void {
+    const obj: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of this.entries.entries()) {
+      obj[k] = v;
+    }
+    const tmp = `${this.ledgerPath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, this.ledgerPath);
+  }
+
+  public recordPending(sandboxId: string, metadata: Record<string, unknown> = {}): void {
+    this.entries.set(sandboxId, { started_at: Date.now() / 1000, ...metadata });
+    this.flush();
   }
 
   public markCleaned(sandboxId: string): void {
-    const items = this.listPending().filter((id) => id !== sandboxId);
-    fs.writeFileSync(this.ledgerPath, JSON.stringify(items, null, 2), { encoding: "utf8", mode: 0o600 });
+    if (this.entries.delete(sandboxId)) {
+      this.flush();
+    }
   }
 
   public listPending(): string[] {
-    if (!fs.existsSync(this.ledgerPath)) return [];
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.ledgerPath, "utf8")) as unknown;
-      return Array.isArray(parsed) ? parsed.map(String) : [];
-    } catch {
-      return [];
+    return [...this.entries.keys()].sort();
+  }
+
+  public snapshotEntries(): Record<string, Record<string, unknown>> {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of this.entries.entries()) {
+      out[k] = { ...v };
     }
+    return out;
+  }
+}
+
+export class OrphanSandboxReaper {
+  public readonly journal: PendingStartJournal;
+  public readonly defaultTtlSeconds: number;
+  public readonly reapedIds: string[] = [];
+
+  public constructor(
+    journal: PendingStartJournal,
+    options: { defaultTtlSeconds?: number } = {},
+  ) {
+    this.journal = journal;
+    this.defaultTtlSeconds = Math.max(1.0, options.defaultTtlSeconds ?? 1800.0);
+  }
+
+  public async reapExpired(
+    destroyFn: (sandboxId: string, meta: Record<string, unknown>) => Promise<boolean> | boolean,
+    options: { ttlSeconds?: number; nowEpochSeconds?: number } = {},
+  ): Promise<string[]> {
+    const cutoff =
+      options.ttlSeconds !== undefined ? Math.max(0.0, options.ttlSeconds) : this.defaultTtlSeconds;
+    const now = options.nowEpochSeconds ?? Date.now() / 1000;
+    const reaped: string[] = [];
+    for (const [sbxId, meta] of Object.entries(this.journal.snapshotEntries())) {
+      const startedAt = Number(meta["started_at"] ?? 0);
+      if (now - startedAt < cutoff) continue;
+      let destroyed = false;
+      try {
+        destroyed = Boolean(await destroyFn(sbxId, { ...meta }));
+      } catch {
+        destroyed = false;
+      }
+      if (destroyed) {
+        this.journal.markCleaned(sbxId);
+        reaped.push(sbxId);
+        this.reapedIds.push(sbxId);
+      }
+    }
+    return reaped;
   }
 }

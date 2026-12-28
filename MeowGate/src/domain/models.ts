@@ -60,6 +60,7 @@ export enum DecisionQuestionType {
   NOUL = "noul",
   CHOICE = "choice",
   SCORE = "score",
+  BOX = "box",
 }
 
 export enum BatchJobStatus {
@@ -168,6 +169,7 @@ export interface RawModelResponse {
   readonly provider: ProviderName;
   readonly model: string;
   readonly text: string;
+  readonly candidate_texts?: readonly string[];
   readonly tool_arguments: unknown;
   readonly stop_reason: StopReason;
   readonly usage: NormalizedUsage;
@@ -181,6 +183,7 @@ export function createRawModelResponse(input: {
   provider: ProviderName;
   model: string;
   text?: string;
+  candidate_texts?: readonly string[];
   tool_arguments?: unknown;
   stop_reason?: StopReason;
   usage?: NormalizedUsage;
@@ -193,6 +196,7 @@ export function createRawModelResponse(input: {
     provider: input.provider,
     model: input.model,
     text: input.text ?? "",
+    candidate_texts: Object.freeze([...(input.candidate_texts ?? [])]),
     tool_arguments: input.tool_arguments !== undefined ? input.tool_arguments : null,
     stop_reason: input.stop_reason ?? StopReason.COMPLETED,
     usage: input.usage ?? createNormalizedUsage(),
@@ -213,6 +217,9 @@ export interface DecisionVerdict {
   readonly probabilities: Record<string, number>;
   readonly abstained: boolean;
   readonly model_used: string;
+  readonly expected_score?: number | null;
+  readonly tier_used?: string;
+  readonly box_value?: unknown;
 }
 
 export interface EscalationPayload {
@@ -234,6 +241,9 @@ export interface RouteDecision {
   readonly direct_payload: Record<string, unknown> | null;
   readonly requires_clarification: boolean;
   readonly escalation: EscalationPayload | null;
+  readonly top_candidates?: ReadonlyArray<readonly [string, number]>;
+  readonly feedback_case_id?: string | null;
+  readonly cascade_upgraded?: boolean;
 }
 
 export interface ExtractionOutcome {

@@ -4,7 +4,12 @@
 
 import { ToolArgumentValidator } from "@meowai/core";
 
-import { ErrorClass, MeowFlowError, ToolResultEnvelope } from "../domain/errors.js";
+import {
+  ErrorClass,
+  MeowFlowError,
+  TerminalBusinessError,
+  ToolResultEnvelope,
+} from "../domain/errors.js";
 import {
   type Message,
   type ModelResponse,
@@ -14,6 +19,7 @@ import {
 } from "../domain/models.js";
 import { InterruptSignal } from "../graph/hitl.js";
 import {
+  type AgentRunOutcome,
   type ModelRequest,
   type RunContext,
   type StopGateDecision,
@@ -48,6 +54,7 @@ export type ToolCallNext = (
 
 export class BaseCapability {
   public readonly capability_id: string = "base";
+  public readonly capability_role: "middleware" | "observer" | "guardrail" = "middleware";
   public readonly runs_before: readonly string[] = [];
   public readonly runs_after: readonly string[] = [];
   public hook_timeout_seconds = 5.0;
@@ -122,6 +129,88 @@ export class BaseCapability {
   ): Promise<StopGateDecision> {
     return createStopGateDecision({ action: "allow" });
   }
+
+  public async onRunEnd(
+    _ctx: RunContext<unknown>,
+    _outcome: AgentRunOutcome | null,
+  ): Promise<void> {}
+}
+
+export const KNOWN_BUILTIN_CAPABILITY_IDS: ReadonlySet<string> = new Set([
+  "observability",
+  "budget_and_loop",
+  "security_guardrails",
+  "context_compaction",
+  "gateway_resilience",
+  "policy_authz",
+  "verifier_gate",
+  "knowledge_evidence",
+  "customization_slot",
+  "pre_router_tool_selector",
+]);
+
+export interface CapabilityOrderIssue {
+  readonly code: "DUPLICATE_CAPABILITY_ID" | "DANGLING_ORDER_DEP";
+  readonly capability_id: string;
+  readonly target: string;
+  readonly message: string;
+}
+
+export function validateCapabilityOrder(
+  capabilities: readonly BaseCapability[],
+  options: { ignoreKnownOptionalSlots?: boolean } = {},
+): CapabilityOrderIssue[] {
+  const ignoreKnown = options.ignoreKnownOptionalSlots ?? true;
+  const issues: CapabilityOrderIssue[] = [];
+  const seen = new Map<string, BaseCapability>();
+  const allIds = new Set(capabilities.map((c) => c.capability_id));
+
+  for (const cap of capabilities) {
+    const cid = cap.capability_id;
+    const existing = seen.get(cid);
+    if (existing !== undefined && existing.merge === BaseCapability.prototype.merge) {
+      issues.push(
+        Object.freeze({
+          code: "DUPLICATE_CAPABILITY_ID",
+          capability_id: cid,
+          target: cid,
+          message: `Duplicate capability_id '${cid}' uses default BaseCapability.merge() which silently overwrites the previous registration.`,
+        }),
+      );
+    }
+    seen.set(cid, cap);
+  }
+
+  for (const cap of capabilities) {
+    const cid = cap.capability_id;
+    for (const target of cap.runs_before) {
+      if (target === cid) continue;
+      if (!allIds.has(target) && !(ignoreKnown && KNOWN_BUILTIN_CAPABILITY_IDS.has(target))) {
+        issues.push(
+          Object.freeze({
+            code: "DANGLING_ORDER_DEP",
+            capability_id: cid,
+            target,
+            message: `Capability '${cid}' declares runs_before='${target}' which is not registered.`,
+          }),
+        );
+      }
+    }
+    for (const dep of cap.runs_after) {
+      if (dep === cid) continue;
+      if (!allIds.has(dep) && !(ignoreKnown && KNOWN_BUILTIN_CAPABILITY_IDS.has(dep))) {
+        issues.push(
+          Object.freeze({
+            code: "DANGLING_ORDER_DEP",
+            capability_id: cid,
+            target: dep,
+            message: `Capability '${cid}' declares runs_after='${dep}' which is not registered.`,
+          }),
+        );
+      }
+    }
+  }
+  return issues;
 }
 
 export function resolveCapabilityOrder(
@@ -206,9 +295,28 @@ class InternalTimeoutSentinel extends Error {}
 
 export class CapabilityBus {
   private readonly _capabilities: readonly BaseCapability[];
+  private readonly _orderIssues: readonly CapabilityOrderIssue[];
 
-  public constructor(capabilities: readonly BaseCapability[] = []) {
+  public constructor(
+    capabilities: readonly BaseCapability[] = [],
+    options: { strict?: boolean } = {},
+  ) {
+    const issues = validateCapabilityOrder(capabilities);
+    this._orderIssues = Object.freeze(issues);
+    if (options.strict && issues.length > 0) {
+      throw new Error(issues.map((i) => i.message).join("; "));
+    }
     this._capabilities = resolveCapabilityOrder(capabilities);
+  }
+
+  public get order_issues(): readonly CapabilityOrderIssue[] {
+    return this._orderIssues;
+  }
+
+  public validateOrder(
+    options: { ignoreKnownOptionalSlots?: boolean } = {},
+  ): CapabilityOrderIssue[] {
+    return validateCapabilityOrder(this._capabilities, options);
   }
 
   public get capabilities(): readonly BaseCapability[] {
@@ -236,7 +344,12 @@ export class CapabilityBus {
       timer = setTimeout(() => reject(new InternalTimeoutSentinel()), timeoutMs);
     });
     try {
-      return await Promise.race([options.promise, timeoutPromise]);
+      const res = await Promise.race([options.promise, timeoutPromise]);
+      // Strict Observer invariant: read-only observers NEVER mutate payloads or block execution!
+      if (options.cap.capability_role === "observer") {
+        return options.fallback;
+      }
+      return res;
     } catch (err) {
       if (err instanceof InternalTimeoutSentinel) {
         const timeoutErr = new HookTimeoutError(
@@ -249,15 +362,49 @@ export class CapabilityBus {
           hook: options.hookName,
           mode: options.cap.on_failure,
         });
-        if (options.cap.on_failure === "block") {
+        if (options.cap.capability_role !== "observer" && options.cap.on_failure === "block") {
           throw timeoutErr;
         }
+        return options.fallback;
+      }
+      if (options.cap.capability_role === "observer") {
+        options.ctx.emitEvent("observer_hook_error", {
+          capability_id: options.cap.capability_id,
+          hook: options.hookName,
+          error: err instanceof Error ? err.message : String(err),
+        });
         return options.fallback;
       }
       throw err;
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
+      }
+    }
+  }
+
+  public async runEnd(
+    ctx: RunContext<unknown>,
+    outcome: AgentRunOutcome | null,
+  ): Promise<void> {
+    for (let i = this._capabilities.length - 1; i >= 0; i -= 1) {
+      const cap = this._capabilities[i]!;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutMs = Math.max(1, Math.round(cap.hook_timeout_seconds * 1000));
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new InternalTimeoutSentinel()), timeoutMs);
+      });
+      try {
+        await Promise.race([cap.onRunEnd(ctx, outcome), timeoutPromise]);
+      } catch (err) {
+        ctx.emitEvent("run_end_hook_error", {
+          capability_id: cap.capability_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
       }
     }
   }
@@ -324,7 +471,53 @@ export class CapabilityBus {
     for (let i = this._capabilities.length - 1; i >= 0; i -= 1) {
       const cap = this._capabilities[i]!;
       const prevChain = chain;
-      chain = (c: RunContext<unknown>, r: ModelRequest) => cap.wrapModelCall(c, r, prevChain);
+      chain = async (c: RunContext<unknown>, r: ModelRequest): Promise<ModelResponse> => {
+        if (cap.capability_role === "observer") {
+          let called = false;
+          let downstreamRes: ModelResponse | null = null;
+          let hasDownstreamExc = false;
+          let downstreamExc: unknown = undefined;
+
+          const guardedNext: ModelCallNext = async () => {
+            called = true;
+            try {
+              downstreamRes = await prevChain(c, r);
+              return downstreamRes;
+            } catch (err) {
+              hasDownstreamExc = true;
+              downstreamExc = err;
+              throw err;
+            }
+          };
+
+          try {
+            await cap.wrapModelCall(c, r, guardedNext);
+          } catch (err) {
+            if (hasDownstreamExc && err === downstreamExc) {
+              throw err;
+            }
+            c.emitEvent("observer_hook_error", {
+              capability_id: cap.capability_id,
+              hook: "wrap_model_call",
+              error: err instanceof Error ? err.message : String(err),
+            });
+            if (hasDownstreamExc) throw downstreamExc;
+            if (called && downstreamRes !== null) return downstreamRes;
+            return prevChain(c, r);
+          }
+          if (hasDownstreamExc) throw downstreamExc;
+          if (!called) {
+            c.emitEvent("observer_hook_error", {
+              capability_id: cap.capability_id,
+              hook: "wrap_model_call",
+              error: "Observer attempted to short-circuit call_next",
+            });
+            return prevChain(c, r);
+          }
+          return downstreamRes!;
+        }
+        return cap.wrapModelCall(c, r, prevChain);
+      };
     }
 
     let response = await chain(ctx, req);
@@ -347,6 +540,21 @@ export class CapabilityBus {
     toolReq: ToolExecutionRequest,
     terminalExec: ToolCallNext,
   ): Promise<ToolResult> {
+    if (
+      toolReq.spec.requires_idempotency_key &&
+      (!toolReq.idempotency_key || !toolReq.idempotency_key.trim())
+    ) {
+      return createToolResult({
+        call_id: toolReq.call.call_id,
+        tool_name: toolReq.call.name,
+        envelope: ToolResultEnvelope.failure({
+          errorCode: "IDEMPOTENCY_KEY_REQUIRED",
+          hint: `Write tool '${toolReq.call.name}' requires a unique non-empty idempotency_key before execution.`,
+        }),
+        is_error: true,
+      });
+    }
+
     const schema = toolReq.spec.input_schema;
     const hasProps =
       schema["properties"] !== undefined &&
@@ -388,6 +596,8 @@ export class CapabilityBus {
         })
       : toolReq;
 
+    const preGateArgs = structuredClone(req.call.arguments);
+    const preGateIdem = req.idempotency_key;
     for (const cap of this._capabilities) {
       req = await this.runWithTimeout({
         cap,
@@ -398,31 +608,148 @@ export class CapabilityBus {
       });
     }
 
+    // Stage 2: Re-validate tool arguments & idempotency_key whenever a PolicyGate/middleware rewrote inputs
+    if (
+      JSON.stringify(req.call.arguments) !== JSON.stringify(preGateArgs) ||
+      req.idempotency_key !== preGateIdem
+    ) {
+      if (
+        req.spec.requires_idempotency_key &&
+        (!req.idempotency_key || !req.idempotency_key.trim())
+      ) {
+        return createToolResult({
+          call_id: req.call.call_id,
+          tool_name: req.call.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: "IDEMPOTENCY_KEY_REQUIRED",
+            hint: `Modified arguments for write tool '${req.call.name}' dropped mandatory idempotency_key.`,
+          }),
+          is_error: true,
+        });
+      }
+      const reval = ToolArgumentValidator.validate(enforceSchema, req.call.arguments);
+      if (!reval.ok) {
+        return createToolResult({
+          call_id: req.call.call_id,
+          tool_name: req.call.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: reval.error_code ?? "INVALID_MODIFIED_ARGUMENTS",
+            hint: reval.hint ?? "Modified tool arguments violated the declared JSON Schema.",
+          }),
+          is_error: true,
+        });
+      }
+      if (JSON.stringify(reval.arguments) !== JSON.stringify(req.call.arguments)) {
+        req = createToolExecutionRequest({
+          call: createToolCall({
+            call_id: req.call.call_id,
+            name: req.call.name,
+            arguments: reval.arguments,
+            provider_raw_args: req.call.provider_raw_args,
+          }),
+          spec: req.spec,
+          idempotency_key: req.idempotency_key,
+          surface: req.surface,
+          metadata: req.metadata,
+        });
+      }
+      const allKeys = new Set([
+        ...Object.keys(preGateArgs),
+        ...Object.keys(req.call.arguments),
+      ]);
+      const changedKeys = [...allKeys]
+        .filter((k) => JSON.stringify(preGateArgs[k]) !== JSON.stringify(req.call.arguments[k]))
+        .sort();
+      ctx.emitEvent("tool_input_modified", {
+        tool_name: req.call.name,
+        surface: req.surface,
+        changed_keys: changedKeys,
+      });
+    }
+
     let chain: ToolCallNext = terminalExec;
     for (let i = this._capabilities.length - 1; i >= 0; i -= 1) {
       const cap = this._capabilities[i]!;
       const prevChain = chain;
-      chain = (c: RunContext<unknown>, r: ToolExecutionRequest) =>
-        cap.wrapToolExecute(c, r, prevChain);
+      chain = async (c: RunContext<unknown>, r: ToolExecutionRequest): Promise<ToolResult> => {
+        if (cap.capability_role === "observer") {
+          let called = false;
+          let downstreamRes: ToolResult | null = null;
+          let hasDownstreamExc = false;
+          let downstreamExc: unknown = undefined;
+
+          const guardedNext: ToolCallNext = async () => {
+            called = true;
+            try {
+              downstreamRes = await prevChain(c, r);
+              return downstreamRes;
+            } catch (err) {
+              hasDownstreamExc = true;
+              downstreamExc = err;
+              throw err;
+            }
+          };
+
+          try {
+            await cap.wrapToolExecute(c, r, guardedNext);
+          } catch (err) {
+            if (hasDownstreamExc && err === downstreamExc) {
+              throw err;
+            }
+            c.emitEvent("observer_hook_error", {
+              capability_id: cap.capability_id,
+              hook: "wrap_tool_execute",
+              error: err instanceof Error ? err.message : String(err),
+            });
+            if (hasDownstreamExc) throw downstreamExc;
+            if (called && downstreamRes !== null) return downstreamRes;
+            return prevChain(c, r);
+          }
+          if (hasDownstreamExc) throw downstreamExc;
+          if (!called) {
+            c.emitEvent("observer_hook_error", {
+              capability_id: cap.capability_id,
+              hook: "wrap_tool_execute",
+              error: "Observer attempted to short-circuit call_next",
+            });
+            return prevChain(c, r);
+          }
+          return downstreamRes!;
+        }
+        return cap.wrapToolExecute(c, r, prevChain);
+      };
     }
 
     let result: ToolResult;
     try {
       result = await chain(ctx, req);
     } catch (err) {
-      if (err instanceof MeowFlowError || err instanceof InterruptSignal) {
+      if (err instanceof TerminalBusinessError) {
+        result = createToolResult({
+          call_id: req.call.call_id,
+          tool_name: req.call.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: err.error_code,
+            hint: `[TERMINAL_NO_RETRY] ${err.hint}`,
+            retryable: false,
+          }),
+          is_error: true,
+        });
+      } else if (err instanceof MeowFlowError || err instanceof InterruptSignal) {
         throw err;
+      } else {
+        const errName = err instanceof Error ? err.name : "Error";
+        result = createToolResult({
+          call_id: req.call.call_id,
+          tool_name: req.call.name,
+          envelope: ToolResultEnvelope.failure({
+            errorCode: "TOOL_EXECUTION_ERROR",
+            hint: `Tool '${req.call.name}' raised ${errName}: adjust arguments or try another tool.`,
+            retryable: true,
+          }),
+          is_error: true,
+        });
       }
-      const errName = err instanceof Error ? err.name : "Error";
-      result = createToolResult({
-        call_id: req.call.call_id,
-        tool_name: req.call.name,
-        envelope: ToolResultEnvelope.failure({
-          errorCode: "TOOL_EXECUTION_ERROR",
-          hint: `Tool '${req.call.name}' raised ${errName}: adjust arguments or try another tool.`,
-        }),
-        is_error: true,
-      });
     }
 
     for (let i = this._capabilities.length - 1; i >= 0; i -= 1) {
@@ -443,6 +770,7 @@ export class CapabilityBus {
     messages: Message[],
     response: ModelResponse,
   ): Promise<StopGateDecision> {
+    let lastGoalStatus: string | null = null;
     for (const cap of this._capabilities) {
       const decision = await this.runWithTimeout({
         cap,
@@ -454,7 +782,10 @@ export class CapabilityBus {
       if (decision.action !== "allow") {
         return decision;
       }
+      if (decision.goal_status !== null) {
+        lastGoalStatus = decision.goal_status;
+      }
     }
-    return createStopGateDecision({ action: "allow" });
+    return createStopGateDecision({ action: "allow", goal_status: lastGoalStatus });
   }
 }

@@ -1,0 +1,169 @@
+# MeowVoice Kubernetes Manifest (Realtime Voice / WebRTC / SIP / SSE / WS Gateway :8030)
+# Required Kubernetes Secret `meowvoice-secrets` keys:
+#   MEOWVOICE_BEARER_HMAC_SECRET (>=32B, distinct from HITL secret)
+#   MEOWVOICE_HITL_HMAC_SECRET (>=32B, distinct from Bearer secret)
+#   MEOWVOICE_AUTH_BEARER_TOKEN (>=24B), MEOWVOICE_ADMIN_BEARER_TOKEN (>=24B)
+#   MEOWVOICE_TWILIO_AUTH_TOKEN (>=16B), MEOWVOICE_PLIVO_AUTH_TOKEN (>=16B)
+#   MEOW_METRICS_BEARER_TOKEN
+#   Optional: MEOWVOICE_REDIS_URL, MEOWVOICE_TELNYX_PUBLIC_KEY_HEX,
+#             MEOWWIKI_JWT_SECRET, MEOWRAG_JWT_SECRET, MEOWGATE_HMAC_SECRET, MEOWFLOW_HMAC_SECRET
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowvoice
+  labels:
+    app: meowvoice
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowvoice
+  template:
+    metadata:
+      labels:
+        app: meowvoice
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: meowvoice
+          image: meowai/meowvoice:0.1.0
+          ports:
+            - name: http
+              containerPort: 8030
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: meowvoice-secrets
+          env:
+            - name: MEOWVOICE_ENVIRONMENT
+              value: "production"
+            - name: MEOWVOICE_PROFILE
+              value: "production"
+            - name: MEOWVOICE_HOST
+              value: "0.0.0.0"
+            - name: MEOWVOICE_PORT
+              value: "8030"
+            - name: MEOWVOICE_ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,::1,meowvoice,meowvoice.internal,meowvoice.default.svc.cluster.local,host.docker.internal"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8030
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8030
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "1Gi"
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meowvoice
+  labels:
+    app: meowvoice
+spec:
+  type: ClusterIP
+  selector:
+    app: meowvoice
+  ports:
+    - name: http
+      port: 8030
+      targetPort: 8030
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meowvoice-zero-trust-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: meowvoice
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["meowconsole", "ingress-gateway", "telephony-edge"]
+      ports:
+        - protocol: TCP
+          port: 8030
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: meowvoice-infra
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["meowrag-api", "meowwiki", "meowgate", "meowflow", "meowharness"]
+      ports:
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8020
+        - protocol: TCP
+          port: 8095
+        - protocol: TCP
+          port: 8010
+        - protocol: TCP
+          port: 8090
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

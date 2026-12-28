@@ -13,6 +13,52 @@ import { AudioCodec, AudioFormat } from "../models.js";
 
 export const MAX_SDP_BYTES = 1024 * 1024;
 
+export type TransportClientType = "browser" | "mobile" | "server" | "sip_pstn";
+
+export interface TransportRouteDecision {
+  readonly protocol: "webrtc" | "websocket";
+  readonly client_type: TransportClientType;
+  readonly builtin_aec_enabled: boolean;
+  readonly tcp_hol_blocking_risk: boolean;
+  readonly reason: string;
+}
+
+/**
+ * Enforce WebRTC (UDP/SRTP + browser AEC/PLC) vs WebSocket (TCP) transport selection redline.
+ */
+export function evaluateTransportRoute(input: {
+  client_type: TransportClientType;
+  supports_webrtc?: boolean;
+}): TransportRouteDecision {
+  const supportsWebRtc = input.supports_webrtc ?? true;
+  if (input.client_type === "browser" || input.client_type === "mobile") {
+    if (supportsWebRtc) {
+      return Object.freeze({
+        protocol: "webrtc",
+        client_type: input.client_type,
+        builtin_aec_enabled: true,
+        tcp_hol_blocking_risk: false,
+        reason: "Browser/mobile direct media uses WebRTC (UDP/SRTP + PLC/FEC + hardware AEC).",
+      });
+    }
+    return Object.freeze({
+      protocol: "websocket",
+      client_type: input.client_type,
+      builtin_aec_enabled: false,
+      tcp_hol_blocking_risk: true,
+      reason:
+        "WebRTC unavailable on browser/mobile; degraded to WebSocket with TCP HOL blocking risk.",
+    });
+  }
+  return Object.freeze({
+    protocol: "websocket",
+    client_type: input.client_type,
+    builtin_aec_enabled: false,
+    tcp_hol_blocking_risk: false,
+    reason: "Server-to-server / SIP-PSTN backhaul uses dedicated WebSocket transport.",
+  });
+}
+
 export class WebRtcSignalingError extends Error {
   public constructor(message: string) {
     super(message);
@@ -73,16 +119,44 @@ export class WebRtcSidebandGateway {
     "client.playback_cursor",
     "client.barge_in_hint",
     "client.video_frame_meta",
+    "client.transport_stats",
+    "client.avatar_degraded",
+    "client.avatar_recovered",
+    "client.aec_status",
+    "client.audio_device_changed",
+    "client.vad_provisional_transcript",
+    "client.interim_transcript",
     "client.ping",
   ]);
 
   public readonly stun_url: string;
+  public readonly ice_servers: Array<Record<string, string>>;
   private readonly _active_calls = new Map<string, WebRtcOfferResult>();
   private readonly _max_active_calls: number;
 
-  public constructor(stunUrl = "stun:stun.l.google.com:19302", maxActiveCalls = 2_048) {
-    this.stun_url = stunUrl;
-    this._max_active_calls = Math.max(16, maxActiveCalls);
+  public constructor(
+    stunUrlOrOptions:
+      | string
+      | {
+          stun_url?: string;
+          ice_servers?: ReadonlyArray<Record<string, string>>;
+          max_active_calls?: number;
+        } = "stun:stun.l.google.com:19302",
+    maxActiveCalls = 2_048,
+  ) {
+    if (typeof stunUrlOrOptions === "string") {
+      this.stun_url = stunUrlOrOptions;
+      this.ice_servers = [{ urls: stunUrlOrOptions }];
+      this._max_active_calls = Math.max(16, maxActiveCalls);
+    } else {
+      const stunUrl = stunUrlOrOptions.stun_url ?? "stun:stun.l.google.com:19302";
+      this.stun_url = stunUrl;
+      this.ice_servers =
+        stunUrlOrOptions.ice_servers && stunUrlOrOptions.ice_servers.length > 0
+          ? stunUrlOrOptions.ice_servers.map((entry) => ({ ...entry }))
+          : [{ urls: stunUrl }];
+      this._max_active_calls = Math.max(16, stunUrlOrOptions.max_active_calls ?? maxActiveCalls);
+    }
   }
 
   /** Validate browser SDP offer and synthesize isolated Answer + sideband metadata. */
@@ -141,7 +215,7 @@ export class WebRtcSidebandGateway {
       call_id: callId,
       answer_sdp: answerSdp,
       data_channel_label: "meowvoice-control-v1",
-      ice_servers: [{ urls: this.stun_url }],
+      ice_servers: this.ice_servers.map((entry) => ({ ...entry })),
       negotiated_format: fmt,
       client_ephemeral_token: `mv_rtc_${crypto.randomBytes(18).toString("base64url")}`,
       sideband_isolated: true,

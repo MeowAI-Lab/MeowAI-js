@@ -87,12 +87,30 @@ export class S3BlobSpillStore implements BlobSpillStore {
     return `s3://${this.bucket}/${objKey}`;
   }
 
-  public async getSpill(spillUri: string): Promise<string | null> {
-    const expectedPrefix = `s3://${this.bucket}/`;
+  public async getSpill(
+    spillUri: string,
+    options: { expectedTenantPrefix?: string | null } = {},
+  ): Promise<string | null> {
+    const expectedPrefix = this.prefix
+      ? `s3://${this.bucket}/${this.prefix}/`
+      : `s3://${this.bucket}/`;
     if (!spillUri.startsWith(expectedPrefix)) {
       return null;
     }
-    const objKey = spillUri.slice(expectedPrefix.length);
+    const rawKey = spillUri.slice(expectedPrefix.length);
+    if (rawKey.includes("/") || rawKey.includes("\\")) {
+      throw new IngestionSecurityError(
+        `Invalid spillKey segment '${rawKey}': nested path traversal is forbidden.`,
+      );
+    }
+    const safeKey = assertSafeSegment("spillKey", rawKey);
+    if (options.expectedTenantPrefix) {
+      const safeTenant = assertSafeSegment("tenantId", options.expectedTenantPrefix);
+      if (safeKey !== safeTenant && !safeKey.startsWith(`${safeTenant}_`) && !safeKey.startsWith(`${safeTenant}-`) && !safeKey.startsWith(`${safeTenant}.`)) {
+        return null;
+      }
+    }
+    const objKey = this.prefix ? `${this.prefix}/${safeKey}` : safeKey;
     const res = await this.client.getObject({ Bucket: this.bucket, Key: objKey });
     if (!res) return null;
     const expiresRaw = res.Metadata?.["expires_at"];

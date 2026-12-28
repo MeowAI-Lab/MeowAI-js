@@ -4,11 +4,13 @@
 
 import {
   BidirectionalFallbackPolicy,
+  DEFAULT_MODEL_PRICING,
   LoopDetector,
   Rational,
   ThreeStateCircuitBreaker,
   cleanOptionsForFallback,
   hasUnterminatedJsonString,
+  safeJsonParseAndRepair,
   validatePinnedModelId,
 } from "@meowai/core";
 
@@ -262,7 +264,18 @@ export class ModelPricingRegistry {
       cacheWritePerM: Rational.of(3, 20),
     });
 
+    const coreEntries: Record<string, ModelPrice> = {};
+    for (const [mName, corePrice] of Object.entries(DEFAULT_MODEL_PRICING)) {
+      coreEntries[mName] = new ModelPrice({
+        inputPerM: corePrice.input_per_1m,
+        outputPerM: corePrice.output_per_1m,
+        cacheReadPerM: corePrice.cache_read_per_1m,
+        cacheWritePerM: corePrice.cache_write_per_1m,
+      });
+    }
+
     const entries: Record<string, ModelPrice> = {
+      ...coreEntries,
       // Synthetic Harness aliases
       "frontier-default": frontier,
       "plan-reasoner": frontier,
@@ -505,10 +518,22 @@ export class PerRunBudgetController {
   public async settle(
     res: BudgetReservation,
     usage: UsageMetrics,
-    options: { actualModel?: string | null } = {},
+    options: { actualModel?: string | null; incrementStep?: boolean } = {},
   ): Promise<Rational> {
-    const modelToBill = options.actualModel || res.model;
-    const actual = this.pricing.get(modelToBill).calculateCost(usage);
+    const reqCost = this.pricing.get(res.model).calculateCost(usage);
+    let actual = reqCost;
+    if (options.actualModel && options.actualModel !== res.model) {
+      try {
+        const billedCost = this.pricing.get(options.actualModel).calculateCost(usage);
+        if (billedCost.gt(actual)) {
+          actual = billedCost;
+        }
+      } catch (err) {
+        if (!(err instanceof UnpricedModelError)) {
+          throw err;
+        }
+      }
+    }
     return await this.mutex.runExclusive(() => {
       if (res.settled || res.locked_on_failure) {
         return actual;
@@ -519,7 +544,9 @@ export class PerRunBudgetController {
         this.spent.set(key, (this.spent.get(key) ?? Rational.ZERO).add(actual));
       }
       res.settled = true;
-      this.steps_used += 1;
+      if (options.incrementStep !== false) {
+        this.steps_used += 1;
+      }
       this.tokens_used += usage.total_tokens;
       this.settled_usd = this.settled_usd.add(actual);
       return actual;
@@ -527,11 +554,27 @@ export class PerRunBudgetController {
   }
 
   /**
-   * Retain worst-case hold permanently on failure/timeout.
+   * Release an unsettled reservation hold (e.g., before switching models on 5xx).
+   */
+  public async release(res: BudgetReservation): Promise<void> {
+    await this.mutex.runExclusive(() => {
+      if (res.settled || res.locked_on_failure) {
+        return;
+      }
+      for (const key of Object.values(res.window_keys)) {
+        const curHeld = (this.held.get(key) ?? Rational.ZERO).sub(res.reserved_usd);
+        this.held.set(key, curHeld.lt(Rational.ZERO) ? Rational.ZERO : curHeld);
+      }
+      res.settled = true;
+    });
+  }
+
+  /**
+   * Retain worst-case hold permanently on failure/timeout (idempotent against double-lock).
    */
   public async blockFailClosed(res: BudgetReservation, reason: string): Promise<void> {
     await this.mutex.runExclusive(() => {
-      if (!res.settled) {
+      if (!res.settled && !res.locked_on_failure) {
         res.locked_on_failure = true;
         this.locked_hold_usd = this.locked_hold_usd.add(res.reserved_usd);
       }
@@ -622,21 +665,13 @@ export function hasUnterminatedString(text: string): boolean {
   return hasUnterminatedJsonString(text);
 }
 
-export function safeJsonRepair(text: string): Record<string, unknown> {
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "");
-  if (hasUnterminatedString(cleaned)) {
-    throw new Error("Refusing repair on truncated JSON with unterminated string literal");
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    const fixed = cleaned.replace(/(?<!\\)\\(?!["\\/bfnrtu])/g, "\\\\");
-    parsed = JSON.parse(fixed);
-  }
+export function safeJsonRepair(
+  text: string,
+  options: { allowSingleQuotedLiteralFallback?: boolean } = {},
+): Record<string, unknown> {
+  const [parsed] = safeJsonParseAndRepair(text, {
+    allowSingleQuotedLiteralFallback: options.allowSingleQuotedLiteralFallback ?? false,
+  });
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Expected JSON object");
   }
@@ -906,19 +941,20 @@ export class GatewayResilienceEngine {
         return priorUsage ? mergeResponseUsage(resp, priorUsage) : resp;
       }
       if (resp.stop_reason === StopReason.MAX_TOKENS) {
-        if (!escalatedMax) {
+        if (!escalatedMax && curMax < 16_384) {
           escalatedMax = true;
           priorUsage = priorUsage ? mergeUsageOnly(priorUsage, resp.usage) : resp.usage;
-          await options.onIntermediateUsage?.(curModel, resp.usage);
+          await options.onIntermediateUsage?.(resp.model || curModel, resp.usage);
           curMax = Math.min(curMax * 2, 16_384);
           await options.onTokenEscalation?.(curModel, curMax);
           continue;
         }
+        escalatedMax = true;
         if (continuationTurns < this.max_continuation_turns) {
           continuationTurns += 1;
           accumulatedContent = `${accumulatedContent}${resp.message.content}`;
           priorUsage = priorUsage ? mergeUsageOnly(priorUsage, resp.usage) : resp.usage;
-          await options.onIntermediateUsage?.(curModel, resp.usage);
+          await options.onIntermediateUsage?.(resp.model || curModel, resp.usage);
           curMsgs = [
             ...curMsgs,
             resp.message,

@@ -39,9 +39,9 @@ describe("S5 Security Gatekeeper, Egress Strip & Debiased Cheap Judge", () => {
   it("enforces egress metadata strip, 8-encoding stream scrub, fail-closed PII & blind gatekeeper", async () => {
     // 1. JPEG EXIF GPS + PDF /Author /Annots stripped; DICOM blocked fail-closed!
     const jpeg = Buffer.concat([
-      Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x14]),
+      Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x15]),
       Buffer.from("Exif\0\0GPS:12.3,45.6", "latin1"),
-      Buffer.from([0xff, 0xda, 0x01, 0x02, 0xff, 0xd9]),
+      Buffer.from([0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xff, 0xd9]),
     ]);
     const [cleanJpg, nJpg] = stripEgressFileMetadata({ mimeType: "image/jpeg", raw: jpeg });
     expect(nJpg).toBe(1);

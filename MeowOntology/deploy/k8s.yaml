@@ -1,0 +1,95 @@
+# MeowOntology Kubernetes Manifest
+# Required Kubernetes Secret `meowontology-secrets` keys:
+#   MEOWONTOLOGY_JWT_SECRET (>=32B), MEOW_HMAC_SECRET (>=32B), MEOW_METRICS_BEARER_TOKEN (>=16B)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowontology
+  labels:
+    app: meowontology
+spec:
+  # Single replica when backed by local SQLite WAL (`/data/meowontology.db`).
+  # Attach a ReadWriteOnce PVC for durability; do not scale >1 on ephemeral emptyDir SQLite.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meowontology
+  template:
+    metadata:
+      labels:
+        app: meowontology
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: meowontology
+          image: meowai/meowontology:0.1.0
+          ports:
+            - containerPort: 8050
+          envFrom:
+            - secretRef:
+                name: meowontology-secrets
+          env:
+            - name: MEOWONTOLOGY_ENVIRONMENT
+              value: "production"
+            - name: MEOWONTOLOGY_SQLITE_PATH
+              value: /data/meowontology.db
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8050
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8050
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: meowontology-data-pvc
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meowontology
+  labels:
+    app: meowontology
+spec:
+  selector:
+    app: meowontology
+  ports:
+    - name: http
+      port: 8050
+      targetPort: 8050

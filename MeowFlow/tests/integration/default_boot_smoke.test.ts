@@ -6,7 +6,8 @@ import { MeowBaseSettings } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
 import { parseServeArgs } from "../../src/cli.js";
-import { FlowSettings, createApp } from "../../src/index.js";
+import { FlowSettings } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("Default boot smoke test", () => {
   it("boots cleanly with default settings, health/readyz, Docker host header, real workflow run, and CLI args", async () => {

@@ -264,7 +264,7 @@ describe("W1 Wiki storage, YAML/path guards & Obsidian Vault", () => {
       const ctx = new RequestContext({
         tenant_id: DEFAULT_TENANT_ID,
         user_id: "steward_01",
-        acl_roles: ["public", "engineer"],
+        acl_roles: ["public", "engineer", "admin"],
       });
 
       await store.putRawSource(

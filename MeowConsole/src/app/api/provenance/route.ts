@@ -28,6 +28,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     res = NextResponse.json({
       conflicts: runtimeSvc.listConflicts(principal.tenantId, principal),
       memories: runtimeSvc.listMemories(principal.tenantId, principal),
+      spills: runtimeSvc.listSpillBlobs(principal.tenantId, principal),
     });
   }
   if (newlyIssuedCookie) {
@@ -53,7 +54,12 @@ const ActionSchema = z.discriminatedUnion("action", [
     memoryId: z.string(),
   }),
   z.object({
+    action: z.literal("forget_spill"),
+    spillUri: z.string().min(1).max(512),
+  }),
+  z.object({
     action: z.literal("forget_all_memories"),
+    includeSpills: z.boolean().optional(),
   }),
 ]);
 
@@ -93,5 +99,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (data.action === "forget_memory") {
     return NextResponse.json(runtimeSvc.forgetMemory(principal.tenantId, data.memoryId, principal));
   }
-  return NextResponse.json(runtimeSvc.forgetAllMemories(principal.tenantId, principal));
+  if (data.action === "forget_spill") {
+    return NextResponse.json(runtimeSvc.forgetSpillBlob(principal.tenantId, data.spillUri, principal));
+  }
+  return NextResponse.json(
+    runtimeSvc.forgetAllMemories(principal.tenantId, principal, {
+      includeSpills: data.includeSpills,
+    }),
+  );
 }

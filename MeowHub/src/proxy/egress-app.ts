@@ -6,6 +6,7 @@ import {
   installStandardHttpGovernance,
   isDevEnvironment,
   pinnedFetch,
+  registerStreamingBodyLimitHook,
   resolveAllowedHosts,
   resolveStrictEnvironment,
   timingSafeEqualStr,
@@ -13,6 +14,7 @@ import {
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
 
+import { GracefulShutdownCoordinator, ServiceDrainingError } from "../lifecycle.js";
 import { VERSION } from "../version.js";
 import { CredentialBrokerError, ZeroCredentialBroker } from "./credential-broker.js";
 import { EightEncodingStreamRedactor, scrubUrlsForLogs } from "./dlp-redactor.js";
@@ -118,6 +120,7 @@ const RegisterBindingRequestSchema = z.object({
 
 const RegisterTunnelTokenSchema = z.object({
   token: z.string().min(8),
+  allowed_binding_ids: z.array(z.string().min(1)).optional(),
 });
 
 const ForwardEgressRequestSchema = z.object({
@@ -150,7 +153,8 @@ export interface EgressProxyApp extends FastifyInstance {
   broker: ZeroCredentialBroker;
   dlp: EightEncodingStreamRedactor;
   liveForward: boolean;
-  registerTunnelToken(token: string): void;
+  shutdown: GracefulShutdownCoordinator;
+  registerTunnelToken(token: string, allowedBindingIds?: readonly string[] | null): void;
   revokeTunnelToken(token: string): void;
 }
 
@@ -169,7 +173,9 @@ export interface CreateEgressProxyAppOptions {
   max_response_bytes?: number;
   max_bindings?: number;
   max_body_bytes?: number;
+  max_request_body_bytes?: number;
   production_mode?: boolean;
+  shutdown?: GracefulShutdownCoordinator | null;
 }
 
 export async function defaultLiveFetcher(input: {
@@ -255,32 +261,49 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
   ).trim();
 
   const MAX_TUNNEL_TOKENS = 4096;
-  const tunnelTokens = new Set<string>();
-  const addTunnelTokenBounded = (tok: string): void => {
+  const tunnelTokens = new Map<string, ReadonlySet<string> | null>();
+  const addTunnelTokenBounded = (
+    tok: string,
+    allowedBindingIds?: readonly string[] | null,
+  ): void => {
     const cleaned = tok.trim();
     if (!cleaned) return;
-    if (tunnelTokens.has(cleaned)) return;
+    const scope =
+      allowedBindingIds && allowedBindingIds.length > 0 ? new Set(allowedBindingIds) : null;
+    if (tunnelTokens.has(cleaned)) {
+      tunnelTokens.set(cleaned, scope);
+      return;
+    }
     while (tunnelTokens.size >= MAX_TUNNEL_TOKENS) {
-      const oldest = tunnelTokens.values().next().value;
+      const oldest = tunnelTokens.keys().next().value;
       if (oldest === undefined) break;
       tunnelTokens.delete(oldest);
     }
-    tunnelTokens.add(cleaned);
+    tunnelTokens.set(cleaned, scope);
   };
   for (const tok of options.tunnel_tokens ?? []) {
     addTunnelTokenBounded(tok);
   }
   const tunnelValidator = options.tunnel_token_validator ?? null;
+  const shutdownCoord = options.shutdown ?? new GracefulShutdownCoordinator();
+  const requestAllowedBindings = new WeakMap<FastifyRequest, ReadonlySet<string> | null>();
 
   const isValidControlToken = (candidate: string): boolean =>
     Boolean(controlToken) && Boolean(candidate) && timingSafeEqualStr(candidate, controlToken);
 
-  const isValidTunnelToken = (candidate: string): boolean => {
-    if (!candidate) return false;
-    for (const allowed of tunnelTokens) {
-      if (timingSafeEqualStr(candidate, allowed)) return true;
+  const resolveTunnelScope = (
+    candidate: string,
+  ): { valid: boolean; allowedBindings: ReadonlySet<string> | null } => {
+    if (!candidate) return { valid: false, allowedBindings: null };
+    for (const [allowed, scope] of tunnelTokens.entries()) {
+      if (timingSafeEqualStr(candidate, allowed)) {
+        return { valid: true, allowedBindings: scope };
+      }
     }
-    return tunnelValidator ? tunnelValidator(candidate) : false;
+    if (tunnelValidator && tunnelValidator(candidate)) {
+      return { valid: true, allowedBindings: null };
+    }
+    return { valid: false, allowedBindings: null };
   };
 
   const extractBearer = (request: FastifyRequest): string | null => {
@@ -319,11 +342,23 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
       reply.code(401).send({ detail: "PROXY_FORWARD_AUTH_REQUIRED" });
       return reply;
     }
-    if (bearer !== null && (isValidControlToken(bearer) || isValidTunnelToken(bearer))) {
+    if (bearer !== null && isValidControlToken(bearer)) {
+      requestAllowedBindings.set(request, null);
       return;
     }
-    if (tunnelHdr !== null && isValidTunnelToken(tunnelHdr)) {
-      return;
+    if (bearer !== null) {
+      const scopeRes = resolveTunnelScope(bearer);
+      if (scopeRes.valid) {
+        requestAllowedBindings.set(request, scopeRes.allowedBindings);
+        return;
+      }
+    }
+    if (tunnelHdr !== null) {
+      const scopeRes = resolveTunnelScope(tunnelHdr);
+      if (scopeRes.valid) {
+        requestAllowedBindings.set(request, scopeRes.allowedBindings);
+        return;
+      }
     }
     reply.code(403).send({ detail: "INVALID_PROXY_FORWARD_TOKEN" });
     return reply;
@@ -339,11 +374,23 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
   app.decorate("broker", credBroker);
   app.decorate("dlp", dlp);
   app.decorate("liveForward", useLiveHttp);
-  app.decorate("registerTunnelToken", (token: string) => {
-    addTunnelTokenBounded(token);
-  });
+  app.decorate("shutdown", shutdownCoord);
+  app.decorate(
+    "registerTunnelToken",
+    (token: string, allowedBindingIds?: readonly string[] | null) => {
+      addTunnelTokenBounded(token, allowedBindingIds);
+    },
+  );
   app.decorate("revokeTunnelToken", (token: string) => {
     tunnelTokens.delete(token.trim());
+  });
+
+  app.addHook("onClose", async () => {
+    await shutdownCoord.drainAndFlush({ reason: "proxy_on_close" });
+  });
+
+  registerStreamingBodyLimitHook(app, {
+    maxBodyBytes: options.max_request_body_bytes ?? options.max_body_bytes ?? 16 * 1024 * 1024,
   });
 
   // Fail-closed Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
@@ -351,7 +398,7 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     const pathOnly = (request.url ?? "").split("?", 1)[0];
     if (
       (request.method === "GET" || request.method === "HEAD") &&
-      (pathOnly === "/healthz" || pathOnly === "/readyz")
+      (pathOnly === "/health" || pathOnly === "/healthz" || pathOnly === "/readyz")
     ) {
       return undefined;
     }
@@ -376,15 +423,42 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     version: VERSION,
     allow_redirects: false,
     live_forward: useLiveHttp,
+    draining: shutdownCoord.isDraining,
     allowed_domains_count: guard.allowedDomains.size,
   }));
 
-  app.get("/readyz", async () => ({
-    status: "ready",
-    ready: true,
-    service: "meowhub-egress-proxy",
-    version: VERSION,
-  }));
+  app.get("/readyz", async (_request, reply) => {
+    const ready = !shutdownCoord.isDraining;
+    const payload = {
+      status: ready ? "ready" : "draining",
+      ready,
+      service: "meowhub-egress-proxy",
+      version: VERSION,
+      inflight: shutdownCoord.totalInflight,
+    };
+    if (!ready) {
+      return reply.code(503).send(payload);
+    }
+    return payload;
+  });
+
+  app.get<{ Querystring: { check?: string } }>("/health", async (request, reply) => {
+    const ready = !shutdownCoord.isDraining;
+    const payload = {
+      status: ready ? "ok" : "draining",
+      liveness: "ok",
+      readiness: ready ? "ready" : "draining",
+      ready,
+      service: "meowhub-egress-proxy",
+      version: VERSION,
+      live_forward: useLiveHttp,
+      inflight: shutdownCoord.totalInflight,
+    };
+    if (request.query.check === "readiness" && !ready) {
+      return reply.code(503).send(payload);
+    }
+    return payload;
+  });
 
   app.post(
     "/proxy/bindings",
@@ -454,7 +528,7 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
       }
-      app.registerTunnelToken(parsed.data.token);
+      app.registerTunnelToken(parsed.data.token, parsed.data.allowed_binding_ids ?? null);
       return { ok: true, registered: true };
     },
   );
@@ -485,6 +559,9 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
     "/proxy/forward",
     { preHandler: [requireForwardAuth] },
     async (request, reply) => {
+      if (shutdownCoord.isDraining) {
+        return reply.code(503).send({ detail: "SERVICE_DRAINING" });
+      }
       const parsed = ForwardEgressRequestSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
@@ -497,89 +574,127 @@ export function createEgressProxyApp(options: CreateEgressProxyAppOptions = {}):
         });
       }
 
-      let pinned: PinnedDialTarget;
-      let transformed;
-      let rawQuery = "";
-      try {
-        pinned = await guard.validateAndPinAsync(req.url, {
-          hostHeader: req.headers["Host"] ?? req.headers["host"] ?? null,
-          allowHttpPlain: false,
-        });
-        try {
-          rawQuery = new URL(req.url).search.replace(/^\?/, "");
-        } catch {
-          rawQuery = "";
+      const allowedBindings = requestAllowedBindings.get(request) ?? null;
+
+      // Case-insensitive Host header extraction & duplicate Host header rejection (anti-SSRF bypass)
+      const hostEntries: Array<[string, string]> = [];
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k.toLowerCase() === "host") {
+          hostEntries.push([k, v]);
         }
-        transformed = credBroker.transformOutboundRequest({
-          method: req.method,
-          host: pinned.hostname,
-          path: pinned.path,
-          query: rawQuery,
-          port: pinned.port,
-          headers: req.headers,
-          body: Buffer.from(req.body_text, "utf8"),
+      }
+      if (hostEntries.length > 1) {
+        return reply.code(403).send({ detail: "DUPLICATE_HOST_HEADER_FORBIDDEN" });
+      }
+      const normalizedHostHeader = hostEntries.length === 1 ? hostEntries[0]![1].trim() : null;
+
+      let pinned!: PinnedDialTarget;
+      let transformed!: ReturnType<ZeroCredentialBroker["transformOutboundRequest"]>;
+      let rawQuery = "";
+      let statusCode = 200;
+      let upstreamForwarded = false;
+      const safeRespHeaders: Record<string, string> = {};
+      let rawResponse = "";
+
+      try {
+        const earlyReply = await shutdownCoord.trackTurn(async () => {
+          pinned = await guard.validateAndPinAsync(req.url, {
+            hostHeader: normalizedHostHeader,
+            allowHttpPlain: false,
+          });
+          try {
+            rawQuery = new URL(req.url).search.replace(/^\?/, "");
+          } catch {
+            rawQuery = "";
+          }
+          const sanitizedHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (k.toLowerCase() === "host") {
+              sanitizedHeaders["Host"] = pinned.hostname;
+            } else {
+              sanitizedHeaders[k] = v;
+            }
+          }
+          transformed = credBroker.transformOutboundRequest({
+            method: req.method,
+            host: pinned.hostname,
+            path: pinned.path,
+            query: rawQuery,
+            port: pinned.port,
+            headers: sanitizedHeaders,
+            body: Buffer.from(req.body_text, "utf8"),
+            allowed_binding_ids: allowedBindings,
+          });
+
+          if (req.simulate_upstream_response != null) {
+            rawResponse = req.simulate_upstream_response;
+            return null;
+          }
+          if (useLiveHttp) {
+            const outboundHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(transformed.headers)) {
+              const lk = k.toLowerCase();
+              if (lk !== "accept-encoding" && lk !== "host") {
+                outboundHeaders[k] = v;
+              }
+            }
+            outboundHeaders["Host"] = pinned.hostname;
+            outboundHeaders["Accept-Encoding"] = pinned.safe_accept_encoding;
+            let upstreamResp: EgressUpstreamResponse;
+            try {
+              upstreamResp = await fetcher({
+                method: transformed.method,
+                url: req.url,
+                headers: outboundHeaders,
+                body: transformed.body,
+                timeout_ms: req.timeout_seconds * 1000,
+                pinned,
+                max_response_bytes: maxResponseBytes,
+              });
+            } catch (err) {
+              if (err instanceof EgressResponseTooLargeError) {
+                return { code: 502, detail: err.message };
+              }
+              const name = err instanceof Error ? err.name : "Error";
+              return { code: 502, detail: `UPSTREAM_EGRESS_ERROR: ${name}` };
+            }
+            if (upstreamResp.status >= 300 && upstreamResp.status < 400) {
+              return {
+                code: 403,
+                detail: `UPSTREAM_REDIRECT_BLOCKED_FAIL_CLOSED:${upstreamResp.status}`,
+              };
+            }
+            if (Buffer.byteLength(upstreamResp.text, "utf8") > maxResponseBytes) {
+              return {
+                code: 502,
+                detail: `UPSTREAM_RESPONSE_EXCEEDS_LIMIT:${maxResponseBytes}`,
+              };
+            }
+            statusCode = upstreamResp.status;
+            rawResponse = upstreamResp.text;
+            upstreamForwarded = true;
+            for (const [hk, hv] of Object.entries(upstreamResp.headers)) {
+              if (!SCRUBBED_RESP_HEADERS.has(hk.toLowerCase())) {
+                const [scrubbedHv] = dlp.redactText(hv);
+                safeRespHeaders[hk] = scrubbedHv;
+              }
+            }
+            return null;
+          }
+          rawResponse = `OK upstream=${pinned.hostname}(${pinned.pinned_ip}) path=${transformed.path}`;
+          return null;
         });
+        if (earlyReply) {
+          return reply.code(earlyReply.code).send({ detail: earlyReply.detail });
+        }
       } catch (err) {
+        if (err instanceof ServiceDrainingError) {
+          return reply.code(503).send({ detail: err.message });
+        }
         if (err instanceof SsrfBlockedError || err instanceof CredentialBrokerError) {
           return reply.code(403).send({ detail: err.message });
         }
         throw err;
-      }
-
-      let statusCode = 200;
-      let upstreamForwarded = false;
-      const safeRespHeaders: Record<string, string> = {};
-      let rawResponse: string;
-
-      if (req.simulate_upstream_response != null) {
-        rawResponse = req.simulate_upstream_response;
-      } else if (useLiveHttp) {
-        const outboundHeaders: Record<string, string> = {};
-        for (const [k, v] of Object.entries(transformed.headers)) {
-          if (k.toLowerCase() !== "accept-encoding") {
-            outboundHeaders[k] = v;
-          }
-        }
-        outboundHeaders["Accept-Encoding"] = pinned.safe_accept_encoding;
-        let upstreamResp: EgressUpstreamResponse;
-        try {
-          upstreamResp = await fetcher({
-            method: transformed.method,
-            url: req.url,
-            headers: outboundHeaders,
-            body: transformed.body,
-            timeout_ms: req.timeout_seconds * 1000,
-            pinned,
-            max_response_bytes: maxResponseBytes,
-          });
-        } catch (err) {
-          if (err instanceof EgressResponseTooLargeError) {
-            return reply.code(502).send({ detail: err.message });
-          }
-          const name = err instanceof Error ? err.name : "Error";
-          return reply.code(502).send({ detail: `UPSTREAM_EGRESS_ERROR: ${name}` });
-        }
-        if (upstreamResp.status >= 300 && upstreamResp.status < 400) {
-          return reply.code(403).send({
-            detail: `UPSTREAM_REDIRECT_BLOCKED_FAIL_CLOSED:${upstreamResp.status}`,
-          });
-        }
-        if (Buffer.byteLength(upstreamResp.text, "utf8") > maxResponseBytes) {
-          return reply.code(502).send({
-            detail: `UPSTREAM_RESPONSE_EXCEEDS_LIMIT:${maxResponseBytes}`,
-          });
-        }
-        statusCode = upstreamResp.status;
-        rawResponse = upstreamResp.text;
-        upstreamForwarded = true;
-        for (const [hk, hv] of Object.entries(upstreamResp.headers)) {
-          if (!SCRUBBED_RESP_HEADERS.has(hk.toLowerCase())) {
-            const [scrubbedHv] = dlp.redactText(hv);
-            safeRespHeaders[hk] = scrubbedHv;
-          }
-        }
-      } else {
-        rawResponse = `OK upstream=${pinned.hostname}(${pinned.pinned_ip}) path=${transformed.path}`;
       }
 
       const [scrubbedResp, redactions] = dlp.redactText(rawResponse);

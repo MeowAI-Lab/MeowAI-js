@@ -205,13 +205,24 @@ describe("Phase D: Dual-Route Multimodal Image Ingestion & Tiered Image Library"
 
   it("supports TieredImageLibrary hot 0-VLM, cold lazy-VLM, ACL isolation, Route 2 searchByImage, and federated container wiring", async () => {
     const mediaStore = new InMemoryMediaAssetStore({ publicBaseUrl: "https://cdn.local/img" });
+    const topoPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const alarmPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
     const mockMmEmbedder: MultimodalEmbeddingProvider = {
       model_id: "mock-siglip",
       dimension: 3,
       embedText: async (texts) =>
         texts.map((t) => (t.includes("拓扑") ? [1, 0, 0] : [0, 1, 0])),
       embedImage: async (images) =>
-        images.map((buf) => (Buffer.from(buf).toString("utf8").includes("TOPO") ? [1, 0, 0] : [0, 1, 0])),
+        images.map((buf) => {
+          const b = Buffer.from(buf);
+          return b.equals(topoPng) || b.toString("utf8").includes("TOPO") ? [1, 0, 0] : [0, 1, 0];
+        }),
     };
 
     const lib = new TieredImageLibrary({
@@ -234,7 +245,7 @@ describe("Phase D: Dual-Route Multimodal Image Ingestion & Tiered Image Library"
     await lib.registerHotImage({
       ctx: ctxPublic,
       assetId: "official_topology.png",
-      data: Buffer.from("TOPO-PNG-BYTES"),
+      data: topoPng,
       mimeType: "image/png",
       caption: "官方网关拓扑架构图：GW-03 接入 200 节点。",
       keywords: ["拓扑", "架构图", "GW-03"],
@@ -243,7 +254,7 @@ describe("Phase D: Dual-Route Multimodal Image Ingestion & Tiered Image Library"
     await lib.registerLongTailImage({
       ctx: ctxAdmin,
       assetId: "field_alarm_photo.png",
-      data: Buffer.from("ALARM-PNG-BYTES"),
+      data: alarmPng,
       mimeType: "image/png",
       keywords: ["告警灯", "排障"],
       aclRoles: ["admin_only"],

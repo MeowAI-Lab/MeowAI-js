@@ -275,8 +275,15 @@ export class TeamFinOpsLedger {
     dedupToken?: string | null;
   }): [QuotaReservation, boolean, string | null] {
     const price = this.requirePricing(params.attribution.model_id);
+    let worstInputRate = price.input_per_1m;
+    if (price.cache_read_per_1m.gt(worstInputRate)) {
+      worstInputRate = price.cache_read_per_1m;
+    }
+    if (price.cache_write_per_1m.gt(worstInputRate)) {
+      worstInputRate = price.cache_write_per_1m;
+    }
     const worstCase = Rational.of(Math.max(0, params.estimatedInputTokens), 1_000_000)
-      .mul(price.input_per_1m)
+      .mul(worstInputRate)
       .add(Rational.of(Math.max(0, params.maxOutputTokens), 1_000_000).mul(price.output_per_1m));
 
     const pol = this.teamPolicies.get(

@@ -6,13 +6,25 @@ import { DatabaseSync } from "node:sqlite";
 
 import { buildCjkSearchTokens } from "@meowai/core";
 
-import { TerminalBusinessError } from "../../domain/errors.js";
+import { ModelRefusalError, TerminalBusinessError } from "../../domain/errors.js";
 import {
   type Principal,
   type RouteDecision,
   RouteTarget,
 } from "../../domain/models.js";
-import type { System1DecisionClient } from "../structured/system1-primitives.js";
+import { sniffMimeType } from "../ingress/document-gate.js";
+import { sanitizeIngressText } from "../ingress/sanitizer.js";
+import {
+  type CalibrationFeedbackStore,
+  type ReviewFeedbackItem,
+  TemperatureScaler,
+} from "../system1/calibration.js";
+import type { System1DecisionClient } from "../system1/primitives.js";
+import {
+  type EmbeddingFn,
+  type EncoderClassifierProtocol,
+  SemanticPrototypeRouter,
+} from "../system1/tiers.js";
 import type { RemoteMeowWikiProbeAdapter } from "./wiki-probe-adapter.js";
 
 function ftsTokenize(text: string): string {
@@ -133,8 +145,13 @@ export class SevenStagePreRouter {
   private readonly fts: Fts5StrongSignalIndex | null;
   private readonly wikiProbe: RemoteMeowWikiProbeAdapter | null;
   private readonly prototypes: Record<string, readonly string[]>;
+  private readonly semanticRouter: SemanticPrototypeRouter | null;
+  private readonly encoderClassifier: EncoderClassifierProtocol | null;
+  private readonly encoderScaler: TemperatureScaler;
   private readonly catMap: Record<string, RouteTarget>;
   public readonly decision_client: System1DecisionClient | null;
+  public readonly cascade_decision_client: System1DecisionClient | null;
+  public readonly feedback_store: CalibrationFeedbackStore | null;
   public readonly high_conf_threshold: number;
   public readonly low_conf_threshold: number;
   public readonly conflict_margin_threshold: number;
@@ -151,8 +168,13 @@ export class SevenStagePreRouter {
       ftsIndex?: Fts5StrongSignalIndex | null;
       wikiProbeAdapter?: RemoteMeowWikiProbeAdapter | null;
       prototypeLexicon?: Record<string, readonly string[]> | null;
+      embeddingFn?: EmbeddingFn | null;
+      encoderClassifier?: EncoderClassifierProtocol | null;
+      encoderScaler?: TemperatureScaler | null;
       categoryToTarget?: Record<string, RouteTarget> | null;
       decisionClient?: System1DecisionClient | null;
+      cascadeDecisionClient?: System1DecisionClient | null;
+      feedbackStore?: CalibrationFeedbackStore | null;
       highConfThreshold?: number;
       lowConfThreshold?: number;
       conflictMarginThreshold?: number;
@@ -162,11 +184,70 @@ export class SevenStagePreRouter {
     this.fts = options.ftsIndex ?? null;
     this.wikiProbe = options.wikiProbeAdapter ?? null;
     this.prototypes = { ...(options.prototypeLexicon ?? {}) };
-    this.catMap = { ...(options.categoryToTarget ?? {}) };
-    this.decision_client = options.decisionClient ?? null;
     this.high_conf_threshold = options.highConfThreshold ?? 0.7;
     this.low_conf_threshold = options.lowConfThreshold ?? 0.4;
     this.conflict_margin_threshold = options.conflictMarginThreshold ?? 0.15;
+    this.semanticRouter =
+      Object.keys(this.prototypes).length > 0
+        ? new SemanticPrototypeRouter(this.prototypes, {
+            embeddingFn: options.embeddingFn ?? null,
+            hitThreshold: 0.75,
+            conflictMargin: this.conflict_margin_threshold,
+          })
+        : null;
+    this.encoderClassifier = options.encoderClassifier ?? null;
+    this.encoderScaler = options.encoderScaler ?? new TemperatureScaler(1.0);
+    this.catMap = { ...(options.categoryToTarget ?? {}) };
+    this.decision_client = options.decisionClient ?? null;
+    this.cascade_decision_client = options.cascadeDecisionClient ?? null;
+    this.feedback_store = options.feedbackStore ?? null;
+  }
+
+  public static strictProductionThresholds(): readonly [number, number, number] {
+    return [0.9, 0.4, 0.15] as const;
+  }
+
+  public recordHumanOutcome(
+    caseId: string,
+    options: { goldLabel: string; shouldHaveEscalated?: boolean | null },
+  ): ReviewFeedbackItem {
+    if (this.feedback_store === null) {
+      throw new TerminalBusinessError(
+        "No CalibrationFeedbackStore configured on SevenStagePreRouter.",
+        { errorCode: "FEEDBACK_STORE_NOT_CONFIGURED" },
+      );
+    }
+    const [item, falseNonEsc, falseEsc] = this.feedback_store.recordHumanVerdict(caseId, options);
+    if (falseNonEsc) this.metrics.false_non_escalations += 1;
+    if (falseEsc) this.metrics.false_escalations += 1;
+    return item;
+  }
+
+  private maybeRecordFeedback(params: {
+    principal: Principal;
+    text: string;
+    predictedLabel: string;
+    predictedTarget: RouteTarget;
+    calibratedProbability: number;
+    marginTop2: number;
+    probabilities: Readonly<Record<string, number>>;
+    stageResolved: string;
+    reason: string;
+    escalated: boolean;
+  }): string | null {
+    if (this.feedback_store === null) return null;
+    return this.feedback_store.enqueueReview({
+      tenantId: params.principal.tenant_id,
+      text: params.text,
+      predictedLabel: params.predictedLabel,
+      predictedTarget: params.predictedTarget,
+      calibratedProbability: params.calibratedProbability,
+      marginTop2: params.marginTop2,
+      probabilities: params.probabilities,
+      stageResolved: params.stageResolved,
+      reason: params.reason,
+      escalated: params.escalated,
+    });
   }
 
   public close(): void {
@@ -177,12 +258,17 @@ export class SevenStagePreRouter {
     text: string;
     principal: Principal;
     mimeType?: string;
+    rawBytes?: Buffer | Uint8Array | null;
     allowedCategories?: readonly string[];
     traceparent?: string | null;
   }): Promise<RouteDecision> {
     this.metrics.total_routed += 1;
-    const stripped = options.text.trim();
-    const mimeType = ((options.mimeType ?? "text/plain").split(";")[0] ?? "").trim().toLowerCase();
+    // Stage-1 Hygiene: strip zero-width/BiDi/Tag chars & NFKC normalize so obfuscation cannot bypass L0/L1!
+    const stripped = sanitizeIngressText(options.text).trim();
+    const mimeType =
+      options.rawBytes !== undefined && options.rawBytes !== null
+        ? sniffMimeType(options.rawBytes, { declaredMime: options.mimeType ?? "text/plain" })
+        : ((options.mimeType ?? "text/plain").split(";")[0] ?? "").trim().toLowerCase();
 
     // Stage 0: Deterministic MIME & Regex Rule Pre-Router
     if (mimeType.startsWith("image/") || mimeType === "application/pdf") {
@@ -193,7 +279,7 @@ export class SevenStagePreRouter {
         category: "document_extraction",
         calibrated_confidence: 1.0,
         margin_top2: 1.0,
-        reason: `Routed directly to deterministic-first extraction pipeline for MIME '${options.mimeType ?? mimeType}'.`,
+        reason: `Routed directly to deterministic-first extraction pipeline for MIME '${mimeType}'.`,
         model_tier: "deterministic",
         effort: "none",
         direct_payload: null,
@@ -258,52 +344,159 @@ export class SevenStagePreRouter {
       }
     }
 
-    // Stage 2: Fast Lexical Prototype Classifier
-    const protoEntries = Object.entries(this.prototypes);
-    if (protoEntries.length > 0) {
-      const qToks = new Set(ftsTokenize(stripped).split(" ").filter(Boolean));
-      const lowerText = stripped.toLowerCase();
-      const scores: Array<[number, string]> = [];
-      for (const [cat, kws] of protoEntries) {
-        const matchedKws = kws.filter((kw) => lowerText.includes(kw.toLowerCase())).length;
-        const kwToks = new Set(ftsTokenize(kws.join(" ")).split(" ").filter(Boolean));
-        let overlap = 0;
-        for (const t of qToks) {
-          if (kwToks.has(t)) overlap += 1;
-        }
-        if (overlap > 0 || matchedKws > 0) {
-          const cosSc = overlap / Math.sqrt(Math.max(1, qToks.size) * Math.max(1, kwToks.size));
-          const kwSc = matchedKws >= 2 ? Math.min(0.95, 0.55 + 0.15 * matchedKws) : 0.0;
-          const sc = Number(Math.min(0.99, Math.max(cosSc * 1.4, kwSc)).toFixed(4));
-          scores.push([sc, cat]);
-        }
+    // Stage 2a: Tier-1 Fast Dense Embedding / Lexical Prototype Router (0 LLM)
+    if (this.semanticRouter !== null) {
+      const semMatch = await this.semanticRouter.score(stripped);
+      if (semMatch !== null && semMatch.passed_gate) {
+        this.metrics.zero_llm_hits += 1;
+        const tgt = this.catMap[semMatch.category] ?? RouteTarget.MEOWRAG;
+        const stageName =
+          semMatch.tier_used === "semantic_embedding"
+            ? "L2_semantic_embedding_router"
+            : "L2_prototype_router";
+        return Object.freeze({
+          target: tgt,
+          stage_resolved: stageName,
+          category: semMatch.category,
+          calibrated_confidence: semMatch.score,
+          margin_top2: semMatch.margin_top2,
+          reason: `Semantic router (${semMatch.tier_used}) hit '${semMatch.category}' (score=${semMatch.score}, margin=${semMatch.margin_top2}).`,
+          model_tier: semMatch.tier_used,
+          effort: "none",
+          direct_payload: null,
+          requires_clarification: false,
+          escalation: null,
+          top_candidates: semMatch.top_candidates,
+        });
       }
-      if (scores.length > 0) {
-        scores.sort((a, b) => b[0] - a[0]);
-        const [topS, topC] = scores[0]!;
-        const secS = scores.length > 1 ? scores[1]![0] : 0.0;
-        const margin = Number((topS - secS).toFixed(4));
-        if (topS >= 0.75 && margin >= this.conflict_margin_threshold) {
+    }
+
+    // Stage 2b: Tier-2 Encoder-Only Small Model (BERT / DeBERTa + ONNX / TensorRT, 0 LLM)
+    if (this.encoderClassifier !== null) {
+      const catsEnc =
+        options.allowedCategories && options.allowedCategories.length > 0
+          ? [...options.allowedCategories]
+          : Object.keys(this.catMap);
+      const pred = await this.encoderClassifier.classify(stripped, { labels: catsEnc });
+      if (Object.keys(pred.probabilities).length > 0) {
+        const calEnc = this.encoderScaler.calibrateProbs(pred.probabilities);
+        const rankedEnc = Object.entries(calEnc).sort((a, b) => b[1] - a[1]);
+        const [topC, topP] = rankedEnc[0]!;
+        const secP = rankedEnc.length > 1 ? rankedEnc[1]![1] : 0.0;
+        const encMargin = Number((topP - secP).toFixed(6));
+        const encCands = Object.freeze(
+          rankedEnc.slice(0, 3).map(([c, p]) => [c, Number(p.toFixed(6))] as const),
+        );
+        if (topP >= this.high_conf_threshold && encMargin >= this.conflict_margin_threshold) {
           this.metrics.zero_llm_hits += 1;
           const tgt = this.catMap[topC] ?? RouteTarget.MEOWRAG;
+          const effEnc =
+            tgt === RouteTarget.MEOWHARNESS
+              ? "high"
+              : tgt === RouteTarget.MEOWFLOW
+                ? "low"
+                : "none";
+          const fbId = this.maybeRecordFeedback({
+            principal: options.principal,
+            text: stripped,
+            predictedLabel: topC,
+            predictedTarget: tgt,
+            calibratedProbability: topP,
+            marginTop2: encMargin,
+            probabilities: calEnc,
+            stageResolved: "L2b_encoder_classifier",
+            reason: `Encoder classifier '${pred.model_id}' high-confidence hit.`,
+            escalated: false,
+          });
           return Object.freeze({
             target: tgt,
-            stage_resolved: "L2_prototype_router",
+            stage_resolved: "L2b_encoder_classifier",
             category: topC,
-            calibrated_confidence: topS,
-            margin_top2: margin,
-            reason: `Prototype semantic router hit '${topC}' (score=${topS}, margin=${margin}).`,
-            model_tier: "encoder_prototype",
-            effort: "none",
+            calibrated_confidence: Number(topP.toFixed(6)),
+            margin_top2: encMargin,
+            reason: `Tier-2 encoder '${pred.model_id}' hit '${topC}' (cal=${topP.toFixed(3)}, margin=${encMargin.toFixed(3)}, latency_ms=${pred.latency_ms}).`,
+            model_tier: pred.model_id,
+            effort: effEnc,
             direct_payload: null,
             requires_clarification: false,
             escalation: null,
+            top_candidates: encCands,
+            feedback_case_id: fbId,
+          });
+        }
+        if (this.decision_client === null) {
+          if (topP < this.low_conf_threshold) {
+            const fbId = this.maybeRecordFeedback({
+              principal: options.principal,
+              text: stripped,
+              predictedLabel: "insufficient_evidence",
+              predictedTarget: RouteTarget.HUMAN_REVIEW,
+              calibratedProbability: topP,
+              marginTop2: encMargin,
+              probabilities: calEnc,
+              stageResolved: "L2b_encoder_low_conf_escalate",
+              reason: "Encoder calibrated probability below floor.",
+              escalated: true,
+            });
+            return Object.freeze({
+              target: RouteTarget.HUMAN_REVIEW,
+              stage_resolved: "L2b_encoder_low_conf_escalate",
+              category: "insufficient_evidence",
+              calibrated_confidence: Number(topP.toFixed(6)),
+              margin_top2: encMargin,
+              reason: `Encoder confidence ${topP.toFixed(3)} below floor; escalating to human review.`,
+              model_tier: pred.model_id,
+              effort: "none",
+              direct_payload: null,
+              requires_clarification: false,
+              top_candidates: encCands,
+              feedback_case_id: fbId,
+              escalation: Object.freeze({
+                verified_facts: Object.freeze([
+                  `tenant=${options.principal.tenant_id}`,
+                  `encoder_prob=${topP.toFixed(3)}`,
+                ]),
+                blocker: "Tier-2 encoder below safe routing threshold.",
+                options: Object.freeze([
+                  "Route to MeowFlow workflow",
+                  "Assign to human specialist",
+                ] as const),
+                anonymized: true,
+              }),
+            });
+          }
+          const fbId = this.maybeRecordFeedback({
+            principal: options.principal,
+            text: stripped,
+            predictedLabel: topC,
+            predictedTarget: RouteTarget.MEOWFLOW,
+            calibratedProbability: topP,
+            marginTop2: encMargin,
+            probabilities: calEnc,
+            stageResolved: "L2b_encoder_conflict_or_medium_band",
+            reason: "Encoder conflict/medium confidence band.",
+            escalated: true,
+          });
+          return Object.freeze({
+            target: RouteTarget.MEOWFLOW,
+            stage_resolved: "L2b_encoder_conflict_or_medium_band",
+            category: topC,
+            calibrated_confidence: Number(topP.toFixed(6)),
+            margin_top2: encMargin,
+            reason: `Encoder conflict/medium band (cal=${topP.toFixed(3)}, margin=${encMargin.toFixed(3)}).`,
+            model_tier: pred.model_id,
+            effort: "low",
+            direct_payload: null,
+            requires_clarification: encMargin < this.conflict_margin_threshold,
+            escalation: null,
+            top_candidates: encCands,
+            feedback_case_id: fbId,
           });
         }
       }
     }
 
-    // Stage 3: System-1 Non-Generative Decision Model + Temperature Scaling + Conflict Gate
+    // Stage 3: System-1 Non-Generative Decision Model + Temperature Scaling + Conflict Gate + Cascade
     if (this.decision_client !== null) {
       const cats =
         options.allowedCategories && options.allowedCategories.length > 0
@@ -311,18 +504,81 @@ export class SevenStagePreRouter {
           : Object.keys(this.catMap).length > 0
             ? Object.keys(this.catMap)
             : ["faq", "workflow", "debug"];
-      const verdict = await this.decision_client.decideChoiceViaLogprobs({
-        stateText: stripped,
-        options: cats,
-        abstainLabel: "insufficient_evidence",
-        minConfidence: this.low_conf_threshold,
-        minMargin: 0.0,
-        tenantId: options.principal.tenant_id,
-      });
-      const calP = verdict.calibrated_probability;
-      const margin = verdict.margin_top2;
+      let verdict;
+      try {
+        verdict = await this.decision_client.decideChoiceViaLogprobs({
+          stateText: stripped,
+          options: cats,
+          abstainLabel: "insufficient_evidence",
+          minConfidence: this.low_conf_threshold,
+          minMargin: 0.0,
+          tenantId: options.principal.tenant_id,
+        });
+      } catch (err) {
+        if (err instanceof ModelRefusalError) {
+          const fbId = this.maybeRecordFeedback({
+            principal: options.principal,
+            text: stripped,
+            predictedLabel: "insufficient_evidence",
+            predictedTarget: RouteTarget.HUMAN_REVIEW,
+            calibratedProbability: 0.0,
+            marginTop2: 0.0,
+            probabilities: {},
+            stageResolved: "L3_system1_refusal_escalate",
+            reason: `Model refusal: ${err.refusal_reason}`,
+            escalated: true,
+          });
+          return Object.freeze({
+            target: RouteTarget.HUMAN_REVIEW,
+            stage_resolved: "L3_system1_refusal_escalate",
+            category: "insufficient_evidence",
+            calibrated_confidence: 0.0,
+            margin_top2: 0.0,
+            reason: `System-1 decision refused (${err.refusal_reason}); safely escalating to human_review.`,
+            model_tier: this.decision_client.model,
+            effort: "none",
+            direct_payload: null,
+            requires_clarification: false,
+            feedback_case_id: fbId,
+            escalation: Object.freeze({
+              verified_facts: Object.freeze([
+                `tenant=${options.principal.tenant_id}`,
+                `refusal_reason=${err.refusal_reason}`,
+              ]),
+              blocker: "System-1 decision model returned refusal or content filter.",
+              options: Object.freeze([
+                "Escalate to human specialist",
+                "Request user rephrasing",
+              ] as const),
+              anonymized: true,
+            }),
+          });
+        }
+        throw err;
+      }
+
+      let calP = verdict.calibrated_probability;
+      let margin = verdict.margin_top2;
+      let topCands = Object.freeze(
+        Object.entries(verdict.probabilities)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([c, p]) => [c, p] as const),
+      );
 
       if (verdict.label === "insufficient_evidence" || calP < this.low_conf_threshold) {
+        const fbId = this.maybeRecordFeedback({
+          principal: options.principal,
+          text: stripped,
+          predictedLabel: verdict.label,
+          predictedTarget: RouteTarget.HUMAN_REVIEW,
+          calibratedProbability: calP,
+          marginTop2: margin,
+          probabilities: verdict.probabilities,
+          stageResolved: "L3_system1_low_conf_escalate",
+          reason: "Calibrated confidence below floor or abstained.",
+          escalated: true,
+        });
         return Object.freeze({
           target: RouteTarget.HUMAN_REVIEW,
           stage_resolved: "L3_system1_low_conf_escalate",
@@ -334,6 +590,8 @@ export class SevenStagePreRouter {
           effort: "none",
           direct_payload: null,
           requires_clarification: false,
+          top_candidates: topCands,
+          feedback_case_id: fbId,
           escalation: Object.freeze({
             verified_facts: Object.freeze([
               `tenant=${options.principal.tenant_id}`,
@@ -350,6 +608,164 @@ export class SevenStagePreRouter {
       }
 
       if (margin < this.conflict_margin_threshold || calP < this.high_conf_threshold) {
+        if (this.cascade_decision_client !== null) {
+          let strongVerdict;
+          try {
+            strongVerdict = await this.cascade_decision_client.decideChoiceViaLogprobs({
+              stateText: stripped,
+              options: cats,
+              abstainLabel: "insufficient_evidence",
+              minConfidence: this.low_conf_threshold,
+              minMargin: 0.0,
+              tenantId: options.principal.tenant_id,
+            });
+          } catch (err) {
+            if (err instanceof ModelRefusalError) {
+              const fbId = this.maybeRecordFeedback({
+                principal: options.principal,
+                text: stripped,
+                predictedLabel: "insufficient_evidence",
+                predictedTarget: RouteTarget.HUMAN_REVIEW,
+                calibratedProbability: 0.0,
+                marginTop2: 0.0,
+                probabilities: {},
+                stageResolved: "L3b_cascade_refusal_escalate",
+                reason: `Strong cascade refusal: ${err.refusal_reason}`,
+                escalated: true,
+              });
+              return Object.freeze({
+                target: RouteTarget.HUMAN_REVIEW,
+                stage_resolved: "L3b_cascade_refusal_escalate",
+                category: "insufficient_evidence",
+                calibrated_confidence: 0.0,
+                margin_top2: 0.0,
+                reason: `Strong cascade refused (${err.refusal_reason}); escalating to human_review.`,
+                model_tier: this.cascade_decision_client.model,
+                effort: "none",
+                direct_payload: null,
+                requires_clarification: false,
+                feedback_case_id: fbId,
+                cascade_upgraded: true,
+                escalation: Object.freeze({
+                  verified_facts: Object.freeze([
+                    `tenant=${options.principal.tenant_id}`,
+                    `refusal_reason=${err.refusal_reason}`,
+                  ]),
+                  blocker: "Cascade strong classifier returned refusal.",
+                  options: Object.freeze([
+                    "Assign to human specialist",
+                    "Ask user to clarify",
+                  ] as const),
+                  anonymized: true,
+                }),
+              });
+            }
+            throw err;
+          }
+          const sCal = strongVerdict.calibrated_probability;
+          const sMargin = strongVerdict.margin_top2;
+          const sCands = Object.freeze(
+            Object.entries(strongVerdict.probabilities)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 3)
+              .map(([c, p]) => [c, p] as const),
+          );
+          if (strongVerdict.label === "insufficient_evidence" || sCal < this.low_conf_threshold) {
+            const fbId = this.maybeRecordFeedback({
+              principal: options.principal,
+              text: stripped,
+              predictedLabel: strongVerdict.label,
+              predictedTarget: RouteTarget.HUMAN_REVIEW,
+              calibratedProbability: sCal,
+              marginTop2: sMargin,
+              probabilities: strongVerdict.probabilities,
+              stageResolved: "L3b_cascade_low_conf_escalate",
+              reason: "Strong cascade below confidence floor.",
+              escalated: true,
+            });
+            return Object.freeze({
+              target: RouteTarget.HUMAN_REVIEW,
+              stage_resolved: "L3b_cascade_low_conf_escalate",
+              category: "insufficient_evidence",
+              calibrated_confidence: sCal,
+              margin_top2: sMargin,
+              reason: `Cascade confidence ${sCal.toFixed(3)} below floor; escalating to human.`,
+              model_tier: strongVerdict.model_used,
+              effort: "none",
+              direct_payload: null,
+              requires_clarification: false,
+              top_candidates: sCands,
+              feedback_case_id: fbId,
+              cascade_upgraded: true,
+              escalation: Object.freeze({
+                verified_facts: Object.freeze([
+                  `tenant=${options.principal.tenant_id}`,
+                  `cascade_prob=${sCal.toFixed(3)}`,
+                ]),
+                blocker: "Strong cascade classifier abstained.",
+                options: Object.freeze([
+                  "Route to MeowFlow support workflow",
+                  "Assign directly to human specialist",
+                ] as const),
+                anonymized: true,
+              }),
+            });
+          }
+          if (sCal >= this.high_conf_threshold && sMargin >= this.conflict_margin_threshold) {
+            const sTarget = this.catMap[strongVerdict.label] ?? RouteTarget.MEOWRAG;
+            const sEffort =
+              sTarget === RouteTarget.MEOWHARNESS
+                ? "high"
+                : sTarget === RouteTarget.MEOWFLOW
+                  ? "low"
+                  : "none";
+            const fbId = this.maybeRecordFeedback({
+              principal: options.principal,
+              text: stripped,
+              predictedLabel: strongVerdict.label,
+              predictedTarget: sTarget,
+              calibratedProbability: sCal,
+              marginTop2: sMargin,
+              probabilities: strongVerdict.probabilities,
+              stageResolved: "L3b_system1_cascade_upgraded",
+              reason: "Strong cascade resolved medium/conflict band.",
+              escalated: false,
+            });
+            return Object.freeze({
+              target: sTarget,
+              stage_resolved: "L3b_system1_cascade_upgraded",
+              category: strongVerdict.label,
+              calibrated_confidence: sCal,
+              margin_top2: sMargin,
+              reason: `Medium-band cascade resolved '${strongVerdict.label}' (cal=${sCal.toFixed(3)}, margin=${sMargin.toFixed(3)}).`,
+              model_tier: strongVerdict.model_used,
+              effort: sEffort,
+              direct_payload: null,
+              requires_clarification: false,
+              escalation: null,
+              top_candidates: sCands,
+              feedback_case_id: fbId,
+              cascade_upgraded: true,
+            });
+          }
+          calP = sCal;
+          margin = sMargin;
+          topCands = sCands;
+          verdict = strongVerdict;
+        }
+
+        const fbId = this.maybeRecordFeedback({
+          principal: options.principal,
+          text: stripped,
+          predictedLabel: verdict.label,
+          predictedTarget: RouteTarget.MEOWFLOW,
+          calibratedProbability: calP,
+          marginTop2: margin,
+          probabilities: verdict.probabilities,
+          stageResolved: "L3_system1_conflict_or_medium_band",
+          reason: "Conflict/medium band triggered clarification/MeowFlow.",
+          escalated: true,
+        });
         return Object.freeze({
           target: RouteTarget.MEOWFLOW,
           stage_resolved: "L3_system1_conflict_or_medium_band",
@@ -362,6 +778,9 @@ export class SevenStagePreRouter {
           direct_payload: null,
           requires_clarification: true,
           escalation: null,
+          top_candidates: topCands,
+          feedback_case_id: fbId,
+          cascade_upgraded: this.cascade_decision_client !== null,
         });
       }
 
@@ -372,6 +791,18 @@ export class SevenStagePreRouter {
           : target === RouteTarget.MEOWFLOW
             ? "low"
             : "none";
+      const fbId = this.maybeRecordFeedback({
+        principal: options.principal,
+        text: stripped,
+        predictedLabel: verdict.label,
+        predictedTarget: target,
+        calibratedProbability: calP,
+        marginTop2: margin,
+        probabilities: verdict.probabilities,
+        stageResolved: "L3_system1_calibrated",
+        reason: verdict.reason,
+        escalated: false,
+      });
       return Object.freeze({
         target,
         stage_resolved: "L3_system1_calibrated",
@@ -384,6 +815,8 @@ export class SevenStagePreRouter {
         direct_payload: null,
         requires_clarification: false,
         escalation: null,
+        top_candidates: topCands,
+        feedback_case_id: fbId,
       });
     }
 
@@ -412,6 +845,7 @@ export async function runVerifierCascade(options: {
   fastFn: () => Promise<Record<string, unknown>>;
   strongFn: () => Promise<Record<string, unknown>>;
   deterministicVerifier: (out: Record<string, unknown>) => [boolean, string];
+  abstainOnDoubleFailure?: boolean;
 }): Promise<[Record<string, unknown>, string, boolean]> {
   const fastOut = await options.fastFn();
   const [ok] = options.deterministicVerifier(fastOut);
@@ -421,6 +855,9 @@ export async function runVerifierCascade(options: {
   const strongOut = await options.strongFn();
   const [ok2, reason2] = options.deterministicVerifier(strongOut);
   if (!ok2) {
+    if (options.abstainOnDoubleFailure) {
+      return [{}, "human_review_abstained", true];
+    }
     throw new TerminalBusinessError(
       `Both fast and strong cascade tiers failed deterministic verification: ${reason2}`,
       { errorCode: "CASCADE_VERIFIER_FAILED" },

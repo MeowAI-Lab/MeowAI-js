@@ -624,10 +624,10 @@ describe("Second-Pass Audit P0/P1/P2 Hardening Regression Suite", () => {
     );
     expect(rt.approvals.getAuditReceipts(aprP.tenantId).length).toBe(receiptsBefore);
 
-    // Step 3: When remote explicitly confirms `completed` in its SSE stream, reconciliation commits EXECUTED + Ed25519 receipts!
+    // Step 3: When remote explicitly confirms ticket-scoped `approval_resolved` in its SSE stream, reconciliation commits EXECUTED + Ed25519 receipts!
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(
-        `event: completed\ndata: ${JSON.stringify({ seq: 2, run_id: "flow_emilia_honest_1", event_type: "completed", payload: { answer: "Done" } })}\n\n`,
+        `event: approval_resolved\ndata: ${JSON.stringify({ seq: 2, run_id: "flow_emilia_honest_1", event_type: "approval_resolved", payload: { ticket_id: ticket.ticketId, decision: "approved", executed: true } })}\n\n`,
         { status: 200, headers: { "Content-Type": "text/event-stream" } },
       ),
     );

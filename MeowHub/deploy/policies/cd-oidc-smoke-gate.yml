@@ -1,0 +1,52 @@
+# Stage 7 Gate 3: Keyless OIDC Post-Deploy Declarative JSON Smoke Gate
+
+name: Post-Deploy OIDC Smoke Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: "Target deployment environment"
+        required: true
+        default: "staging"
+      pinned_bundle_version:
+        description: "Immutable Release Bundle tag (e.g. meowhub@2026.12.r3, NEVER latest)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  oidc-post-deploy-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository (commit SHA pinned)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Reject unpinned latest release tag
+        env:
+          PINNED_BUNDLE_VERSION: ${{ inputs.pinned_bundle_version }}
+        run: |
+          if [ "$PINNED_BUNDLE_VERSION" = "latest" ] || [ -z "$PINNED_BUNDLE_VERSION" ]; then
+            echo "ERROR: UNPINNED_AGENT_VERSION forbidden in production CD!"
+            exit 1
+          fi
+
+      - name: Setup Node.js 24 (commit SHA pinned)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Build MeowCore and MeowHub
+        run: |
+          (cd MeowCore && npm ci --no-audit --no-fund && npm run build)
+          (cd MeowHub && npm ci --no-audit --no-fund && npm run build)
+
+      - name: Run declarative multi-turn JSON smoke suite
+        env:
+          MEOWHUB_RELEASE_VERSION: ${{ inputs.pinned_bundle_version }}
+          RUN_LIVE_API_CALLS: "false"
+        run: |
+          node MeowHub/dist/cli.js smoke --suite MeowHub/tests/smoke/gateway_smoke_suite.json

@@ -6,7 +6,18 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { CoreWorkflowJournal } from "@meowai/core";
+import {
+  CoreWorkflowJournal,
+  PersistentTaskDag,
+  type PersistentTaskNode,
+  type SubagentResult,
+  ThinControllerGuard,
+  type WorkflowAgentExecutor,
+  type WorkflowLimits,
+  WorkflowRegistry,
+  WorkflowRuntime,
+  compressSubagentOutput,
+} from "@meowai/core";
 
 import { PolicyDeniedError } from "../../domain/errors.js";
 import {
@@ -131,77 +142,84 @@ export interface TaskNode {
   readonly title: string;
   status: TaskStatus;
   blocked_by: readonly string[];
+  owner?: string | null;
 }
 
 export class TaskDag {
-  private readonly tasks = new Map<string, TaskNode>();
+  private readonly core: PersistentTaskDag;
 
-  private hasCycle(taskId: string, deps: readonly string[]): boolean {
-    const visited = new Set<string>();
-    const stack = [...deps];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (cur === taskId) return true;
-      if (!visited.has(cur)) {
-        visited.add(cur);
-        const node = this.tasks.get(cur);
-        if (node) {
-          for (const d of node.blocked_by) stack.push(d);
-        }
-      }
-    }
-    return false;
+  public constructor(options: { tasksDir?: string | null } = {}) {
+    this.core = new PersistentTaskDag({ tasksDir: options.tasksDir ?? null });
+  }
+
+  public get tasks_dir(): string | null {
+    return this.core.tasks_dir;
+  }
+
+  private static toNode(pn: PersistentTaskNode): TaskNode {
+    return {
+      task_id: pn.task_id,
+      title: pn.title,
+      status: pn.status,
+      blocked_by: [...pn.blocked_by],
+      owner: pn.owner,
+    };
   }
 
   public create(options: {
     taskId: string;
     title: string;
     blockedBy?: readonly string[];
+    owner?: string | null;
   }): TaskNode {
-    const blockedBy = options.blockedBy ?? [];
-    if (this.hasCycle(options.taskId, blockedBy)) {
-      throw new Error(`Cycle detected adding task '${options.taskId}'`);
-    }
-    const node: TaskNode = {
-      task_id: options.taskId,
-      title: options.title,
-      status: "pending",
-      blocked_by: [...blockedBy],
-    };
-    this.tasks.set(options.taskId, node);
-    return node;
+    return TaskDag.toNode(
+      this.core.createTask({
+        taskId: options.taskId,
+        title: options.title,
+        blockedBy: options.blockedBy,
+        owner: options.owner,
+        requireExistingDeps: true,
+      }),
+    );
+  }
+
+  public createBatch(
+    specs: ReadonlyArray<{ task_id: string; title?: string; owner?: string | null }>,
+  ): TaskNode[] {
+    return this.core.createBatch(specs).map(TaskDag.toNode);
+  }
+
+  public wireDependencies(edges: ReadonlyArray<readonly [string, string]>): void {
+    this.core.wireDependencies(edges);
   }
 
   public addDep(options: { taskId: string; depId: string }): void {
-    if (this.hasCycle(options.taskId, [options.depId])) {
-      throw new Error(`Cycle detected: ${options.taskId} -> ${options.depId}`);
-    }
-    const node = this.tasks.get(options.taskId);
-    if (!node) {
-      throw new Error(`Unknown task '${options.taskId}'`);
-    }
-    if (!node.blocked_by.includes(options.depId)) {
-      node.blocked_by = [...node.blocked_by, options.depId];
-    }
+    this.core.addDependency({ taskId: options.taskId, depId: options.depId });
+  }
+
+  public readyTasks(): TaskNode[] {
+    return this.core.readyTasks().map(TaskDag.toNode);
+  }
+
+  public claimNextReady(options: { owner: string }): TaskNode | null {
+    const pn = this.core.claimNextReady(options);
+    return pn ? TaskDag.toNode(pn) : null;
   }
 
   public complete(taskId: string): string[] {
-    const target = this.tasks.get(taskId);
-    if (!target) {
-      throw new Error(`Unknown task '${taskId}'`);
-    }
-    target.status = "completed";
-    const unblocked: string[] = [];
-    for (const t of this.tasks.values()) {
-      if (
-        t.status === "pending" &&
-        t.blocked_by.includes(taskId) &&
-        t.blocked_by.every((d) => this.tasks.get(d)?.status === "completed")
-      ) {
-        unblocked.push(t.task_id);
-      }
-    }
-    return unblocked.sort();
+    return this.core.complete(taskId);
+  }
+
+  public fail(taskId: string, options: { reason?: string } = {}): TaskNode {
+    return TaskDag.toNode(this.core.fail(taskId, options));
+  }
+
+  public load(): TaskNode[] {
+    return Object.values(this.core.load()).map(TaskDag.toNode);
+  }
+
+  public listTasks(): TaskNode[] {
+    return this.core.listTasks().map(TaskDag.toNode);
   }
 }
 
@@ -271,8 +289,6 @@ export class WorktreeManager {
     }
     const binding = this.bindings.get(options.threadId);
     if (!binding) return false;
-    this.bindings.delete(options.threadId);
-    binding.active = false;
     const contained = assertPathContained(this.baseDir, binding.path);
     if (this.useRealGitWorktree && this.repoRoot && fs.existsSync(path.join(this.repoRoot, ".git"))) {
       try {
@@ -280,12 +296,17 @@ export class WorktreeManager {
           cwd: this.repoRoot,
           stdio: "pipe",
         });
-      } catch {
-        fs.rmSync(contained, { recursive: true, force: true });
+      } catch (err) {
+        throw new PolicyDeniedError(
+          `git worktree remove failed for '${options.threadId}' (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+          { ruleId: "WORKTREE_REMOVE_FAILED" },
+        );
       }
     } else {
       fs.rmSync(contained, { recursive: true, force: true });
     }
+    this.bindings.delete(options.threadId);
+    binding.active = false;
     return true;
   }
 }
@@ -400,14 +421,34 @@ export type SubagentExecutorFn = (
 export class SubagentRunner {
   private readonly hooks: HookEngine | null;
   private readonly executor: SubagentExecutorFn;
+  public readonly max_concurrent_subagents: number;
+  public readonly max_output_bytes: number;
+  private readonly spillDir: string | null;
+  public readonly thin_controller_guard: ThinControllerGuard;
   private counter = 0;
+  private activeCount = 0;
 
   public constructor(options: {
     executor: SubagentExecutorFn;
     hooks?: HookEngine | null;
+    maxConcurrentSubagents?: number;
+    maxOutputBytes?: number;
+    spillDir?: string | null;
+    thinControllerGuard?: ThinControllerGuard | null;
   }) {
     this.executor = options.executor;
     this.hooks = options.hooks ?? null;
+    this.max_concurrent_subagents = Math.max(
+      1,
+      Math.min(20, Math.trunc(options.maxConcurrentSubagents ?? 20)),
+    );
+    this.max_output_bytes = Math.max(128, Math.trunc(options.maxOutputBytes ?? 900));
+    this.spillDir = options.spillDir ? path.resolve(options.spillDir) : null;
+    this.thin_controller_guard = options.thinControllerGuard ?? new ThinControllerGuard();
+  }
+
+  public get active_subagents(): number {
+    return this.activeCount;
   }
 
   public async run(options: {
@@ -420,6 +461,12 @@ export class SubagentRunner {
     allowedScopes?: readonly string[];
     background?: boolean;
   }): Promise<SubagentRunResult | { subagent_id: string; promise: Promise<SubagentRunResult> }> {
+    if (this.activeCount >= this.max_concurrent_subagents) {
+      throw new PolicyDeniedError(
+        `Subagent dynamic concurrency cap (${this.max_concurrent_subagents}) reached.`,
+        { ruleId: "SUBAGENT_CONCURRENCY_CAP" },
+      );
+    }
     this.counter += 1;
     const subId = `sub_${this.counter}`;
     const renderedBrief =
@@ -451,6 +498,7 @@ export class SubagentRunner {
             maxDepth: 1,
           });
 
+    this.activeCount += 1;
     const executeTask = async (): Promise<SubagentRunResult> => {
       if (this.hooks) {
         await this.hooks.dispatch(HookEvent.SUBAGENT_START, {
@@ -463,6 +511,7 @@ export class SubagentRunner {
       try {
         output = await this.executor(launchCtx, effectivePermMode);
       } finally {
+        this.activeCount = Math.max(0, this.activeCount - 1);
         if (this.hooks) {
           await this.hooks.dispatch(HookEvent.SUBAGENT_STOP, {
             subagent_id: subId,
@@ -484,21 +533,93 @@ export class SubagentRunner {
     }
     return await executeTask();
   }
+
+  public async runAttributed(options: {
+    executorId: string;
+    parentPrincipal: Principal;
+    availableTools: readonly ToolSpec[];
+    brief: string | FourPartSubagentBrief;
+    requestedPermissionMode?: PermissionMode;
+    allowedScopes?: readonly string[];
+    taskId?: string;
+  }): Promise<SubagentResult> {
+    const tid = options.taskId ?? `task_${options.executorId}`;
+    try {
+      const res = (await this.run({
+        parentPrincipal: options.parentPrincipal,
+        availableTools: options.availableTools,
+        brief: options.brief,
+        requestedPermissionMode: options.requestedPermissionMode,
+        allowedScopes: options.allowedScopes,
+        background: false,
+      })) as SubagentRunResult;
+      const rawText =
+        typeof res.output["text"] === "string"
+          ? res.output["text"]
+          : JSON.stringify(res.output);
+      const comp = compressSubagentOutput(rawText, {
+        executorId: options.executorId,
+        maxBytes: this.max_output_bytes,
+        spillDir: this.spillDir,
+      });
+      return Object.freeze({
+        executor_id: options.executorId,
+        task_id: tid,
+        status: "ok",
+        summary: comp.summary,
+        raw_bytes: comp.raw_bytes,
+        compressed: comp.compressed,
+        artifact_path: comp.artifact_path,
+        error: null,
+      });
+    } catch (err) {
+      return Object.freeze({
+        executor_id: options.executorId,
+        task_id: tid,
+        status: "error",
+        summary: "",
+        raw_bytes: 0,
+        compressed: false,
+        artifact_path: null,
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      });
+    }
+  }
 }
 
 export interface DynamicWorkflowStep {
   readonly step_id: string;
-  readonly run: (priorResults: Record<string, Record<string, unknown>>) => Promise<Record<string, unknown>>;
+  readonly run: (
+    priorResults: Record<string, Record<string, unknown>>,
+  ) => Promise<Record<string, unknown>>;
 }
 
 /**
- * Crash-safe DynamicWorkflowRunner backed by @meowai/core CoreWorkflowJournal.
+ * 6-primitive script WorkflowRuntime + trusted WorkflowRegistry backed by CoreWorkflowJournal.
  */
 export class DynamicWorkflowRunner {
   private readonly journal: CoreWorkflowJournal;
+  public readonly runtime: WorkflowRuntime;
+  public readonly registry: WorkflowRegistry;
 
-  public constructor(journalDir: string, options: { filename?: string } = {}) {
-    this.journal = new CoreWorkflowJournal(journalDir, options);
+  public constructor(
+    journalDir: string,
+    options: {
+      filename?: string;
+      runId?: string;
+      agentExecutor?: WorkflowAgentExecutor | null;
+      limits?: WorkflowLimits | null;
+      registry?: WorkflowRegistry | null;
+    } = {},
+  ) {
+    this.journal = new CoreWorkflowJournal(journalDir, { filename: options.filename });
+    this.runtime = new WorkflowRuntime({
+      agentExecutor: options.agentExecutor ?? null,
+      journalDir,
+      runId: options.runId ?? "workflow",
+      limits: options.limits ?? null,
+    });
+    this.registry = options.registry ?? new WorkflowRegistry();
   }
 
   public async runSteps(
@@ -519,6 +640,32 @@ export class DynamicWorkflowRunner {
       results[step.step_id] = out;
     }
     return results;
+  }
+
+  public async runParallel(
+    tasks: ReadonlyArray<readonly [string, () => Promise<Record<string, unknown>>]>,
+    options: { failFast?: boolean } = {},
+  ): Promise<Record<string, Record<string, unknown>>> {
+    const prior = this.journal.loadAll();
+    const thunks: Array<readonly [string, () => Promise<Record<string, unknown>>]> = tasks.map(
+      ([name, fn]) => [
+        name,
+        async () => {
+          const skey = CoreWorkflowJournal.semanticKey("dynamic_workflow", { task: name });
+          const cached = prior.get(skey);
+          if (cached !== undefined) return { ...cached };
+          const out = await fn();
+          this.journal.append(skey, out);
+          return out;
+        },
+      ],
+    );
+    const batch = await this.runtime.parallel(thunks, { failFast: options.failFast ?? true });
+    const outMap: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(batch.results)) {
+      outMap[k] = v as Record<string, unknown>;
+    }
+    return outMap;
   }
 }
 

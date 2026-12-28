@@ -12,12 +12,20 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   }
   const { principal, newlyIssuedCookie } = auth;
   const runtimeSvc = getConsoleRuntime();
-  const tickets = runtimeSvc.approvals.listTickets(principal.tenantId);
+  const tickets = runtimeSvc.approvals.listTickets(principal.tenantId, {
+    userId: principal.userId,
+    roles: principal.roles,
+  });
   const auditReceipts = runtimeSvc.approvals.getAuditReceipts(principal.tenantId).slice(-20);
+  const roleList: readonly string[] = principal.roles;
+  const piiAccessLogs = roleList.includes("admin") || roleList.includes("compliance_auditor")
+    ? runtimeSvc.approvals.getPiiAccessLogs(principal.tenantId, 20)
+    : undefined;
   const ops = runtimeSvc.getOpsSnapshot(principal.tenantId);
   const res = NextResponse.json({
     tickets,
     auditReceipts,
+    ...(piiAccessLogs ? { piiAccessLogs } : {}),
     ops: {
       killSwitchLevel: ops.killSwitchLevel,
       sheddedTools: Array.from(ops.sheddedTools),

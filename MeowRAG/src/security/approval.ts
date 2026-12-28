@@ -89,8 +89,20 @@ export interface PinnedKeyRecord {
   readonly revoked: boolean;
 }
 
+function publicKeySpkiFingerprint(key: KeyObject): string {
+  return key.export({ type: "spki", format: "der" }).toString("hex");
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export class RAGPinnedKeyRegistry {
   private readonly keys = new Map<string, PinnedKeyRecord>();
+  private readonly spkiRoleMap = new Map<string, { role: ApprovalKeyRole; keyId: string }>();
 
   public registerKey(params: {
     keyId: string;
@@ -99,6 +111,14 @@ export class RAGPinnedKeyRegistry {
     expiresAt?: Date | null;
     revoked?: boolean;
   }): void {
+    const spkiHex = publicKeySpkiFingerprint(params.publicKey);
+    const existingRoleEntry = this.spkiRoleMap.get(spkiHex);
+    if (existingRoleEntry && existingRoleEntry.role !== params.role) {
+      throw new ReceiptVerificationError(
+        `SoD violation: public key for '${params.keyId}' (${params.role}) is already registered under opposite role '${existingRoleEntry.role}' ('${existingRoleEntry.keyId}').`,
+      );
+    }
+    this.spkiRoleMap.set(spkiHex, { role: params.role, keyId: params.keyId });
     this.keys.set(params.keyId, {
       key_id: params.keyId,
       role: params.role,
@@ -133,6 +153,11 @@ export class RAGPinnedKeyRegistry {
         `Key '${keyId}' role mismatch: expected '${options.expectedRole}', got '${rec.role}'.`,
       );
     }
+    if (rec.public_key.asymmetricKeyType !== "ed25519") {
+      throw new ReceiptVerificationError(
+        `Pinned key '${keyId}' must be Ed25519, got '${String(rec.public_key.asymmetricKeyType)}'.`,
+      );
+    }
     if (
       rec.expires_at !== null &&
       (Number.isNaN(rec.expires_at.getTime()) ||
@@ -152,13 +177,15 @@ export interface SignedReceipt {
   readonly idempotency_key: string;
   readonly expected_version: number;
   readonly payload_sha256: string;
+  readonly action_type?: string;
+  readonly target_resource_id?: string;
   readonly issued_at: string;
   readonly expires_at: string;
   readonly signature_b64: string;
 }
 
 function receiptSignablePayload(receipt: SignedReceipt): Record<string, unknown> {
-  return {
+  const out: Record<string, unknown> = {
     schema_version: receipt.schema_version,
     key_id: receipt.key_id,
     ticket_id: receipt.ticket_id,
@@ -169,6 +196,30 @@ function receiptSignablePayload(receipt: SignedReceipt): Record<string, unknown>
     issued_at: receipt.issued_at,
     expires_at: receipt.expires_at,
   };
+  if (receipt.action_type !== undefined) {
+    out["action_type"] = receipt.action_type;
+  }
+  if (receipt.target_resource_id !== undefined) {
+    out["target_resource_id"] = receipt.target_resource_id;
+  }
+  return out;
+}
+
+export function computeApprovalPayloadSha256(params: {
+  action_type: string;
+  target_resource_id: string;
+  payload: Record<string, unknown>;
+  requester_user_id?: string | null;
+}): string {
+  const envelope: Record<string, unknown> = {
+    action_type: params.action_type,
+    target_resource_id: params.target_resource_id,
+    payload: params.payload,
+  };
+  if (params.requester_user_id) {
+    envelope["requester_user_id"] = params.requester_user_id;
+  }
+  return crypto.createHash("sha256").update(canonicalizeJcsBytes(envelope)).digest("hex");
 }
 
 export function signReceipt(params: {
@@ -180,6 +231,8 @@ export function signReceipt(params: {
   idempotencyKey: string;
   expectedVersion: number;
   payloadSha256: string;
+  actionType?: string;
+  targetResourceId?: string;
   ttlSeconds?: number;
   now?: Date | null;
 }): SignedReceipt {
@@ -196,6 +249,12 @@ export function signReceipt(params: {
     issued_at: issued.toISOString(),
     expires_at: expires.toISOString(),
   };
+  if (params.actionType !== undefined) {
+    unsigned["action_type"] = params.actionType;
+  }
+  if (params.targetResourceId !== undefined) {
+    unsigned["target_resource_id"] = params.targetResourceId;
+  }
   const sigBytes = crypto.sign(null, canonicalizeJcsBytes(unsigned), params.privateKey);
   return {
     schema_version: params.schemaVersion,
@@ -205,6 +264,10 @@ export function signReceipt(params: {
     idempotency_key: params.idempotencyKey,
     expected_version: params.expectedVersion,
     payload_sha256: params.payloadSha256,
+    ...(params.actionType !== undefined ? { action_type: params.actionType } : {}),
+    ...(params.targetResourceId !== undefined
+      ? { target_resource_id: params.targetResourceId }
+      : {}),
     issued_at: issued.toISOString(),
     expires_at: expires.toISOString(),
     signature_b64: sigBytes.toString("base64"),
@@ -218,6 +281,7 @@ export interface ApprovalTicket {
   target_resource_id: string;
   expected_version: number;
   action_type: string;
+  requester_user_id?: string | null;
   payload: Record<string, unknown>;
   payload_sha256: string;
   status: "PENDING" | "EXECUTED" | "REJECTED" | "EXPIRED";
@@ -232,6 +296,7 @@ export function createApprovalTicket(params: {
   target_resource_id: string;
   expected_version: number;
   action_type: string;
+  requester_user_id?: string | null;
   payload: Record<string, unknown>;
   expires_at: Date;
 }): ApprovalTicket {
@@ -242,11 +307,14 @@ export function createApprovalTicket(params: {
     target_resource_id: params.target_resource_id,
     expected_version: params.expected_version,
     action_type: params.action_type,
+    requester_user_id: params.requester_user_id ?? null,
     payload: params.payload,
-    payload_sha256: crypto
-      .createHash("sha256")
-      .update(canonicalizeJcsBytes(params.payload))
-      .digest("hex"),
+    payload_sha256: computeApprovalPayloadSha256({
+      action_type: params.action_type,
+      target_resource_id: params.target_resource_id,
+      payload: params.payload,
+      requester_user_id: params.requester_user_id ?? null,
+    }),
     status: "PENDING",
     expires_at: params.expires_at,
     execution_result: null,
@@ -273,14 +341,39 @@ export function verifyReceipt(
     receipt.tenant_id !== params.ticket.tenant_id ||
     receipt.idempotency_key !== params.ticket.idempotency_key ||
     receipt.expected_version !== params.ticket.expected_version ||
-    receipt.payload_sha256 !== params.ticket.payload_sha256
+    !timingSafeHexEqual(receipt.payload_sha256, params.ticket.payload_sha256)
   ) {
     throw new ReceiptVerificationError("Receipt payload binding does not match approval ticket.");
   }
+  if (
+    receipt.action_type !== undefined &&
+    receipt.action_type !== params.ticket.action_type
+  ) {
+    throw new ReceiptVerificationError("Receipt action_type does not match approval ticket.");
+  }
+  if (
+    receipt.target_resource_id !== undefined &&
+    receipt.target_resource_id !== params.ticket.target_resource_id
+  ) {
+    throw new ReceiptVerificationError(
+      "Receipt target_resource_id does not match approval ticket.",
+    );
+  }
 
   const refNow = params.now ?? new Date();
+  const issuedMs = new Date(receipt.issued_at).getTime();
   const expMs = new Date(receipt.expires_at).getTime();
-  if (Number.isNaN(expMs) || refNow.getTime() > expMs) {
+  if (
+    Number.isNaN(issuedMs) ||
+    Number.isNaN(expMs) ||
+    issuedMs > expMs ||
+    issuedMs > refNow.getTime() + 60_000
+  ) {
+    throw new ReceiptVerificationError(
+      `Receipt '${params.expectedSchema}' has invalid issued_at/expires_at timestamps.`,
+    );
+  }
+  if (refNow.getTime() > expMs) {
     throw new ReceiptVerificationError(
       `Receipt '${params.expectedSchema}' has invalid or expired expires_at.`,
     );
@@ -384,10 +477,12 @@ export class ApprovalManager {
   ): Promise<ApprovalTicket> {
     return this.withLock(() => {
       const nowMs = Date.now();
-      const payloadSha = crypto
-        .createHash("sha256")
-        .update(canonicalizeJcsBytes(params.payload))
-        .digest("hex");
+      const payloadSha = computeApprovalPayloadSha256({
+        action_type: params.actionType,
+        target_resource_id: params.targetResourceId,
+        payload: params.payload,
+        requester_user_id: ctx.user_id,
+      });
       const idemKey = `${ctx.tenant_id}\0${ctx.user_id}\0${params.targetResourceId}\0${payloadSha}\0${params.idempotencyKey}`;
       const existing = this.byIdempotency.get(idemKey);
       if (existing) {
@@ -409,11 +504,30 @@ export class ApprovalManager {
         target_resource_id: params.targetResourceId,
         expected_version: params.expectedVersion,
         action_type: params.actionType,
+        requester_user_id: ctx.user_id,
         payload: params.payload,
         expires_at: new Date(nowMs + (params.ttlSeconds ?? 900) * 1000),
       });
       this.tickets.set(`${ctx.tenant_id}\0${ticket.ticket_id}`, ticket);
       this.byIdempotency.set(idemKey, ticket);
+      return ticket;
+    });
+  }
+
+  public async rejectTicket(ctx: RequestContext, ticketId: string): Promise<ApprovalTicket> {
+    return this.withLock(() => {
+      const ticket = this.tickets.get(`${ctx.tenant_id}\0${ticketId}`);
+      if (!ticket) {
+        throw new ReceiptVerificationError(
+          `Approval ticket '${ticketId}' not found in tenant scope.`,
+        );
+      }
+      if (ticket.status === "EXECUTED") {
+        throw new ReceiptVerificationError(
+          `Approval ticket '${ticketId}' has already been executed and cannot be rejected.`,
+        );
+      }
+      ticket.status = "REJECTED";
       return ticket;
     });
   }
@@ -432,6 +546,9 @@ export class ApprovalManager {
     this.control.assertWriteAllowed();
 
     return this.withLock(async () => {
+      // Re-check Kill-Switch inside lock to eliminate TOCTOU race while queued!
+      this.control.assertWriteAllowed();
+
       const ticket = this.tickets.get(`${ctx.tenant_id}\0${params.ticketId}`);
       if (!ticket) {
         throw new ReceiptVerificationError(
@@ -462,6 +579,11 @@ export class ApprovalManager {
 
       if (ticket.status === "EXECUTED" && ticket.execution_result !== null) {
         return { ...ticket.execution_result, deduplicated: true };
+      }
+      if (ticket.status !== "PENDING") {
+        throw new ReceiptVerificationError(
+          `Approval ticket '${params.ticketId}' is in non-executable status '${ticket.status}'.`,
+        );
       }
 
       const ticketExpMs = ticket.expires_at.getTime();

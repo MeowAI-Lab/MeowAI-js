@@ -16,8 +16,10 @@ metadata:
     app: meowconsole
 spec:
   # Single replica by default when backed by local SQLite/in-memory stores.
-  # Increase replicas only after pointing session/event stores to external shared persistence.
+  # Use Recreate strategy so RWO PVC and SQLite file locks are released before starting the new Pod.
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: meowconsole

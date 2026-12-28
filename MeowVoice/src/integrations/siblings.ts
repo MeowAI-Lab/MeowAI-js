@@ -16,9 +16,61 @@ import { RuntimeProfile, type VoiceSettings } from "../config.js";
 const DEFAULT_MEOWWIKI_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
 const DEFAULT_MEOWRAG_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 const DEFAULT_MEOWGATE_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!";
-const DEFAULT_MEOWFLOW_DEV_TOKEN = "dev-sales-token";
+const DEFAULT_MEOWFLOW_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
+const DEFAULT_MEOWHARNESS_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
+const DEFAULT_MEOWONTOLOGY_JWT_SECRET =
+  "meowontology-dev-only-hmac-secret-change-in-production-32b";
 
-export type SiblingAuthTarget = "meowwiki" | "meowrag" | "meowgate" | "meowflow";
+const IDEMPOTENCY_CACHE_MAX_ENTRIES = 1024;
+const IDEMPOTENCY_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export type SiblingAuthTarget =
+  | "meowwiki"
+  | "meowrag"
+  | "meowgate"
+  | "meowflow"
+  | "meowharness"
+  | "meowontology";
+
+function firstNonEmptyEnv(...values: Array<string | undefined | null>): string {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return "";
+}
+
+function asPlainObject(raw: unknown): Record<string, unknown> {
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+function normalizeCitationsList(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const citationId = String(rec["citation_id"] ?? rec["citationId"] ?? rec["id"] ?? `cit_${i + 1}`);
+    const sourceTitle = String(
+      rec["source_title"] ?? rec["sourceTitle"] ?? rec["title"] ?? rec["source"] ?? "unknown",
+    );
+    const quote = String(rec["quote"] ?? rec["snippet"] ?? rec["text"] ?? "");
+    out.push({
+      ...rec,
+      citation_id: citationId,
+      source_title: sourceTitle,
+      quote,
+      citationId,
+      sourceTitle,
+    });
+  }
+  return out;
+}
 
 function mintHs256SiblingJwt(params: {
   secret: string;
@@ -70,6 +122,10 @@ export class SixSiblingClientHub {
   public readonly spare_shipments_db = new Map<string, Record<string, unknown>>();
   public readonly dnc_list = new Set<string>();
   public readonly call_history: string[] = [];
+  private readonly _idempotency_cache = new Map<
+    string,
+    { payload: Record<string, unknown>; expiresAtMs: number }
+  >();
 
   public constructor(
     settings: VoiceSettings,
@@ -112,9 +168,48 @@ export class SixSiblingClientHub {
     }
   }
 
+  private buildIdempotencyKey(
+    tenantId: string,
+    sessionId: string,
+    action: string,
+    requestId: string,
+  ): string {
+    return `${tenantId}\0${sessionId}\0${action}\0${requestId}`;
+  }
+
+  private getCachedIdempotency(key: string): Record<string, unknown> | null {
+    const entry = this._idempotency_cache.get(key);
+    if (!entry) return null;
+    if (Date.now() >= entry.expiresAtMs) {
+      this._idempotency_cache.delete(key);
+      return null;
+    }
+    return entry.payload;
+  }
+
+  private setCachedIdempotency(key: string, payload: Record<string, unknown>): void {
+    const now = Date.now();
+    if (this._idempotency_cache.size >= IDEMPOTENCY_CACHE_MAX_ENTRIES) {
+      for (const [k, v] of this._idempotency_cache.entries()) {
+        if (v.expiresAtMs <= now) {
+          this._idempotency_cache.delete(k);
+        }
+      }
+      while (this._idempotency_cache.size >= IDEMPOTENCY_CACHE_MAX_ENTRIES) {
+        const oldest = this._idempotency_cache.keys().next().value;
+        if (oldest === undefined) break;
+        this._idempotency_cache.delete(oldest);
+      }
+    }
+    this._idempotency_cache.set(key, {
+      payload: { ...payload },
+      expiresAtMs: now + IDEMPOTENCY_CACHE_TTL_MS,
+    });
+  }
+
   private resolveTargetSecret(target: SiblingAuthTarget): string {
     if (target === "meowwiki") {
-      const raw = (process.env["MEOWWIKI_JWT_SECRET"] ?? "").trim();
+      const raw = firstNonEmptyEnv(process.env["MEOWWIKI_JWT_SECRET"], process.env["MEOW_HMAC_SECRET"]);
       if (this.isProduction) {
         validateProductionSecret(raw, {
           fieldName: "MEOWWIKI_JWT_SECRET",
@@ -126,7 +221,7 @@ export class SixSiblingClientHub {
       return raw || DEFAULT_MEOWWIKI_JWT_SECRET;
     }
     if (target === "meowrag") {
-      const raw = (process.env["MEOWRAG_JWT_SECRET"] ?? "").trim();
+      const raw = firstNonEmptyEnv(process.env["MEOWRAG_JWT_SECRET"], process.env["MEOW_HMAC_SECRET"]);
       if (this.isProduction) {
         validateProductionSecret(raw, {
           fieldName: "MEOWRAG_JWT_SECRET",
@@ -138,7 +233,7 @@ export class SixSiblingClientHub {
       return raw || DEFAULT_MEOWRAG_JWT_SECRET;
     }
     if (target === "meowgate") {
-      const raw = (process.env["MEOWGATE_HMAC_SECRET"] ?? "").trim();
+      const raw = firstNonEmptyEnv(process.env["MEOWGATE_HMAC_SECRET"], process.env["MEOW_HMAC_SECRET"]);
       if (this.isProduction) {
         validateProductionSecret(raw, {
           fieldName: "MEOWGATE_HMAC_SECRET",
@@ -149,34 +244,50 @@ export class SixSiblingClientHub {
       }
       return raw || DEFAULT_MEOWGATE_HMAC_SECRET;
     }
-    const flowHmacRaw = (
-      process.env["MEOWFLOW_HMAC_SECRET"] ??
-      (this.isProduction ? (process.env["MEOW_HMAC_SECRET"] ?? "") : "")
-    ).trim();
-    if (flowHmacRaw) {
+    if (target === "meowharness") {
+      const raw = firstNonEmptyEnv(
+        process.env["MEOWHARNESS_HMAC_SECRET"],
+        process.env["MEOW_HMAC_SECRET"],
+      );
       if (this.isProduction) {
-        validateProductionSecret(flowHmacRaw, {
-          fieldName: "MEOWFLOW_HMAC_SECRET",
+        validateProductionSecret(raw, {
+          fieldName: "MEOWHARNESS_HMAC_SECRET",
           environment: "production",
           minLength: 32,
         });
+        return raw;
       }
+      return raw || DEFAULT_MEOWHARNESS_HMAC_SECRET;
+    }
+    if (target === "meowontology") {
+      const raw = firstNonEmptyEnv(
+        this.settings.meowontology_jwt_secret,
+        process.env["MEOWVOICE_MEOWONTOLOGY_JWT_SECRET"],
+        process.env["MEOWONTOLOGY_JWT_SECRET"],
+      );
+      if (this.isProduction) {
+        validateProductionSecret(raw, {
+          fieldName: "MEOWONTOLOGY_JWT_SECRET",
+          environment: "production",
+          minLength: 32,
+        });
+        return raw;
+      }
+      return raw || DEFAULT_MEOWONTOLOGY_JWT_SECRET;
+    }
+    const flowHmacRaw = firstNonEmptyEnv(
+      process.env["MEOWFLOW_HMAC_SECRET"],
+      process.env["MEOW_HMAC_SECRET"],
+    );
+    if (this.isProduction) {
+      validateProductionSecret(flowHmacRaw, {
+        fieldName: "MEOWFLOW_HMAC_SECRET",
+        environment: "production",
+        minLength: 32,
+      });
       return flowHmacRaw;
     }
-    const flowRaw = (
-      process.env["MEOWFLOW_BEARER_TOKEN"] ??
-      process.env["MEOWFLOW_DEV_TOKEN"] ??
-      ""
-    ).trim();
-    if (this.isProduction) {
-      validateProductionSecret(flowRaw, {
-        fieldName: "MEOWFLOW_BEARER_TOKEN",
-        environment: "production",
-        minLength: 24,
-      });
-      return flowRaw;
-    }
-    return flowRaw || DEFAULT_MEOWFLOW_DEV_TOKEN;
+    return flowHmacRaw || DEFAULT_MEOWFLOW_HMAC_SECRET;
   }
 
   public assertProductionSiblingSecrets(): void {
@@ -186,7 +297,7 @@ export class SixSiblingClientHub {
     this.resolveTargetSecret("meowflow");
   }
 
-  /** Build isolated per-target `Authorization: Bearer ...` headers (Zero Token Passthrough). */
+  /** Build isolated per-target `Authorization: Bearer ...` headers (Zero Token Passthrough, no static fallback). */
   public buildAuthHeaders(
     target: SiblingAuthTarget,
     options: { tenant_id?: string; user_id?: string } = {},
@@ -222,32 +333,33 @@ export class SixSiblingClientHub {
       });
       headers["authorization"] = `Bearer ${token}`;
       headers["x-audience"] = "meowgate";
+    } else if (target === "meowharness") {
+      const secret = this.resolveTargetSecret("meowharness");
+      const signed = issueSignedBearerToken({
+        secret,
+        tenantId,
+        userId,
+        roles: ["engineer"],
+        audience: process.env["MEOWHARNESS_AUDIENCE"] || "https://meowharness.local/mcp",
+        ttlSeconds: 300,
+      });
+      headers["authorization"] = `Bearer ${signed}`;
+    } else if (target === "meowontology") {
+      const secret = this.resolveTargetSecret("meowontology");
+      const audience = process.env["MEOWONTOLOGY_AUDIENCE"] || "https://meowontology.local/api";
+      const jwt = mintHs256SiblingJwt({ secret, audience, tenantId, userId });
+      headers["authorization"] = `Bearer ${jwt}`;
     } else if (target === "meowflow") {
-      const flowHmacSecret = (
-        process.env["MEOWFLOW_HMAC_SECRET"] ??
-        (this.isProduction ? (process.env["MEOW_HMAC_SECRET"] ?? "") : "")
-      ).trim();
-      if (flowHmacSecret) {
-        if (this.isProduction) {
-          validateProductionSecret(flowHmacSecret, {
-            fieldName: "MEOWFLOW_HMAC_SECRET",
-            environment: "production",
-            minLength: 32,
-          });
-        }
-        const signed = issueSignedBearerToken({
-          secret: flowHmacSecret,
-          tenantId,
-          userId,
-          roles: ["engineer"],
-          audience: process.env["MEOWFLOW_AUDIENCE"] || "https://meowflow.local/mcp",
-          ttlSeconds: 300,
-        });
-        headers["authorization"] = `Bearer ${signed}`;
-      } else {
-        const token = this.resolveTargetSecret("meowflow");
-        headers["authorization"] = `Bearer ${token}`;
-      }
+      const flowHmacSecret = this.resolveTargetSecret("meowflow");
+      const signed = issueSignedBearerToken({
+        secret: flowHmacSecret,
+        tenantId,
+        userId,
+        roles: ["engineer"],
+        audience: process.env["MEOWFLOW_AUDIENCE"] || "https://meowflow.local/mcp",
+        ttlSeconds: 300,
+      });
+      headers["authorization"] = `Bearer ${signed}`;
     }
 
     return headers;
@@ -275,14 +387,24 @@ export class SixSiblingClientHub {
         );
         const latencyMs = measureLatencyMs(startedAt);
         if (resp.ok) {
-          const data = (await resp.json()) as Record<string, unknown>;
+          const rawData = asPlainObject(await resp.json());
+          const refused = Boolean(
+            rawData["refused"] || rawData["abstention"] || rawData["status"] === "refused",
+          );
+          const data: Record<string, unknown> = {
+            ...rawData,
+            refused,
+            ...(Array.isArray(rawData["citations"])
+              ? { citations: normalizeCitationsList(rawData["citations"]) }
+              : {}),
+          };
           return {
             sibling: "meowwiki",
             mode: "live_http",
             ok: true,
             latency_ms: latencyMs,
             data,
-            refused: false,
+            refused,
           };
         }
         return {
@@ -322,14 +444,14 @@ export class SixSiblingClientHub {
         page_id: "wiki/runbooks/offline-fallback",
         title: "MeowWiki Offline Stub",
         summary: `Offline fallback response for query: ${query.slice(0, 80)}`,
-        citations: [
+        citations: normalizeCitationsList([
           {
-            citationId: "cit_wiki_offline",
-            sourceTitle: "MeowWiki: offline-stub",
+            citation_id: "cit_wiki_offline",
+            source_title: "MeowWiki: offline-stub",
             quote:
               "Offline fallback citation stub; connect live MeowWiki (:8020) for tenant pages.",
           },
-        ],
+        ]),
       },
     };
   }
@@ -343,7 +465,7 @@ export class SixSiblingClientHub {
     const refusalThreshold = options.refusal_threshold ?? 0.35;
     this.recordCall("meowrag");
 
-    if (preBoostScore < refusalThreshold) {
+    if (!Number.isFinite(preBoostScore) || preBoostScore < refusalThreshold) {
       return {
         sibling: "meowrag",
         mode: "local_fallback",
@@ -352,7 +474,7 @@ export class SixSiblingClientHub {
         refused: true,
         data: {
           refused: true,
-          pre_boost_score: preBoostScore,
+          pre_boost_score: Number.isFinite(preBoostScore) ? preBoostScore : 0,
           summary: "知识库中未检索到足够确凿的依据，我不能凭空猜测，建议为您转接人工确认。",
         },
       };
@@ -374,14 +496,24 @@ export class SixSiblingClientHub {
         );
         const latencyMs = measureLatencyMs(startedAt);
         if (resp.ok) {
-          const data = (await resp.json()) as Record<string, unknown>;
+          const rawData = asPlainObject(await resp.json());
+          const refused = Boolean(
+            rawData["refused"] || rawData["abstention"] || rawData["status"] === "refused",
+          );
+          const data: Record<string, unknown> = {
+            ...rawData,
+            refused,
+            ...(Array.isArray(rawData["citations"])
+              ? { citations: normalizeCitationsList(rawData["citations"]) }
+              : {}),
+          };
           return {
             sibling: "meowrag",
             mode: "live_http",
             ok: true,
             latency_ms: latencyMs,
             data,
-            refused: Boolean(data["refused"]),
+            refused,
           };
         }
         return {
@@ -421,13 +553,13 @@ export class SixSiblingClientHub {
         refused: false,
         pre_boost_score: preBoostScore,
         summary: `Offline RAG fallback for question: ${question.slice(0, 80)}`,
-        citations: [
+        citations: normalizeCitationsList([
           {
-            citationId: "cit_rag_offline",
-            sourceTitle: "MeowRAG: offline-stub",
+            citation_id: "cit_rag_offline",
+            source_title: "MeowRAG: offline-stub",
             quote: "Offline fallback policy stub; connect live MeowRAG (:8000) for tenant corpus.",
           },
-        ],
+        ]),
       },
     };
   }
@@ -516,6 +648,7 @@ export class SixSiblingClientHub {
     args: Record<string, unknown>;
     approved: boolean;
     tenant_id?: string;
+    request_id?: string | null;
   }): Promise<SiblingCallResult> {
     this.recordCall("meowflow");
     if (!input.approved) {
@@ -529,8 +662,30 @@ export class SixSiblingClientHub {
       };
     }
 
+    const tenantId = input.tenant_id ?? this.default_tenant_id;
+    const idemKey = input.request_id
+      ? this.buildIdempotencyKey(tenantId, input.session_id, input.action, input.request_id)
+      : null;
+
+    if (idemKey) {
+      const cachedPayload = this.getCachedIdempotency(idemKey);
+      if (cachedPayload) {
+        return {
+          sibling: "meowflow",
+          mode: this.allow_live_http ? "live_http" : "local_fallback",
+          ok: true,
+          latency_ms: 1.0,
+          refused: false,
+          data: { ...cachedPayload, idempotent_replay: true },
+        };
+      }
+    }
+
     if (this.allow_live_http) {
-      const authHeaders = this.buildAuthHeaders("meowflow", { tenant_id: input.tenant_id });
+      const authHeaders = this.buildAuthHeaders("meowflow", { tenant_id: tenantId });
+      if (input.request_id) {
+        authHeaders["idempotency-key"] = input.request_id;
+      }
       const startedAt = performance.now();
       try {
         const resp = await this._fetch(
@@ -548,11 +703,22 @@ export class SixSiblingClientHub {
         );
         const latencyMs = measureLatencyMs(startedAt);
         if (resp.ok) {
-          const data = (await resp.json()) as Record<string, unknown>;
+          const data = asPlainObject(await resp.json());
+          const semStatus = String(data["status"] ?? "").toLowerCase();
+          const businessOk =
+            data["ok"] !== false &&
+            semStatus !== "failed" &&
+            semStatus !== "error" &&
+            semStatus !== "aborted" &&
+            semStatus !== "rejected" &&
+            semStatus !== "blocked";
+          if (idemKey && businessOk) {
+            this.setCachedIdempotency(idemKey, data);
+          }
           return {
             sibling: "meowflow",
             mode: "live_http",
-            ok: true,
+            ok: businessOk,
             latency_ms: latencyMs,
             data,
             refused: false,
@@ -591,9 +757,10 @@ export class SixSiblingClientHub {
     const record: Record<string, unknown> = {
       order_id: orderId,
       session_id: input.session_id,
-      tenant_id: input.tenant_id ?? this.default_tenant_id,
+      tenant_id: tenantId,
       action: input.action,
       args: { ...input.args },
+      request_id: input.request_id ?? null,
       status: "committed",
       saga_compensation_ready: true,
     };
@@ -602,16 +769,20 @@ export class SixSiblingClientHub {
     } else {
       this.work_orders_db.set(orderId, record);
     }
+    const payload = {
+      ...record,
+      summary: `已通过 MeowFlow 完成 ${input.action}，单号 ${orderId}（含 LIFO Saga 回滚保护）。`,
+    };
+    if (idemKey) {
+      this.setCachedIdempotency(idemKey, payload);
+    }
     return {
       sibling: "meowflow",
       mode: "local_fallback",
       ok: true,
       latency_ms: 26.0,
       refused: false,
-      data: {
-        ...record,
-        summary: `已通过 MeowFlow 完成 ${input.action}，单号 ${orderId}（含 LIFO Saga 回滚保护）。`,
-      },
+      data: payload,
     };
   }
 
@@ -635,6 +806,133 @@ export class SixSiblingClientHub {
     };
   }
 
+  /** Query MeowOntology (:8040) for domain-neutral schema hints with independent HS256 JWT + graceful local_fallback. */
+  public async queryOntologySchemaHints(
+    query: string,
+    options: { tenant_id?: string; domain?: string; limit?: number } = {},
+  ): Promise<SiblingCallResult> {
+    this.recordCall("meowontology");
+    const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 8)));
+    const buildFallback = (reason?: string): SiblingCallResult => ({
+      sibling: "meowontology",
+      mode: "local_fallback",
+      ok: true,
+      latency_ms: 8.0,
+      refused: false,
+      data: {
+        schema_version: "local-fallback-v0",
+        query: query.slice(0, 120),
+        domain: options.domain ?? "general",
+        hints: [
+          {
+            entity_type: "service_entity",
+            canonical_slots: ["entity_id", "intent", "priority"],
+            description: "Domain-neutral offline ontology schema hint",
+          },
+        ],
+        degraded: Boolean(reason),
+        ...(reason ? { fallback_reason: reason } : {}),
+      },
+    });
+
+    if (!this.allow_live_http) {
+      return buildFallback();
+    }
+
+    const authHeaders = this.buildAuthHeaders("meowontology", { tenant_id: options.tenant_id });
+    const startedAt = performance.now();
+    try {
+      const resp = await this._fetch(
+        `${this.settings.meowontology_url.replace(/\/+$/, "")}/v1/ontology/schema-hints`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            query,
+            domain: options.domain ?? "general",
+            limit,
+          }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(800),
+        },
+      );
+      const latencyMs = measureLatencyMs(startedAt);
+      if (resp.ok) {
+        const rawData = asPlainObject(await resp.json());
+        return {
+          sibling: "meowontology",
+          mode: "live_http",
+          ok: true,
+          latency_ms: latencyMs,
+          data: {
+            ...rawData,
+            degraded: false,
+          },
+          refused: false,
+        };
+      }
+      return buildFallback(`http_${resp.status}`);
+    } catch (err) {
+      return buildFallback(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Fetch active schema version from MeowOntology (:8040) with independent HS256 JWT + graceful local_fallback. */
+  public async fetchOntologyVersion(
+    options: { tenant_id?: string } = {},
+  ): Promise<SiblingCallResult> {
+    this.recordCall("meowontology");
+    const buildFallback = (reason?: string): SiblingCallResult => ({
+      sibling: "meowontology",
+      mode: "local_fallback",
+      ok: true,
+      latency_ms: 5.0,
+      refused: false,
+      data: {
+        version: "local-fallback-v0",
+        status: "offline_fallback",
+        degraded: Boolean(reason),
+        ...(reason ? { fallback_reason: reason } : {}),
+      },
+    });
+
+    if (!this.allow_live_http) {
+      return buildFallback();
+    }
+
+    const authHeaders = this.buildAuthHeaders("meowontology", { tenant_id: options.tenant_id });
+    const startedAt = performance.now();
+    try {
+      const resp = await this._fetch(
+        `${this.settings.meowontology_url.replace(/\/+$/, "")}/v1/ontology/version`,
+        {
+          method: "GET",
+          headers: authHeaders,
+          redirect: "manual",
+          signal: AbortSignal.timeout(800),
+        },
+      );
+      const latencyMs = measureLatencyMs(startedAt);
+      if (resp.ok) {
+        const rawData = asPlainObject(await resp.json());
+        return {
+          sibling: "meowontology",
+          mode: "live_http",
+          ok: true,
+          latency_ms: latencyMs,
+          data: {
+            ...rawData,
+            degraded: false,
+          },
+          refused: false,
+        };
+      }
+      return buildFallback(`http_${resp.status}`);
+    } catch (err) {
+      return buildFallback(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   public siblingEndpointsMetadata(): Record<string, string> {
     return {
       meowwiki: this.settings.meowwiki_url,
@@ -643,6 +941,7 @@ export class SixSiblingClientHub {
       meowflow: this.settings.meowflow_url,
       meowharness: this.settings.meowharness_url,
       meowconsole: this.settings.meowconsole_url,
+      meowontology: this.settings.meowontology_url,
     };
   }
 }

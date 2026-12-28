@@ -39,6 +39,8 @@ spec:
               value: "production"
             - name: MEOWGATE_SQLITE_PATH
               value: /data/meowgate.db
+            - name: MEOW_ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,meowgate,meowgate.default.svc.cluster.local"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -67,6 +69,10 @@ spec:
                   value: localhost
             initialDelaySeconds: 10
             periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
           resources:
             requests:
               cpu: "250m"
@@ -79,5 +85,113 @@ spec:
           # Provision a ReadWriteOnce PVC named `meowgate-data-pvc` for durable /data state
           persistentVolumeClaim:
             claimName: meowgate-data-pvc
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meowgate
+  labels:
+    app: meowgate
+spec:
+  selector:
+    app: meowgate
+  ports:
+    - name: http
+      port: 8095
+      targetPort: 8095
+---
+# Optional Spot / Preemptible Batch Worker Deployment (~30% compute savings, resumable via WorkflowJournal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowgate-batch-spot-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meowgate-batch-spot-worker
+  template:
+    metadata:
+      labels:
+        app: meowgate-batch-spot-worker
+        workload-tier: offpeak-spot
+    spec:
+      terminationGracePeriodSeconds: 90
+      tolerations:
+        - key: "cloud.google.com/gke-spot"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+        - key: "spot"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: meowgate-batch
+          image: meowai/meowgate:0.1.0
+          args: ["serve", "--host", "0.0.0.0", "--port", "8096"]
+          ports:
+            - containerPort: 8096
+          envFrom:
+            - secretRef:
+                name: meowgate-secrets
+          env:
+            - name: MEOWGATE_ENVIRONMENT
+              value: "production"
+            - name: MEOWGATE_SQLITE_PATH
+              value: /data/meowgate_batch.db
+            - name: MEOW_ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,meowgate-batch-spot-worker,meowgate-batch-spot-worker.default.svc.cluster.local"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8096
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8096
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          # Dedicated ReadWriteOnce PVC separate from `meowgate-data-pvc` to avoid Multi-Attach deadlocks
+          persistentVolumeClaim:
+            claimName: meowgate-batch-worker-pvc
         - name: tmp
           emptyDir: {}

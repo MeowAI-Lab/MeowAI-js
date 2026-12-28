@@ -1,0 +1,49 @@
+{
+  "suite_name": "meowhub_post_deploy_smoke_v1",
+  "cases": [
+    {
+      "id": "health_and_readiness",
+      "steps": [
+        {
+          "method": "GET",
+          "path": "/healthz",
+          "expected_status": 200,
+          "contains_all": ["ok", "meowhub"],
+          "contains_none": ["traceback", "error"],
+          "max_latency_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "multi_turn_responses_continuity",
+      "steps": [
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "body": {
+            "input": "Initialize smoke check session",
+            "model": "scripted-offline-v1"
+          },
+          "expected_status": 200,
+          "contains_any": ["completed", "response", "resp_"],
+          "contains_none": ["INTERNAL_SERVER_ERROR", "TRACEBACK"],
+          "save_response_id_as": "turn1_resp_id",
+          "max_latency_ms": 5000
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "body": {
+            "input": "Follow up using previous response id",
+            "previous_response_id": "{{turn1_resp_id}}",
+            "model": "scripted-offline-v1"
+          },
+          "expected_status": 200,
+          "contains_all": ["resp_"],
+          "contains_none": ["INTERNAL_SERVER_ERROR", "UNHANDLED"],
+          "max_latency_ms": 5000
+        }
+      ]
+    }
+  ]
+}

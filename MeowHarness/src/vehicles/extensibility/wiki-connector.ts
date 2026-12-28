@@ -10,8 +10,8 @@
  *                                `thread_polluted=true` or `verifier_passed=false` (anti-ASI06).
  */
 
+import crypto from "node:crypto";
 import dns from "node:dns";
-import { issueSignedBearerToken } from "@meowai/core";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -41,6 +41,46 @@ import {
   createEvidenceItem,
   parseSafeFrontmatter,
 } from "./skills-mcp-rag.js";
+
+export const DEFAULT_MEOWWIKI_JWT_AUDIENCE = "https://meowwiki.local/api";
+
+export function issueMeowWikiHs256Jwt(options: {
+  secret: string;
+  principal: Principal;
+  audience?: string;
+  ttlSeconds?: number;
+}): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = Buffer.from(
+    JSON.stringify({ alg: "HS256", typ: "JWT" }),
+    "utf8",
+  ).toString("base64url");
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      sub: options.principal.user_id,
+      tenant_id: options.principal.tenant_id,
+      acl_roles: [...options.principal.roles],
+      scopes: [...options.principal.scopes],
+      aud: options.audience ?? DEFAULT_MEOWWIKI_JWT_AUDIENCE,
+      iat: nowSec,
+      exp: nowSec + Math.max(30, Math.trunc(options.ttlSeconds ?? 300)),
+    }),
+    "utf8",
+  ).toString("base64url");
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sig = crypto.createHmac("sha256", options.secret).update(signingInput).digest("base64url");
+  return `${signingInput}.${sig}`;
+}
+
+function resolveMeowWikiJwtSecret(explicit?: string | null): string | null {
+  const trimmed = explicit?.trim();
+  if (trimmed) return trimmed;
+  const wikiEnv = process.env["MEOWWIKI_JWT_SECRET"]?.trim();
+  if (wikiEnv) return wikiEnv;
+  const sharedEnv = process.env["MEOW_HMAC_SECRET"]?.trim();
+  if (sharedEnv) return sharedEnv;
+  return null;
+}
 
 export type WikiSearchBackendFn = (
   query: string,
@@ -506,6 +546,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
   private readonly hmacSecret: string | null;
+  private readonly audience: string;
   private readonly timeoutSeconds: number;
   private readonly maxResponseBytes: number;
   private readonly allowedHosts: Iterable<string> | null;
@@ -521,6 +562,7 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     wikiBaseUrl?: string | null;
     serviceToken?: string | null;
     hmacSecret?: string | null;
+    audience?: string | null;
     timeoutSeconds?: number;
     maxResponseBytes?: number;
     allowedHosts?: Iterable<string> | null;
@@ -532,7 +574,8 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
     this.backend = options.backend ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
-    this.hmacSecret = options.hmacSecret ?? null;
+    this.hmacSecret = resolveMeowWikiJwtSecret(options.hmacSecret);
+    this.audience = options.audience?.trim() || DEFAULT_MEOWWIKI_JWT_AUDIENCE;
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
     this.allowedHosts = options.allowedHosts ?? null;
@@ -629,13 +672,10 @@ export class MeowWikiKnowledgeTool implements ToolProtocol {
         headers["X-Principal-Roles"] = principal.roles.join(",");
       }
       if (this.hmacSecret) {
-        const jwt = issueSignedBearerToken({
+        const jwt = issueMeowWikiHs256Jwt({
           secret: this.hmacSecret,
-          tenantId: principal.tenant_id,
-          userId: principal.user_id,
-          roles: [...principal.roles],
-          scopes: [...principal.scopes],
-          audience: "meowwiki",
+          principal,
+          audience: this.audience,
         });
         headers["Authorization"] = `Bearer ${jwt}`;
       } else if (this.serviceToken) {
@@ -716,6 +756,8 @@ export class MeowWikiSkillPuller {
   private readonly fetchZipFn: WikiSkillPackFetchFn | null;
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
+  private readonly hmacSecret: string | null;
+  private readonly audience: string;
   private readonly maxBytes: number;
   private readonly maxEntries: number;
   private readonly maxExpansionRatio: number;
@@ -730,6 +772,8 @@ export class MeowWikiSkillPuller {
     fetchZipFn?: WikiSkillPackFetchFn | null;
     wikiBaseUrl?: string | null;
     serviceToken?: string | null;
+    hmacSecret?: string | null;
+    audience?: string | null;
     maxUncompressedBytes?: number;
     maxEntries?: number;
     maxExpansionRatio?: number;
@@ -743,6 +787,8 @@ export class MeowWikiSkillPuller {
     this.fetchZipFn = options.fetchZipFn ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
+    this.hmacSecret = resolveMeowWikiJwtSecret(options.hmacSecret);
+    this.audience = options.audience?.trim() || DEFAULT_MEOWWIKI_JWT_AUDIENCE;
     this.maxBytes = options.maxUncompressedBytes ?? 5 * 1024 * 1024;
     this.maxEntries = options.maxEntries ?? 200;
     this.maxExpansionRatio = options.maxExpansionRatio ?? 50.0;
@@ -869,7 +915,13 @@ export class MeowWikiSkillPuller {
         Accept: "application/zip",
         "Content-Type": "application/json",
       };
-      if (this.serviceToken) {
+      if (this.hmacSecret) {
+        headers["Authorization"] = `Bearer ${issueMeowWikiHs256Jwt({
+          secret: this.hmacSecret,
+          principal,
+          audience: this.audience,
+        })}`;
+      } else if (this.serviceToken) {
         headers["Authorization"] = `Bearer ${this.serviceToken}`;
       }
       const resp = await wikiSsrfPost({
@@ -901,6 +953,8 @@ export class MeowWikiPostmortemWriter {
   private readonly writebackFn: WikiWritebackFn | null;
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
+  private readonly hmacSecret: string | null;
+  private readonly audience: string;
   private readonly timeoutSeconds: number;
   private readonly maxResponseBytes: number;
   private readonly allowedHosts: Iterable<string> | null;
@@ -913,6 +967,8 @@ export class MeowWikiPostmortemWriter {
       writebackFn?: WikiWritebackFn | null;
       wikiBaseUrl?: string | null;
       serviceToken?: string | null;
+      hmacSecret?: string | null;
+      audience?: string | null;
       timeoutSeconds?: number;
       maxResponseBytes?: number;
       allowedHosts?: Iterable<string> | null;
@@ -924,6 +980,8 @@ export class MeowWikiPostmortemWriter {
     this.writebackFn = options.writebackFn ?? null;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
+    this.hmacSecret = resolveMeowWikiJwtSecret(options.hmacSecret);
+    this.audience = options.audience?.trim() || DEFAULT_MEOWWIKI_JWT_AUDIENCE;
     this.timeoutSeconds = options.timeoutSeconds ?? 5.0;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_WIKI_JSON_BYTES;
     this.allowedHosts = options.allowedHosts ?? null;
@@ -960,7 +1018,6 @@ export class MeowWikiPostmortemWriter {
       thread_polluted: false,
       verifier_passed: true,
       origin: "meowharness",
-      mode: "draft_only",
     };
     if (this.writebackFn !== null) {
       return await this.writebackFn(options.principal, payload);
@@ -970,7 +1027,13 @@ export class MeowWikiPostmortemWriter {
         Accept: "application/json",
         "Content-Type": "application/json",
       };
-      if (this.serviceToken) {
+      if (this.hmacSecret) {
+        headers["Authorization"] = `Bearer ${issueMeowWikiHs256Jwt({
+          secret: this.hmacSecret,
+          principal: options.principal,
+          audience: this.audience,
+        })}`;
+      } else if (this.serviceToken) {
         headers["Authorization"] = `Bearer ${this.serviceToken}`;
       }
       if (options.traceparent) {

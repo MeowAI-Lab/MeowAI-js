@@ -29,9 +29,20 @@ import {
   StopReason,
   createNormalizedUsage,
 } from "../../domain/models.js";
-import { type ClockPort, type RngPort, SystemClock, SystemRng } from "../../domain/ports.js";
+import {
+  type ClockPort,
+  type RngPort,
+  SystemClock,
+  SystemRng,
+  sha256Hex,
+} from "../../domain/ports.js";
 import type { ModelGatewayProtocol } from "../../domain/protocols.js";
-import { ExactContentHashCache, PromptCachePolicyManager } from "./caching.js";
+import {
+  ExactContentHashCache,
+  PromptCachePolicyManager,
+  type RequestCoalescer,
+  type RestrictedSemanticCache,
+} from "./caching.js";
 
 const GENERATIVE_ONLY_KEYWORDS = ["deepseek-r1", "o1", "o3", "o4", "claude", "gpt-5", "qwq"];
 
@@ -124,6 +135,34 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheWritePer1mUsd: Rational.of(5, 100),
     outputPer1mUsd: Rational.of(2, 10),
   }),
+  "system1-jev": new ModelPriceCard({
+    modelId: "system1-jev",
+    inputPer1mUsd: Rational.of(42, 1000),
+    cacheReadPer1mUsd: Rational.of(1, 100),
+    cacheWritePer1mUsd: Rational.of(42, 1000),
+    outputPer1mUsd: Rational.ZERO,
+  }),
+  "decisions-api": new ModelPriceCard({
+    modelId: "decisions-api",
+    inputPer1mUsd: Rational.of(10, 100),
+    cacheReadPer1mUsd: Rational.of(5, 100),
+    cacheWritePer1mUsd: Rational.of(10, 100),
+    outputPer1mUsd: Rational.ZERO,
+  }),
+  "encoder-deberta": new ModelPriceCard({
+    modelId: "encoder-deberta",
+    inputPer1mUsd: Rational.ZERO,
+    cacheReadPer1mUsd: Rational.ZERO,
+    cacheWritePer1mUsd: Rational.ZERO,
+    outputPer1mUsd: Rational.ZERO,
+  }),
+  "gpt-oss-safeguard": new ModelPriceCard({
+    modelId: "gpt-oss-safeguard",
+    inputPer1mUsd: Rational.ZERO,
+    cacheReadPer1mUsd: Rational.ZERO,
+    cacheWritePer1mUsd: Rational.ZERO,
+    outputPer1mUsd: Rational.ZERO,
+  }),
   "fast-mini": new ModelPriceCard({
     modelId: "fast-mini",
     inputPer1mUsd: Rational.of(25, 100),
@@ -215,6 +254,13 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheWritePer1mUsd: Rational.of(15, 1),
     outputPer1mUsd: Rational.of(60, 1),
   }),
+  "gpt-5-nano": new ModelPriceCard({
+    modelId: "gpt-5-nano",
+    inputPer1mUsd: Rational.of(25, 100),
+    cacheReadPer1mUsd: Rational.of(25, 1000),
+    cacheWritePer1mUsd: Rational.of(25, 100),
+    outputPer1mUsd: Rational.of(2, 1),
+  }),
   "claude-3-5-sonnet": new ModelPriceCard({
     modelId: "claude-3-5-sonnet",
     inputPer1mUsd: Rational.of(3, 1),
@@ -229,61 +275,54 @@ export const DEFAULT_PRICE_CARDS: Readonly<Record<string, ModelPriceCard>> = Obj
     cacheWritePer1mUsd: Rational.of(1, 1),
     outputPer1mUsd: Rational.of(4, 1),
   }),
+  "claude-sonnet-4": new ModelPriceCard({
+    modelId: "claude-sonnet-4",
+    inputPer1mUsd: Rational.of(3, 1),
+    cacheReadPer1mUsd: Rational.of(3, 10),
+    cacheWritePer1mUsd: Rational.of(375, 100),
+    outputPer1mUsd: Rational.of(15, 1),
+  }),
+  "claude-haiku-4-5": new ModelPriceCard({
+    modelId: "claude-haiku-4-5",
+    inputPer1mUsd: Rational.of(8, 10),
+    cacheReadPer1mUsd: Rational.of(8, 100),
+    cacheWritePer1mUsd: Rational.of(1, 1),
+    outputPer1mUsd: Rational.of(4, 1),
+  }),
+  "gemini-2.5-flash": new ModelPriceCard({
+    modelId: "gemini-2.5-flash",
+    inputPer1mUsd: Rational.of(15, 100),
+    cacheReadPer1mUsd: Rational.of(375, 10000),
+    cacheWritePer1mUsd: Rational.of(15, 100),
+    outputPer1mUsd: Rational.of(6, 10),
+  }),
+  "gemini-2.5-pro": new ModelPriceCard({
+    modelId: "gemini-2.5-pro",
+    inputPer1mUsd: Rational.of(125, 100),
+    cacheReadPer1mUsd: Rational.of(3125, 10000),
+    cacheWritePer1mUsd: Rational.of(125, 100),
+    outputPer1mUsd: Rational.of(10, 1),
+  }),
 });
 
-const CLAUDE_HAIKU_DEFAULT_CARD = new ModelPriceCard({
-  modelId: "claude-haiku-default",
-  inputPer1mUsd: Rational.of(8, 10),
-  cacheReadPer1mUsd: Rational.of(8, 100),
-  cacheWritePer1mUsd: Rational.of(1, 1),
-  outputPer1mUsd: Rational.of(4, 1),
-});
+const DATED_SNAPSHOT_SUFFIX_RE = /^(.*)-(?:\d{4}-\d{2}(?:-\d{2})?|\d{8})$/;
 
-const CLAUDE_OPUS_DEFAULT_CARD = new ModelPriceCard({
-  modelId: "claude-opus-default",
-  inputPer1mUsd: Rational.of(15, 1),
-  cacheReadPer1mUsd: Rational.of(15, 10),
-  cacheWritePer1mUsd: Rational.of(1875, 100),
-  outputPer1mUsd: Rational.of(75, 1),
-});
-
-const GEMINI_FLASH_DEFAULT_CARD = new ModelPriceCard({
-  modelId: "gemini-flash-default",
-  inputPer1mUsd: Rational.of(15, 100),
-  cacheReadPer1mUsd: Rational.of(375, 10000),
-  cacheWritePer1mUsd: Rational.of(15, 100),
-  outputPer1mUsd: Rational.of(6, 10),
-});
-
-const GEMINI_PRO_DEFAULT_CARD = new ModelPriceCard({
-  modelId: "gemini-pro-default",
-  inputPer1mUsd: Rational.of(125, 100),
-  cacheReadPer1mUsd: Rational.of(3125, 10000),
-  cacheWritePer1mUsd: Rational.of(125, 100),
-  outputPer1mUsd: Rational.of(10, 1),
-});
-
-function resolveStandardPrefixPriceCard(modelId: string): ModelPriceCard | null {
+function resolveDatedSnapshotPriceCard(
+  modelId: string,
+  prices: ReadonlyMap<string, ModelPriceCard>,
+): ModelPriceCard | null {
   const norm = modelId.trim().toLowerCase();
   const base = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
-  if (base.startsWith("gpt-4o-mini")) return DEFAULT_PRICE_CARDS["gpt-4o-mini"]!;
-  if (base.startsWith("gpt-4o")) return DEFAULT_PRICE_CARDS["gpt-4o"]!;
-  if (base.startsWith("gpt-5-mini") || base.startsWith("gpt-5-nano")) {
-    return DEFAULT_PRICE_CARDS["gpt-5-mini"]!;
+  const directBase = prices.get(base);
+  if (directBase) {
+    return directBase;
   }
-  if (base.startsWith("gpt-5")) return DEFAULT_PRICE_CARDS["gpt-5"]!;
-  if (base.startsWith("o3-mini")) return DEFAULT_PRICE_CARDS["o3-mini"]!;
-  if (base.startsWith("o4-mini")) return DEFAULT_PRICE_CARDS["o4-mini"]!;
-  if (base === "o3" || base.startsWith("o3-")) return DEFAULT_PRICE_CARDS["o3"]!;
-  if (base === "o1" || base.startsWith("o1-")) return DEFAULT_PRICE_CARDS["o1"]!;
-  if (base.startsWith("claude-")) {
-    if (base.includes("haiku")) return CLAUDE_HAIKU_DEFAULT_CARD;
-    if (base.includes("opus")) return CLAUDE_OPUS_DEFAULT_CARD;
-    return DEFAULT_PRICE_CARDS["balanced-sonnet"]!;
-  }
-  if (base.startsWith("gemini-")) {
-    if (base.includes("pro")) return GEMINI_PRO_DEFAULT_CARD;
-    return GEMINI_FLASH_DEFAULT_CARD;
+  const snap = DATED_SNAPSHOT_SUFFIX_RE.exec(base);
+  if (snap && snap[1]) {
+    const snapCard = prices.get(snap[1]);
+    if (snapCard) {
+      return snapCard;
+    }
   }
   return null;
 }
@@ -299,6 +338,19 @@ interface Reservation {
   tenantMonthKey: string;
 }
 
+export interface BatchBudgetPreflight {
+  readonly model_id: string;
+  readonly item_count: number;
+  readonly tier: ServiceTier;
+  readonly estimated_worst_case_usd: Rational;
+  readonly remaining_batch_usd: Rational;
+  readonly remaining_tenant_day_usd: Rational;
+  readonly remaining_global_usd: Rational;
+  readonly decision: "approved" | "requires_approval" | "rejected_over_cap";
+  readonly blocking_window: string | null;
+  readonly reason: string;
+}
+
 const MAX_BUDGET_SCOPES = 10_000;
 
 function addBoundedRational(map: Map<string, Rational>, key: string, delta: Rational): void {
@@ -309,6 +361,32 @@ function addBoundedRational(map: Map<string, Rational>, key: string, delta: Rati
     const oldest = map.keys().next().value;
     if (oldest !== undefined) {
       map.delete(oldest);
+    }
+  }
+}
+
+/**
+ * Adds spend to a tenant period map (day/month) without EVER LRU-evicting entries
+ * from the active current billing period. Only expired past periods may be pruned.
+ */
+function addTenantPeriodRational(
+  map: Map<string, Rational>,
+  key: string,
+  delta: Rational,
+  activePeriod: string,
+): void {
+  const prev = map.get(key) ?? Rational.ZERO;
+  map.set(key, prev.add(delta));
+  if (map.size > MAX_BUDGET_SCOPES) {
+    for (const candidateKey of map.keys()) {
+      const sepIdx = candidateKey.lastIndexOf(":");
+      const period = sepIdx >= 0 ? candidateKey.slice(sepIdx + 1) : "";
+      if (period && period < activePeriod) {
+        map.delete(candidateKey);
+        if (map.size <= MAX_BUDGET_SCOPES) {
+          break;
+        }
+      }
     }
   }
 }
@@ -328,6 +406,9 @@ export class FiveWindowFractionBudget {
   private readonly pending = new Map<string, Reservation>();
   private seq = 0;
   private globalBlocked = false;
+  public readonly soft_warn_ratio: Rational;
+  public readonly soft_warnings: Array<Record<string, unknown>> = [];
+  private readonly warnedKeys = new Set<string>();
 
   public constructor(
     options: {
@@ -339,6 +420,7 @@ export class FiveWindowFractionBudget {
       tenantDayCapUsd?: Rational;
       tenantMonthCapUsd?: Rational;
       globalCapUsd?: Rational;
+      softWarnRatio?: Rational;
       clock?: ClockPort | null;
     } = {},
   ) {
@@ -346,6 +428,7 @@ export class FiveWindowFractionBudget {
     this.fallbackPriceCard = options.fallbackPriceCard ?? null;
     this.strictPricing = options.strictPricing ?? true;
     this.clock = options.clock ?? new SystemClock();
+    this.soft_warn_ratio = options.softWarnRatio ?? Rational.of(4, 5);
     this.caps = {
       run: options.runCapUsd ?? Rational.of(1, 1),
       batch: options.batchCapUsd ?? Rational.of(10, 1),
@@ -353,6 +436,184 @@ export class FiveWindowFractionBudget {
       tenant_month: options.tenantMonthCapUsd ?? Rational.of(500, 1),
       global: options.globalCapUsd ?? Rational.of(5000, 1),
     };
+  }
+
+  private checkSoftWarnings(res: Reservation): void {
+    if (this.soft_warn_ratio.lte(Rational.ZERO)) return;
+    const entries: Array<readonly [string, string, Rational]> = [
+      ["run", res.runKey, this.runSpent.get(res.runKey) ?? Rational.ZERO],
+      ["tenant_day", res.tenantDayKey, this.tenantDaySpent.get(res.tenantDayKey) ?? Rational.ZERO],
+      [
+        "tenant_month",
+        res.tenantMonthKey,
+        this.tenantMonthSpent.get(res.tenantMonthKey) ?? Rational.ZERO,
+      ],
+      ["global", "global", this.globalSpent],
+    ];
+    if (res.batchKey !== null) {
+      entries.push(["batch", res.batchKey, this.batchSpent.get(res.batchKey) ?? Rational.ZERO]);
+    }
+    for (const [win, scope, spent] of entries) {
+      const cap = this.caps[win]!;
+      if (cap.gt(Rational.ZERO) && spent.gte(cap.mul(this.soft_warn_ratio))) {
+        const wkey = `${win}|${scope}|${cap.toString()}`;
+        if (!this.warnedKeys.has(wkey)) {
+          this.warnedKeys.add(wkey);
+          this.soft_warnings.push({
+            window: win,
+            scope,
+            spent_usd: spent.toString(),
+            cap_usd: cap.toString(),
+            ratio: Number(spent.div(cap).toNumber().toFixed(4)),
+          });
+        }
+      }
+    }
+  }
+
+  private makeBatchKey(tenantId: string, batchId?: string | null): string | null {
+    const rawBatchId = batchId?.trim() ?? "";
+    return rawBatchId ? `${tenantId}:${rawBatchId}` : null;
+  }
+
+  public remainingSnapshot(
+    options: { tenantId?: string; runId?: string; batchId?: string } = {},
+  ): Record<string, Rational> {
+    const tenantId = options.tenantId ?? "default";
+    const runKey = options.runId ?? "__default_run__";
+    const batchKey = this.makeBatchKey(tenantId, options.batchId);
+    const nowIso = this.clock.nowUtc().toISOString();
+    const tenantDayKey = `${tenantId}:${nowIso.slice(0, 10)}`;
+    const tenantMonthKey = `${tenantId}:${nowIso.slice(0, 7)}`;
+
+    const rem = (cap: Rational, used: Rational): Rational => {
+      const diff = cap.sub(used);
+      return diff.lt(Rational.ZERO) ? Rational.ZERO : diff;
+    };
+    const runUsed = (this.runSpent.get(runKey) ?? Rational.ZERO).add(
+      this.heldForPredicate((r) => r.runKey === runKey),
+    );
+    const batchUsed =
+      batchKey !== null
+        ? (this.batchSpent.get(batchKey) ?? Rational.ZERO).add(
+            this.heldForPredicate((r) => r.batchKey === batchKey),
+          )
+        : Rational.ZERO;
+    const dayUsed = (this.tenantDaySpent.get(tenantDayKey) ?? Rational.ZERO).add(
+      this.heldForPredicate((r) => r.tenantDayKey === tenantDayKey),
+    );
+    const monthUsed = (this.tenantMonthSpent.get(tenantMonthKey) ?? Rational.ZERO).add(
+      this.heldForPredicate((r) => r.tenantMonthKey === tenantMonthKey),
+    );
+    const globalUsed = this.globalSpent.add(this.reserved_usd);
+
+    return {
+      run: rem(this.caps["run"]!, runUsed),
+      batch: rem(this.caps["batch"]!, batchUsed),
+      tenant_day: rem(this.caps["tenant_day"]!, dayUsed),
+      tenant_month: rem(this.caps["tenant_month"]!, monthUsed),
+      global: rem(this.caps["global"]!, globalUsed),
+    };
+  }
+
+  public expandCap(
+    window: string,
+    newCapUsd: Rational,
+    options: { allowShrink?: boolean } = {},
+  ): Rational {
+    if (!(window in this.caps)) {
+      throw new TerminalBusinessError(
+        `Unknown budget window '${window}'. Expected one of ${Object.keys(this.caps).sort().join(", ")}.`,
+        { errorCode: "INVALID_BUDGET_WINDOW" },
+      );
+    }
+    if (newCapUsd.lte(Rational.ZERO)) {
+      throw new TerminalBusinessError("Budget cap must be positive.", {
+        errorCode: "INVALID_BUDGET_CAP",
+      });
+    }
+    const prev = this.caps[window]!;
+    if (!options.allowShrink && newCapUsd.lt(prev)) {
+      throw new TerminalBusinessError(
+        `Refusing to shrink '${window}' cap from ${prev.toString()} to ${newCapUsd.toString()} without allowShrink=true.`,
+        { errorCode: "BUDGET_CAP_SHRINK_FORBIDDEN" },
+      );
+    }
+    this.caps[window] = newCapUsd;
+    return newCapUsd;
+  }
+
+  public preflightBatch(options: {
+    modelId: string;
+    itemCount: number;
+    estimatedInputTokensPerItem?: number;
+    estimatedMaxOutputTokensPerItem?: number;
+    tier?: ServiceTier;
+    tenantId?: string;
+    batchId?: string;
+    autoApproveThresholdUsd?: Rational | null;
+  }): BatchBudgetPreflight {
+    const n = Math.max(0, Math.trunc(options.itemCount));
+    const tier = options.tier ?? ServiceTier.STANDARD;
+    const card = this.priceCard(options.modelId);
+    const perItem = card.worstCaseUsd({
+      inputTokens: Math.max(1, options.estimatedInputTokensPerItem ?? 500),
+      maxOutputTokens: Math.max(1, options.estimatedMaxOutputTokensPerItem ?? 256),
+      tier,
+    });
+    const estTotal = perItem.mul(Rational.of(n));
+    const rem = this.remainingSnapshot({
+      tenantId: options.tenantId ?? "default",
+      runId: options.batchId ?? "default",
+      batchId: options.batchId ?? "default",
+    });
+
+    for (const win of ["batch", "tenant_day", "tenant_month", "global"] as const) {
+      if (estTotal.gt(rem[win]!)) {
+        return Object.freeze({
+          model_id: options.modelId,
+          item_count: n,
+          tier,
+          estimated_worst_case_usd: estTotal,
+          remaining_batch_usd: rem["batch"]!,
+          remaining_tenant_day_usd: rem["tenant_day"]!,
+          remaining_global_usd: rem["global"]!,
+          decision: "rejected_over_cap",
+          blocking_window: win,
+          reason: `Estimated batch worst-case (${estTotal.toString()}) exceeds remaining '${win}' headroom (${rem[win]!.toString()}).`,
+        });
+      }
+    }
+    if (
+      options.autoApproveThresholdUsd !== undefined &&
+      options.autoApproveThresholdUsd !== null &&
+      estTotal.gt(options.autoApproveThresholdUsd)
+    ) {
+      return Object.freeze({
+        model_id: options.modelId,
+        item_count: n,
+        tier,
+        estimated_worst_case_usd: estTotal,
+        remaining_batch_usd: rem["batch"]!,
+        remaining_tenant_day_usd: rem["tenant_day"]!,
+        remaining_global_usd: rem["global"]!,
+        decision: "requires_approval",
+        blocking_window: "approval_threshold",
+        reason: `Estimated batch cost (${estTotal.toString()}) exceeds auto-approve threshold (${options.autoApproveThresholdUsd.toString()}).`,
+      });
+    }
+    return Object.freeze({
+      model_id: options.modelId,
+      item_count: n,
+      tier,
+      estimated_worst_case_usd: estTotal,
+      remaining_batch_usd: rem["batch"]!,
+      remaining_tenant_day_usd: rem["tenant_day"]!,
+      remaining_global_usd: rem["global"]!,
+      decision: "approved",
+      blocking_window: null,
+      reason: "Batch preflight worst-case estimate within all budget windows.",
+    });
   }
 
   public get blocked(): boolean {
@@ -381,14 +642,15 @@ export class FiveWindowFractionBudget {
   }
 
   private addBlockedRun(runKey: string): void {
-    this.blockedRuns.delete(runKey);
-    this.blockedRuns.add(runKey);
-    if (this.blockedRuns.size > MAX_BUDGET_SCOPES) {
-      const oldest = this.blockedRuns.values().next().value;
-      if (oldest !== undefined) {
-        this.blockedRuns.delete(oldest);
-      }
+    if (this.blockedRuns.has(runKey)) {
+      return;
     }
+    if (this.blockedRuns.size >= MAX_BUDGET_SCOPES) {
+      // Fail-closed: never silently evict a previously blocked run; escalate to global block.
+      this.globalBlocked = true;
+      return;
+    }
+    this.blockedRuns.add(runKey);
   }
 
   public priceCard(modelId: string): ModelPriceCard {
@@ -396,9 +658,9 @@ export class FiveWindowFractionBudget {
     if (exact) {
       return exact;
     }
-    const prefixCard = resolveStandardPrefixPriceCard(modelId);
-    if (prefixCard) {
-      return prefixCard;
+    const snapshotCard = resolveDatedSnapshotPriceCard(modelId, this.prices);
+    if (snapshotCard) {
+      return snapshotCard;
     }
     if (!this.strictPricing && this.fallbackPriceCard !== null) {
       return this.fallbackPriceCard;
@@ -466,8 +728,7 @@ export class FiveWindowFractionBudget {
       maxOutputTokens: options.maxOutputTokens,
       tier,
     });
-    const rawBatchId = options.batchId?.trim() ?? "";
-    const batchKey = rawBatchId ? `${tenantId}:${rawBatchId}` : null;
+    const batchKey = this.makeBatchKey(tenantId, options.batchId);
     const nowIso = this.clock.nowUtc().toISOString();
     const dayStr = nowIso.slice(0, 10);
     const monthStr = nowIso.slice(0, 7);
@@ -544,14 +805,22 @@ export class FiveWindowFractionBudget {
       });
     }
     this.pending.delete(reservationId);
+    const nowIso = this.clock.nowUtc().toISOString();
+    const activeDay = nowIso.slice(0, 10);
+    const activeMonth = nowIso.slice(0, 7);
     if (options.completed === false) {
       // Fail-closed accounting: charge worst-case reserved amount and block ONLY this specific runId!
       addBoundedRational(this.runSpent, res.runKey, res.amountUsd);
       if (res.batchKey !== null) {
         addBoundedRational(this.batchSpent, res.batchKey, res.amountUsd);
       }
-      addBoundedRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd);
-      addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, res.amountUsd);
+      addTenantPeriodRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd, activeDay);
+      addTenantPeriodRational(
+        this.tenantMonthSpent,
+        res.tenantMonthKey,
+        res.amountUsd,
+        activeMonth,
+      );
       this.globalSpent = this.globalSpent.add(res.amountUsd);
       this.addBlockedRun(res.runKey);
       return res.amountUsd;
@@ -566,8 +835,13 @@ export class FiveWindowFractionBudget {
       if (res.batchKey !== null) {
         addBoundedRational(this.batchSpent, res.batchKey, res.amountUsd);
       }
-      addBoundedRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd);
-      addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, res.amountUsd);
+      addTenantPeriodRational(this.tenantDaySpent, res.tenantDayKey, res.amountUsd, activeDay);
+      addTenantPeriodRational(
+        this.tenantMonthSpent,
+        res.tenantMonthKey,
+        res.amountUsd,
+        activeMonth,
+      );
       this.globalSpent = this.globalSpent.add(res.amountUsd);
       this.addBlockedRun(res.runKey);
       throw err;
@@ -577,9 +851,10 @@ export class FiveWindowFractionBudget {
     if (res.batchKey !== null) {
       addBoundedRational(this.batchSpent, res.batchKey, actual);
     }
-    addBoundedRational(this.tenantDaySpent, res.tenantDayKey, actual);
-    addBoundedRational(this.tenantMonthSpent, res.tenantMonthKey, actual);
+    addTenantPeriodRational(this.tenantDaySpent, res.tenantDayKey, actual, activeDay);
+    addTenantPeriodRational(this.tenantMonthSpent, res.tenantMonthKey, actual, activeMonth);
     this.globalSpent = this.globalSpent.add(actual);
+    this.checkSoftWarnings(res);
     return actual;
   }
 
@@ -658,26 +933,74 @@ export class DualBucketRateLimiter {
     }
   }
 
-  public async acquire(options: { estimatedTokens: number }): Promise<number> {
-    await this.sem.acquire();
-    this.in_flight += 1;
-    try {
-      this.refill();
-      const needed = Math.max(1, options.estimatedTokens);
-      if (this.reqTokens < 1.0 || this.tokTokens < needed) {
+  private computeRefillWait(neededTokens: number): number {
+    const reqWait = this.reqTokens < 1.0 ? (1.0 - this.reqTokens) / (this.rpm_limit / 60.0) : 0.0;
+    const tokWait =
+      this.tokTokens < neededTokens
+        ? (neededTokens - this.tokTokens) / (this.tpm_limit / 60.0)
+        : 0.0;
+    return Math.max(0.0, reqWait, tokWait);
+  }
+
+  public async acquire(options: {
+    estimatedTokens: number;
+    waitTimeoutSeconds?: number;
+  }): Promise<number> {
+    const needed = Math.max(1, options.estimatedTokens);
+    const waitTimeout = options.waitTimeoutSeconds ?? 0.0;
+    const deadline = waitTimeout > 0.0 ? this.clock.monotonicSeconds() + waitTimeout : 0.0;
+
+    for (;;) {
+      await this.sem.acquire();
+      this.in_flight += 1;
+      let sleepMs = 0;
+      try {
+        this.refill();
+        if (needed > this.tpm_limit) {
+          this.wait_events += 1;
+          throw new TransientInfraError(
+            `Request tokens (${needed}) exceed local TPM bucket capacity (${this.tpm_limit}).`,
+            { statusCode: 429, retryAfterSeconds: 0.01, errorCode: "RATE_LIMIT_LOCAL" },
+          );
+        }
+        if (this.reqTokens >= 1.0 && this.tokTokens >= needed) {
+          this.reqTokens -= 1.0;
+          this.tokTokens -= needed;
+          return needed;
+        }
+        const exactWait = this.computeRefillWait(needed);
         this.wait_events += 1;
-        throw new TransientInfraError(
-          `Local dual-bucket rate limit hit (rpm_avail=${this.reqTokens.toFixed(1)}, tpm_avail=${Math.trunc(this.tokTokens)})`,
-          { statusCode: 429, retryAfterSeconds: 0.05, errorCode: "RATE_LIMIT_LOCAL" },
-        );
+        if (waitTimeout <= 0.0) {
+          throw new TransientInfraError(
+            `Local dual-bucket rate limit hit (rpm_avail=${this.reqTokens.toFixed(1)}, tpm_avail=${Math.trunc(this.tokTokens)})`,
+            {
+              statusCode: 429,
+              retryAfterSeconds: Math.max(0.01, Math.min(exactWait, 5.0)),
+              errorCode: "RATE_LIMIT_LOCAL",
+            },
+          );
+        }
+        const remaining = deadline - this.clock.monotonicSeconds();
+        if (remaining <= 0.0) {
+          throw new TransientInfraError(
+            `Local dual-bucket wait timeout (${waitTimeout.toFixed(2)}s) exhausted.`,
+            {
+              statusCode: 429,
+              retryAfterSeconds: Math.max(0.01, Math.min(exactWait, 60.0)),
+              errorCode: "RATE_LIMIT_LOCAL",
+            },
+          );
+        }
+        sleepMs = Math.min(Math.max(0.005, exactWait), remaining) * 1000;
+      } catch (err) {
+        this.in_flight -= 1;
+        this.sem.release();
+        throw err;
       }
-      this.reqTokens -= 1.0;
-      this.tokTokens -= needed;
-      return needed;
-    } catch (err) {
+      // Release semaphore before sleeping so other in-flight tasks are not blocked!
       this.in_flight -= 1;
       this.sem.release();
-      throw err;
+      await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
     }
   }
 
@@ -869,6 +1192,30 @@ async function withTimeout<T>(
   }
 }
 
+function buildScopedSemanticDataVersion(options: {
+  semanticDataVersion: string;
+  provider: ProviderName;
+  model: string;
+  promptVersion: string;
+  systemPrompt: string;
+  jsonSchema: Record<string, unknown> | null;
+  temperature: number | null;
+  reasoningEffort: string;
+  requestLogprobs: boolean;
+}): string {
+  const scopeDigest = sha256Hex({
+    provider: options.provider,
+    model: options.model,
+    prompt_version: options.promptVersion,
+    system_prompt: options.systemPrompt,
+    json_schema: options.jsonSchema,
+    temperature: options.temperature,
+    reasoning_effort: options.reasoningEffort,
+    request_logprobs: options.requestLogprobs,
+  });
+  return `${options.semanticDataVersion}::${scopeDigest}`;
+}
+
 export class ResilientSystem1Gateway implements ModelGatewayProtocol {
   public readonly transport: ModelGatewayProtocol;
   public readonly budget: FiveWindowFractionBudget;
@@ -882,6 +1229,11 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
   public readonly base_backoff_seconds: number;
   public readonly timeouts: TimeoutPolicy;
   public readonly rng: RngPort;
+  public readonly flex_fallback_to_standard: boolean;
+  public readonly coalescer: RequestCoalescer | null;
+  public readonly semantic_cache: RestrictedSemanticCache | null;
+  public readonly auto_inject_cache_hints: boolean;
+  public readonly rate_limit_wait_seconds: number;
   private runSeq = 0;
 
   public constructor(options: {
@@ -897,6 +1249,11 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     baseBackoffSeconds?: number;
     timeouts?: TimeoutPolicy;
     rng?: RngPort;
+    flexFallbackToStandard?: boolean;
+    coalescer?: RequestCoalescer | null;
+    semanticCache?: RestrictedSemanticCache | null;
+    autoInjectCacheHints?: boolean;
+    rateLimitWaitSeconds?: number;
   }) {
     this.transport = options.transport;
     this.budget = options.budget ?? new FiveWindowFractionBudget();
@@ -910,6 +1267,11 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     this.base_backoff_seconds = options.baseBackoffSeconds ?? 0.0;
     this.timeouts = options.timeouts ?? DEFAULT_TIMEOUT_POLICY;
     this.rng = options.rng ?? new SystemRng();
+    this.flex_fallback_to_standard = options.flexFallbackToStandard ?? false;
+    this.coalescer = options.coalescer ?? null;
+    this.semantic_cache = options.semanticCache ?? null;
+    this.auto_inject_cache_hints = options.autoInjectCacheHints ?? false;
+    this.rate_limit_wait_seconds = options.rateLimitWaitSeconds ?? 0.0;
   }
 
   public async invoke(options: {
@@ -932,9 +1294,101 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     batchId?: string;
     promptVersion?: string;
     useL1Cache?: boolean;
+    allowFlexFallback?: boolean | null;
+    expectedCacheReuse?: number;
+    estimatedRpm?: number;
+    allowSemanticCache?: boolean;
+    semanticDataVersion?: string;
+    aclRoles?: readonly string[];
     signal?: AbortSignal;
   }): Promise<RawModelResponse> {
-    return this.invokeInternal(options, false);
+    const useL1Cache = options.useL1Cache ?? true;
+    const tenantId = options.tenantId ?? "default";
+    const promptVersion = options.promptVersion ?? "v1";
+    const temperature = options.temperature !== undefined ? options.temperature : 0.0;
+    const maxTokens = options.maxTokens ?? 512;
+    const reasoningEffort = options.reasoningEffort ?? "none";
+    const requestLogprobs = options.requestLogprobs ?? false;
+
+    const cacheKey = ExactContentHashCache.buildKey({
+      tenantId,
+      modelId: `${options.provider}:${options.model}`,
+      promptVersion,
+      schemaHash: options.jsonSchema ? JSON.stringify(options.jsonSchema) : "",
+      normalizedInput: {
+        sys: options.systemPrompt,
+        usr: options.userPrompt,
+        logprobs: requestLogprobs,
+        top_logprobs: options.providerOptions?.["top_logprobs"] ?? null,
+        grammar: options.providerOptions?.["grammar"] ?? null,
+        n: options.providerOptions?.["n"] ?? null,
+        text_verbosity: options.providerOptions?.["text_verbosity"] ?? null,
+      },
+      decodingParams: { temp: temperature, max_tokens: maxTokens, effort: reasoningEffort },
+    });
+
+    if (useL1Cache) {
+      const cached = this.l1_cache.get<RawModelResponse>(cacheKey);
+      if (cached !== null) {
+        return Object.freeze({
+          ...cached,
+          metadata: Object.freeze({
+            ...cached.metadata,
+            cache_layer: "l1_exact",
+            settled_cost_usd: "0",
+          }),
+        });
+      }
+    }
+
+    if (this.semantic_cache !== null && options.allowSemanticCache) {
+      const semanticScopeVersion = buildScopedSemanticDataVersion({
+        semanticDataVersion: options.semanticDataVersion ?? "v1",
+        provider: options.provider,
+        model: options.model,
+        promptVersion,
+        systemPrompt: options.systemPrompt,
+        jsonSchema: options.jsonSchema ?? null,
+        temperature,
+        reasoningEffort,
+        requestLogprobs,
+      });
+      const [semHit, semReason] = this.semantic_cache.lookup<RawModelResponse>({
+        tenantId,
+        aclRoles: options.aclRoles ?? [],
+        dataVersion: semanticScopeVersion,
+        query: options.userPrompt,
+      });
+      if (semHit !== null) {
+        return Object.freeze({
+          ...semHit,
+          metadata: Object.freeze({
+            ...semHit.metadata,
+            cache_layer: "l3_semantic",
+            semantic_cache_status: semReason,
+            settled_cost_usd: "0",
+          }),
+        });
+      }
+    }
+
+    if (this.coalescer !== null && useL1Cache) {
+      const { value: res, coalesced } = await this.coalescer.runWithMeta(cacheKey, () =>
+        this.invokeInternal(options, false, cacheKey),
+      );
+      if (coalesced) {
+        return Object.freeze({
+          ...res,
+          metadata: Object.freeze({
+            ...res.metadata,
+            cache_layer: "coalesced",
+            settled_cost_usd: "0",
+          }),
+        });
+      }
+      return res;
+    }
+    return this.invokeInternal(options, false, cacheKey);
   }
 
   private async invokeInternal(
@@ -958,9 +1412,16 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
       batchId?: string;
       promptVersion?: string;
       useL1Cache?: boolean;
+      allowFlexFallback?: boolean | null;
+      expectedCacheReuse?: number;
+      estimatedRpm?: number;
+      allowSemanticCache?: boolean;
+      semanticDataVersion?: string;
+      aclRoles?: readonly string[];
       signal?: AbortSignal;
     },
     refusalFallbackUsed: boolean,
+    precomputedCacheKey?: string,
   ): Promise<RawModelResponse> {
     if (options.signal?.aborted) {
       throw toCallerAbortError(options.signal);
@@ -977,19 +1438,29 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
     const runId = options.runId ?? `gw_run_${this.runSeq}`;
     const promptVersion = options.promptVersion ?? "v1";
     const useL1Cache = options.useL1Cache ?? true;
+    const effectiveFlexFb =
+      options.allowFlexFallback !== undefined && options.allowFlexFallback !== null
+        ? options.allowFlexFallback
+        : this.flex_fallback_to_standard;
 
-    const cacheKey = ExactContentHashCache.buildKey({
-      tenantId,
-      modelId: `${options.provider}:${options.model}`,
-      promptVersion,
-      schemaHash: options.jsonSchema ? JSON.stringify(options.jsonSchema) : "",
-      normalizedInput: {
-        sys: options.systemPrompt,
-        usr: options.userPrompt,
-        logprobs: requestLogprobs,
-      },
-      decodingParams: { temp: temperature, max_tokens: maxTokens, effort: reasoningEffort },
-    });
+    const cacheKey =
+      precomputedCacheKey ??
+      ExactContentHashCache.buildKey({
+        tenantId,
+        modelId: `${options.provider}:${options.model}`,
+        promptVersion,
+        schemaHash: options.jsonSchema ? JSON.stringify(options.jsonSchema) : "",
+        normalizedInput: {
+          sys: options.systemPrompt,
+          usr: options.userPrompt,
+          logprobs: requestLogprobs,
+          top_logprobs: options.providerOptions?.["top_logprobs"] ?? null,
+          grammar: options.providerOptions?.["grammar"] ?? null,
+          n: options.providerOptions?.["n"] ?? null,
+          text_verbosity: options.providerOptions?.["text_verbosity"] ?? null,
+        },
+        decodingParams: { temp: temperature, max_tokens: maxTokens, effort: reasoningEffort },
+      });
 
     if (useL1Cache) {
       const cached = this.l1_cache.get<RawModelResponse>(cacheKey);
@@ -1010,11 +1481,36 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
       }
       const target = candidates[idx]!;
       const targetKey = `${target.provider}:${target.model}`;
-      const baseOpts =
+      const baseOpts: Record<string, unknown> =
         idx > 0
           ? cleanOptionsForFallback(options.providerOptions)
           : { ...structuredClone(options.providerOptions ?? {}), sdk_max_retries: 0 };
 
+      if (this.auto_inject_cache_hints && options.systemPrompt) {
+        const prefixTokens = Math.max(1, Math.floor(options.systemPrompt.length / 3));
+        const enableWrite = PromptCachePolicyManager.shouldEnableExplicitCacheWrite({
+          expectedReuseCount: options.expectedCacheReuse ?? 1,
+          prefixTokens,
+        });
+        const shardedKey = PromptCachePolicyManager.computeShardedCacheKey({
+          baseKey: `${tenantId}:${target.model}:${promptVersion}`,
+          estimatedRpm: options.estimatedRpm ?? 1.0,
+          routingHint: cacheKey.slice(0, 12),
+        });
+        const hints = PromptCachePolicyManager.buildProviderCacheHints({
+          provider: target.provider,
+          cacheKey: shardedKey,
+          enableExplicitWrite: enableWrite,
+        });
+        for (const [hk, hv] of Object.entries(hints)) {
+          if (!(hk in baseOpts)) {
+            baseOpts[hk] = hv;
+          }
+        }
+      }
+
+      let activeTier = serviceTier;
+      let flexDowngraded = false;
       let attempts = 0;
       let streak529 = 0;
 
@@ -1048,10 +1544,9 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
         let shouldBreakCandidate = false;
 
         try {
-          // Acquire rate_limiter BEFORE budget.reserve() so 429s never leak reservations,
-          // and retry transient local 429s cleanly inside the backoff loop.
           reservedTok = await this.rate_limiter.acquire({
             estimatedTokens: estIn + maxTokens,
+            waitTimeoutSeconds: this.rate_limit_wait_seconds,
           });
           acquiredLimiter = true;
 
@@ -1067,7 +1562,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             modelId: effectiveModel,
             inputTokens: estIn,
             maxOutputTokens: maxTokens,
-            tier: serviceTier,
+            tier: activeTier,
             tenantId,
             runId,
             batchId: options.batchId,
@@ -1087,7 +1582,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
                 temperature,
                 maxTokens,
                 reasoningEffort,
-                serviceTier,
+                serviceTier: activeTier,
                 providerOptions: structuredClone(baseOpts),
                 requestLogprobs,
                 toolFree,
@@ -1100,7 +1595,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           );
 
           actualTok = resp.usage.full_input_tokens + resp.usage.output_tokens;
-          this.budget.settle(resId, {
+          const settledCost = this.budget.settle(resId, {
             usage: resp.usage,
             completed: true,
             actualModelId: resp.model || effectiveModel,
@@ -1119,14 +1614,51 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             refusalFallbackTarget = this.refusal_fallback;
             refusalResp = resp;
           } else {
+            const meta: Record<string, unknown> = {
+              ...resp.metadata,
+              effective_service_tier: activeTier,
+              settled_cost_usd: settledCost.toString(),
+              cache_layer: resp.usage.cache_read_tokens > 0 ? "l2_prompt_cache" : "miss",
+            };
+            if (flexDowngraded) {
+              meta["tier_fallback"] = "flex->standard";
+            }
+            const finalResp: RawModelResponse = Object.freeze({
+              ...resp,
+              metadata: Object.freeze(meta),
+            });
             this.prompt_cache.auditTurn({
               systemPrefix: options.systemPrompt,
-              usage: resp.usage,
+              usage: finalResp.usage,
             });
-            if (useL1Cache && resp.stop_reason === StopReason.COMPLETED) {
-              this.l1_cache.set(cacheKey, resp);
+            if (useL1Cache && finalResp.stop_reason === StopReason.COMPLETED) {
+              this.l1_cache.set(cacheKey, finalResp, { tenantId, promptVersion });
             }
-            return resp;
+            if (
+              this.semantic_cache !== null &&
+              options.allowSemanticCache &&
+              finalResp.stop_reason === StopReason.COMPLETED
+            ) {
+              const semanticScopeVersion = buildScopedSemanticDataVersion({
+                semanticDataVersion: options.semanticDataVersion ?? "v1",
+                provider: options.provider,
+                model: options.model,
+                promptVersion,
+                systemPrompt: options.systemPrompt,
+                jsonSchema: options.jsonSchema ?? null,
+                temperature,
+                reasoningEffort,
+                requestLogprobs,
+              });
+              this.semantic_cache.put({
+                tenantId,
+                aclRoles: options.aclRoles ?? [],
+                dataVersion: semanticScopeVersion,
+                query: options.userPrompt,
+                response: finalResp,
+              });
+            }
+            return finalResp;
           }
         } catch (err) {
           if (err instanceof Error && err.message === "__GATEWAY_TIMEOUT__") {
@@ -1141,8 +1673,6 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             );
           }
           if (options.signal?.aborted) {
-            // Caller abort short-circuits immediately WITHOUT poisoning circuit breakers!
-            // If request was already dispatched to upstream transport, settle fail-closed (completed: false).
             if (resId !== null) {
               this.budget.settle(resId, {
                 usage: createNormalizedUsage(),
@@ -1153,18 +1683,50 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
             throw toCallerAbortError(options.signal);
           }
           if (err instanceof TransientInfraError) {
+            const isExplicitUnbilledRejection =
+              !dispatchedToTransport ||
+              err.error_code === "RATE_LIMIT_LOCAL" ||
+              err.status_code === 429 ||
+              err.status_code === 503 ||
+              err.status_code === 529;
             if (resId !== null) {
-              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              this.budget.settle(resId, {
+                usage: createNormalizedUsage(),
+                completed: isExplicitUnbilledRejection,
+              });
               resId = null;
             }
             if (err.error_code !== "RATE_LIMIT_LOCAL") {
               this.breaker.recordFailure(targetKey);
             }
+            // Uncertain post-dispatch timeout/network/502/504 faults lock the run fail-closed:
+            // rethrow immediately rather than retrying a blocked run.
+            if (!isExplicitUnbilledRejection) {
+              throw err;
+            }
             lastErr = err;
             attempts += 1;
             streak529 = err.status_code === 529 ? streak529 + 1 : 0;
             if (streak529 >= 2 || attempts > this.max_retries) {
-              shouldBreakCandidate = true;
+              if (
+                activeTier === ServiceTier.FLEX &&
+                effectiveFlexFb &&
+                !flexDowngraded &&
+                err.status_code !== null &&
+                (err.status_code === 408 ||
+                  err.status_code === 429 ||
+                  err.status_code === 503 ||
+                  err.status_code === 529)
+              ) {
+                activeTier = ServiceTier.STANDARD;
+                flexDowngraded = true;
+                attempts = 0;
+                streak529 = 0;
+                shouldRetry = true;
+                retryDelaySeconds = 0.0;
+              } else {
+                shouldBreakCandidate = true;
+              }
             } else {
               shouldRetry = true;
               retryDelaySeconds =
@@ -1174,9 +1736,18 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
                     this.rng.random();
             }
           } else {
-            // Release budget reservation for ALL non-timeout errors so resId never leaks!
             if (resId !== null) {
-              this.budget.settle(resId, { usage: createNormalizedUsage(), completed: true });
+              const isExplicitClientRejection =
+                !dispatchedToTransport ||
+                (err instanceof TerminalBusinessError &&
+                  err.status_code !== null &&
+                  err.status_code >= 400 &&
+                  err.status_code < 500 &&
+                  err.status_code !== 408);
+              this.budget.settle(resId, {
+                usage: createNormalizedUsage(),
+                completed: isExplicitClientRejection,
+              });
               resId = null;
             }
             throw err;
@@ -1191,7 +1762,6 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
           }
         }
 
-        // Concurrency permit is now released BEFORE recursing on refusal_fallback (max 1 hop, no deadlock!)
         if (refusalFallbackTarget !== null && refusalResp !== null) {
           const fbRes = await this.invokeInternal(
             {
@@ -1205,7 +1775,7 @@ export class ResilientSystem1Gateway implements ModelGatewayProtocol {
               temperature,
               maxTokens,
               reasoningEffort,
-              serviceTier,
+              serviceTier: activeTier,
               providerOptions: cleanOptionsForFallback(options.providerOptions),
               requestLogprobs,
               toolFree,

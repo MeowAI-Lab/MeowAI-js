@@ -61,4 +61,5 @@ jobs:
           cd "${TARGET}"
           npm ci --no-audit --no-fund
           npm run build
+          node dist/cli.js eval-gate
           node dist/cli.js info

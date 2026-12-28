@@ -12,10 +12,32 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js"
+    },
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "import": "./dist/engine.js"
+    },
+    "./server": {
+      "types": "./dist/server-entry.d.ts",
+      "import": "./dist/server-entry.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp-entry.d.ts",
+      "import": "./dist/mcp-entry.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js"
     }
   },
   "files": [
     "dist",
+    "ontology",
+    "src/pg_schema.sql",
     "README.md"
   ],
   "engines": {
@@ -24,7 +46,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests --max-warnings=0",
     "test": "vitest run",
     "start": "node dist/cli.js serve --host 127.0.0.1 --port 8050",
     "ci": "npm run typecheck && npm run lint && npm run test && npm run build"
@@ -33,6 +55,14 @@
     "@meowai/core": "file:../MeowCore",
     "fastify": "^5.3.3",
     "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "pg": "^8.13.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "^9.24.0",

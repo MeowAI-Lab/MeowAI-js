@@ -217,6 +217,7 @@ describe("Phase 3 security, policy, dual-authority receipts & OTel GenAI", () =>
       registry,
       expectedPolicyVersion: "1.0",
       clock,
+      requireTenantBinding: false,
     });
     const toolName = "approve_project_discount";
     const args = { project_id: "proj_001", unit_price_cny: "210.00" };
@@ -582,7 +583,11 @@ describe("Phase 3 security, policy, dual-authority receipts & OTel GenAI", () =>
       "upstream 500",
     );
     const flushed = otelLive.forceFlush();
-    expect(flushed).toHaveLength(1);
-    expect(flushed[0]!.status).toBe("ERROR");
+    const chatSpans = flushed.filter((s) => s.operation_name === "chat");
+    const agentSpans = flushed.filter((s) => s.operation_name === "invoke_agent");
+    expect(chatSpans).toHaveLength(1);
+    expect(chatSpans[0]!.status).toBe("ERROR");
+    expect(agentSpans).toHaveLength(1);
+    expect(agentSpans[0]!.status).toBe("ERROR");
   });
 });

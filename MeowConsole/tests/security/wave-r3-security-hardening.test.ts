@@ -615,7 +615,7 @@ describe("Wave R3 P0 Security Hardening Regression Suite", () => {
 
     const { principal } = createSignedSessionToken("admin");
     await probeAllBackendsHealth(principal, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
-    expect(observedInits.length).toBe(7);
+    expect(observedInits.length).toBe(8);
     expect(observedInits.every((i) => i.redirect === "error" && i.hasSignal)).toBe(true);
   });
 

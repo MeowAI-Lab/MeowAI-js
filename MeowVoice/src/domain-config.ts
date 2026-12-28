@@ -11,6 +11,11 @@ export interface VoiceDomainConfigInput {
   default_sku_code?: string;
   default_site_label?: string;
   complex_troubleshoot_hints?: readonly string[];
+  delegation_action_triggers?: readonly string[];
+  speaking_rate_hint?: string;
+  emotion_tone_hint?: string;
+  reference_pronunciations?: Readonly<Record<string, string>>;
+  asr_alias_map?: Readonly<Record<string, string>>;
   exact_speech_allowlist?: Iterable<string>;
 }
 
@@ -23,6 +28,11 @@ export class VoiceDomainConfig {
   public readonly default_sku_code: string;
   public readonly default_site_label: string;
   public readonly complex_troubleshoot_hints: readonly string[];
+  public readonly delegation_action_triggers: readonly string[];
+  public readonly speaking_rate_hint: string;
+  public readonly emotion_tone_hint: string;
+  public readonly reference_pronunciations: Readonly<Record<string, string>>;
+  public readonly asr_alias_map: Readonly<Record<string, string>>;
   public readonly exact_speech_allowlist: ReadonlySet<string>;
 
   public constructor(input: VoiceDomainConfigInput = {}) {
@@ -49,6 +59,26 @@ export class VoiceDomainConfig {
         "预算",
       ]),
     ]);
+    this.delegation_action_triggers = Object.freeze([
+      ...(input.delegation_action_triggers ?? []),
+    ]);
+    this.speaking_rate_hint = input.speaking_rate_hint ?? "moderate_natural";
+    this.emotion_tone_hint = input.emotion_tone_hint ?? "warm_calm_professional";
+    this.reference_pronunciations = Object.freeze({
+      ...(input.reference_pronunciations ?? {
+        SKU: "S-K-U",
+        SLA: "S-L-A",
+        API: "A-P-I",
+        MeowVoice: "Miao Voice",
+      }),
+    });
+    this.asr_alias_map = Object.freeze({
+      ...(input.asr_alias_map ?? {
+        审皮: "审批",
+        公单: "工单",
+        退狂: "退款",
+      }),
+    });
     this.exact_speech_allowlist = new Set(
       input.exact_speech_allowlist ?? [
         "您好，这里是 MeowVoice AI 语音助手，本次通话将会录音，如需转人工请随时告知。",

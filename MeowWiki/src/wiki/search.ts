@@ -358,6 +358,8 @@ export class WikiSearchEngine {
         score_gap: 0.0,
         lexical_coverage: 0.0,
         hit_slug: null,
+        hit_title: null,
+        hit_status: null,
         digest_snippet: "",
       };
     }

@@ -1,12 +1,14 @@
 # MeowAI-js Unified Multi-Service Orchestration Compose (Node.js 24+ Hardened)
 #
-# Launch only the business kit you need via Docker Compose profiles:
+# Launch only the business kit or single-service subset you need via Docker Compose profiles:
 #   docker compose --profile infra --profile kb up --build       # Knowledge Kit
 #   docker compose --profile sop up --build                      # SOP Kit
 #   docker compose --profile harness up --build                  # Pure Harness Kit
 #   docker compose --profile voice up --build                    # Realtime Voice Kit
 #   docker compose --profile hub up --build                      # Multi-Harness Platform Kit
 #   docker compose --profile all up --build                      # Full Enterprise Suite
+#   MEOWCONSOLE_ENABLED_BACKENDS=meowwiki,meowontology \
+#     docker compose --profile wiki --profile ontology --profile console up --build  # Custom Subset
 #
 # Local dev compose defaults to `NODE_ENV=development` + `MEOW_ENV=dev` + `MEOWCONSOLE_RUNTIME_MODE=local_demo`.
 # For strict production deployments, set `NODE_ENV=production`, `MEOW_ENV=production`,
@@ -36,6 +38,9 @@ x-shared-env: &shared-env
   NODE_ENV: ${NODE_ENV:-development}
   MEOW_ENV: ${MEOW_ENV:-dev}
   MEOW_ENVIRONMENT: ${MEOW_ENV:-dev}
+  MEOW_TELEMETRY_PRIVACY_MODE: ${MEOW_TELEMETRY_PRIVACY_MODE:-metadata_only}
+  MEOW_ZDR_ENFORCED: ${MEOW_ZDR_ENFORCED:-true}
+  MEOW_INFERENCE_GEO: ${MEOW_INFERENCE_GEO:-cn-shanghai}
   MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -104,14 +109,14 @@ services:
       retries: 5
 
   # ============================================================================
-  # Layer 4 · Knowledge Plane (MeowRAG :8000 + MeowWiki :8020)
+  # Layer 4 · Knowledge Plane (MeowRAG :8000 + MeowWiki :8020 + MeowOntology :8050)
   # ============================================================================
   meowrag:
     <<: *app-hardening
     build:
       context: .
       dockerfile: MeowRAG/Dockerfile
-    profiles: ["kb", "sop", "voice", "all"]
+    profiles: ["rag", "kb", "sop", "voice", "all"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -121,6 +126,10 @@ services:
         required: false
       meowwiki:
         condition: service_healthy
+        required: false
+      meowontology:
+        condition: service_healthy
+        required: false
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8000:8000"
     environment:
@@ -128,10 +137,12 @@ services:
       DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWWIKI_URL: http://meowwiki:8020
+      MEOWONTOLOGY_URL: http://meowontology:8050
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowrag
       MEOWRAG_SQLITE_PATH: /data/meowrag.db
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
     volumes:
       - meowai_js_rag_state:/data
     healthcheck:
@@ -146,7 +157,7 @@ services:
     build:
       context: .
       dockerfile: MeowWiki/Dockerfile
-    profiles: ["kb", "sop", "harness", "voice", "all"]
+    profiles: ["wiki", "kb", "sop", "harness", "voice", "all"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -160,14 +171,43 @@ services:
       <<: *shared-env
       DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOWONTOLOGY_URL: http://meowontology:8050
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowwiki
       MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
     volumes:
       - meowai_js_wiki_state:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8020/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  meowontology:
+    <<: *app-hardening
+    build:
+      context: .
+      dockerfile: MeowOntology/Dockerfile
+    profiles: ["ontology", "kb", "sop", "all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8050:8050"
+    environment:
+      <<: *shared-env
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowontology
+      MEOWONTOLOGY_SQLITE_PATH: /data/meowontology.db
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
+    volumes:
+      - meowai_js_ontology_state:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8050/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 3s
       retries: 5
@@ -209,12 +249,15 @@ services:
     build:
       context: .
       dockerfile: MeowFlow/Dockerfile
-    profiles: ["sop", "voice", "all"]
+    profiles: ["flow", "sop", "voice", "all"]
     depends_on:
       postgres:
         condition: service_healthy
         required: false
       redis:
+        condition: service_healthy
+        required: false
+      meowontology:
         condition: service_healthy
         required: false
     ports:
@@ -223,6 +266,8 @@ services:
       <<: *shared-env
       DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOWONTOLOGY_URL: http://meowontology:8050
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowflow
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
       MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
@@ -279,12 +324,19 @@ services:
     depends_on:
       meowrag:
         condition: service_healthy
+        required: false
       meowwiki:
         condition: service_healthy
+        required: false
+      meowontology:
+        condition: service_healthy
+        required: false
       meowgate:
         condition: service_healthy
+        required: false
       meowflow:
         condition: service_healthy
+        required: false
       redis:
         condition: service_healthy
         required: false
@@ -296,11 +348,14 @@ services:
       REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWVOICE_MEOWRAG_URL: http://meowrag:8000
       MEOWVOICE_MEOWWIKI_URL: http://meowwiki:8020
+      MEOWVOICE_MEOWONTOLOGY_URL: http://meowontology:8050
+      MEOWONTOLOGY_URL: http://meowontology:8050
       MEOWVOICE_MEOWFLOW_URL: http://meowflow:8010
       MEOWVOICE_MEOWGATE_URL: http://meowgate:8095
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowvoice
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
       MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
@@ -308,6 +363,7 @@ services:
       MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
+      MEOWVOICE_BEARER_HMAC_SECRET: ${MEOWVOICE_BEARER_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWVOICE_HITL_HMAC_SECRET: ${MEOWVOICE_HITL_HMAC_SECRET:-meowvoice-dev-hitl-hmac-secret-32bytes!!}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8030/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -325,6 +381,10 @@ services:
     depends_on:
       meowharness:
         condition: service_healthy
+        required: false
+      meowontology:
+        condition: service_healthy
+        required: false
       meowhub-proxy:
         condition: service_healthy
     ports:
@@ -336,6 +396,9 @@ services:
       MEOWHUB_MEOWHARNESS_URL: http://meowharness:8090
       MEOWHUB_MEOWRAG_URL: http://meowrag:8000
       MEOWHUB_MEOWWIKI_URL: http://meowwiki:8020
+      MEOWHUB_MEOWONTOLOGY_URL: http://meowontology:8050
+      MEOWONTOLOGY_URL: http://meowontology:8050
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
       MEOWHUB_MEOWFLOW_URL: http://meowflow:8010
       MEOWHUB_MEOWGATE_URL: http://meowgate:8095
       MEOWHUB_MEOWVOICE_URL: http://meowvoice:8030
@@ -400,6 +463,9 @@ services:
       meowwiki:
         condition: service_healthy
         required: false
+      meowontology:
+        condition: service_healthy
+        required: false
       meowflow:
         condition: service_healthy
         required: false
@@ -421,10 +487,15 @@ services:
     ports:
       - "${BIND_ADDR:-127.0.0.1}:3000:3000"
     environment:
+      MEOW_TELEMETRY_PRIVACY_MODE: ${MEOW_TELEMETRY_PRIVACY_MODE:-metadata_only}
+      MEOW_ZDR_ENFORCED: ${MEOW_ZDR_ENFORCED:-true}
+      MEOW_INFERENCE_GEO: ${MEOW_INFERENCE_GEO:-cn-shanghai}
       MEOWCONSOLE_RUNTIME_MODE: ${MEOWCONSOLE_RUNTIME_MODE:-local_demo}
       MEOWCONSOLE_LOGIN_PASSCODE: ${MEOWCONSOLE_LOGIN_PASSCODE:-}
+      MEOWCONSOLE_ENABLED_BACKENDS: ${MEOWCONSOLE_ENABLED_BACKENDS:-}
       MEOWRAG_URL: http://meowrag:8000
       MEOWWIKI_URL: http://meowwiki:8020
+      MEOWONTOLOGY_URL: http://meowontology:8050
       MEOWFLOW_URL: http://meowflow:8010
       MEOWHARNESS_URL: http://meowharness:8090
       MEOWGATE_URL: http://meowgate:8095
@@ -436,6 +507,7 @@ services:
       MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWRAG_JWT_SECRET: ${MEOWRAG_JWT_SECRET:-meowrag-dev-only-hmac-secret-change-in-production-32b}
       MEOWWIKI_JWT_SECRET: ${MEOWWIKI_JWT_SECRET:-meowwiki-dev-only-hmac-secret-change-in-production-32b}
+      MEOWONTOLOGY_JWT_SECRET: ${MEOWONTOLOGY_JWT_SECRET:-meowontology-dev-only-hmac-secret-change-in-production-32b}
       MEOWGATE_HMAC_SECRET: ${MEOWGATE_HMAC_SECRET:-meowgate-dev-hmac-secret-must-be-32bytes-min!}
       MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWFLOW_DEV_TOKEN: ${MEOWFLOW_DEV_TOKEN:-dev-sales-token}
@@ -447,6 +519,7 @@ services:
       MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
       MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
+      MEOWVOICE_BEARER_HMAC_SECRET: ${MEOWVOICE_BEARER_HMAC_SECRET:-meowcore-dev-hmac-secret-must-be-32bytes-minimum!}
       MEOWVOICE_HITL_HMAC_SECRET: ${MEOWVOICE_HITL_HMAC_SECRET:-meowvoice-dev-hitl-hmac-secret-32bytes!!}
       MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
       MEOWHUB_HMAC_SIGNING_SECRET: ${MEOWHUB_HMAC_SIGNING_SECRET:-meowhub-dev-hmac-signing-secret-must-be-32bytes}
@@ -488,6 +561,7 @@ volumes:
   meowai_js_minio:
   meowai_js_rag_state:
   meowai_js_wiki_state:
+  meowai_js_ontology_state:
   meowai_js_gate_state:
   meowai_js_flow_state:
   meowai_js_harness_state:

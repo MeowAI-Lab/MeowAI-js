@@ -89,6 +89,8 @@ describe("Fastify REST, SSE, WebRTC, WebSocket, Telephony, Kill Switch & MCP E2E
         headers: authHdr,
       });
       expect(sse.statusCode).toBe(200);
+      expect(sse.headers["cache-control"]).toBe("no-cache, no-transform");
+      expect(sse.headers["x-accel-buffering"]).toBe("no");
       expect(sse.body).toContain("event: run_started");
       expect(sse.body).toContain("event: approval_required");
       expect(sse.body).not.toContain('"audio_pcm":');

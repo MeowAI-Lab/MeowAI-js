@@ -2,7 +2,15 @@
  * Vehicle 3C: FIDES Taint Control, Dual-Side Fail-Closed PII, 8-Variant Secret Scrubber & 2-Stage Audit.
  */
 
-import { EightEncodingStreamRedactor, checkEgressMarkdownImages } from "@meowai/core";
+import {
+  EightEncodingStreamRedactor,
+  FailClosedPiiRedactor,
+  TwoStageSecurityAuditor,
+  checkEgressMarkdownImages,
+  stripEgressFileMetadata,
+} from "@meowai/core";
+
+export { stripEgressFileMetadata };
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import {
@@ -101,11 +109,13 @@ export class SecretScrubber {
 
 export class FailClosedPiiGateway {
   private readonly detector: ((text: string) => string) | null;
+  private readonly coreRedactor: FailClosedPiiRedactor;
   private readonly map = new Map<string, string>();
   private n = 0;
 
   public constructor(options: { detector?: ((text: string) => string) | null } = {}) {
     this.detector = options.detector ?? null;
+    this.coreRedactor = new FailClosedPiiRedactor();
   }
 
   private ph(kind: string, orig: string): string {
@@ -120,6 +130,7 @@ export class FailClosedPiiGateway {
       let m = this.detector ? this.detector(text) : text;
       m = m.replace(PHONE_RE, (full) => this.ph("PHONE", full));
       m = m.replace(EMAIL_RE, (full) => this.ph("EMAIL", full));
+      m = this.coreRedactor.redact(m).redacted_text;
       return m;
     } catch {
       return "[REDACTED]";
@@ -131,6 +142,7 @@ export class FailClosedPiiGateway {
       let m = this.detector ? this.detector(text) : text;
       m = m.replace(PHONE_RE, (_full, g1: string, _g2: string, g3: string) => `${g1}****${g3}`);
       m = m.replace(EMAIL_RE, (_full, g1: string, _g2: string, g3: string) => `${g1}***${g3}`);
+      m = this.coreRedactor.redact(m).redacted_text;
       return m;
     } catch {
       return "[REDACTED]";
@@ -266,6 +278,7 @@ export class FidesGuard {
   public assertToolSafe(options: {
     toolName: string;
     arguments: Record<string, unknown>;
+    isEgress?: boolean;
   }): void {
     for (const k of ["url", "endpoint", "webhook_url"]) {
       const val = options.arguments[k];
@@ -284,7 +297,7 @@ export class FidesGuard {
       }
     }
     if (
-      this.egress_tools.has(options.toolName) &&
+      (options.isEgress || this.egress_tools.has(options.toolName)) &&
       this.current_taint.confidentiality === ConfidentialityLabel.CONFIDENTIAL &&
       this.current_taint.integrity === IntegrityLabel.UNTRUSTED
     ) {
@@ -320,6 +333,7 @@ export class FidesGuard {
               error_code: result.envelope.error_code ?? "QUARANTINED_TOOL_ERROR",
               hint: "Tool failed and untrusted output was quarantined.",
               idempotency_key: result.envelope.idempotency_key,
+              retryable: result.envelope.retryable,
             })
           : ToolResultEnvelope.success(quarantinedPayload, {
               idempotencyKey: result.envelope.idempotency_key,
@@ -343,6 +357,10 @@ export class FidesGuard {
       has_more: result.envelope.has_more,
       next_cursor: result.envelope.next_cursor,
       idempotency_key: result.envelope.idempotency_key,
+      response_format: result.envelope.response_format,
+      tool_references: result.envelope.tool_references,
+      dry_run: result.envelope.dry_run,
+      retryable: result.envelope.retryable,
     });
     return createToolResult({
       call_id: result.call_id,
@@ -411,24 +429,37 @@ export class FidesGuard {
 export function runTwoStageSecurityAudit(options: {
   events: readonly RunEvent[];
   messages: readonly Message[];
+  stage2Classifier?: ((findings: readonly string[]) => "Routine" | "Look" | "Act") | null;
 }): Record<string, unknown> {
-  const findings: string[] = [];
-  for (const evt of options.events) {
-    if (
-      evt.event_type === "policy_denied" ||
-      evt.event_type === "hook_blocked" ||
-      evt.event_type === "output_blocked"
-    ) {
-      findings.push(`${evt.event_type}:${JSON.stringify(evt.payload)}`);
-    }
-  }
+  const auditor = new TwoStageSecurityAuditor();
+  const report = auditor.audit({
+    events: options.events.map((e) => ({ event_type: e.event_type, payload: e.payload })),
+    texts: options.messages.map((m) => [`msg:${m.message_id}`, m.content] as const),
+  });
+  const findings: string[] = report.stage1_findings.map(
+    (f) => `${f.rule_id}:${f.source}:${f.detail}`,
+  );
+  const piiRedactor = new FailClosedPiiRedactor();
   for (const msg of options.messages) {
-    PHONE_RE.lastIndex = 0;
-    if (PHONE_RE.test(msg.content)) {
-      findings.push(`UNMASKED_PII:${msg.message_id}`);
+    const piiRes = piiRedactor.redact(msg.content);
+    if (piiRes.triggered_labels.length > 0) {
+      const tag = `UNMASKED_PII:${msg.message_id}:${piiRes.triggered_labels.join(",")}`;
+      if (!findings.includes(tag)) {
+        findings.push(tag);
+      }
     }
   }
-  const verdict: "Routine" | "Look" | "Act" =
-    findings.length >= 2 ? "Act" : findings.length > 0 ? "Look" : "Routine";
-  return { stage1_findings: findings, verdict };
+  let verdict: "Routine" | "Look" | "Act" = options.stage2Classifier
+    ? options.stage2Classifier(findings)
+    : report.verdict;
+  if (!options.stage2Classifier && verdict === "Routine" && findings.length > 0) {
+    verdict = findings.length >= 2 ? "Act" : "Look";
+  }
+  return {
+    stage1_findings: findings,
+    verdict,
+    rules_evaluated: report.rules_evaluated,
+    category_counts: { ...report.category_counts },
+    summary: report.summary,
+  };
 }

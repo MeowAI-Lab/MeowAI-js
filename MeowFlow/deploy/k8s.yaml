@@ -1,7 +1,21 @@
 # MeowFlow Kubernetes Manifest
 # Required Kubernetes Secret `meowflow-secrets` keys:
-#   MEOWFLOW_HMAC_SECRET (>=32B), MEOW_HMAC_SECRET (>=32B), MEOW_METRICS_BEARER_TOKEN
+#   MEOWFLOW_HMAC_SECRET (>=32B), MEOW_HMAC_SECRET (>=32B), MEOW_METRICS_BEARER_TOKEN, cron-token (optional pre-minted v1.* token)
 #   Optional: REDIS_URL, OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
+apiVersion: v1
+kind: Service
+metadata:
+  name: meowflow
+  labels:
+    app: meowflow
+spec:
+  selector:
+    app: meowflow
+  ports:
+    - name: http
+      port: 8010
+      targetPort: 8010
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -97,13 +111,18 @@ spec:
             matchExpressions:
               - key: app
                 operator: In
-                values: ["meowconsole", "meowvoice", "meowhub", "ingress-gateway"]
+                values: ["meowconsole", "meowvoice", "meowhub", "ingress-gateway", "meowflow-cron"]
       ports:
         - protocol: TCP
           port: 8010
   egress:
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -144,3 +163,189 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: meowflow-patrol-cron
+  labels:
+    app: meowflow-cron
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app: meowflow-cron
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+          containers:
+            - name: patrol-trigger
+              image: meowai/meowflow:0.1.0
+              command:
+                - node
+                - -e
+                - |
+                  const crypto = require("node:crypto");
+                  function mintToken() {
+                    if (process.env.MEOWFLOW_CRON_TOKEN && process.env.MEOWFLOW_CRON_TOKEN.startsWith("v1.")) {
+                      return process.env.MEOWFLOW_CRON_TOKEN;
+                    }
+                    const secret = process.env.MEOWFLOW_HMAC_SECRET || process.env.MEOW_HMAC_SECRET || "";
+                    if (!secret) throw new Error("Missing MEOWFLOW_HMAC_SECRET or MEOWFLOW_CRON_TOKEN");
+                    const now = Math.floor(Date.now() / 1000);
+                    const payload = Buffer.from(JSON.stringify({
+                      tenant_id: "tenant_default",
+                      user_id: "cron_patrol",
+                      roles: ["operator"],
+                      scopes: ["read", "write"],
+                      aud: "https://meowflow.local/mcp",
+                      iat: now,
+                      exp: now + 120,
+                    })).toString("base64url");
+                    const sig = crypto.createHmac("sha256", secret).update(`v1.${payload}`).digest("base64url");
+                    return `v1.${payload}.${sig}`;
+                  }
+                  const token = mintToken();
+                  fetch("http://meowflow:8010/v1/triggers/cron", {
+                    method: "POST",
+                    headers: {
+                      "content-type": "application/json",
+                      authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ job_id: "scheduled_patrol", permission_tier: "L0_READ", dry_run: true }),
+                  }).then(async (r) => { console.log(r.status, await r.text()); if (!r.ok) process.exit(1); });
+              env:
+                - name: MEOWFLOW_CRON_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: meowflow-secrets
+                      key: cron-token
+                      optional: true
+                - name: MEOWFLOW_HMAC_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: meowflow-secrets
+                      key: MEOWFLOW_HMAC_SECRET
+                      optional: true
+                - name: MEOW_HMAC_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: meowflow-secrets
+                      key: MEOW_HMAC_SECRET
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowflow-worker
+  labels:
+    app: meowflow-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowflow-worker
+  template:
+    metadata:
+      labels:
+        app: meowflow-worker
+    spec:
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: worker
+          image: meowai/meowflow:0.1.0
+          envFrom:
+            - secretRef:
+                name: meowflow-secrets
+          env:
+            - name: MEOWFLOW_ENVIRONMENT
+              value: "production"
+            - name: MEOWFLOW_SQLITE_PATH
+              value: /data/meowflow-worker.db
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8010
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8010
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: meowflow-worker-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: meowflow-worker
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: meowflow_in_flight_runs
+        target:
+          type: AverageValue
+          averageValue: "8"
+    - type: External
+      external:
+        metric:
+          name: meowflow_stream_queue_backlog
+        target:
+          type: AverageValue
+          averageValue: "25"

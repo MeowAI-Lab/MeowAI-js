@@ -1,12 +1,19 @@
 /**
- * Vehicle 4B: Long-Horizon Engineering Scaffolding (init.sh / features.json / progress.txt)
- * & Entropy Doc-Gardening Verification (AGENTS.md <= 100 lines, GOALS.md, PROMPTS.md, relative links).
+ * Vehicle 4B: L3 Long-Horizon Engineering Scaffolding (init.sh / features.json / progress.txt / PLANS.md)
+ * & Entropy Doc-Gardening Verification (AGENTS.md <= 100 lines, GOALS.md, PROMPTS.md, PLANS.md 4 sections, relative links).
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
-import { runInIsolatedProcessGroup, splitLines } from "@meowai/core";
+import {
+  EXEC_PLAN_REQUIRED_SECTIONS,
+  ExecPlanDocument,
+  type LongHorizonFeature,
+  LongHorizonFeatureLedger,
+  runInIsolatedProcessGroup,
+  splitLines,
+} from "@meowai/core";
 
 export interface ScaffoldInitResult {
   readonly workspace_root: string;
@@ -14,9 +21,16 @@ export interface ScaffoldInitResult {
 }
 
 export class LongHorizonScaffolder {
+  private readonly smokePassedByRoot = new Set<string>();
+
   public initWorkspace(
     workspaceRoot: string,
-    options: { projectName?: string; smokeCommand?: string } = {},
+    options: {
+      projectName?: string;
+      smokeCommand?: string;
+      features?: ReadonlyArray<{ id: string; title: string; passed?: boolean }>;
+      planGoal?: string;
+    } = {},
   ): ScaffoldInitResult {
     const root = path.resolve(workspaceRoot);
     fs.mkdirSync(root, { recursive: true });
@@ -36,20 +50,17 @@ export class LongHorizonScaffolder {
 
     const featuresJson = path.join(root, "features.json");
     if (!fs.existsSync(featuresJson)) {
-      fs.writeFileSync(
-        featuresJson,
-        `${JSON.stringify(
-          {
-            project: projectName,
-            features: [
-              { id: "feat-001", title: "Baseline smoke test passes", passes: false },
-            ],
-          },
-          null,
-          2,
-        )}\n`,
-        "utf8",
-      );
+      const ledger = new LongHorizonFeatureLedger(featuresJson);
+      const items: LongHorizonFeature[] = (
+        options.features ?? [{ id: "feat-001", title: "Baseline smoke test passes", passed: false }]
+      ).map((f) => ({
+        feature_id: f.id,
+        title: f.title,
+        status: f.passed ? "passed" : "pending",
+        passed: Boolean(f.passed),
+        notes: "",
+      }));
+      ledger.writeFeatures(items);
       created.push("features.json");
     }
 
@@ -63,6 +74,17 @@ export class LongHorizonScaffolder {
       created.push("progress.txt");
     }
 
+    const plansMd = path.join(root, "PLANS.md");
+    if (!fs.existsSync(plansMd)) {
+      new ExecPlanDocument(plansMd).initialize({
+        title: `${projectName} Execution Plan`,
+        goal:
+          options.planGoal ??
+          "Incrementally verify and commit each feature after running baseline smoke tests.",
+      });
+      created.push("PLANS.md");
+    }
+
     return { workspace_root: root, files_created: created };
   }
 
@@ -73,6 +95,7 @@ export class LongHorizonScaffolder {
     const root = path.resolve(workspaceRoot);
     const initSh = path.join(root, "init.sh");
     if (!fs.existsSync(initSh)) {
+      this.smokePassedByRoot.delete(root);
       return {
         passed: false,
         exit_code: 1,
@@ -84,13 +107,72 @@ export class LongHorizonScaffolder {
       cwd: root,
       timeoutSeconds: options.timeoutSeconds ?? 15.0,
     });
+    const passed = res.exit_code === 0 && !res.timed_out;
+    if (passed) {
+      this.smokePassedByRoot.add(root);
+    } else {
+      this.smokePassedByRoot.delete(root);
+    }
     return {
-      passed: res.exit_code === 0 && !res.timed_out,
+      passed,
       exit_code: res.exit_code,
       stdout: res.stdout.trim(),
       stderr: res.stderr.trim(),
       timed_out: res.timed_out,
     };
+  }
+
+  public claimNextFeature(
+    workspaceRoot: string,
+    options: { featureId?: string | null } = {},
+  ): LongHorizonFeature {
+    const root = path.resolve(workspaceRoot);
+    const ledger = new LongHorizonFeatureLedger(path.join(root, "features.json"));
+    const feat = ledger.claimSingleFeature({
+      bootSmokePassed: this.smokePassedByRoot.has(root),
+      featureId: options.featureId ?? null,
+    });
+    const plansPath = path.join(root, "PLANS.md");
+    if (fs.existsSync(plansPath)) {
+      new ExecPlanDocument(plansPath).appendEntry(
+        "Progress",
+        `Claimed feature ${feat.feature_id}: ${feat.title}`,
+      );
+    }
+    return feat;
+  }
+
+  public updateExecPlan(workspaceRoot: string, section: string, entry: string): string {
+    return new ExecPlanDocument(path.join(path.resolve(workspaceRoot), "PLANS.md")).appendEntry(
+      section,
+      entry,
+    );
+  }
+
+  public validateExecPlan(workspaceRoot: string): string[] {
+    return new ExecPlanDocument(path.join(path.resolve(workspaceRoot), "PLANS.md")).validateSections();
+  }
+
+  public markFeaturePassed(
+    workspaceRoot: string,
+    featureId: string,
+    note: string,
+    options: { gitCommitted?: boolean } = {},
+  ): Record<string, unknown> {
+    const root = path.resolve(workspaceRoot);
+    const ledger = new LongHorizonFeatureLedger(path.join(root, "features.json"));
+    const res = ledger.completeFeature(featureId, {
+      note,
+      gitCommitted: options.gitCommitted ?? false,
+    });
+    fs.appendFileSync(path.join(root, "progress.txt"), `[PASS] ${featureId}: ${note}\n`, "utf8");
+    const plansPath = path.join(root, "PLANS.md");
+    if (fs.existsSync(plansPath)) {
+      const doc = new ExecPlanDocument(plansPath);
+      doc.appendEntry("Progress", `[PASS] ${featureId}: ${note}`);
+      doc.appendEntry("Outcomes", `Completed ${featureId}: ${note}`);
+    }
+    return res;
   }
 }
 
@@ -99,15 +181,20 @@ export interface DocGardeningReport {
   readonly healthy: boolean;
   readonly agents_md_lines: number | null;
   readonly findings: readonly string[];
+  readonly exec_plan_required_sections: readonly string[];
 }
 
 const MD_LINK_RE = /\[[^\]]+\]\(([^)\s]+)\)/g;
 
 /**
  * Entropy doc-gardening check ensuring AGENTS.md <= 100 lines, GOALS.md & PROMPTS.md exist,
- * and relative markdown links in constitution docs resolve to existing files on disk.
+ * PLANS.md (when present or required) has all 4 dynamic sections, features.json is valid,
+ * and relative markdown links resolve to existing files on disk.
  */
-export function runEntropyDocGardeningCheck(workspaceRoot: string): DocGardeningReport {
+export function runEntropyDocGardeningCheck(
+  workspaceRoot: string,
+  options: { requireExecPlan?: boolean } = {},
+): DocGardeningReport {
   const root = path.resolve(workspaceRoot);
   const findings: string[] = [];
   let agentsLines: number | null = null;
@@ -127,6 +214,39 @@ export function runEntropyDocGardeningCheck(workspaceRoot: string): DocGardening
     const p = path.join(root, requiredDoc);
     if (!fs.existsSync(p)) {
       findings.push(`MISSING_DOC:${requiredDoc}`);
+    }
+  }
+
+  const plansPath = path.join(root, "PLANS.md");
+  if (fs.existsSync(plansPath) || options.requireExecPlan) {
+    findings.push(...new ExecPlanDocument(plansPath).validateSections());
+  }
+
+  const featuresPath = path.join(root, "features.json");
+  if (fs.existsSync(featuresPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(featuresPath, "utf8")) as unknown;
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { features?: unknown }).features)
+          ? ((parsed as { features: unknown[] }).features)
+          : null;
+      if (rows === null) {
+        findings.push("INVALID_FEATURES_JSON:expected_list");
+      } else {
+        const active = rows.filter(
+          (r) =>
+            r &&
+            typeof r === "object" &&
+            (r as Record<string, unknown>)["status"] === "in_progress" &&
+            !(r as Record<string, unknown>)["passed"],
+        );
+        if (active.length > 1) {
+          findings.push(`MULTIPLE_IN_PROGRESS_FEATURES:${active.length}`);
+        }
+      }
+    } catch {
+      findings.push("CORRUPT_FEATURES_JSON");
     }
   }
 
@@ -161,5 +281,6 @@ export function runEntropyDocGardeningCheck(workspaceRoot: string): DocGardening
     healthy: findings.length === 0,
     agents_md_lines: agentsLines,
     findings,
+    exec_plan_required_sections: EXEC_PLAN_REQUIRED_SECTIONS,
   };
 }

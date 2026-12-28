@@ -24,6 +24,21 @@ import { AuthContextError } from "../domain/errors.js";
 
 export const DEFAULT_DEV_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowrag.local/api";
+export const SAFE_ACL_ROLE_RE = /^[A-Za-z0-9_:-]{1,64}$/;
+
+/** Unified write-authorized roles/scopes consistent with RFC 9728 `scopes_supported`. */
+export const DOCUMENT_WRITE_ROLES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    "admin",
+    "editor",
+    "writer",
+    "ops",
+    "engineer",
+    "steward",
+    "kb:write",
+    "kb:admin",
+  ]),
+);
 
 export function resolveRuntimeEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -54,8 +69,11 @@ export function resolveJwtSecret(options: {
     candidate = options.secret;
   } else {
     const fromEnv = env[envVarName];
+    const fromShared = env["MEOW_HMAC_SECRET"];
     if (fromEnv !== undefined && fromEnv.trim() !== "") {
       candidate = fromEnv;
+    } else if (fromShared !== undefined && fromShared.trim() !== "") {
+      candidate = fromShared;
     } else if (isDevEnvironment(runtimeEnv)) {
       candidate = devFallback;
     }
@@ -278,13 +296,16 @@ export class BearerAuthVerifier {
       }
     }
 
-    // RFC 8707 audience check
+    // RFC 8707 audience check -> HTTP 403 Forbidden (OAUTH_AUD_MISMATCH)
     const rawAud = claims["aud"];
     const audMatches = Array.isArray(rawAud)
       ? rawAud.some((a) => String(a) === this.expectedAudience)
       : String(rawAud) === this.expectedAudience;
     if (!audMatches) {
-      throw new AuthContextError("Token audience (RFC 8707 aud) mismatch.");
+      throw new AuthContextError("Token audience (RFC 8707 aud) mismatch.", {
+        statusCode: 403,
+        code: "OAUTH_AUD_MISMATCH",
+      });
     }
 
     const rawRoles = claims["acl_roles"];
@@ -292,6 +313,11 @@ export class BearerAuthVerifier {
     if (rawRoles === undefined || rawRoles === null) {
       roles = ["public"];
     } else if (Array.isArray(rawRoles) && rawRoles.every((r) => typeof r === "string")) {
+      for (const r of rawRoles) {
+        if (!SAFE_ACL_ROLE_RE.test(r)) {
+          throw new AuthContextError("Malformed acl_roles claim: invalid role characters.");
+        }
+      }
       roles = rawRoles.length > 0 ? rawRoles : ["public"];
     } else {
       throw new AuthContextError("Malformed acl_roles claim.");

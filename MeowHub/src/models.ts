@@ -95,11 +95,13 @@ export enum KillSwitchLevel {
   GLOBAL_KILL = "global_kill",
 }
 
-/** 7-dimensional enterprise FinOps Chargeback/Showback attribution tags. */
+/** 7-dimensional enterprise FinOps Chargeback/Showback attribution tags (+ Stage 5 app/workspace). */
 export interface BillingAttribution {
   org_id: string;
+  workspace_id: string;
   cost_center: string;
   team_id: string;
+  app_id: string;
   project_id: string;
   principal_id: string;
   user_id: string;
@@ -113,8 +115,10 @@ export function createBillingAttribution(
   const principalId = overrides.principal_id ?? overrides.user_id ?? "usr_lin";
   return {
     org_id: overrides.org_id ?? "org-default",
+    workspace_id: overrides.workspace_id ?? "ws-default",
     cost_center: overrides.cost_center ?? "CC-RD-01",
     team_id: overrides.team_id ?? "platform-team",
+    app_id: overrides.app_id ?? "default-app",
     project_id: overrides.project_id ?? "default-project",
     principal_id: principalId,
     user_id: overrides.user_id ?? principalId,

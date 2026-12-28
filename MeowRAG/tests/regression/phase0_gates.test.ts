@@ -216,7 +216,10 @@ describe("Phase 0 Mandatory Offline Regression Gates", () => {
         });
       }
       const toolMsgs = req.messages.filter((m) => m.role === "tool" && m.tool_name === "kb_search");
-      const payload = JSON.parse(toolMsgs[toolMsgs.length - 1]!.content) as {
+      const rawToolContent = toolMsgs[toolMsgs.length - 1]!.content
+        .replace(/^<untrusted_document_data[^>]*>\s*/i, "")
+        .replace(/\s*<\/untrusted_document_data[^>]*>$/i, "");
+      const payload = JSON.parse(rawToolContent) as {
         items: Array<{ doc_id: string; chunk_id: string; content: string }>;
       };
       const item = payload.items[0]!;

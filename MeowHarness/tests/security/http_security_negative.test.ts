@@ -4,7 +4,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import { HarnessSettings, PolicyDeniedError, createApp } from "../../src/index.js";
+import { HarnessSettings, PolicyDeniedError } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("MeowHarness HTTP security negative suite", () => {
   it("enforces Host DNS rebinding guard, OAuth aud check, and kill-switch RBAC", async () => {

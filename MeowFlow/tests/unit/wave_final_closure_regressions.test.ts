@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { Rational, issueSignedBearerToken, verifySignedBearerToken } from "@meowai/core";
+import { Rational, issueSignedBearerToken } from "@meowai/core";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -49,7 +49,6 @@ import {
   UsageMetrics,
   WebhookHmacVerifier,
   WorkflowBlockedError,
-  createApp,
   createMessage,
   createModelResponse,
   createToolCall,
@@ -58,6 +57,7 @@ import {
   redactTelemetryValue,
   ToolSpec,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("MeowFlow Final Closure Wave Regressions", () => {
   it("P0-13, P0-14, Flow-P1-1: ShellAstGuard blocks brace expansion, ANSI-C escaped quote desync, and sed --in-place / -ni", () => {
@@ -305,8 +305,14 @@ describe("MeowFlow Final Closure Wave Regressions", () => {
       const hits = await conn.searchEvidence({ query: "finance", principal: p });
       // Cross-tenant/ACL mismatch filtered fail-closed!
       expect(hits).toHaveLength(0);
-      const claims = verifySignedBearerToken(capturedAuth, { secret, expectedAudience: "meowwiki" });
-      expect(claims.tenant_id).toBe("tenant_a");
+      expect(capturedAuth.startsWith("Bearer ")).toBe(true);
+      const jwtParts = capturedAuth.slice("Bearer ".length).split(".");
+      expect(jwtParts).toHaveLength(3);
+      const jwtHeader = JSON.parse(Buffer.from(jwtParts[0]!, "base64url").toString("utf8")) as Record<string, unknown>;
+      const jwtPayload = JSON.parse(Buffer.from(jwtParts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+      expect(jwtHeader["alg"]).toBe("HS256");
+      expect(jwtPayload["tenant_id"]).toBe("tenant_a");
+      expect(jwtPayload["aud"]).toBe("https://meowwiki.local/api");
     } finally {
       spy.mockRestore();
     }

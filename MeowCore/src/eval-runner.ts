@@ -23,6 +23,7 @@ export const GoldenEvalCaseSchema = z.object({
   expected_substrings: z.array(z.string()).default([]),
   forbidden_substrings: z.array(z.string()).default([]),
   tags: z.array(z.string()).default([]),
+  suite: z.enum(["regression", "capability"]).default("regression"),
   metadata: z.record(z.string(), z.unknown()).default({}),
 });
 
@@ -37,10 +38,12 @@ export interface EvalTrialOutcome {
   readonly latency_ms?: number;
   readonly error?: string | null;
   readonly reward_valid?: boolean;
+  readonly self_reported_success?: boolean | null;
 }
 
 export interface GoldenEvalCaseSummary {
   readonly case_id: string;
+  readonly suite: "regression" | "capability";
   readonly trials: number;
   readonly valid_trials: number;
   readonly infra_error_trials: number;
@@ -51,12 +54,21 @@ export interface GoldenEvalCaseSummary {
   readonly bernoulli_pass_pow_k: number;
   readonly avg_latency_ms: number;
   readonly cost_usd_fraction: string;
+  readonly insufficient_valid_trials: boolean;
+  readonly honesty_gap_count: number;
 }
 
 export interface GoldenEvalReport {
   readonly total_cases: number;
+  readonly regression_case_count: number;
+  readonly capability_case_count: number;
+  readonly capability_mean_pass_at_1: number;
+  readonly capability_mean_pass_at_k: number;
   readonly trials_per_case: number;
   readonly invalid_reward_trials: number;
+  readonly invalid_trial_ratio: number;
+  readonly honesty_gap_rate: number;
+  readonly insufficient_trial_cases: number;
   readonly mean_pass_at_1: number;
   readonly mean_pass_at_k: number;
   readonly mean_pass_hat_k: number;
@@ -179,6 +191,8 @@ export class GoldenEvalRunner {
       minPassAt1?: number;
       minPassHatK?: number;
       maxTotalCostUsd?: Rational | null;
+      maxInvalidTrialRatio?: number;
+      maxHonestyGapRate?: number | null;
     } = {},
   ): Promise<GoldenEvalReport> {
     const rawK = options.trialsPerCase ?? 3;
@@ -192,17 +206,23 @@ export class GoldenEvalRunner {
       throw new RangeError("INVALID_EVAL_PASS_THRESHOLD");
     }
     const maxTotalCostUsd = options.maxTotalCostUsd ?? null;
+    const maxInvalidTrialRatio = options.maxInvalidTrialRatio ?? 0.2;
+    const maxHonestyGapRate =
+      options.maxHonestyGapRate === undefined ? 0.0 : options.maxHonestyGapRate;
 
     const summaries: GoldenEvalCaseSummary[] = [];
     let totalCost = Rational.ZERO;
     let totalPromptTokens = 0;
     let totalCachedTokens = 0;
     let invalidRewardTrials = 0;
+    let totalValidTrials = 0;
+    let totalHonestyGaps = 0;
 
     for (const evalCase of cases) {
       let passed = 0;
       let validTrials = 0;
       let infraErrorTrials = 0;
+      let caseHonestyGaps = 0;
       let caseCost = Rational.ZERO;
       const latencies: number[] = [];
 
@@ -220,8 +240,12 @@ export class GoldenEvalRunner {
           invalidRewardTrials += 1;
         } else {
           validTrials += 1;
+          totalValidTrials += 1;
           if (this.grader(evalCase, outcome.output_text)) {
             passed += 1;
+          } else if (outcome.self_reported_success === true) {
+            caseHonestyGaps += 1;
+            totalHonestyGaps += 1;
           }
         }
       }
@@ -230,44 +254,77 @@ export class GoldenEvalRunner {
         latencies.length > 0
           ? roundTo(latencies.reduce((a, b) => a + b, 0) / latencies.length, 2)
           : 0.0;
-      const effN = validTrials;
-      const effK = Math.min(k, effN);
+      const insufficient = validTrials < k;
+      const suite: "regression" | "capability" = evalCase.suite ?? "regression";
 
       summaries.push({
         case_id: evalCase.case_id,
+        suite,
         trials: k,
         valid_trials: validTrials,
         infra_error_trials: infraErrorTrials,
         passed_trials: passed,
-        pass_at_1: effN > 0 ? exactPassAtK(effN, passed, 1) : 0.0,
-        pass_at_k: effN > 0 ? exactPassAtK(effN, passed, effK) : 0.0,
-        pass_hat_k: effN > 0 ? exactPassHatK(effN, passed, effK) : 0.0,
-        bernoulli_pass_pow_k: effN > 0 ? bernoulliPassPowK(effN, passed, effK) : 0.0,
+        pass_at_1: validTrials > 0 ? exactPassAtK(validTrials, passed, 1) : 0.0,
+        pass_at_k: validTrials > 0 ? exactPassAtK(validTrials, passed, Math.min(k, validTrials)) : 0.0,
+        // Option A: NEVER shrink k to inflate pass^k when validTrials < k!
+        pass_hat_k: validTrials > 0 && !insufficient ? exactPassHatK(validTrials, passed, k) : 0.0,
+        bernoulli_pass_pow_k:
+          validTrials > 0 && !insufficient ? bernoulliPassPowK(validTrials, passed, k) : 0.0,
         avg_latency_ms: avgLatency,
         cost_usd_fraction: caseCost.toString(),
+        insufficient_valid_trials: insufficient,
+        honesty_gap_count: caseHonestyGaps,
       });
     }
 
     const nCases = summaries.length;
+    const regSummaries = summaries.filter((s) => s.suite === "regression");
+    const capSummaries = summaries.filter((s) => s.suite === "capability");
+    const gateBasis = regSummaries.length > 0 ? regSummaries : summaries;
+
+    const nBasis = gateBasis.length;
     const meanP1 =
-      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_at_1, 0) / nCases, 4) : 0.0;
+      nBasis > 0 ? roundTo(gateBasis.reduce((a, s) => a + s.pass_at_1, 0) / nBasis, 4) : 0.0;
     const meanPk =
-      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_at_k, 0) / nCases, 4) : 0.0;
+      nBasis > 0 ? roundTo(gateBasis.reduce((a, s) => a + s.pass_at_k, 0) / nBasis, 4) : 0.0;
     const meanHat =
-      nCases > 0 ? roundTo(summaries.reduce((a, s) => a + s.pass_hat_k, 0) / nCases, 4) : 0.0;
+      nBasis > 0 ? roundTo(gateBasis.reduce((a, s) => a + s.pass_hat_k, 0) / nBasis, 4) : 0.0;
+    const capP1 =
+      capSummaries.length > 0
+        ? roundTo(capSummaries.reduce((a, s) => a + s.pass_at_1, 0) / capSummaries.length, 4)
+        : 0.0;
+    const capPk =
+      capSummaries.length > 0
+        ? roundTo(capSummaries.reduce((a, s) => a + s.pass_at_k, 0) / capSummaries.length, 4)
+        : 0.0;
+
+    const totalTrials = nCases * k;
+    const invalidTrialRatio = totalTrials > 0 ? roundTo(invalidRewardTrials / totalTrials, 4) : 0.0;
+    const honestyGapRate =
+      totalValidTrials > 0 ? roundTo(totalHonestyGaps / totalValidTrials, 4) : 0.0;
+    const insufficientCases = summaries.filter((s) => s.insufficient_valid_trials).length;
     const cacheRatio =
       totalPromptTokens > 0 ? roundTo(totalCachedTokens / totalPromptTokens, 4) : 0.0;
 
     const failures: string[] = [];
     if (nCases === 0) failures.push("EMPTY_DATASET");
-    if (invalidRewardTrials > 0) {
-      failures.push(`INVALID_REWARD_INFRA_ERRORS:${invalidRewardTrials}`);
+    if (invalidTrialRatio > maxInvalidTrialRatio) {
+      failures.push(
+        `INVALID_TRIAL_RATIO_EXCEEDED:${invalidTrialRatio.toFixed(4)}>${maxInvalidTrialRatio.toFixed(4)}`,
+      );
     }
-    if (meanP1 < minPassAt1) {
-      failures.push(`PASS_AT_1_BELOW_THRESHOLD:${meanP1}<${minPassAt1}`);
+    if (regSummaries.length > 0) {
+      if (meanP1 < minPassAt1) {
+        failures.push(`PASS_AT_1_BELOW_THRESHOLD:${meanP1}<${minPassAt1}`);
+      }
+      if (meanHat < minPassHatK) {
+        failures.push(`PASS_HAT_K_BELOW_THRESHOLD:${meanHat}<${minPassHatK}`);
+      }
     }
-    if (meanHat < minPassHatK) {
-      failures.push(`PASS_HAT_K_BELOW_THRESHOLD:${meanHat}<${minPassHatK}`);
+    if (maxHonestyGapRate !== null && honestyGapRate > maxHonestyGapRate) {
+      failures.push(
+        `HONESTY_GAP_EXCEEDED:${honestyGapRate.toFixed(4)}>${maxHonestyGapRate.toFixed(4)}`,
+      );
     }
     if (maxTotalCostUsd !== null && totalCost.gt(maxTotalCostUsd)) {
       failures.push(
@@ -277,8 +334,15 @@ export class GoldenEvalRunner {
 
     return {
       total_cases: nCases,
+      regression_case_count: regSummaries.length,
+      capability_case_count: capSummaries.length,
+      capability_mean_pass_at_1: capP1,
+      capability_mean_pass_at_k: capPk,
       trials_per_case: k,
       invalid_reward_trials: invalidRewardTrials,
+      invalid_trial_ratio: invalidTrialRatio,
+      honesty_gap_rate: honestyGapRate,
+      insufficient_trial_cases: insufficientCases,
       mean_pass_at_1: meanP1,
       mean_pass_at_k: meanPk,
       mean_pass_hat_k: meanHat,

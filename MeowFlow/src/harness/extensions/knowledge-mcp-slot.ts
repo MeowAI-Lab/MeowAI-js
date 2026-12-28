@@ -51,9 +51,20 @@ export function createEvidenceItem(input: {
 export class ModelContextHandleRegistry {
   private readonly handleToReal = new Map<string, EvidenceItem>();
   private readonly realToHandle = new Map<string, string>();
+  private readonly revokedEvidenceIds = new Set<string>();
+  private readonly revokedSources = new Set<string>();
   private seq = 0;
 
   public register(item: EvidenceItem): string {
+    if (
+      this.revokedEvidenceIds.has(item.evidence_id) ||
+      this.revokedSources.has(item.source_uri)
+    ) {
+      throw new PolicyDeniedError(
+        `Evidence '${item.evidence_id}' / '${item.source_uri}' ACL has been revoked.`,
+        { ruleId: "EVIDENCE_ACL_REVOKED" },
+      );
+    }
     const existing = this.realToHandle.get(item.evidence_id);
     if (existing !== undefined) return existing;
     this.seq += 1;
@@ -61,6 +72,32 @@ export class ModelContextHandleRegistry {
     this.handleToReal.set(handle, item);
     this.realToHandle.set(item.evidence_id, handle);
     return handle;
+  }
+
+  public revokeEvidence(evidenceId: string): number {
+    this.revokedEvidenceIds.add(evidenceId);
+    let removed = 0;
+    for (const [h, it] of [...this.handleToReal.entries()]) {
+      if (it.evidence_id === evidenceId) {
+        this.handleToReal.delete(h);
+        this.realToHandle.delete(it.evidence_id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  public revokeSource(sourceUri: string): number {
+    this.revokedSources.add(sourceUri);
+    let removed = 0;
+    for (const [h, it] of [...this.handleToReal.entries()]) {
+      if (it.source_uri === sourceUri) {
+        this.handleToReal.delete(h);
+        this.realToHandle.delete(it.evidence_id);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   public resolve(handle: string): EvidenceItem {
@@ -87,11 +124,17 @@ function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
   for (let i = 0; i < a.length; i += 1) {
     const x = a[i]!;
     const y = b[i]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return Number.NaN;
+    }
     dot += x * y;
     na += x * x;
     nb += y * y;
   }
   const denom = Math.sqrt(na) * Math.sqrt(nb);
+  if (!Number.isFinite(denom) || !Number.isFinite(dot)) {
+    return Number.NaN;
+  }
   return denom === 0 ? 0.0 : dot / denom;
 }
 
@@ -102,8 +145,13 @@ export class VectorSpaceProvenanceGate {
   public constructor(
     options: { passThreshold?: number; failThreshold?: number } = {},
   ) {
-    this.pass_threshold = options.passThreshold ?? 0.95;
-    this.fail_threshold = options.failThreshold ?? 0.7;
+    const pass = options.passThreshold ?? 0.95;
+    const fail = options.failThreshold ?? 0.7;
+    if (!Number.isFinite(pass) || !Number.isFinite(fail)) {
+      throw new Error("VectorSpaceProvenanceGate thresholds must be finite numbers");
+    }
+    this.pass_threshold = pass;
+    this.fail_threshold = fail;
   }
 
   public verifyProbe(options: {
@@ -121,12 +169,19 @@ export class VectorSpaceProvenanceGate {
     }
     let sum = 0;
     for (let i = 0; i < expectedVectors.length; i += 1) {
-      sum += cosineSimilarity(expectedVectors[i]!, actualVectors[i]!);
+      const cos = cosineSimilarity(expectedVectors[i]!, actualVectors[i]!);
+      if (!Number.isFinite(cos)) {
+        throw new PolicyDeniedError(
+          "Vector space provenance mismatch (non-finite vector component detected); refusing mount.",
+          { ruleId: "VECTOR_SPACE_MISMATCH" },
+        );
+      }
+      sum += cos;
     }
     const avgCos = sum / expectedVectors.length;
-    if (avgCos < this.fail_threshold) {
+    if (!Number.isFinite(avgCos) || avgCos < this.fail_threshold) {
       throw new PolicyDeniedError(
-        `Vector space provenance mismatch (avg cosine=${avgCos.toFixed(3)} < ${this.fail_threshold}); refusing mount.`,
+        `Vector space provenance mismatch (avg cosine=${Number.isFinite(avgCos) ? avgCos.toFixed(3) : "NaN"} < ${this.fail_threshold}); refusing mount.`,
         { ruleId: "VECTOR_SPACE_MISMATCH" },
       );
     }
@@ -196,7 +251,7 @@ export class MeowRagEvidenceConnector {
     readOnly?: boolean;
   }) {
     this.backendFn = options.backendFn;
-    this.endpoint_url = options.endpointUrl ?? "http://127.0.0.1:8000/v1/retrieve";
+    this.endpoint_url = options.endpointUrl ?? "http://127.0.0.1:8000/v1/retrieval";
     this.read_only = options.readOnly ?? true;
   }
 

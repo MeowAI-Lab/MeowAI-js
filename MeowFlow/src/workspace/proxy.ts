@@ -3,19 +3,25 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import zlib from "node:zlib";
 
 import {
   DialTimeDnsPinningGuard,
   type ParsedTarEntry,
   type PinnedDialTarget,
+  type PinnedFetchImpl,
+  type PinnedHttpResponse,
   SandboxSecurityError,
   SsrfBlockedError,
   createPinnedUndiciAgent,
   isForbiddenIp,
   parseTarEntriesSafe,
   pinnedFetch,
-  safeExtractZipStreaming,
+  pinnedHttpFetch,
+  resolveContainedPath,
+  safeExtractZipBytes,
   stripCrossHostRedirectHeaders,
   timingSafeEqualStr,
 } from "@meowai/core";
@@ -104,6 +110,11 @@ export class DnsPinningSsrfGuard {
       }
       if (msg.startsWith("FORBIDDEN_SCHEME:") || msg.startsWith("INVALID_URL:")) {
         throw new PolicyDeniedError(msg, { ruleId: "SSRF_SCHEME_DENY" });
+      }
+      if (msg.startsWith("SSRF_BLOCKED_DNS_PORT:")) {
+        throw new PolicyDeniedError(`Blocked DNS Port 53 egress tunneling: ${msg}`, {
+          ruleId: "SSRF_DNS_PORT_DENY",
+        });
       }
       if (msg.startsWith("DOH_DOT_BYPASS_BLOCKED:")) {
         throw new PolicyDeniedError(`Blocked DoH/DoT bypass endpoint: ${msg}`, {
@@ -485,6 +496,43 @@ export class ZeroCredentialEgressProxy {
     });
     return { response: res.response, pinned, close: res.close };
   }
+
+  public async executeOutboundRequest(options: {
+    jobId: string;
+    tunnelToken: string;
+    url: string;
+    method?: string;
+    callerHeaders?: Record<string, string> | null;
+    body?: string | Buffer | Uint8Array;
+    timeoutSeconds?: number;
+    maxResponseBytes?: number;
+    fetchImpl?: PinnedFetchImpl;
+  }): Promise<PinnedHttpResponse> {
+    const [pinned, headers] = await this.prepareOutboundRequestAsync({
+      jobId: options.jobId,
+      tunnelToken: options.tunnelToken,
+      url: options.url,
+      callerHeaders: options.callerHeaders,
+    });
+    try {
+      return await pinnedHttpFetch(options.url, {
+        method: options.method ?? "GET",
+        headers,
+        body: options.body,
+        allowedDomains: this.ssrf_guard.allowed_domains ? [...this.ssrf_guard.allowed_domains] : undefined,
+        resolverOverride: { [pinned.host]: [pinned.pinned_ip] },
+        allowHttpPlain: pinned.scheme === "http",
+        timeoutMs: Math.max(500, Math.round((options.timeoutSeconds ?? 30.0) * 1000)),
+        maxResponseBytes: options.maxResponseBytes ?? 16 * 1024 * 1024,
+        fetchImpl: options.fetchImpl,
+      });
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        throw new PolicyDeniedError(err.message, { ruleId: "SSRF_EGRESS_BLOCKED" });
+      }
+      throw err;
+    }
+  }
 }
 
 interface ParsedZipEntry {
@@ -774,10 +822,42 @@ export class SafeArchiveGuard {
   public extractZipSafe(rawZip: Uint8Array, destRoot: string): string[] {
     this.validateZipBytes(rawZip);
     try {
-      return safeExtractZipStreaming(rawZip, destRoot, {
+      const extractedMap = safeExtractZipBytes(rawZip, {
         maxMembers: this.max_entries,
-        maxExtractedBytes: this.max_uncompressed_bytes,
+        maxTotalUncompressedBytes: this.max_uncompressed_bytes,
+        maxCompressionRatio: this.max_expansion_ratio,
+        allowNestedZip: false,
+        allowProtectedMetadata: false,
+        verifyCrc32: true,
       });
+      const resolvedRoot = path.resolve(destRoot);
+      fs.mkdirSync(resolvedRoot, { recursive: true });
+      const written: string[] = [];
+      const nofollowFlag = fs.constants.O_NOFOLLOW ?? 0;
+      for (const [entryName, content] of Object.entries(extractedMap)) {
+        if (isProtectedPath(entryName)) {
+          throw new PolicyDeniedError(
+            `ZIP extraction blocked protected path '${entryName}'.`,
+            { ruleId: "ZIP_PROTECTED_PATH" },
+          );
+        }
+        const safeDest = resolveContainedPath(resolvedRoot, entryName, {
+          allowProtectedMetadata: false,
+        });
+        fs.mkdirSync(path.dirname(safeDest), { recursive: true });
+        const fd = fs.openSync(
+          safeDest,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | nofollowFlag,
+          0o600,
+        );
+        try {
+          fs.writeFileSync(fd, content);
+        } finally {
+          fs.closeSync(fd);
+        }
+        written.push(entryName);
+      }
+      return written;
     } catch (err) {
       if (err instanceof PolicyDeniedError) throw err;
       throw new PolicyDeniedError(
@@ -827,6 +907,21 @@ export class SafeArchiveGuard {
           `TAR symlink/hardlink credential smuggling blocked: '${m.name}'`,
           { ruleId: "TAR_LINK_SMUGGLE_DENY" },
         );
+      }
+      const maybePax = m as ParsedTarEntry & {
+        linkname?: string;
+        paxHeaders?: Record<string, string>;
+      };
+      if (maybePax.linkname) {
+        assertSafeArchiveEntryPath(maybePax.linkname, "TAR");
+      }
+      if (maybePax.paxHeaders) {
+        for (const paxKey of ["path", "linkpath"] as const) {
+          const paxVal = maybePax.paxHeaders[paxKey];
+          if (typeof paxVal === "string" && paxVal.length > 0) {
+            assertSafeArchiveEntryPath(paxVal, "TAR");
+          }
+        }
       }
       // Strictly whitelist TAR typeflags to regular files ("0", "\0", "") and directories ("5")
       if (m.typeflag !== "0" && m.typeflag !== "\0" && m.typeflag !== "" && m.typeflag !== "5") {

@@ -15,11 +15,19 @@ import type { NextRequest, NextResponse } from "next/server";
 import type { BackendKind } from "@/shared/protocol";
 import { canonicalizeJcs, fromBase64UrlUnpadded, toBase64UrlUnpadded } from "@/server/crypto/jcs";
 
+export type SessionRole =
+  | "engineer"
+  | "support"
+  | "sales"
+  | "approver"
+  | "admin"
+  | "platform_admin";
+
 export interface SessionPrincipal {
   readonly tenantId: string;
   readonly userId: string;
   readonly displayName: string;
-  readonly roles: readonly ("engineer" | "support" | "sales" | "approver" | "admin")[];
+  readonly roles: readonly SessionRole[];
   readonly csrfToken: string;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -62,7 +70,7 @@ export const DEV_PERSONAS: Record<
     tenantId: "tenant_default",
     userId: "ops_admin",
     displayName: "运维管理员 (Kill Switch & 审批)",
-    roles: ["admin", "approver", "engineer", "support", "sales"],
+    roles: ["platform_admin", "admin", "approver", "engineer", "support", "sales"],
   },
 };
 
@@ -70,11 +78,22 @@ const DEFAULT_SESSION_SECRET = "meowconsole-dev-session-secret-change-in-prod-32
 const DEFAULT_HMAC_SECRET = "meowconsole-dev-approval-hmac-secret-change-in-prod-32b";
 const DEFAULT_MEOWRAG_JWT_SECRET = "meowrag-dev-only-hmac-secret-change-in-production-32b";
 const DEFAULT_MEOWWIKI_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
+const DEFAULT_MEOWONTOLOGY_JWT_SECRET = "meowontology-dev-only-hmac-secret-change-in-production-32b";
 const DEFAULT_MEOWFLOW_DEV_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
 const DEFAULT_MEOWHARNESS_DEV_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
 const DEFAULT_MEOWGATE_DEV_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!";
-const DEFAULT_MEOWVOICE_DEV_HMAC_SECRET = "meowvoice-dev-hitl-hmac-secret-32bytes!!";
+const DEFAULT_MEOWVOICE_BEARER_DEV_HMAC_SECRET = "meowcore-dev-hmac-secret-must-be-32bytes-minimum!";
 const DEFAULT_MEOWHUB_DEV_HMAC_SECRET = "meowhub-dev-hmac-signing-secret-must-be-32bytes";
+
+/** Return the first non-empty trimmed env value, preventing `"" ?? fallback` empty-string short-circuit bugs. */
+export function firstNonEmptyEnv(...values: ReadonlyArray<string | undefined>): string | undefined {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
 
 export type ConsoleRuntimeMode = "dev" | "local_demo" | "production";
 
@@ -202,7 +221,7 @@ export function createSignedSessionToken(
     readonly tenantId?: string;
     readonly userId?: string;
     readonly displayName?: string;
-    readonly roles?: readonly ("engineer" | "support" | "sales" | "approver" | "admin")[];
+    readonly roles?: readonly SessionRole[];
   },
 ): { readonly token: string; readonly principal: SessionPrincipal } {
   const base = DEV_PERSONAS[personaKey];
@@ -370,17 +389,24 @@ export function verifyOriginHeader(
         error: "ORIGIN_BLOCKED: NEXT_PUBLIC_APP_ORIGIN must be configured in production.",
       };
     }
-    if (hostHeader) {
-      const allowedHosts = new Set(
-        Array.from(allowedOrigins).map((o) => new URL(o).host.toLowerCase()),
-      );
-      if (!allowedHosts.has(hostHeader)) {
-        return {
-          ok: false,
-          status: 403,
-          error: `ORIGIN_BLOCKED: Host '${hostHeader}' does not match allowed origin allowlist.`,
-        };
-      }
+    if (!hostHeader) {
+      return {
+        ok: false,
+        status: 403,
+        error: "ORIGIN_BLOCKED: Missing Host header for Sec-Fetch-Site: same-origin request.",
+      };
+    }
+    const normalizeHost = (rawHost: string): string =>
+      rawHost.replace(/:80$/, "").replace(/:443$/, "");
+    const allowedHosts = new Set(
+      Array.from(allowedOrigins).map((o) => normalizeHost(new URL(o).host.toLowerCase())),
+    );
+    if (!allowedHosts.has(normalizeHost(hostHeader))) {
+      return {
+        ok: false,
+        status: 403,
+        error: `ORIGIN_BLOCKED: Host '${hostHeader}' does not match allowed origin allowlist.`,
+      };
     }
     return { ok: true };
   }
@@ -539,11 +565,14 @@ export function buildBackendAuthHeaders(
 
   switch (backend) {
     case "meowrag": {
-      const secret = requireRuntimeSecret(process.env.MEOWRAG_JWT_SECRET, {
-        name: "MEOWRAG_JWT_SECRET",
-        devDefault: DEFAULT_MEOWRAG_JWT_SECRET,
-        minLength: 32,
-      });
+      const secret = requireRuntimeSecret(
+        firstNonEmptyEnv(process.env.MEOWRAG_JWT_SECRET, process.env.MEOW_HMAC_SECRET),
+        {
+          name: "MEOWRAG_JWT_SECRET",
+          devDefault: DEFAULT_MEOWRAG_JWT_SECRET,
+          minLength: 32,
+        },
+      );
       const jwt = mintHs256BackendJwt({
         secret,
         audience: "https://meowrag.local/api",
@@ -553,11 +582,14 @@ export function buildBackendAuthHeaders(
       break;
     }
     case "meowwiki": {
-      const secret = requireRuntimeSecret(process.env.MEOWWIKI_JWT_SECRET, {
-        name: "MEOWWIKI_JWT_SECRET",
-        devDefault: DEFAULT_MEOWWIKI_JWT_SECRET,
-        minLength: 32,
-      });
+      const secret = requireRuntimeSecret(
+        firstNonEmptyEnv(process.env.MEOWWIKI_JWT_SECRET, process.env.MEOW_HMAC_SECRET),
+        {
+          name: "MEOWWIKI_JWT_SECRET",
+          devDefault: DEFAULT_MEOWWIKI_JWT_SECRET,
+          minLength: 32,
+        },
+      );
       const jwt = mintHs256BackendJwt({
         secret,
         audience: "https://meowwiki.local/api",
@@ -566,9 +598,26 @@ export function buildBackendAuthHeaders(
       headers["Authorization"] = `Bearer ${jwt}`;
       break;
     }
+    case "meowontology": {
+      const secret = requireRuntimeSecret(
+        firstNonEmptyEnv(process.env.MEOWONTOLOGY_JWT_SECRET, process.env.MEOW_HMAC_SECRET),
+        {
+          name: "MEOWONTOLOGY_JWT_SECRET",
+          devDefault: DEFAULT_MEOWONTOLOGY_JWT_SECRET,
+          minLength: 32,
+        },
+      );
+      const jwt = mintHs256BackendJwt({
+        secret,
+        audience: "https://meowontology.local/api",
+        principal,
+      });
+      headers["Authorization"] = `Bearer ${jwt}`;
+      break;
+    }
     case "meowflow": {
       const secret = requireRuntimeSecret(
-        process.env.MEOWFLOW_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET,
+        firstNonEmptyEnv(process.env.MEOWFLOW_HMAC_SECRET, process.env.MEOW_HMAC_SECRET),
         {
           name: "MEOWFLOW_HMAC_SECRET",
           devDefault: DEFAULT_MEOWFLOW_DEV_HMAC_SECRET,
@@ -585,27 +634,27 @@ export function buildBackendAuthHeaders(
       break;
     }
     case "meowharness": {
-      const hasHmacEnv = Boolean(
-        (process.env.MEOWHARNESS_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET ?? "").trim(),
+      const harnessHmacEnv = firstNonEmptyEnv(
+        process.env.MEOWHARNESS_HMAC_SECRET,
+        process.env.MEOW_HMAC_SECRET,
       );
-      const adminStaticEnv =
-        process.env.MEOWHARNESS_ADMIN_BEARER_TOKEN ?? process.env.MEOWHARNESS_ADMIN_TOKEN;
-      if (!hasHmacEnv && isAdmin && (adminStaticEnv ?? "").trim().length > 0) {
+      const adminStaticEnv = firstNonEmptyEnv(
+        process.env.MEOWHARNESS_ADMIN_TOKEN,
+        process.env.MEOWHARNESS_ADMIN_BEARER_TOKEN,
+      );
+      if (!harnessHmacEnv && isAdmin && adminStaticEnv) {
         const staticAdminToken = requireRuntimeSecret(adminStaticEnv, {
-          name: "MEOWHARNESS_ADMIN_BEARER_TOKEN",
+          name: "MEOWHARNESS_ADMIN_TOKEN",
           devDefault: "dev-admin-token",
           minLength: 16,
         });
         headers["Authorization"] = `Bearer ${staticAdminToken}`;
       } else {
-        const secret = requireRuntimeSecret(
-          process.env.MEOWHARNESS_HMAC_SECRET ?? process.env.MEOW_HMAC_SECRET,
-          {
-            name: "MEOWHARNESS_HMAC_SECRET",
-            devDefault: DEFAULT_MEOWHARNESS_DEV_HMAC_SECRET,
-            minLength: 32,
-          },
-        );
+        const secret = requireRuntimeSecret(harnessHmacEnv, {
+          name: "MEOWHARNESS_HMAC_SECRET",
+          devDefault: DEFAULT_MEOWHARNESS_DEV_HMAC_SECRET,
+          minLength: 32,
+        });
         const token = mintSignedCoreBearerToken({
           secret,
           audience: "https://meowharness.local/mcp",
@@ -617,11 +666,14 @@ export function buildBackendAuthHeaders(
       break;
     }
     case "meowgate": {
-      const secret = requireRuntimeSecret(process.env.MEOWGATE_HMAC_SECRET, {
-        name: "MEOWGATE_HMAC_SECRET",
-        devDefault: DEFAULT_MEOWGATE_DEV_HMAC_SECRET,
-        minLength: 32,
-      });
+      const secret = requireRuntimeSecret(
+        firstNonEmptyEnv(process.env.MEOWGATE_HMAC_SECRET, process.env.MEOW_HMAC_SECRET),
+        {
+          name: "MEOWGATE_HMAC_SECRET",
+          devDefault: DEFAULT_MEOWGATE_DEV_HMAC_SECRET,
+          minLength: 32,
+        },
+      );
       const token = mintSignedCoreBearerToken({
         secret,
         audience: "meowgate",
@@ -634,59 +686,39 @@ export function buildBackendAuthHeaders(
     }
     case "meowvoice": {
       headers["X-Audience"] = "meowvoice";
-      if (isAdmin) {
-        const token = requireRuntimeSecret(process.env.MEOWVOICE_ADMIN_BEARER_TOKEN, {
-          name: "MEOWVOICE_ADMIN_BEARER_TOKEN",
-          devDefault: "meowvoice-dev-admin-token",
-          minLength: 16,
-        });
-        headers["Authorization"] = `Bearer ${token}`;
-      } else {
-        const voiceHmacEnv =
-          process.env.MEOWVOICE_HMAC_SECRET ??
-          process.env.MEOW_HMAC_SECRET ??
-          process.env.MEOWVOICE_HITL_HMAC_SECRET;
-        const voiceStaticEnv =
-          process.env.MEOWVOICE_AUTH_BEARER_TOKEN ?? process.env.MEOWVOICE_BEARER_TOKEN;
-        if (
-          isStrictProductionMode() &&
-          !principal.roles.includes("approver") &&
-          !(voiceHmacEnv ?? "").trim() &&
-          (voiceStaticEnv ?? "").trim()
-        ) {
-          const staticToken = requireRuntimeSecret(voiceStaticEnv, {
-            name: "MEOWVOICE_AUTH_BEARER_TOKEN",
-            devDefault: "meowvoice-dev-token",
-            minLength: 16,
-          });
-          headers["Authorization"] = `Bearer ${staticToken}`;
-        } else {
-          const hmacSecret = requireRuntimeSecret(voiceHmacEnv, {
-            name: "MEOWVOICE_HMAC_SECRET",
-            devDefault: DEFAULT_MEOWVOICE_DEV_HMAC_SECRET,
-            minLength: 32,
-          });
-          const scopedToken = mintSignedCoreBearerToken({
-            secret: hmacSecret,
-            audience: "meowvoice",
-            principal,
-            scopes,
-          });
-          headers["Authorization"] = `Bearer ${scopedToken}`;
-        }
-      }
+      // Always mint a signed `v1.*` Bearer token carrying real `tenant_id`, `user_id`, and `roles`
+      // (including for `admin`!), using dedicated Bearer HMAC secret strictly separated from HITL HMAC!
+      const voiceBearerSecretEnv = firstNonEmptyEnv(
+        process.env.MEOWVOICE_BEARER_HMAC_SECRET,
+        process.env.MEOWVOICE_HMAC_SECRET,
+        process.env.MEOW_HMAC_SECRET,
+      );
+      const hmacSecret = requireRuntimeSecret(voiceBearerSecretEnv, {
+        name: "MEOWVOICE_BEARER_HMAC_SECRET",
+        devDefault: DEFAULT_MEOWVOICE_BEARER_DEV_HMAC_SECRET,
+        minLength: 32,
+      });
+      const scopedToken = mintSignedCoreBearerToken({
+        secret: hmacSecret,
+        audience: "meowvoice",
+        principal,
+        scopes,
+      });
+      headers["Authorization"] = `Bearer ${scopedToken}`;
       break;
     }
     case "meowhub": {
       headers["X-Audience"] = "meowhub";
-      // P0-05: Always mint a signed `v1.*` Bearer token carrying the caller's actual tenantId (`org_id`),
-      // userId, and roles (including "admin" when present) so admins with tenantId !== "org-default"
-      // never hit 403 CROSS_ORG_ACCESS_DENIED on MeowHub!
-      const hmacSecret = requireRuntimeSecret(process.env.MEOWHUB_HMAC_SIGNING_SECRET, {
-        name: "MEOWHUB_HMAC_SIGNING_SECRET",
-        devDefault: DEFAULT_MEOWHUB_DEV_HMAC_SECRET,
-        minLength: 32,
-      });
+      // Always mint a signed `v1.*` Bearer token carrying caller's actual tenantId (`org_id`),
+      // userId, and roles (including "admin" when present).
+      const hmacSecret = requireRuntimeSecret(
+        firstNonEmptyEnv(process.env.MEOWHUB_HMAC_SIGNING_SECRET, process.env.MEOW_HMAC_SECRET),
+        {
+          name: "MEOWHUB_HMAC_SIGNING_SECRET",
+          devDefault: DEFAULT_MEOWHUB_DEV_HMAC_SECRET,
+          minLength: 32,
+        },
+      );
       const scopedToken = mintSignedCoreBearerToken({
         secret: hmacSecret,
         audience: "meowhub",

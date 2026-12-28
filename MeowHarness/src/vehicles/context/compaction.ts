@@ -7,10 +7,16 @@ import path from "node:path";
 
 import {
   ArtifactOffloader,
+  type ArtifactStorageBackend,
   PromptCachePolicyManager,
   Rational,
   buildStructuredCompactionSummary,
+  canonicalToolsJson,
+  canonicalizeJcs,
+  encodeToonTable,
+  enforcePayloadByteBudget,
   estimateMessagesTokensCjk,
+  formatHeadTailPreview,
 } from "@meowai/core";
 
 import { ToolResultEnvelope } from "../../domain/errors.js";
@@ -29,17 +35,7 @@ export function sliceUnicodeSafe(text: string, maxChars: number): string {
 }
 
 export function encodeToonRows(rows: ReadonlyArray<Record<string, unknown>>): string {
-  if (rows.length === 0) return "";
-  const headerSet = new Set<string>();
-  for (const r of rows) {
-    for (const k of Object.keys(r)) headerSet.add(k);
-  }
-  const headers = [...headerSet].sort();
-  const lines = [headers.join("|")];
-  for (const row of rows) {
-    lines.push(headers.map((h) => String(row[h] ?? "").replace(/\n/g, " ")).join("|"));
-  }
-  return lines.join("\n");
+  return encodeToonTable(rows);
 }
 
 /**
@@ -105,7 +101,9 @@ export function buildProviderCacheHints(options: {
 export class CacheHealthMonitor {
   public readonly drop_threshold: number;
   public readonly policy_manager: PromptCachePolicyManager;
+  private readonly bytePolicyManager: PromptCachePolicyManager;
   public last_prefix_hash: string | null = null;
+  public last_byte_prefix_hash: string | null = null;
   public last_hit_ratio: number | null = null;
   public prefix_breaks = 0;
   public readonly alerts: Array<Record<string, unknown>> = [];
@@ -113,6 +111,7 @@ export class CacheHealthMonitor {
   public constructor(options: { dropThreshold?: number } = {}) {
     this.drop_threshold = options.dropThreshold ?? 0.2;
     this.policy_manager = new PromptCachePolicyManager({ dropThreshold: this.drop_threshold });
+    this.bytePolicyManager = new PromptCachePolicyManager({ dropThreshold: this.drop_threshold });
   }
 
   public checkPrefix(options: {
@@ -135,13 +134,13 @@ export class CacheHealthMonitor {
   }
 
   public checkPrefixBytes(serializedPrefix: string): boolean {
-    const audit = this.policy_manager.checkPrefixBytes(serializedPrefix);
-    const prev = this.last_prefix_hash;
-    this.last_prefix_hash = audit.prefix_sha256;
+    const audit = this.bytePolicyManager.checkPrefixBytes(serializedPrefix);
+    const prev = this.last_byte_prefix_hash;
+    this.last_byte_prefix_hash = audit.prefix_sha256;
     if (audit.prefix_broke) {
       this.prefix_breaks += 1;
       this.alerts.push({
-        kind: "prefix_mutation",
+        kind: "prefix_byte_mutation",
         previous: (prev ?? "").slice(0, 12),
         current: audit.prefix_sha256.slice(0, 12),
       });
@@ -181,15 +180,32 @@ export class CacheHealthMonitor {
 
 export class SpillStore {
   private readonly blobs = new Map<string, string>();
+  private readonly diskPaths = new Map<string, string>();
+  private readonly spillDir: string | null;
+  private readonly maxMemoryEntries: number;
   private readonly offloader: ArtifactOffloader | null;
 
-  public constructor(options: { spillDir?: string | null; ttlSeconds?: number } = {}) {
-    this.offloader = options.spillDir
-      ? new ArtifactOffloader(options.spillDir, {
-          charThreshold: 64,
-          ttlSeconds: options.ttlSeconds ?? 3600,
-        })
-      : null;
+  public constructor(
+    options: {
+      spillDir?: string | null;
+      ttlSeconds?: number;
+      maxMemoryEntries?: number;
+      multiDay?: boolean;
+      storageBackend?: ArtifactStorageBackend | null;
+    } = {},
+  ) {
+    this.spillDir = options.spillDir ?? null;
+    this.maxMemoryEntries = Math.max(16, options.maxMemoryEntries ?? 2048);
+    this.offloader =
+      options.spillDir || options.storageBackend
+        ? new ArtifactOffloader(options.spillDir ?? ".", {
+            charThreshold: 64,
+            byteThreshold: 256,
+            ttlSeconds: options.ttlSeconds ?? 86_400,
+            multiDay: options.multiDay ?? false,
+            storageBackend: options.storageBackend ?? null,
+          })
+        : null;
   }
 
   public spill(
@@ -197,6 +213,12 @@ export class SpillStore {
     options: { previewChars?: number } = {},
   ): Record<string, unknown> {
     const digest = sha256Hex(content);
+    if (this.blobs.has(digest)) {
+      this.blobs.delete(digest);
+    } else if (this.blobs.size >= this.maxMemoryEntries) {
+      const oldest = this.blobs.keys().next().value;
+      if (oldest !== undefined) this.blobs.delete(oldest);
+    }
     this.blobs.set(digest, content);
     let diskPath: string | null = null;
     if (this.offloader !== null) {
@@ -204,14 +226,19 @@ export class SpillStore {
         prefix: "spill",
         previewChars: options.previewChars ?? 2000,
       });
-      if (art) diskPath = art.path;
+      if (art) {
+        diskPath = art.storage_uri || art.path;
+        this.diskPaths.set(digest, art.path);
+      }
     }
+    const totalBytes = Buffer.byteLength(content, "utf8");
     return {
       persisted_output: `<persisted-output sha256="${digest}" chars="${content.length}">`,
       sha256: digest,
       total_chars: content.length,
-      preview: sliceUnicodeSafe(content, options.previewChars ?? 2000),
-      ...(diskPath ? { path: diskPath } : {}),
+      total_bytes: totalBytes,
+      preview: formatHeadTailPreview(content, { maxChars: options.previewChars ?? 2000 }),
+      ...(diskPath ? { path: diskPath, disk_path: diskPath } : {}),
     };
   }
 
@@ -219,11 +246,42 @@ export class SpillStore {
     return this.offloader ? this.offloader.sweepExpired(options) : 0;
   }
 
+  public clearMemoryCache(): void {
+    this.blobs.clear();
+  }
+
   public readRange(
     digest: string,
     options: { startLine?: number; limitLines?: number } = {},
   ): string {
-    const raw = this.blobs.get(digest);
+    let raw = this.blobs.get(digest);
+    if (raw === undefined && this.offloader !== null) {
+      const fromBackend = this.offloader.storageBackend.readText(`spill_${digest.slice(0, 16)}.txt`);
+      if (fromBackend !== null) {
+        raw = fromBackend;
+      }
+    }
+    if (raw === undefined) {
+      const knownPath =
+        this.diskPaths.get(digest) ??
+        (this.spillDir ? path.join(this.spillDir, `spill_${digest.slice(0, 16)}.txt`) : null);
+      if (knownPath && fs.existsSync(knownPath)) {
+        raw = fs.readFileSync(knownPath, "utf8");
+      } else if (this.spillDir && fs.existsSync(this.spillDir)) {
+        for (const entry of fs.readdirSync(this.spillDir)) {
+          if (entry.includes(digest.slice(0, 16))) {
+            const candidate = path.join(this.spillDir, entry);
+            if (fs.statSync(candidate).isFile()) {
+              const content = fs.readFileSync(candidate, "utf8");
+              if (sha256Hex(content) === digest) {
+                raw = content;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
     if (raw === undefined) {
       throw new Error(`Unknown spill digest '${digest}'`);
     }
@@ -459,42 +517,76 @@ export function truncateToLastCompaction(messages: readonly Message[]): Message[
  */
 export class ContextCompactionEngine {
   public readonly max_single_tool_chars: number;
+  public readonly max_single_tool_bytes: number;
   public readonly snip_trigger_messages: number;
   public readonly snip_target_messages: number;
   public readonly keep_recent_results: number;
   public readonly context_token_watermark: number;
   public readonly sawtooth_clear_every: number;
   public readonly sawtooth_stale_bytes: number;
+  public readonly sawtooth_high_watermark_ratio: number;
+  public readonly sawtooth_low_watermark_ratio: number;
+  public readonly max_payload_bytes: number;
+  public readonly max_sidecars: number;
+  public readonly transcripts_archive_dir: string | null;
   public readonly spill_store: SpillStore;
   public readonly cache_monitor = new CacheHealthMonitor();
   public readonly sidecars: Record<string, CompactionSidecar> = {};
   public underestimate_factor = 1.0;
+  private readonly llmSummarizer: ((msgs: readonly unknown[]) => string) | null;
   private lastFullTokens = 0;
   private staleBytes = 0;
 
   public constructor(
     options: {
       maxSingleToolChars?: number;
+      maxSingleToolBytes?: number;
       snipTriggerMessages?: number;
       snipTargetMessages?: number;
       keepRecentResults?: number;
       contextTokenWatermark?: number;
       sawtoothClearEvery?: number;
       sawtoothStaleBytes?: number;
+      sawtoothHighWatermarkRatio?: number;
+      sawtoothLowWatermarkRatio?: number;
+      maxPayloadBytes?: number;
+      maxSidecars?: number;
       spillDir?: string | null;
       spillTtlSeconds?: number;
+      multiDayOffload?: boolean;
+      storageBackend?: ArtifactStorageBackend | null;
+      transcriptsArchiveDir?: string | null;
+      llmSummarizer?: ((msgs: readonly unknown[]) => string) | null;
     } = {},
   ) {
     this.max_single_tool_chars = options.maxSingleToolChars ?? 30_000;
+    this.max_single_tool_bytes = options.maxSingleToolBytes ?? 51_200;
     this.snip_trigger_messages = options.snipTriggerMessages ?? 50;
     this.snip_target_messages = options.snipTargetMessages ?? 30;
     this.keep_recent_results = options.keepRecentResults ?? 3;
     this.context_token_watermark = options.contextTokenWatermark ?? 80_000;
     this.sawtooth_clear_every = Math.max(1, options.sawtoothClearEvery ?? 5);
     this.sawtooth_stale_bytes = options.sawtoothStaleBytes ?? 65_536;
+    this.sawtooth_high_watermark_ratio = Math.max(
+      0.5,
+      Math.min(0.95, options.sawtoothHighWatermarkRatio ?? 0.8),
+    );
+    this.sawtooth_low_watermark_ratio = Math.max(
+      0.2,
+      Math.min(
+        this.sawtooth_high_watermark_ratio - 0.1,
+        options.sawtoothLowWatermarkRatio ?? 0.4,
+      ),
+    );
+    this.max_payload_bytes = Math.max(4096, options.maxPayloadBytes ?? 28 * 1024 * 1024);
+    this.max_sidecars = Math.max(16, options.maxSidecars ?? 1000);
+    this.transcripts_archive_dir = options.transcriptsArchiveDir ?? null;
+    this.llmSummarizer = options.llmSummarizer ?? null;
     this.spill_store = new SpillStore({
       spillDir: options.spillDir ?? null,
-      ttlSeconds: options.spillTtlSeconds ?? 3600,
+      ttlSeconds: options.spillTtlSeconds ?? 86_400,
+      multiDay: options.multiDayOffload ?? false,
+      storageBackend: options.storageBackend ?? null,
     });
   }
 
@@ -503,9 +595,77 @@ export class ContextCompactionEngine {
     this.staleBytes = 0;
   }
 
-  public estimateTokens(messages: readonly Message[]): number {
+  public forkForRun(): ContextCompactionEngine {
+    const forked = new ContextCompactionEngine({
+      maxSingleToolChars: this.max_single_tool_chars,
+      maxSingleToolBytes: this.max_single_tool_bytes,
+      snipTriggerMessages: this.snip_trigger_messages,
+      snipTargetMessages: this.snip_target_messages,
+      keepRecentResults: this.keep_recent_results,
+      contextTokenWatermark: this.context_token_watermark,
+      sawtoothClearEvery: this.sawtooth_clear_every,
+      sawtoothStaleBytes: this.sawtooth_stale_bytes,
+      sawtoothHighWatermarkRatio: this.sawtooth_high_watermark_ratio,
+      sawtoothLowWatermarkRatio: this.sawtooth_low_watermark_ratio,
+      maxPayloadBytes: this.max_payload_bytes,
+      maxSidecars: this.max_sidecars,
+      transcriptsArchiveDir: this.transcripts_archive_dir,
+      llmSummarizer: this.llmSummarizer,
+    });
+    (forked as { spill_store: SpillStore }).spill_store = this.spill_store;
+    return forked;
+  }
+
+  public willCompact(messages: readonly Message[]): boolean {
+    const cur = truncateToLastCompaction(messages);
+    if (cur.length >= this.snip_trigger_messages) return true;
+    const est = Math.max(this.estimateTokens(cur), this.lastFullTokens);
+    return est >= this.context_token_watermark && cur.length > 4;
+  }
+
+  private archiveToDirExclusive(
+    messages: readonly Message[],
+    summaryId: string,
+  ): string | null {
+    if (!this.transcripts_archive_dir || messages.length === 0) return null;
+    const dir = path.resolve(this.transcripts_archive_dir);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const safeId = summaryId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "archive";
+    let seq = 0;
+    while (true) {
+      const target = path.join(dir, `transcript_${safeId}_${seq}.jsonl`);
+      try {
+        const lines = messages.map((m) =>
+          JSON.stringify({
+            message_id: m.message_id,
+            role: m.role,
+            content: m.content,
+            pinned: m.pinned,
+          }),
+        );
+        fs.writeFileSync(target, `${lines.join("\n")}\n`, {
+          encoding: "utf8",
+          mode: 0o600,
+          flag: "wx",
+        });
+        return target;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+          seq += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  public estimateTokens(
+    messages: readonly Message[],
+    options: { tools?: readonly unknown[] } = {},
+  ): number {
     return estimateMessagesTokensCjk(messages, {
       underestimateFactor: this.underestimate_factor,
+      ...(options.tools ? { tools: options.tools } : {}),
     });
   }
 
@@ -523,11 +683,12 @@ export class ContextCompactionEngine {
 
   public spillToolResultIfOversized(result: ToolResult): ToolResult {
     const raw = JSON.stringify(result.envelope.toJSON());
-    if (raw.length <= this.max_single_tool_chars) {
+    const rawBytes = Buffer.byteLength(raw, "utf8");
+    if (raw.length <= this.max_single_tool_chars && rawBytes <= this.max_single_tool_bytes) {
       return result;
     }
     const spilled = this.spill_store.spill(raw, { previewChars: 2000 });
-    this.staleBytes += Buffer.byteLength(raw, "utf8");
+    this.staleBytes += rawBytes;
     const envelope =
       !result.envelope.ok || result.is_error
         ? new ToolResultEnvelope({
@@ -538,6 +699,7 @@ export class ContextCompactionEngine {
             hint: result.envelope.hint,
             truncated: true,
             idempotency_key: result.envelope.idempotency_key,
+            retryable: result.envelope.retryable,
           })
         : ToolResultEnvelope.success(spilled, {
             truncated: true,
@@ -552,29 +714,64 @@ export class ContextCompactionEngine {
     });
   }
 
-  private microCompact(messages: readonly Message[]): Message[] {
-    const toolIdxs: number[] = [];
+  public microCompact(
+    messages: readonly Message[],
+    options: { seenToolCallIds?: ReadonlySet<string> | null } = {},
+  ): Message[] {
+    const seen = options.seenToolCallIds ?? null;
+    const eligibleIdxs: number[] = [];
     for (let i = 0; i < messages.length; i += 1) {
-      if (messages[i]!.role === "tool") toolIdxs.push(i);
+      const m = messages[i]!;
+      if (
+        m.role === "tool" &&
+        !m.pinned &&
+        (seen === null || (m.tool_result !== null && seen.has(m.tool_result.call_id)))
+      ) {
+        eligibleIdxs.push(i);
+      }
     }
-    if (toolIdxs.length <= this.keep_recent_results) {
+    if (eligibleIdxs.length <= this.keep_recent_results) {
       return [...messages];
     }
-    const fold = new Set(toolIdxs.slice(0, toolIdxs.length - this.keep_recent_results));
+    const fold = new Set(eligibleIdxs.slice(0, eligibleIdxs.length - this.keep_recent_results));
     const out: Message[] = [];
     for (let idx = 0; idx < messages.length; idx += 1) {
       const msg = messages[idx]!;
       if (fold.has(idx) && msg.tool_result !== null && msg.content.length > 160) {
         const spilled = this.spill_store.spill(msg.content, { previewChars: 120 });
-        const digest = String(spilled["sha256"]).slice(0, 12);
+        const digest = String(spilled["sha256"]);
+        const foldedData = { compacted_handle: digest, preview: spilled["preview"] };
+        const origEnv = msg.tool_result.envelope;
+        const foldedEnv =
+          msg.tool_result.is_error || !origEnv.ok
+            ? new ToolResultEnvelope({
+                status: "error",
+                ok: false,
+                data: foldedData,
+                error_code: origEnv.error_code ?? "TOOL_ERROR",
+                hint: origEnv.hint ?? "Compacted failed tool result; inspect spilled handle.",
+                truncated: true,
+                idempotency_key: origEnv.idempotency_key,
+                retryable: origEnv.retryable,
+              })
+            : ToolResultEnvelope.success(foldedData, {
+                truncated: true,
+                idempotencyKey: origEnv.idempotency_key,
+              });
         out.push(
           createMessage({
             message_id: msg.message_id,
             role: msg.role,
-            content: `[micro-compacted sha256=${digest}]`,
+            content: `[micro-compacted sha256=${digest.slice(0, 12)}]`,
             reasoning_blocks: msg.reasoning_blocks,
             tool_calls: msg.tool_calls,
-            tool_result: msg.tool_result,
+            tool_result: createToolResult({
+              call_id: msg.tool_result.call_id,
+              tool_name: msg.tool_result.tool_name,
+              envelope: foldedEnv,
+              is_error: msg.tool_result.is_error || !foldedEnv.ok,
+              taint: msg.tool_result.taint,
+            }),
             taint: msg.taint,
             pinned: msg.pinned,
           }),
@@ -592,20 +789,28 @@ export class ContextCompactionEngine {
   ): Message[] {
     const nonSummary = messages.filter((m) => !m.message_id.startsWith("compact_summary_"));
     const firstUser = nonSummary.find((m) => m.role === "user");
-    const fp = sha256Hex(messages.map((m) => [m.role, m.content]));
+    const fp = sha256Hex(nonSummary.map((m) => [m.role, m.content]));
     if (!this.sidecars[fp]) {
-      const structured = buildStructuredCompactionSummary(nonSummary);
-      const originalGoalTag = firstUser
-        ? `<original_question>${firstUser.content.slice(0, 500)}</original_question>\n`
-        : "";
+      this.archiveToDirExclusive(nonSummary, options.summaryId);
+      const structured = buildStructuredCompactionSummary(messages, {
+        llmSummarizer: this.llmSummarizer,
+      });
+      let rendered = structured.renderXml();
+      if (firstUser && !rendered.includes("<original_question>")) {
+        rendered = `<original_question>${firstUser.content.slice(0, 500)}</original_question>\n${rendered}`;
+      }
+      const existingKeys = Object.keys(this.sidecars);
+      if (existingKeys.length >= this.max_sidecars) {
+        delete this.sidecars[existingKeys[0]!];
+      }
       this.sidecars[fp] = Object.freeze({
         prefix_fingerprint: fp,
         summary_message: createMessage({
           message_id: `compact_summary_${options.summaryId}`,
           role: "developer",
-          content: `${originalGoalTag}${structured.renderXml()}`,
+          content: rendered,
         }),
-        original_count: messages.length,
+        original_count: nonSummary.length,
       });
     }
     const sidecar = this.sidecars[fp]!;
@@ -640,8 +845,53 @@ export class ContextCompactionEngine {
     const pinnedKeep = [...pinnedSet]
       .sort((a, b) => a - b)
       .map((idx) => messages[idx]!);
-    const tailUser = messages.slice(-2).filter((m) => m.role === "user" && !m.pinned);
+    const tailUser = messages
+      .slice(-2)
+      .filter(
+        (m) =>
+          m.role === "user" && !m.pinned && m.tool_calls.length === 0 && m.tool_result === null,
+      );
     return [...sysPrefix, ...pinnedKeep, sidecar.summary_message, ...tailUser];
+  }
+
+  private enforceMessageByteBudget(messages: Message[], summaryId: string): Message[] {
+    const byteLen = Buffer.byteLength(JSON.stringify(messages), "utf8");
+    if (byteLen <= this.max_payload_bytes) {
+      return messages;
+    }
+    const compacted = this.compactHistorySidecar(messages, { summaryId: `bytes_${summaryId}` });
+    const rawItems = compacted.map((m) => ({
+      message_id: m.message_id,
+      role: m.role,
+      content: m.content,
+      pinned: m.pinned,
+    }));
+    const [trimmed, didTrim] = enforcePayloadByteBudget(rawItems, {
+      maxBytes: this.max_payload_bytes,
+    });
+    if (!didTrim) return compacted;
+    const byId = new Map(compacted.map((m) => [m.message_id, m]));
+    const out: Message[] = [];
+    for (const item of trimmed) {
+      const orig = byId.get(item.message_id);
+      if (orig) {
+        out.push(
+          item.content !== orig.content
+            ? createMessage({
+                message_id: orig.message_id,
+                role: orig.role,
+                content: item.content,
+                reasoning_blocks: orig.reasoning_blocks,
+                tool_calls: orig.tool_calls,
+                tool_result: orig.tool_result,
+                taint: orig.taint,
+                pinned: orig.pinned,
+              })
+            : orig,
+        );
+      }
+    }
+    return out.length > 0 ? out : compacted;
   }
 
   public prepareMessages(options: {
@@ -649,6 +899,8 @@ export class ContextCompactionEngine {
     step: number;
     sortedToolNames: readonly string[];
     summaryId: string;
+    tools?: readonly unknown[];
+    seenToolCallIds?: ReadonlySet<string> | null;
   }): Message[] {
     const sysText = options.messages
       .filter((m) => m.role === "system")
@@ -658,24 +910,56 @@ export class ContextCompactionEngine {
       systemText: sysText,
       sortedToolNames: options.sortedToolNames,
     });
+    const prefixJson = canonicalizeJcs({
+      system: sysText,
+      tools:
+        options.tools && options.tools.length > 0
+          ? canonicalToolsJson(options.tools)
+          : [...options.sortedToolNames],
+    });
+    this.cache_monitor.checkPrefixBytes(prefixJson);
 
     let cur = truncateToLastCompaction(options.messages);
-    if (
-      options.step > 0 &&
-      (options.step % this.sawtooth_clear_every === 0 ||
-        this.staleBytes >= this.sawtooth_stale_bytes)
-    ) {
-      cur = this.microCompact(cur);
+    const toolOpts = options.tools && options.tools.length > 0 ? { tools: options.tools } : {};
+    let est = Math.max(this.estimateTokens(cur, toolOpts), this.lastFullTokens);
+
+    // Option A Sawtooth Gate: avoid premature KV-cache busting at tiny context;
+    // batch-clean when reaching high watermark (80%), stale-byte threshold, or periodic step above low watermark.
+    const highWm = Math.floor(this.context_token_watermark * this.sawtooth_high_watermark_ratio);
+    const lowWm = Math.floor(this.context_token_watermark * this.sawtooth_low_watermark_ratio);
+    const hitHighWatermark = est >= highWm;
+    const hitStaleBytes = this.staleBytes >= this.sawtooth_stale_bytes;
+    const hitPeriodicAboveLow =
+      options.step > 0 && options.step % this.sawtooth_clear_every === 0 && est >= lowWm;
+    if (hitHighWatermark || hitStaleBytes || hitPeriodicAboveLow) {
+      cur = this.microCompact(cur, { seenToolCallIds: options.seenToolCallIds ?? null });
       this.staleBytes = 0;
+      if (hitHighWatermark && cur.length > this.snip_target_messages) {
+        const lowTarget = Math.max(6, Math.floor(cur.length * this.sawtooth_low_watermark_ratio));
+        const projected = projectToolPairClosure(cur, { targetCount: lowTarget });
+        const keptIds = new Set(projected.map((m) => m.message_id));
+        const snipped = cur.filter((m) => !keptIds.has(m.message_id));
+        if (snipped.length > 0) {
+          this.archiveToDirExclusive(snipped, `sawtooth_${options.summaryId}`);
+        }
+        cur = projected;
+      }
     }
     if (cur.length >= this.snip_trigger_messages) {
-      cur = projectToolPairClosure(cur, { targetCount: this.snip_target_messages });
+      const projected = projectToolPairClosure(cur, { targetCount: this.snip_target_messages });
+      const keptIds = new Set(projected.map((m) => m.message_id));
+      const snipped = cur.filter((m) => !keptIds.has(m.message_id));
+      if (snipped.length > 0) {
+        this.archiveToDirExclusive(snipped, `snip_${options.summaryId}`);
+      }
+      cur = projected;
     }
-    const est = Math.max(this.estimateTokens(cur), this.lastFullTokens);
+    est = Math.max(this.estimateTokens(cur, toolOpts), this.lastFullTokens);
     if (est >= this.context_token_watermark && cur.length > 4) {
       cur = this.compactHistorySidecar(cur, { summaryId: options.summaryId });
-      this.lastFullTokens = this.estimateTokens(cur);
+      this.lastFullTokens = this.estimateTokens(cur, toolOpts);
     }
+    cur = this.enforceMessageByteBudget(cur, options.summaryId);
     return cur;
   }
 }

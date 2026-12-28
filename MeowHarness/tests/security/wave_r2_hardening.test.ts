@@ -62,7 +62,6 @@ import {
   Uuid4IdGen,
   WorkspaceCheckpointer,
   WorktreeManager,
-  createApp,
   createBudgetWindowLimits,
   createGenAISpan,
   createHookOutcome,
@@ -76,6 +75,7 @@ import {
   isProtectedPath,
   signReceipt,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 import { buildTarBuffer, buildZipBuffer } from "../archive-helpers.js";
 
 describe("Wave R2 MeowHarness P0 & P1 security and correctness regressions", () => {
@@ -169,7 +169,11 @@ describe("Wave R2 MeowHarness P0 & P1 security and correctness regressions", () 
       MEOWHARNESS_HMAC_SECRET: prodSecret,
     });
     expect(prodSettings.environment).toBe("production");
-    const prodSvc = new MeowHarnessService({ settings: prodSettings, envVars: { NODE_ENV: "production" } });
+    const prodSvc = new MeowHarnessService({
+      settings: prodSettings,
+      envVars: { NODE_ENV: "production" },
+      allowInMemoryInProd: true,
+    });
     const app = createApp(prodSvc);
     try {
       // Empty / whitespace / port-only Host rejected fail-closed with 403 on API routes

@@ -12,3 +12,13 @@
 - [x] **M6-3**: 上下文压缩、预算网关、Hooks/PlanMode、安全策略、FIDES/PII、扩展槽、子代理与 OTel 落地。
 - [x] **M6-4**: 强制 Verifier、原生 `while` 主循环、Daemon、评测飞轮、多协议服务面、CLI 与生产部署资产落地。
 - [x] **M6-5**: 全套单元/安全/集成/评测测试通过 `npm run ci` + 域纯净度门禁与 Eval 门禁。
+
+## Surprises
+- Stage 6 审查发现仓库现有 `PLANS.md` 缺少 `Surprises`、`Decision Log`、`Outcomes` 动态区，已同步补齐四动态区以通过 ExecPlan 园艺巡检。
+
+## Decision Log
+- 保留既有 `HookEngine.stop_hook_block_cap=3` 向后兼容短回合测试，在独立 L4 `GoalStopEvaluator` 中将 `/goal` 默认 `block_cap` 设为 `8` 并与同类 Verifier 报错封顶 `max_same_failure=3` 解耦。
+- 写工具实质写前自动工作区快照默认按需启用（挂载 `checkpointer` 且启用 `autoCheckpointBeforeWrite: true`）。
+
+## Outcomes
+- `@meowai/core` / `@meowai/harness` / `@meowai/flow` 全量 Stage 1–6 能力 1:1 同步完成并通过全套 9 仓 CI 与纯净度/评测门禁。

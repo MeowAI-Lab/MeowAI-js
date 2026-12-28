@@ -1,0 +1,46 @@
+# Stage 2 Same-Image Harness Base Contract for Node/TypeScript (Tier 1 Docker / Tier 2 Serverless / Tier 3 K8s)
+# Build from MeowAI-js root: docker build -f MeowHub/deploy/Dockerfile.harness-base -t meowai/meowhub-harness-base:0.1.0 .
+
+FROM node:24-slim AS builder
+
+WORKDIR /workspace
+
+COPY MeowCore/package.json MeowCore/package-lock.json MeowCore/tsconfig.json /workspace/MeowCore/
+COPY MeowCore/src /workspace/MeowCore/src
+WORKDIR /workspace/MeowCore
+RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev
+
+WORKDIR /workspace/MeowHub
+COPY MeowHub/package.json MeowHub/package-lock.json MeowHub/tsconfig.json MeowHub/README.md ./
+COPY MeowHub/src ./src
+RUN npm ci --no-audit --no-fund && npm run build && npm prune --omit=dev \
+    && npm install --save-prod --no-package-lock --omit=dev --no-audit --no-fund ioredis@^5.6.1
+
+FROM node:24-slim AS harness-base
+
+ENV NODE_ENV=production \
+    PORT=8040 \
+    MEOWHUB_HEALTH_PORT=8040 \
+    RUN_LIVE_API_CALLS=false
+
+RUN groupadd -g 10001 meowhub \
+    && useradd -u 10001 -g 10001 -m meowhub \
+    && mkdir -p /data /skills /tmp /tmp/session-workspace \
+    && chown -R 10001:10001 /data /skills /tmp/session-workspace
+
+WORKDIR /workspace/MeowHub
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/package.json /workspace/MeowCore/package.json
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/dist /workspace/MeowCore/dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowCore/node_modules /workspace/MeowCore/node_modules
+COPY --from=builder --chown=10001:10001 /workspace/MeowHub/package.json ./
+COPY --from=builder --chown=10001:10001 /workspace/MeowHub/dist ./dist
+COPY --from=builder --chown=10001:10001 /workspace/MeowHub/node_modules ./node_modules
+
+USER 10001:10001
+EXPOSE 8040
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || '8040') + '/health?check=readiness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["node", "dist/cli.js"]
+CMD ["serve", "--host", "0.0.0.0"]

@@ -44,9 +44,7 @@ import {
   UsageMetrics,
   WorkspaceCheckpointer,
   activeSpanId,
-  buildMcpServer,
   cohensKappa,
-  createApp,
   createEvidenceItem,
   createGenAISpan,
   createMessage,
@@ -61,12 +59,14 @@ import {
   ratchetKeepOrRevert,
   redactTelemetry,
   runBoundedEval,
-  runCli,
   sanitizeMetricLabel,
   shouldAlertSpan,
   truncateAxTree8020,
   withActiveSpan,
 } from "../../src/index.js";
+import { runCli } from "../../src/cli.js";
+import { buildMcpServer } from "../../src/mcp-entry.js";
+import { createApp } from "../../src/server-entry.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "../..");
@@ -572,7 +572,12 @@ describe("H5 & H6 OTel invariants, Daemon, REST/SSE/ACP/MCP, Browser, Eval Flywh
           sessionId: "s1",
         });
         expect(
-          planLlm.recorded_calls.every((c) => !c.tools.some((t) => t.name === "edit_file")),
+          planLlm.recorded_calls.every(
+            (c) =>
+              c.allowed_tools !== null &&
+              !c.allowed_tools.includes("edit_file") &&
+              c.tools.some((t) => t.name === "edit_file"),
+          ),
         ).toBe(true);
 
         const draft = planCtrl.submitPlanDraft(planRes.final_answer);
@@ -688,7 +693,7 @@ describe("H5 & H6 OTel invariants, Daemon, REST/SSE/ACP/MCP, Browser, Eval Flywh
 
         expect(actRes.stop_reason).toBe(StopReason.COMPLETED);
         expect(actRes.verifier_status).toBe("achieved");
-        expect(verifier.attempts).toBe(2);
+        expect(actRes.verifier_attempts).toBe(2);
         expect(actRes.workspace_mutated).toBe(true);
         expect(actRes.final_answer).toContain("[chunk://1]");
       } finally {

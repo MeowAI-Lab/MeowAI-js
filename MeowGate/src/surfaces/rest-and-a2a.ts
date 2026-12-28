@@ -49,7 +49,6 @@ const ComplianceApiRequestSchema = z
 const GuardIngressApiRequestSchema = z
   .object({
     text: z.string(),
-    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
   })
   .strict();
 
@@ -59,7 +58,6 @@ const GuardActionApiRequestSchema = z
     proposed_action: z.string(),
     proposed_args: z.record(z.string(), z.unknown()).optional().default({}),
     risk_tier: z.enum(RiskTier).nullable().optional().default(null),
-    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
     run_id: z.string().min(1).max(128).optional(),
   })
   .strict();
@@ -106,9 +104,22 @@ const PipelineApiRequestSchema = z
     predicate: z.string().nullable().optional().default(null),
     rubric: z.string().nullable().optional().default(null),
     candidate_output: z.string().nullable().optional().default(null),
-    fail_mode: z.enum(FailMode).optional().default(FailMode.CLOSED),
   })
   .strict();
+
+const InlineCompleteApiRequestSchema = z
+  .object({
+    text: z.string().min(1).max(16_384).optional(),
+    prefix: z.string().min(1).max(16_384).optional(),
+    suffix: z.string().max(8_192).optional().default(""),
+    mode: z.string().max(64).optional().default("general"),
+    language: z.string().max(64).optional().default("text"),
+    max_tokens: z.number().int().min(1).max(512).optional().default(128),
+  })
+  .strict()
+  .refine((v) => Boolean((v.text ?? v.prefix ?? "").trim()), {
+    message: "Either 'text' or 'prefix' must be non-empty.",
+  });
 
 const DecideApiRequestSchema = z
   .object({
@@ -122,11 +133,13 @@ const DecideApiRequestSchema = z
   })
   .strict();
 
+const SAFE_ONLINE_RUN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 const OnlineBatchApiRequestSchema = z
   .object({
-    run_id: z.string().min(1).max(128),
+    run_id: z.string().regex(SAFE_ONLINE_RUN_ID_RE, "run_id must match ^[A-Za-z0-9_-]{1,128}$"),
     mode: z.enum(["route", "extract", "echo"]).optional().default("route"),
-    items: z.array(BatchItemInputSchema),
+    items: z.array(BatchItemInputSchema).min(1).max(1000),
   })
   .strict();
 
@@ -214,14 +227,22 @@ export function resolveGateHmacSecret(
   explicitSecret?: string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  if (explicitSecret !== undefined && explicitSecret !== null) {
+  if (typeof explicitSecret === "string") {
     return explicitSecret;
   }
-  if (env["MEOWGATE_HMAC_SECRET"] !== undefined) {
-    return env["MEOWGATE_HMAC_SECRET"];
+  const gateEnv = env["MEOWGATE_HMAC_SECRET"];
+  if (typeof gateEnv === "string" && gateEnv.trim().length > 0) {
+    return gateEnv;
   }
-  if (env["MEOW_HMAC_SECRET"] !== undefined) {
-    return env["MEOW_HMAC_SECRET"];
+  const sharedEnv = env["MEOW_HMAC_SECRET"];
+  if (typeof sharedEnv === "string" && sharedEnv.trim().length > 0) {
+    return sharedEnv;
+  }
+  if (gateEnv !== undefined) {
+    return gateEnv;
+  }
+  if (sharedEnv !== undefined) {
+    return sharedEnv;
   }
   return DEFAULT_DEV_GATE_HMAC_SECRET;
 }
@@ -322,6 +343,7 @@ export function registerGateRestRoutes(
         level: ksLevel,
         global_kill: sidecar.kill_switch.global_kill,
         shed_lanes: [...sidecar.kill_switch.shed_lanes].sort(),
+        shed_tools: [...sidecar.kill_switch.shed_tools].sort(),
         force_human_fallback: sidecar.kill_switch.force_human_fallback,
       },
       release_bundle: sidecar.releaseBundle(),
@@ -365,6 +387,7 @@ export function registerGateRestRoutes(
           reason: body.reason,
           updatedBy: body.updated_by,
           shedLanes: body.shed_lanes,
+          shedTools: body.shed_tools,
         });
       } catch (err) {
         return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
@@ -377,6 +400,7 @@ export function registerGateRestRoutes(
         reason: body.reason || `set_${resolved}`,
         global_kill: sidecar.kill_switch.global_kill,
         shed_lanes: [...sidecar.kill_switch.shed_lanes].sort(),
+        shed_tools: [...sidecar.kill_switch.shed_tools].sort(),
         force_human_fallback: sidecar.kill_switch.force_human_fallback,
       };
     },
@@ -446,6 +470,35 @@ export function registerGateRestRoutes(
     }
   });
 
+  app.post("/v1/inline/complete", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBodyLimit(request, reply)) return reply;
+    const principal = authenticate(request);
+    const body = InlineCompleteApiRequestSchema.parse(request.body);
+    const inputText = (body.text ?? body.prefix ?? "").trim();
+    const [dec, childTp] = await sidecar.preRoute({
+      text: inputText,
+      principal,
+      mimeType: "text/plain",
+      traceparent: headerStr(request.headers, "traceparent"),
+    });
+    const directAnswer =
+      dec.direct_payload && typeof dec.direct_payload["answer"] === "string"
+        ? dec.direct_payload["answer"]
+        : "";
+    const suggestion = directAnswer || "";
+    reply.header("traceparent", childTp);
+    return {
+      suggestion,
+      completion: suggestion,
+      source: suggestion ? "meowgate_direct" : "meowgate_route",
+      target: dec.target,
+      stage_resolved: dec.stage_resolved,
+      category: dec.category,
+      calibrated_confidence: dec.calibrated_confidence,
+      route_decision: dec,
+    };
+  });
+
   app.post("/v1/guard/ingress", async (request: FastifyRequest, reply: FastifyReply) => {
     if (!checkBodyLimit(request, reply)) return reply;
     const principal = authenticate(request);
@@ -453,7 +506,7 @@ export function registerGateRestRoutes(
     const [verdict, childTp] = await sidecar.guardIngress({
       text: body.text,
       principal,
-      failMode: body.fail_mode,
+      failMode: FailMode.CLOSED,
       traceparent: headerStr(request.headers, "traceparent"),
     });
     reply.header("traceparent", childTp);
@@ -470,7 +523,7 @@ export function registerGateRestRoutes(
       proposedArgs: body.proposed_args,
       principal,
       riskTier: body.risk_tier,
-      failMode: body.fail_mode,
+      failMode: FailMode.CLOSED,
       runId: body.run_id,
       traceparent: headerStr(request.headers, "traceparent"),
     });
@@ -509,7 +562,7 @@ export function registerGateRestRoutes(
       predicate: body.predicate,
       rubric: body.rubric,
       candidateOutput: body.candidate_output,
-      failMode: body.fail_mode,
+      failMode: FailMode.CLOSED,
       traceparent: headerStr(request.headers, "traceparent"),
     });
     reply.header("traceparent", childTp);
@@ -542,6 +595,7 @@ export function registerGateRestRoutes(
     const items = body.items.map((it) => createBatchItemRequest(it));
     const report = await sidecar.runOnlineBatch({
       runId: body.run_id,
+      tenantId: principal.tenant_id,
       items,
       workerFn: async (item) => {
         if (body.mode === "extract") {
@@ -666,6 +720,8 @@ export function registerGateRestRoutes(
         hits: sidecar.gateway.l1_cache.hits,
         misses: sidecar.gateway.l1_cache.misses,
       },
+      degradation_level: sidecar.degradation_controller.effective_level,
+      early_degradation: sidecar.telemetry.earlyDegradationSnapshot().toDict(),
     };
   });
 

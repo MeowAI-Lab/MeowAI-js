@@ -115,11 +115,20 @@ export class PersistentMemoryStore {
         "Admin or editor role is required to write 'app:' scope memories.",
       );
     }
+    const expectedSelfOwner = params.scope === "temp:" ? ctx.run_id : ctx.user_id;
+    if (
+      params.ownerId != null &&
+      params.ownerId !== expectedSelfOwner &&
+      !ctx.acl_roles.has("admin")
+    ) {
+      throw new TenantAccessDeniedError(
+        "Admin role is required to write memories for another ownerId.",
+      );
+    }
     const decision = await this.writeGate.evaluate(params.content, { scope: params.scope });
     if (!decision.allowed) return null;
 
-    const resolvedOwner =
-      params.ownerId ?? (params.scope === "temp:" ? ctx.run_id : ctx.user_id);
+    const resolvedOwner = params.ownerId ?? expectedSelfOwner;
     const memKey = params.key ?? "default";
     const now = new Date();
     const vf = params.validFrom ?? now;
@@ -206,7 +215,19 @@ export class PersistentMemoryStore {
     } = {},
   ): Promise<MemoryRecord[]> {
     const scopes = options.scopes ?? ["user:", "app:"];
-    const resolvedOwner = options.ownerId ?? ctx.user_id;
+    const isTempOnly = scopes.length === 1 && scopes[0] === "temp:";
+    const expectedSelfOwner = isTempOnly ? ctx.run_id : ctx.user_id;
+    if (
+      options.ownerId != null &&
+      options.ownerId !== expectedSelfOwner &&
+      options.ownerId !== ctx.user_id &&
+      !ctx.acl_roles.has("admin")
+    ) {
+      throw new TenantAccessDeniedError(
+        "Admin role is required to query memories for another ownerId.",
+      );
+    }
+    const resolvedOwner = options.ownerId ?? expectedSelfOwner;
     const refTime = (options.asOf ?? new Date()).toISOString();
     const limit = options.limit ?? 10;
     const placeholders = scopes.map(() => "?").join(",");

@@ -18,6 +18,12 @@ if [[ -f "${ROOT_DIR}/MeowCore/package.json" ]]; then
   echo "[CI] Ensuring MeowCore build before Eval-Gate"
   echo "============================================================"
   (cd "${ROOT_DIR}/MeowCore" && npm run build)
+  if [[ -f "${ROOT_DIR}/MeowHarness/package.json" && -d "${ROOT_DIR}/MeowHarness/node_modules" ]]; then
+    echo "============================================================"
+    echo "[CI] Ensuring MeowHarness build before Eval-Gate"
+    echo "============================================================"
+    (cd "${ROOT_DIR}/MeowHarness" && npm run build)
+  fi
   echo "============================================================"
   echo "[CI] Running Domain-Agnostic Golden Eval-Gate"
   echo "============================================================"
@@ -30,15 +36,15 @@ case "${SUITE}" in
     INCLUDE_CONSOLE=0
     ;;
   all)
-    TS_REPOS=("MeowCore" "MeowRAG" "MeowWiki" "MeowFlow" "MeowHarness" "MeowGate" "MeowVoice" "MeowHub")
+    TS_REPOS=("MeowCore" "MeowRAG" "MeowWiki" "MeowOntology" "MeowFlow" "MeowHarness" "MeowGate" "MeowVoice" "MeowHub")
     INCLUDE_CONSOLE=1
     ;;
   kb)
-    TS_REPOS=("MeowCore" "MeowRAG" "MeowWiki")
+    TS_REPOS=("MeowCore" "MeowRAG" "MeowWiki" "MeowOntology")
     INCLUDE_CONSOLE=1
     ;;
   sop)
-    TS_REPOS=("MeowCore" "MeowGate" "MeowFlow" "MeowRAG" "MeowWiki")
+    TS_REPOS=("MeowCore" "MeowGate" "MeowFlow" "MeowRAG" "MeowWiki" "MeowOntology")
     INCLUDE_CONSOLE=1
     ;;
   gate)
@@ -58,8 +64,40 @@ case "${SUITE}" in
     INCLUDE_CONSOLE=1
     ;;
   *)
-    echo "Unknown verification suite '${SUITE}'. Expected: core | all | kb | sop | gate | harness | voice | hub" >&2
-    exit 2
+    # Support comma-separated custom repo subsets, e.g. MeowHarness,MeowOntology or MeowCore,MeowConsole
+    TS_REPOS=()
+    INCLUDE_CONSOLE=0
+    IFS=',' read -r -a CUSTOM_REPOS <<< "${SUITE}"
+    for raw_item in "${CUSTOM_REPOS[@]}"; do
+      item="$(printf '%s' "${raw_item}" | xargs)"
+      case "${item}" in
+        MeowCore|MeowRAG|MeowWiki|MeowOntology|MeowFlow|MeowHarness|MeowGate|MeowVoice|MeowHub)
+          already=false
+          for existing in "${TS_REPOS[@]}"; do
+            if [[ "${existing}" == "${item}" ]]; then
+              already=true
+              break
+            fi
+          done
+          if [[ "${already}" == "false" ]]; then
+            TS_REPOS+=("${item}")
+          fi
+          ;;
+        MeowConsole)
+          INCLUDE_CONSOLE=1
+          ;;
+        "")
+          ;;
+        *)
+          echo "Unknown verification suite or repo '${item}'. Expected: core | all | kb | sop | gate | harness | voice | hub | comma-separated repo names" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [[ ${#TS_REPOS[@]} -eq 0 && "${INCLUDE_CONSOLE}" == "0" ]]; then
+      echo "No valid repos specified in '${SUITE}'." >&2
+      exit 2
+    fi
     ;;
 esac
 

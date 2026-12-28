@@ -420,8 +420,8 @@ describe("MeowVoice P0/P1/P2 Audit Regression Suite", () => {
     const prodRt = new MeowVoiceRuntime(prodSettings, { use_worker_thread: false });
     const prodApp = createApp(prodRt);
     try {
-      // /metrics protected in prod
-      expect((await prodApp.inject({ method: "GET", url: "/metrics" })).statusCode).toBe(401);
+      // /metrics protected in prod (returns 503 when MEOW_METRICS_BEARER_TOKEN is unset)
+      expect((await prodApp.inject({ method: "GET", url: "/metrics" })).statusCode).toBe(503);
 
       // Untrusted Host blocked globally with 403 on API routes
       expect(

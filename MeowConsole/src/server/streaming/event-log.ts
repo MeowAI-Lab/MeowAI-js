@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { CanonicalEventType, CanonicalStreamEvent } from "@/shared/protocol";
 import { escapeSseDataString } from "@/shared/security-guards";
+import type { EventLogBackend } from "./event-log-backend";
 
 export const SSE_RESPONSE_HEADERS: Record<string, string> = {
   "Content-Type": "text/event-stream; charset=utf-8",
@@ -154,6 +155,7 @@ function tryOpenNodeSqlite(dbPath: string): CachedSqliteHandles | null {
 
 export class DurableEventLog {
   private readonly sqlite: CachedSqliteHandles | null;
+  private externalBackend: EventLogBackend | null = null;
   private readonly memoryFallback = new Map<string, CanonicalStreamEvent[]>();
   private readonly runMetadata = new Map<string, RunOwnershipMetadata>();
   private readonly seqCounters = new Map<string, number>();
@@ -163,10 +165,20 @@ export class DurableEventLog {
   private readonly completedRunOrder: string[] = [];
   private readonly maxCompletedRuns: number;
 
-  constructor(sqlitePath = ":memory:", maxCompletedRuns = 500) {
+  constructor(sqlitePath = ":memory:", maxCompletedRuns = 500, externalBackend?: EventLogBackend) {
     this.sqlite = tryOpenNodeSqlite(sqlitePath);
+    this.externalBackend = externalBackend ?? null;
     this.maxCompletedRuns = Math.max(10, maxCompletedRuns);
     this.hydrateFromSqlite();
+  }
+
+  /** Attach a distributed EventLogBackend (e.g. Redis Streams) for multi-replica SSE fan-out. */
+  attachExternalBackend(backend: EventLogBackend | null): void {
+    this.externalBackend = backend;
+  }
+
+  getExternalBackendKind(): string | null {
+    return this.externalBackend?.kind ?? null;
   }
 
   private hydrateFromSqlite(): void {
@@ -270,12 +282,16 @@ export class DurableEventLog {
   }
 
   private evictCompletedRunsIfNeeded(): void {
-    while (this.completedRunOrder.length > this.maxCompletedRuns) {
+    let attempts = 0;
+    const maxAttempts = this.completedRunOrder.length;
+    while (this.completedRunOrder.length > this.maxCompletedRuns && attempts < maxAttempts) {
+      attempts += 1;
       const oldestRunId = this.completedRunOrder.shift();
       if (!oldestRunId) break;
       const activeSubs = this.listeners.get(oldestRunId);
       if (activeSubs && activeSubs.size > 0) {
-        // Defer eviction if an active subscriber is still draining this run
+        // Defer eviction by re-queueing at tail so this run is NOT permanently leaked!
+        this.completedRunOrder.push(oldestRunId);
         continue;
       }
       this.memoryFallback.delete(oldestRunId);
@@ -286,6 +302,9 @@ export class DurableEventLog {
       if (this.sqlite) {
         this.sqlite.deleteRunEvents.run(oldestRunId);
         this.sqlite.deleteRunMeta.run(oldestRunId);
+      }
+      if (this.externalBackend?.deleteRun) {
+        void Promise.resolve(this.externalBackend.deleteRun(oldestRunId)).catch(() => {});
       }
     }
   }
@@ -351,6 +370,9 @@ export class DurableEventLog {
       list.push(event);
       this.memoryFallback.set(input.runId, list);
     }
+    if (this.externalBackend) {
+      void Promise.resolve(this.externalBackend.append(event)).catch(() => {});
+    }
 
     const isTerminalEvent =
       input.type === "run_completed" ||
@@ -381,6 +403,19 @@ export class DurableEventLog {
     }
     const list = this.memoryFallback.get(runId) ?? [];
     return list.filter((e) => e.seq > afterSeq);
+  }
+
+  /** Cross-replica replay merging local SQLite WAL with optional distributed EventLogBackend (e.g. Redis Streams). */
+  async replayAfterAsync(runId: string, afterSeq: number): Promise<CanonicalStreamEvent[]> {
+    const local = this.replayAfter(runId, afterSeq);
+    if (!this.externalBackend) {
+      return local;
+    }
+    const remote = await this.externalBackend.replayAfter(runId, afterSeq);
+    const bySeq = new Map<number, CanonicalStreamEvent>();
+    for (const ev of local) bySeq.set(ev.seq, ev);
+    for (const ev of remote) bySeq.set(ev.seq, ev);
+    return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }
 
   isTerminal(runId: string): boolean {
@@ -553,29 +588,72 @@ export class DurableEventLog {
 
 /**
  * 100ms / 4KB Text Delta Coalescer:
- * Batches rapid token deltas and flushes immediately before any non-text semantic event.
+ * Batches rapid token deltas and flushes immediately before any non-text semantic event
+ * or when either `maxChars` (4KB) or `flushIntervalMs` (100ms) is reached.
  */
-export class TextDeltaCoalescer {
+export class TextDeltaCoalescer implements Disposable {
   private buffer = "";
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly maxChars: number;
+  private readonly flushIntervalMs: number;
   private readonly onFlush: (delta: string) => void;
+  private readonly onError?: (err: unknown) => void;
 
-  constructor(onFlush: (delta: string) => void, maxChars = 4096) {
+  constructor(
+    onFlush: (delta: string) => void,
+    maxChars = 4096,
+    flushIntervalMs = 100,
+    onError?: (err: unknown) => void,
+  ) {
     this.onFlush = onFlush;
     this.maxChars = maxChars;
+    this.flushIntervalMs = Math.max(0, flushIntervalMs);
+    this.onError = onError;
   }
 
   pushText(delta: string): void {
     this.buffer += delta;
     if (this.buffer.length >= this.maxChars) {
       this.flush();
+      return;
+    }
+    if (this.flushIntervalMs > 0 && this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        try {
+          this.flush();
+        } catch (err) {
+          if (this.onError) {
+            this.onError(err);
+          }
+        }
+      }, this.flushIntervalMs);
+      if (typeof this.flushTimer.unref === "function") {
+        this.flushTimer.unref();
+      }
     }
   }
 
   flush(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     if (!this.buffer) return;
     const out = this.buffer;
     this.buffer = "";
     this.onFlush(out);
+  }
+
+  dispose(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.buffer = "";
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
   }
 }

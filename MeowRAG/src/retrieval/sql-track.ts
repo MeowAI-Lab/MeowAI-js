@@ -237,14 +237,35 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
     this.conn.close();
   }
 
+  private static readonly RESERVED_SQL_IDENTIFIERS: ReadonlySet<string> = new Set([
+    "select", "from", "where", "join", "inner", "left", "right", "outer", "cross", "on",
+    "group", "order", "by", "having", "limit", "offset", "union", "intersect", "except",
+    "insert", "update", "delete", "drop", "alter", "create", "table", "view", "index",
+    "trigger", "pragma", "begin", "commit", "rollback", "transaction", "values", "into",
+    "set", "as", "and", "or", "not", "null", "true", "false", "is", "in", "like", "case",
+    "when", "then", "else", "end", "distinct", "all", "exists", "between", "default",
+    "primary", "foreign", "key", "references", "unique", "check", "constraint", "with",
+  ]);
+
   public registerReadonlyTable(
     tableName: string,
     columns: Readonly<Record<string, string>>,
     rows: ReadonlyArray<Record<string, unknown>>,
+    options: { tenantId?: string | null } = {},
   ): void {
     const cleanName = tableName.trim().toLowerCase();
     if (!/^[a-z][a-z0-9_]{0,62}$/.test(cleanName)) {
       throw new SQLGuardViolationError(`Invalid read-only table name: ${JSON.stringify(tableName)}`);
+    }
+    if (cleanName === "sku_catalog") {
+      throw new SQLGuardViolationError(
+        "Built-in shared table 'sku_catalog' cannot be dropped or overwritten via registerReadonlyTable.",
+      );
+    }
+    if (SafeReadOnlySQLTrack.RESERVED_SQL_IDENTIFIERS.has(cleanName)) {
+      throw new SQLGuardViolationError(
+        `SQL reserved keyword cannot be used as table name: ${JSON.stringify(tableName)}`,
+      );
     }
     const rawName = `_raw_${cleanName}`;
     const colEntries = Object.entries(columns);
@@ -258,6 +279,11 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
       if (!/^[a-z][a-z0-9_]{0,62}$/.test(col)) {
         throw new SQLGuardViolationError(`Invalid column identifier: ${JSON.stringify(rawCol)}`);
       }
+      if (SafeReadOnlySQLTrack.RESERVED_SQL_IDENTIFIERS.has(col)) {
+        throw new SQLGuardViolationError(
+          `SQL reserved keyword cannot be used as column identifier: ${JSON.stringify(rawCol)}`,
+        );
+      }
       const sqlType = rawType.trim().toUpperCase();
       if (!["TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"].includes(sqlType)) {
         throw new SQLGuardViolationError(`Unsupported SQL column type: ${JSON.stringify(rawType)}`);
@@ -270,29 +296,75 @@ export class SafeReadOnlySQLTrack implements StructuredSQLTrackProtocol {
       colDefs.unshift("tenant_id TEXT NOT NULL");
     }
 
+    const enforcedTenant = options.tenantId?.trim() || null;
+
     this.conn.exec("PRAGMA query_only = OFF;");
     try {
-      this.conn.exec(`DROP VIEW IF EXISTS ${cleanName}; DROP TABLE IF EXISTS ${rawName};`);
-      this.conn.exec(`CREATE TABLE ${rawName} (${colDefs.join(", ")});`);
-      this.conn.exec(
-        `CREATE VIEW ${cleanName} AS SELECT ${colNames.join(", ")} FROM ${rawName} WHERE tenant_id = meow_active_tenant_id();`,
-      );
-      const placeholders = colNames.map(() => "?").join(", ");
-      const insert = this.conn.prepare(
-        `INSERT INTO ${rawName} (${colNames.join(", ")}) VALUES (${placeholders})`,
-      );
-      for (const row of rows) {
-        const vals: SQLInputValue[] = colNames.map((c) => {
-          const v = row[c];
-          if (v === undefined || v === null) return null;
-          if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") return v;
-          if (typeof v === "boolean") return v ? 1 : 0;
-          if (v instanceof Uint8Array) return v;
-          return String(v);
-        });
-        insert.run(...vals);
+      this.conn.exec("BEGIN IMMEDIATE;");
+      try {
+        const existingCols = this.conn
+          .prepare(`PRAGMA table_info(${rawName})`)
+          .all() as Array<{ name?: string }>;
+        if (existingCols.length === 0) {
+          this.conn.exec(`CREATE TABLE ${rawName} (${colDefs.join(", ")});`);
+          this.conn.exec(
+            `CREATE VIEW IF NOT EXISTS ${cleanName} AS SELECT ${colNames.join(", ")} FROM ${rawName} WHERE tenant_id = meow_active_tenant_id();`,
+          );
+        } else {
+          const existingSet = new Set(
+            existingCols.map((c) => String(c.name ?? "").toLowerCase()).filter(Boolean),
+          );
+          for (const col of colNames) {
+            if (!existingSet.has(col)) {
+              throw new SQLGuardViolationError(
+                `Incompatible schema for existing table '${cleanName}': missing column '${col}'.`,
+              );
+            }
+          }
+          // Replace ONLY the target tenant's rows (never DROP across tenants!)
+          const tenantsToReplace = new Set<string>();
+          if (enforcedTenant) {
+            tenantsToReplace.add(enforcedTenant);
+          } else {
+            for (const row of rows) {
+              const tid = String(row["tenant_id"] ?? "").trim();
+              if (tid) tenantsToReplace.add(tid);
+            }
+          }
+          const delStmt = this.conn.prepare(`DELETE FROM ${rawName} WHERE tenant_id = ?`);
+          for (const tid of tenantsToReplace) {
+            delStmt.run(tid);
+          }
+        }
+
+        const placeholders = colNames.map(() => "?").join(", ");
+        const insert = this.conn.prepare(
+          `INSERT INTO ${rawName} (${colNames.join(", ")}) VALUES (${placeholders})`,
+        );
+        for (const row of rows) {
+          const vals: SQLInputValue[] = colNames.map((c) => {
+            if (c === "tenant_id" && enforcedTenant) {
+              return enforcedTenant;
+            }
+            const v = row[c];
+            if (v === undefined || v === null) return null;
+            if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") return v;
+            if (typeof v === "boolean") return v ? 1 : 0;
+            if (v instanceof Uint8Array) return v;
+            return String(v);
+          });
+          insert.run(...vals);
+        }
+        this.conn.exec("COMMIT;");
+        this.allowedTables.add(cleanName);
+      } catch (err) {
+        try {
+          this.conn.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
       }
-      this.allowedTables.add(cleanName);
     } finally {
       this.conn.exec("PRAGMA query_only = ON;");
     }

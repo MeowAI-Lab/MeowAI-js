@@ -57,6 +57,7 @@ interface RawScopedRow {
 export class SqliteTombstoneRecordStore {
   private readonly db: DatabaseSync;
   public readonly pathStr: string;
+  private closed = false;
 
   public constructor(sqlitePath = ":memory:") {
     this.pathStr = sqlitePath;
@@ -108,6 +109,8 @@ export class SqliteTombstoneRecordStore {
   }
 
   public close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -115,15 +118,29 @@ export class SqliteTombstoneRecordStore {
     this.close();
   }
 
-  public getRecord(recordId: string): StoredRecordRow | null {
-    const row = this.db
-      .prepare("SELECT * FROM scoped_records WHERE record_id = ?")
-      .get(recordId) as RawScopedRow | undefined;
+  public getRecord(
+    recordId: string,
+    options: { tenantId?: string; ownerId?: string } = {},
+  ): StoredRecordRow | null {
+    let row: RawScopedRow | undefined;
+    if (options.tenantId !== undefined && options.ownerId !== undefined) {
+      row = this.db
+        .prepare("SELECT * FROM scoped_records WHERE record_id = ? AND tenant_id = ? AND owner_id = ?")
+        .get(recordId, options.tenantId, options.ownerId) as RawScopedRow | undefined;
+    } else if (options.tenantId !== undefined) {
+      row = this.db
+        .prepare("SELECT * FROM scoped_records WHERE record_id = ? AND tenant_id = ?")
+        .get(recordId, options.tenantId) as RawScopedRow | undefined;
+    } else {
+      row = this.db
+        .prepare("SELECT * FROM scoped_records WHERE record_id = ?")
+        .get(recordId) as RawScopedRow | undefined;
+    }
     return row ? SqliteTombstoneRecordStore.toRow(row) : null;
   }
 
   public putRecord(row: StoredRecordRow): void {
-    this.db
+    const res = this.db
       .prepare(
         `
         INSERT INTO scoped_records (
@@ -132,8 +149,6 @@ export class SqliteTombstoneRecordStore {
             confidence, epoch_id, metadata_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(record_id) DO UPDATE SET
-            tenant_id = excluded.tenant_id,
-            owner_id = excluded.owner_id,
             kind = excluded.kind,
             content = excluded.content,
             content_hash = excluded.content_hash,
@@ -144,6 +159,8 @@ export class SqliteTombstoneRecordStore {
             confidence = excluded.confidence,
             epoch_id = excluded.epoch_id,
             metadata_json = excluded.metadata_json
+        WHERE scoped_records.tenant_id = excluded.tenant_id
+          AND scoped_records.owner_id = excluded.owner_id
         `,
       )
       .run(
@@ -161,6 +178,9 @@ export class SqliteTombstoneRecordStore {
         row.epoch_id,
         JSON.stringify(row.metadata ?? {}),
       );
+    if (Number(res.changes ?? 0) === 0) {
+      throw new Error(`CROSS_TENANT_RECORD_CONFLICT:${row.record_id}`);
+    }
   }
 
   public deleteAndTombstone(params: {

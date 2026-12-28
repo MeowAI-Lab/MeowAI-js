@@ -15,4 +15,4 @@
    - 运行离线 2 阶段安全审计（`runTwoStageSecurityAudit`）定位受影响 `run_id`、`tenant_id` 与工具调用链；
    - 立即吊销疑似泄露的网关 Virtual Key / Pinned Key；清理 Vault 时严格遵守**先归档 `credentials` 再归档 `vault`**。
 3. **T+2 小时 · 幂等核账与补偿**：基于 `Rational` 精确账单日志与 `idempotency_key` 核对异常扣费或挂起审批单，执行幂等补偿或回滚。
-4. **T+48 小时 · 复盘固化入回归集**：将触发本次事故的脱敏 Prompt/Trace 强制写入 `tests/regression/` 与 `evals/datasets/`，通过 Keep/Revert 棘轮验证防复发后再解除降级。
+4. **T+48 小时 · 复盘固化入回归集**：将触发本次事故的脱敏 Prompt/Trace 强制写入 `tests/regression/` 与 `tests/fixtures/`（严禁在 `evals/datasets/` 放置 `.jsonl`），通过 Keep/Revert 棘轮验证防复发后再解除降级。

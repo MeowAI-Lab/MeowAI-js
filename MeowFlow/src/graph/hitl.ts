@@ -24,17 +24,30 @@ export class InterruptSignal extends Error {
   public readonly payload: Record<string, unknown>;
   public readonly ticket_id: string;
   public readonly action_digest: string;
+  public readonly assignment_version: number;
+  public readonly plan_hash: string | null;
+  public readonly parallel_interrupts: readonly Record<string, unknown>[] | null;
 
   public constructor(options: {
     payload: Record<string, unknown>;
     ticketId: string;
     actionDigest: string;
+    assignmentVersion?: number;
+    planHash?: string | null;
+    parallelInterrupts?: readonly Record<string, unknown>[] | null;
   }) {
     super(`InterruptSignal(${options.ticketId})`);
     this.name = "InterruptSignal";
     this.payload = { ...options.payload };
     this.ticket_id = options.ticketId;
     this.action_digest = options.actionDigest;
+    const rawVer = options.assignmentVersion ?? 1;
+    this.assignment_version = Number.isFinite(rawVer) ? Math.max(1, Math.trunc(rawVer)) : 1;
+    this.plan_hash = options.planHash ?? options.actionDigest;
+    this.parallel_interrupts =
+      options.parallelInterrupts && options.parallelInterrupts.length > 0
+        ? options.parallelInterrupts.map((entry) => structuredClone(entry))
+        : null;
   }
 }
 
@@ -73,14 +86,26 @@ export class TimeTravelGuard {
     nodes: readonly string[];
     edges: ReadonlyArray<readonly [string, string]>;
     conditionalSources: readonly string[];
+    joinEdges?: ReadonlyArray<readonly [readonly string[], string]> | null;
   }): string {
-    const canonical = {
+    const canonical: Record<string, unknown> = {
       nodes: [...options.nodes].sort(),
       edges: options.edges
         .map(([a, b]) => [a, b])
-        .sort((x, y) => (x[0]! < y[0]! ? -1 : x[0]! > y[0]! ? 1 : x[1]! < y[1]! ? -1 : x[1]! > y[1]! ? 1 : 0)),
+        .sort((x, y) =>
+          x[0]! < y[0]! ? -1 : x[0]! > y[0]! ? 1 : x[1]! < y[1]! ? -1 : x[1]! > y[1]! ? 1 : 0,
+        ),
       conditional_sources: [...options.conditionalSources].sort(),
     };
+    if (options.joinEdges && options.joinEdges.length > 0) {
+      canonical["join_edges"] = options.joinEdges
+        .map(([srcs, dst]) => [[...srcs].sort(), dst] as const)
+        .sort((x, y) => {
+          const kx = `${x[0].join(",")}->${x[1]}`;
+          const ky = `${y[0].join(",")}->${y[1]}`;
+          return kx < ky ? -1 : kx > ky ? 1 : 0;
+        });
+    }
     return sha256Hex(canonical);
   }
 

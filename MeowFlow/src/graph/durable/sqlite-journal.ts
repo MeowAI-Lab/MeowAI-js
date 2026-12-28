@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { CoreWorkflowJournal } from "@meowai/core";
+
 import { PolicyDeniedError, WorkflowBlockedError } from "../../domain/errors.js";
 import {
   type ClockPort,
@@ -15,6 +17,7 @@ import {
   sha256Hex,
 } from "../../domain/ports.js";
 import {
+  type CheckpointFieldCipher,
   type CheckpointRecord,
   type DurableExecutionBackend,
   type PendingWriteRecord,
@@ -72,12 +75,17 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
   public readonly backend_name = "sqlite_checkpointer";
   private readonly dbPath: string;
   private readonly clock: ClockPort;
+  private readonly fieldCipher: CheckpointFieldCipher | null;
   private readonly conn: DatabaseSync;
   private closed = false;
 
-  public constructor(dbPath = ":memory:", options: { clock?: ClockPort | null } = {}) {
+  public constructor(
+    dbPath = ":memory:",
+    options: { clock?: ClockPort | null; fieldCipher?: CheckpointFieldCipher | null } = {},
+  ) {
     this.dbPath = dbPath;
     this.clock = options.clock ?? new SystemClock();
+    this.fieldCipher = options.fieldCipher ?? null;
     if (this.dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
     }
@@ -88,6 +96,10 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
     this.conn.exec("PRAGMA busy_timeout = 5000;");
     this.conn.exec("PRAGMA synchronous=NORMAL;");
     this.conn.exec(SQLITE_SCHEMA);
+  }
+
+  public get is_in_memory(): boolean {
+    return this.dbPath === ":memory:";
   }
 
   public close(): void {
@@ -103,7 +115,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
 
   private rowToRecord(row: Record<string, unknown>): CheckpointRecord {
     const pendingRaw = row["pending_interrupt_json"];
-    return createCheckpointRecord({
+    const rec = createCheckpointRecord({
       thread_id: String(row["thread_id"]),
       checkpoint_id: String(row["checkpoint_id"]),
       parent_checkpoint_id:
@@ -121,6 +133,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
       generation: Number(row["generation"]),
       created_at_utc: new Date(String(row["created_at_utc"])),
     });
+    return this.fieldCipher !== null ? this.fieldCipher.decryptRecord(rec) : rec;
   }
 
   public async saveCheckpoint(options: {
@@ -149,6 +162,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
   }
 
   public async saveCheckpointRecord(record: CheckpointRecord): Promise<void> {
+    const toStore = this.fieldCipher !== null ? this.fieldCipher.encryptRecord(record) : record;
     this.conn
       .prepare(
         `
@@ -160,18 +174,18 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
         `,
       )
       .run(
-        record.thread_id,
-        record.checkpoint_id,
-        record.parent_checkpoint_id,
-        record.step,
-        canonicalJsonBytes(record.state).toString("utf8"),
-        canonicalJsonBytes([...record.next_nodes]).toString("utf8"),
-        record.topology_hash,
-        record.pending_interrupt !== null
-          ? canonicalJsonBytes(record.pending_interrupt).toString("utf8")
+        toStore.thread_id,
+        toStore.checkpoint_id,
+        toStore.parent_checkpoint_id,
+        toStore.step,
+        canonicalJsonBytes(toStore.state).toString("utf8"),
+        canonicalJsonBytes([...toStore.next_nodes]).toString("utf8"),
+        toStore.topology_hash,
+        toStore.pending_interrupt !== null
+          ? canonicalJsonBytes(toStore.pending_interrupt).toString("utf8")
           : null,
-        record.generation,
-        record.created_at_utc.toISOString(),
+        toStore.generation,
+        toStore.created_at_utc.toISOString(),
       );
   }
 
@@ -200,6 +214,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
   }
 
   public async putWrites(record: PendingWriteRecord): Promise<void> {
+    const stored = this.fieldCipher ? this.fieldCipher.encryptWrites(record) : record;
     this.conn
       .prepare(
         `
@@ -209,12 +224,12 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
         `,
       )
       .run(
-        record.thread_id,
-        record.checkpoint_id,
-        record.task_id,
-        record.node_name,
-        canonicalJsonBytes(record.writes).toString("utf8"),
-        record.created_at_utc.toISOString(),
+        stored.thread_id,
+        stored.checkpoint_id,
+        stored.task_id,
+        stored.node_name,
+        canonicalJsonBytes(stored.writes).toString("utf8"),
+        stored.created_at_utc.toISOString(),
       );
   }
 
@@ -227,16 +242,17 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
         "SELECT * FROM checkpoint_writes WHERE thread_id = ? AND checkpoint_id = ? ORDER BY task_id ASC",
       )
       .all(options.threadId, options.checkpointId) as Array<Record<string, unknown>>;
-    return rows.map((r) =>
-      createPendingWriteRecord({
+    return rows.map((r) => {
+      const rec = createPendingWriteRecord({
         thread_id: String(r["thread_id"]),
         checkpoint_id: String(r["checkpoint_id"]),
         task_id: String(r["task_id"]),
         node_name: String(r["node_name"]),
         writes: JSON.parse(String(r["writes_json"])) as Record<string, unknown>,
         created_at_utc: new Date(String(r["created_at_utc"])),
-      }),
-    );
+      });
+      return this.fieldCipher ? this.fieldCipher.decryptWrites(rec) : rec;
+    });
   }
 
   public async appendDelta(options: {
@@ -245,6 +261,13 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
     step: number;
     deltaItems: readonly unknown[];
   }): Promise<void> {
+    const storedItems = this.fieldCipher
+      ? this.fieldCipher.encryptDeltaItems({
+          threadId: options.threadId,
+          channelName: options.channelName,
+          items: options.deltaItems,
+        })
+      : [...options.deltaItems];
     this.conn
       .prepare(
         "INSERT INTO delta_logs (thread_id, channel_name, step, delta_json) VALUES (?, ?, ?, ?)",
@@ -253,7 +276,7 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
         options.threadId,
         options.channelName,
         options.step,
-        canonicalJsonBytes([...options.deltaItems]).toString("utf8"),
+        canonicalJsonBytes(storedItems).toString("utf8"),
       );
   }
 
@@ -269,7 +292,17 @@ export class SQLiteCheckpointer implements DurableExecutionBackend {
       .all(options.threadId, options.channelName, options.afterStep ?? -1) as Array<
       Record<string, unknown>
     >;
-    return rows.map((r) => [Number(r["step"]), JSON.parse(String(r["delta_json"])) as unknown[]]);
+    return rows.map((r) => {
+      const parsed = JSON.parse(String(r["delta_json"])) as unknown[];
+      const items = this.fieldCipher
+        ? this.fieldCipher.decryptDeltaItems({
+            threadId: options.threadId,
+            channelName: options.channelName,
+            items: parsed,
+          })
+        : parsed;
+      return [Number(r["step"]), items];
+    });
   }
 
   public async copyThread(options: {
@@ -515,6 +548,29 @@ export class WorkflowJournal {
     }
   }
 
+  public runCached<T>(options: { key: string; fn: () => T }): readonly [T, boolean] {
+    const entries = this.loadEntries();
+    if (Object.hasOwn(entries, options.key)) {
+      return [entries[options.key] as T, true];
+    }
+    const result = options.fn();
+    this.appendResult({ key: options.key, result });
+    return [result, false];
+  }
+
+  public async arunCached<T>(options: {
+    key: string;
+    fn: () => Promise<T> | T;
+  }): Promise<readonly [T, boolean]> {
+    const entries = this.loadEntries();
+    if (Object.hasOwn(entries, options.key)) {
+      return [entries[options.key] as T, true];
+    }
+    const result = await options.fn();
+    this.appendResult({ key: options.key, result });
+    return [result, false];
+  }
+
   public loadEntries(): Record<string, unknown> {
     if (!fs.existsSync(this.journalPath)) {
       return {};
@@ -553,4 +609,13 @@ export class WorkflowJournal {
     }
     return JSON.parse(fs.readFileSync(this.snapshotPath, "utf8")) as Record<string, unknown>;
   }
+}
+
+export function journalStepCacheKey(options: {
+  kind: string;
+  label: string;
+  prompt?: string;
+  schema?: unknown;
+}): string {
+  return CoreWorkflowJournal.stepCacheKey(options);
 }

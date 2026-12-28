@@ -2,14 +2,19 @@
  * Anti-hallucination Verbatim Citation Gate & Egress Exfiltration Guard.
  */
 
-import { stripInvisibleUnicode } from "@meowai/core";
+import { checkEgressMarkdownImages, stripInvisibleUnicode } from "@meowai/core";
 
 import { CitationVerificationError, PromptInjectionBlockedError } from "../domain/errors.js";
 import type { Citation, RetrievedEvidence } from "../domain/models.js";
 
 const EXTERNAL_MD_IMAGE_RE =
-  /!\[[^\]]*\]\(\s*<?\s*(?:https?:|data:|javascript:|\/\/)[^)]*\)/i;
-const HTML_IMG_TAG_RE = /<\s*img\b[^>]*\bsrc\s*=/i;
+  /!\[(?:[^[\]]|\[[^\]]*\])*\]\(\s*<?\s*(?:https?:|data:|javascript:|\/\/)[^)]*\)/i;
+const REF_MD_EXTERNAL_DEF_RE =
+  /^\s*\[[^\]]+\]:\s*<?\s*(?:https?:|data:|javascript:|\/\/)/im;
+const HTML_EGRESS_TAG_RE =
+  /<\s*(?:img|source|svg|image|iframe|link|audio|video|object|embed)\b[^>]*(?:\b(?:src|srcset|href|xlink:href|poster|data)\s*=)/i;
+const HTML_SVG_TAG_RE = /<\s*svg\b[^>]*>/i;
+const CSS_EXTERNAL_URL_RE = /url\(\s*['"]?\s*(?:https?:|data:|javascript:|\/\/)/i;
 
 function normalizeForMatch(text: string): string {
   return stripInvisibleUnicode(text).normalize("NFKC").replace(/\s+/g, "").trim().toLowerCase();
@@ -23,15 +28,26 @@ export class VerbatimCitationGate {
     options: { allowExternalMarkdownImages?: boolean; minQuoteLength?: number } = {},
   ) {
     this.allowExternalMarkdownImages = options.allowExternalMarkdownImages ?? false;
-    this.minQuoteLength = Math.max(1, Math.trunc(options.minQuoteLength ?? 4));
+    const rawMin = options.minQuoteLength ?? 4;
+    if (!Number.isFinite(rawMin) || rawMin < 1) {
+      throw new RangeError("minQuoteLength must be a finite integer >= 1.");
+    }
+    this.minQuoteLength = Math.max(1, Math.trunc(rawMin));
   }
 
   public assertSafeOutput(text: string): void {
     if (this.allowExternalMarkdownImages) {
       return;
     }
-    const cleaned = stripInvisibleUnicode(text);
-    if (EXTERNAL_MD_IMAGE_RE.test(cleaned) || HTML_IMG_TAG_RE.test(cleaned)) {
+    const cleaned = stripInvisibleUnicode(text).normalize("NFKC");
+    if (
+      checkEgressMarkdownImages(cleaned).length > 0 ||
+      EXTERNAL_MD_IMAGE_RE.test(cleaned) ||
+      REF_MD_EXTERNAL_DEF_RE.test(cleaned) ||
+      HTML_EGRESS_TAG_RE.test(cleaned) ||
+      HTML_SVG_TAG_RE.test(cleaned) ||
+      CSS_EXTERNAL_URL_RE.test(cleaned)
+    ) {
       throw new PromptInjectionBlockedError(
         "Blocked external image/exfiltration markup in model output (anti-exfiltration gate).",
       );
@@ -76,7 +92,7 @@ export class VerbatimCitationGate {
           {
             recoverableHint:
               `Chunk '${cit.chunk_id}' was not retrieved in this run. ` +
-              "Cite only exact doc_id and chunk_id returned by kb_search/kb_grep/kb_fetch.",
+              "Cite only exact doc_id and chunk_id returned by wiki_search/wiki_read_page/wiki_read_raw.",
           },
         );
       }

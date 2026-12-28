@@ -155,24 +155,68 @@ function urlPortVariants(rawUrl: string): string[] {
   return Array.from(variants);
 }
 
-/** Verify Twilio X-Twilio-Signature (HMAC-SHA1) across proxy port variants. */
+const TWILIO_REPLAY_WINDOW_MS = 300_000;
+const TWILIO_REPLAY_MAX_ENTRIES = 10_000;
+const DEFAULT_TWILIO_REPLAY_CACHE = new Map<string, number>();
+
+function pruneExpiringCache(cache: Map<string, number>, nowMs: number): void {
+  for (const [k, exp] of cache.entries()) {
+    if (exp <= nowMs) {
+      cache.delete(k);
+    }
+  }
+}
+
+/** Verify Twilio X-Twilio-Signature (HMAC-SHA1) across proxy port variants with anti-replay & non-empty key check. */
 export function verifyTwilioSignature(input: {
   auth_token: string;
   url: string;
   params: Record<string, string>;
   signature_header: string;
+  replay_cache?: Map<string, number> | null;
+  now_ms?: number;
 }): boolean {
-  if (!input.signature_header) {
+  if (!input.auth_token || !input.auth_token.trim() || !input.signature_header) {
     return false;
   }
   const sigTrimmed = input.signature_header.trim();
+  if (!sigTrimmed) {
+    return false;
+  }
+  const cache = input.replay_cache === undefined ? DEFAULT_TWILIO_REPLAY_CACHE : input.replay_cache;
+  const nowMs = input.now_ms ?? Date.now();
+  const callSid = input.params["CallSid"] ?? "";
+  const seqNum = input.params["SequenceNumber"] ?? "";
+  const replayKey =
+    callSid && seqNum
+      ? `twilio:${callSid}:${seqNum}:${sigTrimmed}`
+      : `twilio:${sigTrimmed}:${input.url}`;
+  if (cache) {
+    pruneExpiringCache(cache, nowMs);
+    if (cache.has(replayKey)) {
+      return false;
+    }
+  }
+  let matched = false;
   for (const candidateUrl of urlPortVariants(input.url)) {
     const expected = twilioSignatureForUrl(input.auth_token, candidateUrl, input.params);
     if (timingSafeEqualStr(expected, sigTrimmed)) {
-      return true;
+      matched = true;
+      break;
     }
   }
-  return false;
+  if (!matched) {
+    return false;
+  }
+  if (cache) {
+    while (cache.size >= TWILIO_REPLAY_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(replayKey, nowMs + TWILIO_REPLAY_WINDOW_MS);
+  }
+  return true;
 }
 
 /** Emit XML-escaped TwiML passing auth token inside `<Parameter>` (Twilio strips WS query strings!). */
@@ -207,7 +251,7 @@ function prunePlivoNonceCache(cache: Map<string, number>, nowMs: number): void {
   }
 }
 
-/** Verify Plivo V3 HMAC-SHA256 signature with port-variant retry & nonce replay protection. */
+/** Verify Plivo V3 HMAC-SHA256 signature with port-variant retry, query-param preservation & nonce replay protection. */
 export function verifyPlivoV3Signature(input: {
   auth_token: string;
   method: string;
@@ -217,28 +261,68 @@ export function verifyPlivoV3Signature(input: {
   params?: Record<string, string> | null;
   nonce_cache?: Map<string, number> | null;
   now_ms?: number;
+  timestamp_header?: string | null;
+  replay_window_ms?: number;
 }): boolean {
-  if (!input.signature_header || !input.nonce) {
+  if (
+    !input.auth_token ||
+    !input.auth_token.trim() ||
+    !input.signature_header ||
+    !input.nonce ||
+    !input.nonce.trim()
+  ) {
     return false;
   }
-  const cache = input.nonce_cache === undefined ? DEFAULT_PLIVO_NONCE_CACHE : input.nonce_cache;
+  const sigTrimmed = input.signature_header.trim();
+  const nonceTrimmed = input.nonce.trim();
   const nowMs = input.now_ms ?? Date.now();
-  const nonceKey = `${input.nonce}:${input.signature_header.trim()}`;
+  const windowMs = input.replay_window_ms ?? PLIVO_NONCE_REPLAY_WINDOW_MS;
+
+  if (input.timestamp_header != null) {
+    const tsRaw = input.timestamp_header.trim();
+    if (!/^\d+$/.test(tsRaw)) {
+      return false;
+    }
+    const tsNum = Number.parseInt(tsRaw, 10);
+    const tsMs = tsRaw.length <= 10 ? tsNum * 1000 : tsNum;
+    if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > windowMs) {
+      return false;
+    }
+  }
+
+  const cache = input.nonce_cache === undefined ? DEFAULT_PLIVO_NONCE_CACHE : input.nonce_cache;
+  const nonceKey = `${nonceTrimmed}:${sigTrimmed}`;
   if (cache) {
     prunePlivoNonceCache(cache, nowMs);
     if (cache.has(nonceKey)) {
       return false;
     }
   }
-  const p = input.params ?? {};
-  const sortedKeys = Object.keys(p).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const sortedParams = sortedKeys.map((k) => `${k}${p[k] ?? ""}`).join("");
-  const sigTrimmed = input.signature_header.trim();
+
   const methodUpper = input.method.toUpperCase();
   let matched = false;
   for (const candidateUrl of urlPortVariants(input.url)) {
+    // Preserve URL port & query parameters per Plivo V3 spec: merge query params with body params before sorting
+    const mergedParams = Object.create(null) as Record<string, string>;
     const baseUrl = candidateUrl.split("?")[0] ?? candidateUrl;
-    const payload = `${methodUpper}${baseUrl}${sortedParams}.${input.nonce}`;
+    try {
+      const parsed = new URL(candidateUrl);
+      parsed.searchParams.forEach((v, k) => {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") return;
+        mergedParams[k] = v;
+      });
+    } catch {
+      // ignore invalid URL query parse
+    }
+    if (input.params) {
+      for (const [k, v] of Object.entries(input.params)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        mergedParams[k] = v;
+      }
+    }
+    const sortedKeys = Object.keys(mergedParams).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const sortedParams = sortedKeys.map((k) => `${k}${mergedParams[k] ?? ""}`).join("");
+    const payload = `${methodUpper}${baseUrl}${sortedParams}.${nonceTrimmed}`;
     const expected = crypto
       .createHmac("sha256", Buffer.from(input.auth_token, "utf8"))
       .update(payload, "utf8")
@@ -257,7 +341,7 @@ export function verifyPlivoV3Signature(input: {
       if (oldest === undefined) break;
       cache.delete(oldest);
     }
-    cache.set(nonceKey, nowMs + PLIVO_NONCE_REPLAY_WINDOW_MS);
+    cache.set(nonceKey, nowMs + windowMs);
   }
   return true;
 }
@@ -359,6 +443,8 @@ export function buildSipInitialSessionPayload(input: {
   sample_rate_hz?: number;
   voice?: string;
   instructions?: string;
+  vad_mode?: "semantic_vad" | "server_vad";
+  eagerness?: "low" | "auto" | "high";
 }): Record<string, unknown> {
   const carrierCodec = input.carrier_codec ?? AudioCodec.G711_ULAW;
   const codecWireMap: Record<AudioCodec, string> = {
@@ -368,6 +454,15 @@ export function buildSipInitialSessionPayload(input: {
     [AudioCodec.OPUS_FRAME]: "opus",
   };
   const codecWire = codecWireMap[carrierCodec];
+  const vadMode = input.vad_mode ?? "semantic_vad";
+  const turnDetection: Record<string, unknown> = {
+    type: vadMode,
+    interrupt_response: false,
+    create_response: false,
+  };
+  if (vadMode === "semantic_vad") {
+    turnDetection["eagerness"] = input.eagerness ?? "auto";
+  }
   return {
     call_id: input.call_id,
     voice: input.voice ?? "alloy",
@@ -375,11 +470,7 @@ export function buildSipInitialSessionPayload(input: {
     input_audio_format: codecWire,
     output_audio_format: codecWire,
     sample_rate_hz: input.sample_rate_hz ?? 8000,
-    turn_detection: {
-      type: "server_vad",
-      interrupt_response: false,
-      create_response: false,
-    },
+    turn_detection: turnDetection,
   };
 }
 

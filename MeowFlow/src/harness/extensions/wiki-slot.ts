@@ -8,7 +8,7 @@
 
 import crypto from "node:crypto";
 
-import { issueSignedBearerToken } from "@meowai/core";
+import { b64urlEncode, timingSafeEqualStr } from "@meowai/core";
 
 import { PolicyDeniedError, ToolResultEnvelope } from "../../domain/errors.js";
 import type { Principal } from "../../domain/models.js";
@@ -55,6 +55,48 @@ export interface WikiCommitReceipt {
   readonly rolled_back: boolean;
 }
 
+const DEFAULT_MEOWWIKI_AUDIENCE = "https://meowwiki.local/api";
+
+function firstNonEmpty(...values: ReadonlyArray<string | null | undefined>): string | null {
+  for (const val of values) {
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function issueHs256Jwt(params: {
+  secret: string;
+  sub: string;
+  tenantId: string;
+  aclRoles: readonly string[];
+  scopes: readonly string[];
+  audience: string;
+  ttlSeconds?: number;
+}): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ttl = Math.max(10, Math.trunc(params.ttlSeconds ?? 60));
+  const headerB64 = b64urlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payloadB64 = b64urlEncode(
+    JSON.stringify({
+      sub: params.sub,
+      tenant_id: params.tenantId,
+      acl_roles: [...params.aclRoles],
+      scopes: [...params.scopes],
+      aud: params.audience,
+      iat: nowSec,
+      exp: nowSec + ttl,
+    }),
+  );
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sig = crypto
+    .createHmac("sha256", params.secret)
+    .update(signingInput, "utf8")
+    .digest();
+  return `${signingInput}.${b64urlEncode(sig)}`;
+}
+
 export class MeowWikiConnector {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
@@ -80,13 +122,14 @@ export class MeowWikiConnector {
     } = {},
   ) {
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
-    this.serviceToken = options.serviceToken ?? null;
-    this.hmacSecret =
-      options.hmacSecret ??
-      process.env["MEOWWIKI_HMAC_SECRET"] ??
-      process.env["MEOW_HMAC_SECRET"] ??
-      null;
-    this.audience = options.audience ?? "meowwiki";
+    this.serviceToken = firstNonEmpty(options.serviceToken);
+    this.hmacSecret = firstNonEmpty(
+      options.hmacSecret,
+      process.env["MEOWWIKI_JWT_SECRET"],
+      process.env["MEOWWIKI_HMAC_SECRET"],
+      process.env["MEOW_HMAC_SECRET"],
+    );
+    this.audience = options.audience ?? DEFAULT_MEOWWIKI_AUDIENCE;
     this.searchFn = options.searchFn ?? null;
     this.proposeFn = options.proposeFn ?? null;
     this.commitFn = options.commitFn ?? null;
@@ -109,11 +152,11 @@ export class MeowWikiConnector {
       out["X-Meow-Roles"] = options.principal.roles.join(",");
     }
     if (this.hmacSecret && options.principal) {
-      const perReqJwt = issueSignedBearerToken({
+      const perReqJwt = issueHs256Jwt({
         secret: this.hmacSecret,
+        sub: options.principal.user_id,
         tenantId: options.principal.tenant_id,
-        userId: options.principal.user_id,
-        roles: options.principal.roles,
+        aclRoles: options.principal.roles,
         scopes: options.scopes ?? ["read"],
         audience: this.audience,
         ttlSeconds: 60,
@@ -262,9 +305,13 @@ export class MeowWikiConnector {
       return this.commitFn(principal, payload);
     }
     if (this.baseUrl) {
-      const ticketId = encodeURIComponent(
-        String(payload["ticket_id"] ?? payload["proposal_id"] ?? ""),
-      );
+      const rawTicketId = String(payload["ticket_id"] ?? payload["proposal_id"] ?? "").trim();
+      if (!rawTicketId) {
+        throw new PolicyDeniedError("MeowWiki commit rejected: missing proposal/ticket ID.", {
+          ruleId: "WIKI_PROPOSAL_ID_MISSING",
+        });
+      }
+      const ticketId = encodeURIComponent(rawTicketId);
       const bodyPayload =
         "human_receipt" in payload && "agent_receipt" in payload
           ? {
@@ -425,9 +472,17 @@ export class MeowWikiGovernanceAdapter {
     proposal: WikiProposalReceipt;
     approvedPlanHash: string;
     approvalReceiptId: string;
+    humanReceipt?: Record<string, unknown>;
+    agentReceipt?: Record<string, unknown>;
     traceparent?: string | null;
   }): Promise<WikiCommitReceipt> {
-    if (options.approvedPlanHash !== options.proposal.plan_hash) {
+    if (!options.proposal.proposal_id || !options.proposal.proposal_id.trim()) {
+      throw new PolicyDeniedError(
+        "Wiki commit rejected: missing non-empty proposal_id.",
+        { ruleId: "WIKI_PROPOSAL_ID_MISSING" },
+      );
+    }
+    if (!timingSafeEqualStr(options.approvedPlanHash, options.proposal.plan_hash)) {
       throw new PolicyDeniedError(
         "Wiki commit rejected: approved plan_hash does not match proposed edit (TOCTOU guard).",
         { ruleId: "WIKI_PLAN_HASH_MISMATCH" },
@@ -439,16 +494,26 @@ export class MeowWikiGovernanceAdapter {
         { ruleId: "WIKI_APPROVAL_MISSING" },
       );
     }
+    const commitPayload: Record<string, unknown> =
+      options.humanReceipt && options.agentReceipt
+        ? {
+            ticket_id: options.proposal.proposal_id,
+            proposal_id: options.proposal.proposal_id,
+            human_receipt: options.humanReceipt,
+            agent_receipt: options.agentReceipt,
+            idempotency_key: options.proposal.idempotency_key,
+          }
+        : {
+            proposal_id: options.proposal.proposal_id,
+            slug: options.proposal.slug,
+            expected_version: options.proposal.expected_version,
+            plan_hash: options.proposal.plan_hash,
+            approval_receipt_id: options.approvalReceiptId,
+            idempotency_key: options.proposal.idempotency_key,
+          };
     const res = await this.connector.commitRemote(
       options.principal,
-      {
-        proposal_id: options.proposal.proposal_id,
-        slug: options.proposal.slug,
-        expected_version: options.proposal.expected_version,
-        plan_hash: options.proposal.plan_hash,
-        approval_receipt_id: options.approvalReceiptId,
-        idempotency_key: options.proposal.idempotency_key,
-      },
+      commitPayload,
       { traceparent: options.traceparent },
     );
     return Object.freeze({

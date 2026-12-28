@@ -7,15 +7,14 @@ import { extractSentinelJson } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
 import {
-  HARNESS_MCP_TOOL_NAMES,
   MeowHarnessService,
   PermissionMode,
   PermissionTier,
   Principal,
-  createApp,
-  runChatRepl,
-  runCli,
 } from "../../src/index.js";
+import { runChatRepl, runCli } from "../../src/cli.js";
+import { HARNESS_MCP_TOOL_NAMES } from "../../src/mcp-entry.js";
+import { createApp } from "../../src/server-entry.js";
 
 function createTestWorkspace(): { root: string; skillsDir: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mh-dual-"));
@@ -231,7 +230,7 @@ describe("Wave 4 MeowHarness Dual-Mode Surfaces (SDK / REST / 14-Tool MCP / CLI 
         result: { tools: Array<{ name: string }> };
       };
       const toolNames = listJson.result.tools.map((t) => t.name);
-      expect(toolNames.length).toBe(14);
+      expect(toolNames.length).toBe(HARNESS_MCP_TOOL_NAMES.length);
       expect([...toolNames].sort()).toEqual([...HARNESS_MCP_TOOL_NAMES].sort());
       // Static security assertion: never expose host-only or CodeAct tools via MCP
       for (const forbidden of ["check_inbox", "remove_worktree", "codeact", "harness_codeact"]) {

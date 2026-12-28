@@ -20,6 +20,51 @@ export interface RequestContextInput {
   inference_geo?: string | null;
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function createFrozenReadonlySet(values: Iterable<string>): ReadonlySet<string> {
+  const internal = new Set<string>();
+  for (const raw of values) {
+    const cleaned = String(raw).trim();
+    if (cleaned) {
+      if (CONTROL_CHAR_RE.test(cleaned)) {
+        throw new Error("RequestContext.acl_roles must not contain control characters");
+      }
+      internal.add(cleaned);
+    }
+  }
+  const frozenArray = Object.freeze([...internal]);
+  const readonlyView: ReadonlySet<string> = {
+    get size(): number {
+      return internal.size;
+    },
+    has(value: string): boolean {
+      return internal.has(value);
+    },
+    forEach(
+      callbackfn: (value: string, value2: string, set: ReadonlySet<string>) => void,
+      thisArg?: unknown,
+    ): void {
+      for (const item of frozenArray) {
+        callbackfn.call(thisArg, item, item, readonlyView);
+      }
+    },
+    entries(): SetIterator<[string, string]> {
+      return new Set(frozenArray).entries();
+    },
+    keys(): SetIterator<string> {
+      return new Set(frozenArray).keys();
+    },
+    values(): SetIterator<string> {
+      return new Set(frozenArray).values();
+    },
+    [Symbol.iterator](): SetIterator<string> {
+      return new Set(frozenArray).values();
+    },
+  };
+  return Object.freeze(readonlyView);
+}
+
 export class RequestContext {
   public readonly tenant_id: string;
   public readonly user_id: string;
@@ -30,15 +75,29 @@ export class RequestContext {
   public readonly inference_geo: string | null;
 
   public constructor(input: RequestContextInput) {
-    if (!input.tenant_id || input.tenant_id.length > 128) {
-      throw new Error("RequestContext.tenant_id must be 1..128 chars");
+    if (
+      typeof input.tenant_id !== "string" ||
+      !input.tenant_id.trim() ||
+      input.tenant_id.length > 128 ||
+      CONTROL_CHAR_RE.test(input.tenant_id)
+    ) {
+      throw new Error(
+        "RequestContext.tenant_id must be 1..128 non-blank chars without control characters",
+      );
     }
-    if (!input.user_id || input.user_id.length > 128) {
-      throw new Error("RequestContext.user_id must be 1..128 chars");
+    if (
+      typeof input.user_id !== "string" ||
+      !input.user_id.trim() ||
+      input.user_id.length > 128 ||
+      CONTROL_CHAR_RE.test(input.user_id)
+    ) {
+      throw new Error(
+        "RequestContext.user_id must be 1..128 non-blank chars without control characters",
+      );
     }
     this.tenant_id = input.tenant_id;
     this.user_id = input.user_id;
-    this.acl_roles = new Set(input.acl_roles ?? ["public"]);
+    this.acl_roles = createFrozenReadonlySet(input.acl_roles ?? ["public"]);
     this.request_id = input.request_id ?? `req_${crypto.randomBytes(6).toString("hex")}`;
     this.run_id = input.run_id ?? `run_${crypto.randomBytes(6).toString("hex")}`;
     this.tier = input.tier ?? "standard";
@@ -50,8 +109,16 @@ export class RequestContext {
     if (this.acl_roles.has("admin")) {
       return true;
     }
-    const reqSet = requiredRoles instanceof Set ? requiredRoles : new Set(requiredRoles);
-    if (reqSet.size === 0 || reqSet.has("public")) {
+    const reqSet = new Set<string>();
+    for (const r of requiredRoles) {
+      const cleaned = String(r).trim();
+      if (cleaned) reqSet.add(cleaned);
+    }
+    // Fail-Closed RBAC: empty required ACL set denies non-admin access
+    if (reqSet.size === 0) {
+      return false;
+    }
+    if (reqSet.has("public")) {
       return true;
     }
     for (const role of this.acl_roles) {

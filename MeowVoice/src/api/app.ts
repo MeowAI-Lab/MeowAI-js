@@ -34,6 +34,8 @@ import {
   normalizeKillSwitchLevel,
   normalizeRouteBucket,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
+  sseResponseHeaders,
   StandardKillSwitchLevel,
   timingSafeEqualStr,
   verifySignedBearerToken,
@@ -44,11 +46,12 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import WebSocket from "ws";
 import { z } from "zod";
 
+import { VideoFrameDoSError } from "../codecs/video.js";
 import { EngineMode, RuntimeProfile, VoiceSettings } from "../config.js";
 import { VoiceEvalHarness } from "../evaluation/runner.js";
 import { MuteControlQueueSaturatedError } from "../media-worker/mute-privacy.js";
 import { BackpressureRejectedError } from "../media-worker/worker.js";
-import { AudioCodec, AudioFormat, KillSwitchLevel } from "../models.js";
+import { AudioCodec, AudioFormat, KillSwitchLevel, VisualAssetOrigin } from "../models.js";
 import { BudgetExhaustedError } from "../observability/budget.js";
 import {
   MeowVoiceRuntime,
@@ -80,7 +83,7 @@ const CreateSessionRequestSchema = z.object({
   direction: z.enum(["inbound", "outbound", "webrtc"]).default("webrtc"),
   engine_mode: z.enum(EngineMode).nullable().optional(),
   codec: z.enum(AudioCodec).nullable().optional(),
-  sample_rate_hz: z.number().int().positive().nullable().optional(),
+  sample_rate_hz: z.number().int().min(8000).max(48000).nullable().optional(),
   prompt: z.string().nullable().optional(),
   query: z.string().nullable().optional(),
 });
@@ -90,6 +93,7 @@ const TurnRequestSchema = z.object({
   use_scripted: z.boolean().default(false),
   front_brain_delegated: z.boolean().default(false),
   silence_elapsed_ms: z.number().default(0.0),
+  async_delegate: z.boolean().default(false),
 });
 
 const SteerRequestSchema = z.object({
@@ -101,9 +105,12 @@ const SteerRequestSchema = z.object({
 
 const ApproveRequestSchema = z.object({
   ticket_id: z.string(),
-  decision: z.enum(["approved", "rejected"]),
+  decision: z.enum(["approved", "rejected", "edit_and_approve"]),
   hmac_challenge: z.string(),
   expected_plan_hash: z.string().nullable().optional(),
+  edited_arguments: z.record(z.string(), z.unknown()).nullable().optional(),
+  edited_args: z.record(z.string(), z.unknown()).nullable().optional(),
+  action_digest: z.string().nullable().optional(),
   approver_key_id: z.string().nullable().optional(),
   ed25519_signature_b64url: z.string().nullable().optional(),
 });
@@ -114,16 +121,51 @@ const WebRtcOfferRequestSchema = z.object({
   preferred_codec: z.enum(AudioCodec).default(AudioCodec.OPUS_FRAME),
 });
 
+const WebRtcHangupRequestSchema = z.object({
+  session_id: z.string(),
+  call_id: z.string().nullable().optional(),
+});
+
+const VideoFrameIngestRequestSchema = z.object({
+  frame_b64: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  timestamp_ms: z.number().finite(),
+  mime_type: z.string().default("image/jpeg"),
+  origin: z.enum(VisualAssetOrigin).default(VisualAssetOrigin.EVIDENCE_SNAPSHOT),
+  caption: z.string().default(""),
+  force_scene_change: z.boolean().default(false),
+  source_id: z.string().default("browser_camera"),
+  business_key: z.string().nullable().optional(),
+});
+
 const EvalRunRequestSchema = z.object({
   runs_per_case: z.number().int().min(1).max(10).default(3),
+  stage: z.enum(["crawl", "walk", "run", "all"]).default("all"),
+});
+
+const EscalateRequestSchema = z.object({
+  reason: z.string().default("caller_requested_human"),
 });
 
 const VOICE_KS_MAP: Readonly<Record<StandardKillSwitchLevel, KillSwitchLevel>> = {
   [StandardKillSwitchLevel.NORMAL]: KillSwitchLevel.NORMAL,
-  [StandardKillSwitchLevel.DEGRADED_READ_ONLY]: KillSwitchLevel.DEGRADED_AUDIO_ONLY,
-  [StandardKillSwitchLevel.TOOL_SHEDDING]: KillSwitchLevel.READ_ONLY_INBOUND,
+  [StandardKillSwitchLevel.TOOL_SHEDDING]: KillSwitchLevel.DEGRADED_AUDIO_ONLY,
+  [StandardKillSwitchLevel.DEGRADED_READ_ONLY]: KillSwitchLevel.READ_ONLY_INBOUND,
   [StandardKillSwitchLevel.GLOBAL_KILL]: KillSwitchLevel.GLOBAL_KILL,
 };
+
+const NATIVE_VOICE_KS_LEVELS: Readonly<Record<string, KillSwitchLevel>> = {
+  normal: KillSwitchLevel.NORMAL,
+  degraded_audio_only: KillSwitchLevel.DEGRADED_AUDIO_ONLY,
+  read_only_inbound: KillSwitchLevel.READ_ONLY_INBOUND,
+  global_kill: KillSwitchLevel.GLOBAL_KILL,
+};
+
+const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS =
+  "Authorization, Content-Type, X-Tenant-Id, X-Org-Id, X-Request-Id, Idempotency-Key, X-Audience, traceparent, tracestate, Last-Event-ID";
+const CORS_EXPOSE_HEADERS = "X-Request-Id, X-RateLimit-Remaining, X-RateLimit-Limit";
 
 const TWILIO_ALLOWED_STREAM_EVENTS: ReadonlySet<string> = new Set([
   "connected",
@@ -249,7 +291,11 @@ export function createApp(
       try {
         done(null, JSON.parse(buf.toString("utf8")));
       } catch (err) {
-        done(err instanceof Error ? err : new Error(String(err)), undefined);
+        const parseErr = (err instanceof Error ? err : new Error(String(err))) as Error & {
+          statusCode?: number;
+        };
+        parseErr.statusCode = 400;
+        done(parseErr, undefined);
       }
     },
   );
@@ -375,10 +421,23 @@ export function createApp(
     const rawHeader = request.headers["authorization"];
     const authorization = typeof rawHeader === "string" ? rawHeader : null;
     if (!authorization || !authorization.startsWith("Bearer ")) {
-      return reply.code(401).send({ detail: "ADMIN_BEARER_TOKEN_REQUIRED" });
+      return reply
+        .code(401)
+        .header("WWW-Authenticate", 'Bearer realm="meowvoice"')
+        .header("Cache-Control", "private, no-store")
+        .send({ detail: "ADMIN_BEARER_TOKEN_REQUIRED" });
     }
     const raw = authorization.slice(7).trim();
     if (timingSafeEqualStr(raw, rt.settings.admin_bearer_token)) {
+      VOICE_AUTH_PRINCIPALS.set(request, {
+        principal: "meowvoice_static_admin",
+        kind: "static_admin",
+        tenant_id: null,
+        user_id: "voice_admin",
+        roles: ["admin", "approver"],
+        is_admin: true,
+        is_approver: true,
+      });
       return;
     }
     if (raw.startsWith("v1.")) {
@@ -387,21 +446,54 @@ export function createApp(
           secret: rt.settings.hmac_secret,
           expectedAudience: "meowvoice",
         });
-        if (!claims.roles.some((r) => r.toLowerCase() === "admin")) {
-          return reply.code(403).send({ detail: "ADMIN_ROLE_REQUIRED" });
+        const normRoles = claims.roles.map((r) => r.toLowerCase());
+        if (!normRoles.includes("admin")) {
+          return reply
+            .code(403)
+            .header("Cache-Control", "private, no-store")
+            .send({ detail: "ADMIN_ROLE_REQUIRED" });
         }
+        VOICE_AUTH_PRINCIPALS.set(request, {
+          principal: "meowvoice_signed_bearer",
+          kind: "signed_bearer",
+          tenant_id: claims.tenant_id,
+          user_id: claims.user_id,
+          roles: normRoles,
+          is_admin: true,
+          is_approver: true,
+        });
         return;
       } catch (err) {
         if (err instanceof BearerAuthError) {
-          return reply.code(err.statusCode).send({ detail: err.code });
+          return reply
+            .code(err.statusCode)
+            .header("WWW-Authenticate", 'Bearer realm="meowvoice"')
+            .header("Cache-Control", "private, no-store")
+            .send({ detail: err.code });
         }
-        return reply.code(401).send({ detail: "INVALID_ADMIN_BEARER_TOKEN" });
+        return reply
+          .code(401)
+          .header("WWW-Authenticate", 'Bearer realm="meowvoice"')
+          .header("Cache-Control", "private, no-store")
+          .send({ detail: "INVALID_ADMIN_BEARER_TOKEN" });
       }
     }
-    return reply.code(403).send({ detail: "INVALID_ADMIN_BEARER_TOKEN" });
+    return reply
+      .code(403)
+      .header("Cache-Control", "private, no-store")
+      .send({ detail: "INVALID_ADMIN_BEARER_TOKEN" });
   };
 
-  // Fail-closed global Host allowlist guard (anti-DNS-rebinding), exempting K8s kubelet probes
+  const resolveAllowedCorsOrigin = (originHeader: string | null): string | null => {
+    if (!originHeader) return null;
+    const allowed = rt.settings.cors_allowed_origins;
+    if (allowed.includes("*")) {
+      return rt.settings.cors_allow_credentials ? originHeader : "*";
+    }
+    return allowed.includes(originHeader) ? originHeader : null;
+  };
+
+  // Fail-closed global Host allowlist + CORS governance + WS Origin CSWSH guard
   app.addHook("onRequest", async (request, reply) => {
     const pathOnly = (request.url ?? "").split("?", 1)[0];
     if (
@@ -416,8 +508,47 @@ export function createApp(
     } catch {
       return reply.code(403).send({ detail: "UNTRUSTED_HOST_HEADER" });
     }
+
+    const originHeader = readSingleHeader(request.headers, "origin");
+    if (originHeader) {
+      const matchedOrigin = resolveAllowedCorsOrigin(originHeader);
+      if (matchedOrigin) {
+        reply.header("Access-Control-Allow-Origin", matchedOrigin);
+        reply.header("Vary", "Origin");
+        reply.header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+        reply.header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+        reply.header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+        if (rt.settings.cors_allow_credentials && matchedOrigin !== "*") {
+          reply.header("Access-Control-Allow-Credentials", "true");
+        }
+      } else if (pathOnly && pathOnly.startsWith("/v1/voice/ws/")) {
+        // CSWSH protection: reject cross-origin WS upgrades unless origin is explicitly allowlisted or same-host
+        let sameOrigin = false;
+        try {
+          const parsedOrigin = new URL(originHeader);
+          sameOrigin =
+            parsedOrigin.host.toLowerCase() === rawHost.trim().toLowerCase();
+        } catch {
+          sameOrigin = false;
+        }
+        if (!sameOrigin) {
+          return reply.code(403).send({ detail: "ORIGIN_NOT_ALLOWED" });
+        }
+      }
+      if (request.method === "OPTIONS") {
+        if (!matchedOrigin) {
+          return reply.code(403).send({ detail: "CORS_ORIGIN_FORBIDDEN" });
+        }
+        return reply.code(204).send();
+      }
+    } else if (request.method === "OPTIONS") {
+      return reply.code(204).send();
+    }
     return undefined;
   });
+
+  // Streaming body size cap defending against both Content-Length and chunked DoS (HTTP 413)
+  registerStreamingBodyLimitHook(app, { maxBodyBytes: 10 * 1024 * 1024 });
 
   // Install HTTP rate-limiting & metrics governance BEFORE MCP Bearer auth so unauthenticated /mcp floods hit 429
   installStandardHttpGovernance(app, {
@@ -434,22 +565,52 @@ export function createApp(
     requireAuth: true,
   });
 
+  // RFC 9728 OAuth 2.0 Protected Resource Metadata
+  app.get("/.well-known/oauth-protected-resource", async (_request, reply) => {
+    return reply
+      .code(200)
+      .header("Cache-Control", "public, max-age=300")
+      .send({
+        resource: "meowvoice",
+        authorization_servers: [],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["read", "write", "admin", "approver"],
+        resource_documentation: "/healthz",
+      });
+  });
+
   app.register(websocket, {
     options: { maxPayload: rt.settings.ws_preauth_max_payload_bytes },
   });
 
-  app.get("/healthz", async () => ({
-    status: "ok",
-    service: rt.settings.service_name,
-    version: VERSION,
-    profile: rt.settings.profile,
-    replica_id: rt.settings.replica_id,
-    kill_switch: rt.kill_switch.state.level,
-    zero_data_retention: rt.settings.zero_data_retention,
-    inference_geo: rt.settings.inference_geo,
-    siblings: rt.siblings.siblingEndpointsMetadata(),
-    media_worker: rt.media_worker.stats,
-  }));
+  app.get("/healthz", async () => {
+    const dash = rt.getVoiceOpsDashboard();
+    const fo = dash["failover_breaker"] as Record<string, unknown>;
+    const bq = dash["batch_qa"] as Record<string, unknown>;
+    return {
+      status: "ok",
+      service: rt.settings.service_name,
+      version: VERSION,
+      profile: rt.settings.profile,
+      replica_id: rt.settings.replica_id,
+      kill_switch: rt.kill_switch.state.level,
+      zero_data_retention: rt.settings.zero_data_retention,
+      inference_geo: rt.settings.inference_geo,
+      siblings: rt.siblings.siblingEndpointsMetadata(),
+      media_worker: rt.media_worker.stats,
+      voice_dashboard: {
+        kpis: dash["kpis"],
+        failover_breaker: {
+          s2s_circuit_open: fo["s2s_circuit_open"],
+          total_failovers: fo["total_failovers"],
+        },
+        batch_qa: {
+          queued_tasks: bq["queued_tasks"],
+          batch_discount_ratio: bq["batch_discount_ratio"],
+        },
+      },
+    };
+  });
 
   app.get("/readyz", async (_request, reply) => {
     if (rt.kill_switch.state.level === KillSwitchLevel.GLOBAL_KILL) {
@@ -529,6 +690,7 @@ export function createApp(
             utterance: initialInput,
             use_scripted: true,
             front_brain_delegated: true,
+            requester_user_id: principal.user_id,
           });
         } catch (err) {
           await rt.closeSession(ctx.session_id).catch(() => undefined);
@@ -600,21 +762,17 @@ export function createApp(
       const onceParam = (request.query.once ?? "").toLowerCase();
       const isOnce = onceParam === "true" || onceParam === "1";
 
+      const sseHeaders = sseResponseHeaders();
       if (isOnce) {
         const frames = rt.control_bus
           .listEvents(sessionId, afterSeq)
           .map((ev) => AudioStrippedControlBus.formatSseFrame(ev))
           .join("");
-        return reply.code(200).type("text/event-stream").send(frames);
+        return reply.code(200).headers(sseHeaders).send(frames);
       }
 
       reply.hijack();
-      reply.raw.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
+      reply.raw.writeHead(200, sseHeaders);
 
       const abortController = new AbortController();
       const onDisconnect = (): void => {
@@ -693,6 +851,8 @@ export function createApp(
           use_scripted: req.use_scripted,
           front_brain_delegated: req.front_brain_delegated,
           silence_elapsed_ms: req.silence_elapsed_ms,
+          async_delegate: req.async_delegate,
+          requester_user_id: principal.user_id,
         });
       } catch (err) {
         if (err instanceof BudgetExhaustedError || err instanceof BackpressureRejectedError) {
@@ -802,6 +962,7 @@ export function createApp(
         return reply.code(403).send({ detail: tenantErr });
       }
 
+      const editedArguments = req.edited_arguments ?? req.edited_args ?? null;
       let res: Record<string, unknown>;
       try {
         res = await rt.resolveApproval(sessionId, {
@@ -809,6 +970,8 @@ export function createApp(
           decision: req.decision,
           hmac_challenge: req.hmac_challenge,
           expected_plan_hash: req.expected_plan_hash ?? null,
+          edited_arguments: editedArguments,
+          approver_user_id: principal.user_id,
           approver_key_id: req.approver_key_id ?? null,
           ed25519_signature_b64url: req.ed25519_signature_b64url ?? null,
         });
@@ -902,6 +1065,180 @@ export function createApp(
         throw err;
       }
     },
+  );
+
+  app.post(
+    "/v1/voice/webrtc/hangup",
+    { preHandler: [requireVoiceAuth] },
+    async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request)!;
+      const parsed = WebRtcHangupRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      const req = parsed.data;
+      try {
+        const ctx = await rt.resolveSession(req.session_id);
+        const tenantErr = assertSessionTenantAccess(principal, request, ctx);
+        if (tenantErr) {
+          return reply.code(403).send({ detail: tenantErr });
+        }
+        return await rt.hangupWebRtc(req.session_id, { call_id: req.call_id ?? null });
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { session_id: string } }>(
+    "/v1/sessions/:session_id/video/frame",
+    { preHandler: [requireVoiceAuth] },
+    async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request)!;
+      const parsed = VideoFrameIngestRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      const req = parsed.data;
+      const sessionId = request.params.session_id;
+      let ctx: VoiceSessionContext;
+      try {
+        ctx = await rt.resolveSession(sessionId);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
+      }
+      const tenantErr = assertSessionTenantAccess(principal, request, ctx);
+      if (tenantErr) {
+        return reply.code(403).send({ detail: tenantErr });
+      }
+      const cleanedB64 = req.frame_b64.replace(/\s+/g, "");
+      if (cleanedB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedB64)) {
+        return reply.code(400).send({ detail: "Invalid base64 frame_b64 payload" });
+      }
+      const frameBytes = Buffer.from(cleanedB64, "base64");
+      try {
+        return await rt.ingestVideoFrame(sessionId, {
+          frame_bytes: frameBytes,
+          width: req.width,
+          height: req.height,
+          timestamp_ms: req.timestamp_ms,
+          mime_type: req.mime_type,
+          origin: req.origin,
+          caption: req.caption,
+          force_scene_change: req.force_scene_change,
+          source_id: req.source_id,
+          business_key: req.business_key ?? null,
+        });
+      } catch (err) {
+        if (err instanceof VideoFrameDoSError) {
+          return reply.code(400).send({ detail: err.message });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.get<{
+    Params: { session_id: string };
+    Querystring: { center_ts_ms?: string; window_ms?: string };
+  }>(
+    "/v1/sessions/:session_id/evidence",
+    { preHandler: [requireVoiceAuth] },
+    async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request)!;
+      const sessionId = request.params.session_id;
+      let ctx: VoiceSessionContext;
+      try {
+        ctx = await rt.resolveSession(sessionId);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
+      }
+      const tenantErr = assertSessionTenantAccess(principal, request, ctx);
+      if (tenantErr) {
+        return reply.code(403).send({ detail: tenantErr });
+      }
+      const rawCenter = request.query.center_ts_ms;
+      const rawWindow = request.query.window_ms;
+      const centerTs =
+        rawCenter !== undefined && rawCenter.trim() !== "" ? Number(rawCenter) : null;
+      const windowMs =
+        rawWindow !== undefined && rawWindow.trim() !== "" ? Number(rawWindow) : null;
+      if (centerTs !== null && !Number.isFinite(centerTs)) {
+        return reply.code(422).send({ detail: "center_ts_ms must be a finite number" });
+      }
+      if (windowMs !== null && (!Number.isInteger(windowMs) || windowMs < 1)) {
+        return reply.code(422).send({ detail: "window_ms must be a positive integer" });
+      }
+      return await rt.getMultimodalEvidence(sessionId, {
+        center_ts_ms: centerTs,
+        window_ms: windowMs,
+      });
+    },
+  );
+
+  app.get<{ Params: { session_id: string } }>(
+    "/v1/sessions/:session_id/audit",
+    { preHandler: [requireVoiceAuth] },
+    async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request)!;
+      const sessionId = request.params.session_id;
+      let ctx: VoiceSessionContext;
+      try {
+        ctx = await rt.resolveSession(sessionId);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
+      }
+      const tenantErr = assertSessionTenantAccess(principal, request, ctx);
+      if (tenantErr) {
+        return reply.code(403).send({ detail: tenantErr });
+      }
+      return await rt.getSessionAudit(sessionId);
+    },
+  );
+
+  app.post<{ Params: { session_id: string } }>(
+    "/v1/sessions/:session_id/escalate",
+    { preHandler: [requireVoiceAuth] },
+    async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request)!;
+      const parsed = EscalateRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(422).send({ detail: parsed.error.message });
+      }
+      const sessionId = request.params.session_id;
+      let ctx: VoiceSessionContext;
+      try {
+        ctx = await rt.resolveSession(sessionId);
+      } catch (err) {
+        if (err instanceof SessionNotFoundError) {
+          return reply.code(404).send({ detail: err.message });
+        }
+        throw err;
+      }
+      const tenantErr = assertSessionTenantAccess(principal, request, ctx);
+      if (tenantErr) {
+        return reply.code(403).send({ detail: tenantErr });
+      }
+      return await rt.escalateToHumanAgent(sessionId, { reason: parsed.data.reason });
+    },
+  );
+
+  app.get(
+    "/v1/ops/voice-dashboard",
+    { preHandler: [requireAdmin] },
+    async () => rt.getVoiceOpsDashboard(),
   );
 
   // Encapsulated telephony webhook plugin accepting arbitrary / non-JSON raw payloads without premature 415/400
@@ -1050,6 +1387,7 @@ export function createApp(
         }
         const ephemeralStreamToken = rt.ws_governor.issueEphemeralStreamToken({
           session_id: ctx.session_id,
+          tenant_id: ctx.tenant_id,
           ttl_seconds: rt.settings.ws_hard_session_max_seconds,
         });
         const twiml = buildTwimlStreamResponse({
@@ -1258,6 +1596,192 @@ export function createApp(
               }
               throw err;
             }
+          } else if (msgType === "audio.append") {
+            const rawB64 = String(msg["audio_b64"] ?? msg["audio"] ?? "");
+            const frame = rawB64 ? Buffer.from(rawB64, "base64") : Buffer.alloc(0);
+            const seq =
+              typeof msg["seq"] === "number" && Number.isFinite(msg["seq"]) ? Math.trunc(msg["seq"]) : 1;
+            const [filteredFrame, isSilence] = sessionCtx.mute.filterOutboundMicFrame(seq, frame);
+            if (isSilence || filteredFrame.byteLength === 0) {
+              safeSend(
+                JSON.stringify({
+                  type: "server.audio_ack",
+                  muted: sessionCtx.mute.is_muted,
+                  capture_boundary_filtered: isSilence,
+                }),
+              );
+            } else {
+              const dec = sessionCtx.vad.pushAudioFrame(filteredFrame, {
+                provisionalItemId: String(msg["item_id"] ?? `ws_${Date.now()}`),
+                assistantIsPlaying: sessionCtx.playback.is_playing,
+              });
+              if (dec.action === "provisional_pause") {
+                sessionCtx.playback.provisionalPause();
+                safeSend(
+                  JSON.stringify({
+                    type: "server.provisional_pause",
+                    item_id: sessionCtx.playback.active_item_id,
+                    provisional_item_id: dec.provisional_item_id,
+                    vad_state: dec.state,
+                  }),
+                );
+              } else {
+                safeSend(
+                  JSON.stringify({
+                    type: "server.audio_ack",
+                    vad_action: dec.action,
+                    vad_state: dec.state,
+                    silence_dropped: dec.silence_dropped,
+                  }),
+                );
+              }
+            }
+          } else if (msgType === "audio.clear") {
+            sessionCtx.vad.resetTurn();
+            sessionCtx.playback.stopPlayback();
+            const flushed = await rt.flushDeliveryFloorOnIdle(sessionId);
+            safeSend(
+              JSON.stringify({
+                type: "server.audio_cleared",
+                session_id: sessionId,
+                deferred_tools_flushed: flushed.length,
+              }),
+            );
+          } else if (msgType === "playback.cursor") {
+            const itemId = String(msg["item_id"] ?? sessionCtx.playback.active_item_id ?? "");
+            const rendered = Number(msg["rendered_samples"] ?? 0);
+            const sampleRate = Number(
+              msg["sample_rate_hz"] ?? sessionCtx.audio_format.sample_rate_hz,
+            );
+            const baseLat = Number(msg["base_latency_s"] ?? 0.0);
+            const outLat = Number(msg["output_latency_s"] ?? 0.0);
+            const played = sessionCtx.playback.reportBrowserWorkletCursor({
+              itemId,
+              renderedSamples: Number.isFinite(rendered) ? Math.trunc(rendered) : 0,
+              sampleRateHz: Number.isFinite(sampleRate)
+                ? Math.trunc(sampleRate)
+                : sessionCtx.audio_format.sample_rate_hz,
+              baseLatencyS: Number.isFinite(baseLat) ? baseLat : 0.0,
+              outputLatencyS: Number.isFinite(outLat) ? outLat : 0.0,
+            });
+            safeSend(JSON.stringify({ type: "server.playback_cursor", played_ms: played }));
+          } else if (msgType === "client.dtmf") {
+            const digit = String(msg["digit"] ?? "");
+            const rawNow = msg["now_ms"];
+            const nowMs =
+              typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : Date.now();
+            const ev = sessionCtx.dtmf.push(digit, nowMs);
+            safeSend(
+              JSON.stringify({
+                type: "server.dtmf",
+                flushed: ev !== null,
+                digits: ev ? ev.digits : "",
+              }),
+            );
+          } else if (msgType === "client.video_frame") {
+            const rawB64 = String(msg["frame_b64"] ?? "");
+            let vres: Record<string, unknown>;
+            try {
+              const cleaned = rawB64.replace(/\s+/g, "");
+              if (cleaned && (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned))) {
+                throw new Error("Invalid base64 frame_b64 payload");
+              }
+              const frameBytes = cleaned ? Buffer.from(cleaned, "base64") : Buffer.alloc(0);
+              const rawOrigin = String(msg["origin"] ?? "evidence_snapshot");
+              const originVal =
+                rawOrigin === VisualAssetOrigin.AI_DIAGRAM
+                  ? VisualAssetOrigin.AI_DIAGRAM
+                  : rawOrigin === VisualAssetOrigin.EVIDENCE_SNAPSHOT
+                    ? VisualAssetOrigin.EVIDENCE_SNAPSHOT
+                    : null;
+              if (!originVal) {
+                throw new Error(`Invalid visual origin: ${rawOrigin}`);
+              }
+              vres = await rt.ingestVideoFrame(sessionId, {
+                frame_bytes: frameBytes,
+                width: Number.isFinite(Number(msg["width"])) ? Math.trunc(Number(msg["width"])) : 640,
+                height: Number.isFinite(Number(msg["height"]))
+                  ? Math.trunc(Number(msg["height"]))
+                  : 480,
+                timestamp_ms:
+                  typeof msg["timestamp_ms"] === "number" && Number.isFinite(msg["timestamp_ms"])
+                    ? msg["timestamp_ms"]
+                    : Date.now(),
+                mime_type: String(msg["mime_type"] ?? "image/jpeg"),
+                origin: originVal,
+                caption: String(msg["caption"] ?? ""),
+                force_scene_change: Boolean(msg["force_scene_change"]),
+                source_id: String(msg["source_id"] ?? "browser_camera"),
+              });
+            } catch (err) {
+              vres = {
+                accepted: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+            safeSend(JSON.stringify({ type: "server.video_frame", data: vres }));
+          } else if (msgType === "client.transport_stats") {
+            const jitterMs = Number(msg["jitter_ms"] ?? 0.0);
+            const lossPct = Number(msg["packet_loss_pct"] ?? 0.0);
+            const rttMs = Number(msg["rtt_ms"] ?? 0.0);
+            const droppedFrames = Number(msg["dropped_frames"] ?? 0);
+            const sres = await rt.recordTransportStats(sessionId, {
+              jitter_ms: Number.isFinite(jitterMs) ? jitterMs : 0.0,
+              packet_loss_pct: Number.isFinite(lossPct) ? lossPct : 0.0,
+              rtt_ms: Number.isFinite(rttMs) ? rttMs : 0.0,
+              dropped_frames: Number.isFinite(droppedFrames) ? Math.trunc(droppedFrames) : 0,
+            });
+            safeSend(JSON.stringify({ type: "server.transport_stats", data: sres }));
+          } else if (msgType === "client.avatar_degraded") {
+            const ares = await rt.reportAvatarDecodeError(sessionId, {
+              reason: String(msg["reason"] ?? "mse_h264_decode_error"),
+            });
+            safeSend(JSON.stringify({ type: "server.avatar_state", data: ares }));
+          } else if (msgType === "client.avatar_recovered") {
+            const tr = sessionCtx.avatar.resetDecodeErrorLock();
+            safeSend(
+              JSON.stringify({
+                type: "server.avatar_state",
+                data: {
+                  transition: tr.toDict(),
+                  avatar_state: sessionCtx.avatar.snapshot(),
+                },
+              }),
+            );
+          } else if (msgType === "client.vad_provisional_transcript") {
+            const rawPlayed = msg["played_ms"];
+            const parsedPlayed =
+              rawPlayed == null ? null : Number.isFinite(Number(rawPlayed)) ? Number(rawPlayed) : null;
+            const res = await rt.handleBargeIn(sessionId, {
+              provisional_transcript: String(msg["transcript"] ?? ""),
+              played_ms: parsedPlayed,
+            });
+            safeSend(JSON.stringify({ type: "server.barge_in", data: res }));
+          } else if (msgType === "client.aec_status") {
+            const aecRes = await rt.setClientAecStatus(sessionId, {
+              enabled: Boolean(msg["enabled"] ?? true),
+            });
+            safeSend(JSON.stringify({ type: "server.aec_status", data: aecRes }));
+          } else if (msgType === "client.audio_device_changed") {
+            try {
+              const sr = Number(msg["sample_rate_hz"] ?? 24000);
+              const devRes = await rt.handleAudioDeviceChanged(sessionId, {
+                sample_rate_hz: Number.isFinite(sr) ? Math.trunc(sr) : 24000,
+              });
+              safeSend(JSON.stringify({ type: "server.audio_device_changed", data: devRes }));
+            } catch (err) {
+              safeSend(
+                JSON.stringify({
+                  type: "server.error",
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              );
+            }
+          } else if (msgType === "client.interim_transcript") {
+            const preRes = await rt.prewarmInterimTranscript(sessionId, {
+              interim_transcript: String(msg["text"] ?? ""),
+            });
+            safeSend(JSON.stringify({ type: "server.prewarm_ack", data: preRes }));
           } else {
             safeSend(JSON.stringify({ type: "server.ack", received: msgType }));
           }
@@ -1479,22 +2003,45 @@ export function createApp(
     "/v1/admin/kill-switch",
     { preHandler: [requireAdmin] },
     async (request, reply) => {
+      const principal = VOICE_AUTH_PRINCIPALS.get(request);
       const parsed = KillSwitchPayloadSchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(422).send({ detail: parsed.error.message });
       }
       const req = parsed.data;
-      let stdLevel: StandardKillSwitchLevel;
-      try {
-        stdLevel = normalizeKillSwitchLevel({ level: req.level, active: req.active });
-      } catch (err) {
-        return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
+      const rawLevelNorm =
+        typeof req.level === "string" ? req.level.trim().toLowerCase() : null;
+      let level: KillSwitchLevel;
+      if (rawLevelNorm && Object.prototype.hasOwnProperty.call(NATIVE_VOICE_KS_LEVELS, rawLevelNorm)) {
+        level = NATIVE_VOICE_KS_LEVELS[rawLevelNorm]!;
+      } else {
+        let stdLevel: StandardKillSwitchLevel;
+        try {
+          stdLevel = normalizeKillSwitchLevel({ level: req.level, active: req.active });
+        } catch (err) {
+          return reply.code(422).send({ detail: err instanceof Error ? err.message : String(err) });
+        }
+        level = VOICE_KS_MAP[stdLevel];
       }
-      const level = VOICE_KS_MAP[stdLevel];
-      const state = rt.kill_switch.setLevel(level, req.reason || "ops_console");
+      const rawBodyObj =
+        request.body !== null && typeof request.body === "object" && !Array.isArray(request.body)
+          ? (request.body as Record<string, unknown>)
+          : {};
+      const explicitUpdatedBy =
+        typeof rawBodyObj["updated_by"] === "string" && rawBodyObj["updated_by"].trim().length > 0
+          ? rawBodyObj["updated_by"].trim()
+          : null;
+      const updatedBy = explicitUpdatedBy ?? principal?.user_id ?? req.updated_by ?? "ops";
+      const state = rt.kill_switch.setLevel(level, req.reason || "ops_console", updatedBy, {
+        shedTools: req.shed_tools ?? undefined,
+        shedLanes: req.shed_lanes ?? undefined,
+      });
       return {
         level: state.level,
         reason: state.reason,
+        updated_by: state.updated_by,
+        shed_tools: Array.from(state.shed_tools),
+        shed_lanes: Array.from(state.shed_lanes),
         allow_video_or_avatar: state.allowVideoOrAvatar(),
         allow_outbound_or_l2_writes: state.allowOutboundOrL2Writes(),
         allow_inbound_ai_voice: state.allowInboundAiVoice(),
@@ -1511,7 +2058,7 @@ export function createApp(
         return reply.code(422).send({ detail: parsed.error.message });
       }
       const harness = new VoiceEvalHarness(rt.settings);
-      return harness.runFullSuite(parsed.data.runs_per_case);
+      return harness.runStage(parsed.data.stage, parsed.data.runs_per_case);
     },
   );
 

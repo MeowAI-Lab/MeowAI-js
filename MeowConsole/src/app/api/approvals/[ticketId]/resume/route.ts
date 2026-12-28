@@ -18,7 +18,11 @@ import {
   type RealBackendKind,
   type RemoteReconciliationResult,
 } from "@/server/adapters/backend-adapters";
-import { computeVoiceActionDigest } from "@/server/crypto/receipts";
+import {
+  classifyActionRiskTier,
+  computeFlowHarnessActionDigest,
+  computeVoiceActionDigest,
+} from "@/server/crypto/receipts";
 import { getConsoleRuntime, type ConsoleRuntime } from "@/server/runtime";
 import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 
@@ -33,8 +37,22 @@ const VALID_BACKENDS: ReadonlySet<string> = new Set<BackendKind>([
   "meowgate",
   "meowvoice",
   "meowhub",
+  "meowontology",
   "agui_external",
 ]);
+
+function resolveRunRevision(runtimeSvc: ConsoleRuntime, runId: string, tenantId: string): number {
+  const active = runtimeSvc.getActiveRun(runId, tenantId);
+  if (active && active.revision > 0) return active.revision;
+  const events = runtimeSvc.eventLog.replayAfter(runId, 0);
+  let maxRev = 1;
+  for (const ev of events) {
+    if (typeof ev.revision === "number" && ev.revision > maxRev) {
+      maxRev = ev.revision;
+    }
+  }
+  return maxRev;
+}
 
 const DISPATCHABLE_BACKENDS: ReadonlySet<string> = new Set([
   "meowflow",
@@ -108,6 +126,7 @@ function registerAndEmitApprovalTicket(params: {
   readonly tenantId: string;
   readonly requesterId: string;
   readonly ownerId: string;
+  readonly revision: number;
   readonly traceparent: string;
   readonly rawPayload: Record<string, unknown>;
 }): void {
@@ -120,6 +139,7 @@ function registerAndEmitApprovalTicket(params: {
     tenantId,
     requesterId,
     ownerId,
+    revision,
     traceparent,
     rawPayload,
   } = params;
@@ -168,6 +188,7 @@ function registerAndEmitApprovalTicket(params: {
           readOptionalStr("summary", "reason") ??
           "Awaiting authoritative MeowHub approval ticket...",
       },
+      revision,
       traceparent,
       tenantId,
       ownerId,
@@ -182,13 +203,7 @@ function registerAndEmitApprovalTicket(params: {
     const toolName = readOptionalStr("tool_name", "toolName") ?? "high_risk_action";
     const rawArgs = readOptionalRecord("args", "proposed_args", "arguments") ?? {};
     const riskTierRaw = readOptionalStr("risk_tier", "riskTier") ?? "";
-    const riskTier =
-      riskTierRaw === "L0_READ" ||
-      riskTierRaw === "L1_REVERSIBLE_WRITE" ||
-      riskTierRaw === "L2_HIGH_RISK_WRITE" ||
-      riskTierRaw === "L3_CRITICAL_RESTRICTED"
-        ? riskTierRaw
-        : "L2_HIGH_RISK_WRITE";
+    const riskTier = classifyActionRiskTier(toolName, riskTierRaw || undefined);
     const summary =
       readOptionalStr("summary", "reason") ??
       `Upstream ${backend} requested approval for '${toolName}'`;
@@ -196,6 +211,34 @@ function registerAndEmitApprovalTicket(params: {
       readOptionalStr("target_resource_id", "targetResourceId") ??
       `${backend}:${remoteRunId || runId}`;
     const rawExpectedVer = rawPayload.expected_version ?? nestedPayload?.expected_version;
+    const rawEditable =
+      rawPayload.editable_fields ??
+      rawPayload.editableFields ??
+      nestedPayload?.editable_fields ??
+      nestedPayload?.editableFields;
+    const IMMUTABLE_ARG_KEYS = new Set([
+      "tenant_id",
+      "tenantId",
+      "org_id",
+      "orgId",
+      "ticket_id",
+      "ticketId",
+      "action_digest",
+      "actionDigest",
+      "plan_hash",
+      "planHash",
+      "signature",
+      "hmac_challenge",
+      "hmac_signature",
+    ]);
+    const editableFields: string[] = Array.isArray(rawEditable)
+      ? rawEditable.filter(
+          (f): f is string =>
+            typeof f === "string" && f.trim().length > 0 && !IMMUTABLE_ARG_KEYS.has(f.trim()),
+        )
+      : doesBackendSupportEditAndApprove(backend)
+        ? Object.keys(rawArgs).filter((k) => !IMMUTABLE_ARG_KEYS.has(k))
+        : [];
 
     ticketView = runtimeSvc.approvals.createTicket({
       ticketId: rawTicketId,
@@ -211,6 +254,7 @@ function registerAndEmitApprovalTicket(params: {
       rawSummary: summary,
       blastRadiusSummary: `${backend} tool execution (${toolName})`,
       rawProposedArgs: rawArgs,
+      editableFields,
       expectedVersion:
         typeof rawExpectedVer === "number" &&
         Number.isInteger(rawExpectedVer) &&
@@ -235,6 +279,7 @@ function registerAndEmitApprovalTicket(params: {
     backend,
     type: "approval_required",
     payload: { ticket: ticketView },
+    revision,
     traceparent,
     tenantId,
     ownerId,
@@ -357,6 +402,7 @@ function consumeResumedSseInBackground(params: {
               tenantId: principal.tenantId,
               requesterId,
               ownerId,
+              revision: resolveRunRevision(runtimeSvc, runId, principal.tenantId),
               traceparent,
               rawPayload: norm.payload,
             });
@@ -371,6 +417,7 @@ function consumeResumedSseInBackground(params: {
             backend,
             type: norm.type,
             payload: norm.payload,
+            revision: resolveRunRevision(runtimeSvc, runId, principal.tenantId),
             traceparent,
             tenantId: principal.tenantId,
             ownerId,
@@ -388,13 +435,19 @@ function consumeResumedSseInBackground(params: {
           for (const ln of lines) {
             processLine(ln);
           }
-        }
-        buf += decoder.decode();
-        if (buf.length > 0) {
-          for (const trailingLine of buf.split("\n")) {
-            processLine(trailingLine);
+          if (pausedForChainedApproval) {
+            await reader.cancel().catch(() => undefined);
+            break;
           }
-          buf = "";
+        }
+        if (!pausedForChainedApproval) {
+          buf += decoder.decode();
+          if (buf.length > 0) {
+            for (const trailingLine of buf.split("\n")) {
+              processLine(trailingLine);
+            }
+            buf = "";
+          }
         }
       } finally {
         reader.releaseLock();
@@ -424,13 +477,18 @@ function consumeResumedSseInBackground(params: {
           backend,
           type: "run_completed",
           payload: { finishReason: "stop", reason: "resumed_stream_complete" },
+          revision: resolveRunRevision(runtimeSvc, runId, principal.tenantId),
           traceparent,
           tenantId: principal.tenantId,
           ownerId,
         });
       }
     } catch (err) {
-      if (!activeRunSignal?.aborted && !runtimeSvc.eventLog.isTerminal(runId)) {
+      if (
+        !pausedForChainedApproval &&
+        !activeRunSignal?.aborted &&
+        !runtimeSvc.eventLog.isTerminal(runId)
+      ) {
         runtimeSvc.eventLog.append({
           runId,
           sessionId,
@@ -441,6 +499,7 @@ function consumeResumedSseInBackground(params: {
             errorCode: "POST_APPROVAL_STREAM_FAILED",
             message: err instanceof Error ? err.message : "Post-approval stream failed.",
           },
+          revision: resolveRunRevision(runtimeSvc, runId, principal.tenantId),
           traceparent,
           tenantId: principal.tenantId,
           ownerId,
@@ -468,8 +527,11 @@ export async function POST(
 
   const { ticketId } = await context.params;
   const rawBody = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  const normalizedEditedArgs =
+    rawBody?.editedArgs ?? rawBody?.edited_args ?? rawBody?.edited_arguments;
   const parsed = ApprovalSubmitRequestSchema.safeParse({
     ...(rawBody ?? {}),
+    ...(normalizedEditedArgs !== undefined ? { editedArgs: normalizedEditedArgs } : {}),
     ticketId,
   });
   if (!parsed.success) {
@@ -562,10 +624,15 @@ export async function POST(
     );
   }
 
-  // Honest EMILIA Reconciliation: query the remote backend status before reconciling indeterminate dispatchable tickets!
+  // Honest EMILIA Reconciliation: verify RBAC + Kill-Switch BEFORE probing remote backends!
   let remoteReconciliation: RemoteReconciliationResult | undefined;
+  const canApproveRole =
+    principal.roles.includes("approver") || principal.roles.includes("admin");
   if (
+    canApproveRole &&
+    ops.killSwitchLevel !== "global_kill" &&
     existingTicket &&
+    existingTicket.requesterId !== principal.userId &&
     existingTicket.status === "INDETERMINATE_RECONCILE_REQUIRED" &&
     parsed.data.reconcileAction === "verify_remote_status" &&
     !isLocalOnly &&
@@ -630,17 +697,26 @@ export async function POST(
 
   if (willDispatchUpstream) {
     const decision = parsed.data.decision;
-    // P0-2: For MeowVoice & MeowHub, ALWAYS preserve `remoteActionDigest` or compute `{ tool_name, args }` digest!
-    // NEVER overwrite `remoteActionDigest` with Console's internal `{ tool_name, target, arguments }` digest!
+    // P0-2 & Cross-Repo Digest Alignment:
+    // - MeowVoice / MeowHub: `{ tool_name, args }`
+    // - MeowFlow / MeowHarness: `{ tool_name, arguments }` (computeFlowHarnessActionDigest)
     const upstreamActionDigest =
       result.ticket.backend === "meowvoice" || result.ticket.backend === "meowhub"
         ? decision === "edit_and_approve"
           ? computeVoiceActionDigest(result.ticket.toolName, result.effectiveArgs)
           : (preResumeDispatchCtx?.remoteActionDigest ??
             computeVoiceActionDigest(result.ticket.toolName, preResumeDispatchCtx?.rawProposedArgs))
-        : decision === "edit_and_approve"
-          ? result.effectiveDigest
-          : (preResumeDispatchCtx?.remoteActionDigest ?? result.effectiveDigest);
+        : result.ticket.backend === "meowflow" || result.ticket.backend === "meowharness"
+          ? decision === "edit_and_approve"
+            ? computeFlowHarnessActionDigest(result.ticket.toolName, result.effectiveArgs)
+            : (preResumeDispatchCtx?.remoteActionDigest ??
+              computeFlowHarnessActionDigest(
+                result.ticket.toolName,
+                preResumeDispatchCtx?.rawProposedArgs,
+              ))
+          : decision === "edit_and_approve"
+            ? result.effectiveDigest
+            : (preResumeDispatchCtx?.remoteActionDigest ?? result.effectiveDigest);
 
     let dispatchReq: ReturnType<typeof buildNormalizedApprovalResumeRequest>;
     try {
@@ -706,6 +782,7 @@ export async function POST(
                 provisionalAgentReceipt: result.agentReceipt,
                 effectiveArgs: result.effectiveArgs,
                 effectiveDigest: result.effectiveDigest,
+                effectivePlanHash: result.effectivePlanHash,
               },
             ) ?? result.ticket;
           return NextResponse.json(
@@ -749,6 +826,7 @@ export async function POST(
               provisionalAgentReceipt: result.agentReceipt,
               effectiveArgs: result.effectiveArgs,
               effectiveDigest: result.effectiveDigest,
+              effectivePlanHash: result.effectivePlanHash,
             },
           ) ?? result.ticket;
         return NextResponse.json(
@@ -771,14 +849,33 @@ export async function POST(
     }
 
     // Commit terminal status & Ed25519 receipts to `auditChain` ONLY after upstream confirmed!
-    finalTicket =
-      runtimeSvc.approvals.commitProvisionalResolution(result.ticket.ticketId, {
+    const committedTicket = runtimeSvc.approvals.commitProvisionalResolution(
+      result.ticket.ticketId,
+      {
         decision,
         humanReceipt: result.humanReceipt,
         agentReceipt: result.agentReceipt,
         effectiveArgs: result.effectiveArgs,
         effectiveDigest: result.effectiveDigest,
-      }) ?? result.ticket;
+        effectivePlanHash: result.effectivePlanHash,
+        tenantId: principal.tenantId,
+      },
+    );
+    if (!committedTicket) {
+      const currentTicket =
+        runtimeSvc.approvals.getTicket(result.ticket.ticketId, principal.tenantId) ?? result.ticket;
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "IDEMPOTENCY_ALREADY_CONSUMED",
+          message: `Ticket '${result.ticket.ticketId}' transitioned concurrently before commit (status=${currentTicket.status}).`,
+          ticket: currentTicket,
+          backendDispatch,
+        },
+        { status: 409 },
+      );
+    }
+    finalTicket = committedTicket;
 
     if (decision === "approve" || decision === "edit_and_approve") {
       finalExecutionOutcome = {
@@ -794,6 +891,8 @@ export async function POST(
       };
     }
   }
+
+  const runRevision = resolveRunRevision(runtimeSvc, finalTicket.runId, principal.tenantId);
 
   runtimeSvc.eventLog.append({
     runId: finalTicket.runId,
@@ -813,6 +912,7 @@ export async function POST(
       humanReceiptId: result.humanReceipt?.receiptId,
       agentReceiptId: result.agentReceipt?.receiptId,
     },
+    revision: runRevision,
     traceparent: trace.traceparent,
     tenantId: principal.tenantId,
     ownerId: runOwnerId,
@@ -835,6 +935,7 @@ export async function POST(
         partId: `txt_${finalTicket.runId}_resumed`,
         delta: resumedText,
       },
+      revision: runRevision,
       traceparent: trace.traceparent,
       tenantId: principal.tenantId,
       ownerId: runOwnerId,
@@ -868,6 +969,7 @@ export async function POST(
     typeof upstreamData?.status === "string" ? upstreamData.status.trim().toLowerCase() : "";
   const hasChainedInterrupt =
     upstreamStatus === "interrupted" ||
+    upstreamStatus === "requires_action" ||
     upstreamStatus === "awaiting_approval" ||
     (upstreamData?.pending_interrupt !== undefined && upstreamData?.pending_interrupt !== null);
   const isStillRunning =
@@ -892,6 +994,7 @@ export async function POST(
       tenantId: principal.tenantId,
       requesterId: finalTicket.requesterId,
       ownerId: runOwnerId,
+      revision: runRevision,
       traceparent: trace.traceparent,
       rawPayload: chainedRaw,
     });
@@ -929,6 +1032,7 @@ export async function POST(
               readNonEmptyString(upstreamData?.message) ||
               `Resumed ${ticketBackend} run ended with status '${upstreamStatus}'.`,
           },
+          revision: runRevision,
           traceparent: trace.traceparent,
           tenantId: principal.tenantId,
           ownerId: runOwnerId,
@@ -944,6 +1048,7 @@ export async function POST(
             status: upstreamStatus || finalTicket.status.toLowerCase(),
             ticketId: finalTicket.ticketId,
           },
+          revision: runRevision,
           traceparent: trace.traceparent,
           tenantId: principal.tenantId,
           ownerId: runOwnerId,

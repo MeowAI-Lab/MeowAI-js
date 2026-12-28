@@ -34,11 +34,11 @@ import {
   VectorSpaceProvenanceGate,
   VerbatimCitationGate,
   WebhookHmacVerifier,
-  buildMcpServer,
-  createApp,
   createEvidenceItem,
   createMessage,
 } from "../../src/index.js";
+import { buildMcpServer } from "../../src/mcp-entry.js";
+import { createApp } from "../../src/server-entry.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -278,12 +278,13 @@ describe("Phase 5 extensions & unified transports", () => {
       // 5. Triggers: Webhook HMAC + dedup, DurableStreamQueue DLQ, AlwaysOnCronGuard
       const wh = new WebhookHmacVerifier({ secret: "top-secret-hmac" });
       const body = Buffer.from('{"approved":true}');
-      const sig = wh.sign(body);
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = wh.sign(body, { timestamp: ts, turnId: "t1", callId: "c1" });
       expect(
-        wh.verifyAndDedup({ rawBody: body, signatureHex: sig, turnId: "t1", callId: "c1" }),
+        wh.verifyAndDedup({ rawBody: body, signatureHex: sig, turnId: "t1", callId: "c1", timestamp: ts }),
       ).toBe(true);
       expect(
-        wh.verifyAndDedup({ rawBody: body, signatureHex: sig, turnId: "t1", callId: "c1" }),
+        wh.verifyAndDedup({ rawBody: body, signatureHex: sig, turnId: "t1", callId: "c1", timestamp: ts }),
       ).toBe(false);
       expect(() =>
         wh.verifyAndDedup({

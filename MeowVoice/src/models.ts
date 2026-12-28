@@ -100,6 +100,11 @@ export enum VisualAssetOrigin {
   AI_DIAGRAM = "ai_diagram",
 }
 
+export enum AvatarRenderMode {
+  AVATAR_H264_MSE = "avatar_h264_mse",
+  AUDIO_ONLY_FALLBACK = "audio_only_fallback",
+}
+
 export interface VideoFrameArtifact {
   readonly frame_id: string;
   readonly session_id: string;
@@ -110,8 +115,13 @@ export interface VideoFrameArtifact {
   readonly phash: string;
   readonly size_bytes: number;
   readonly captured_at: string;
+  readonly captured_ts_ms: number;
+  readonly business_key: string | null;
+  readonly scene_changed: boolean;
+  readonly revision: number;
   readonly caption: string;
   readonly data_sha256: string;
+  readonly exif_stripped?: boolean;
 }
 
 export enum RiskTier {
@@ -151,12 +161,20 @@ export enum ConsentVerdict {
   AMBIGUOUS_NEED_CLARIFICATION = "ambiguous_need_clarification",
 }
 
+export type ConsentCategory =
+  | "unconditional_consent"
+  | "conditional_counteroffer"
+  | "hesitation_or_question"
+  | "explicit_refusal"
+  | "ambiguous";
+
 export interface VoiceConsentResult {
   readonly verdict: ConsentVerdict;
   readonly reason: string;
   readonly quoted_utterance: string;
   readonly requires_echo_brief: boolean;
   readonly verified_without_tools: boolean;
+  readonly consent_category?: ConsentCategory;
 }
 
 export interface EchoBrief {
@@ -276,6 +294,7 @@ export function createDialogStateTracker(input: {
 
 export interface LatencyWaterfall {
   readonly turn_id: string;
+  readonly engine_mode: string;
   readonly vad_endpointing_ms: number;
   readonly stt_ms: number;
   readonly rag_wiki_tool_ms: number;
@@ -283,7 +302,11 @@ export interface LatencyWaterfall {
   readonly tts_ttfa_ms: number;
   readonly transport_jitter_ms: number;
   readonly e2e_turn_latency_ms: number;
+  readonly target_e2e_ms: number;
   readonly within_800ms_sla: boolean;
+  readonly within_sla: boolean;
+  readonly breached_stages: readonly string[];
+  readonly async_backend_ms: number;
 }
 
 export interface VoiceControlEvent {
@@ -317,6 +340,7 @@ export interface PendingApprovalRequest {
   readonly ticket_id: string;
   readonly session_id: string;
   readonly tenant_id: string;
+  readonly requester_user_id?: string | null;
   readonly tool_call_id: string;
   readonly tool_name: string;
   readonly risk_tier: RiskTier;
@@ -362,4 +386,8 @@ export interface EvalCaseVerdict {
   readonly latency_p90_ms: number;
   readonly false_barge_in_rate: number;
   readonly details: string;
+  readonly audio_fidelity_ok?: boolean;
+  readonly audio_truncated?: boolean;
+  readonly asr_transcript_mismatch_tolerated?: boolean;
+  readonly judge_mode?: string;
 }

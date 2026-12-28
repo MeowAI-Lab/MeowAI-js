@@ -33,7 +33,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
         sqlitePath: dbPath,
       });
       const body = Buffer.from('{"event":"order.updated","id":"ord_42"}');
-      const sig = verifier1.sign(body, { timestamp: nowTs });
+      const sig = verifier1.sign(body, { timestamp: nowTs, turnId: "turn_1", callId: "call_1" });
 
       expect(
         verifier1.verifyAndDedup({
@@ -159,7 +159,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
       redisClient: fakeRedis,
     });
     const body = Buffer.from('{"ok":true}');
-    const sig = verifier.sign(body, { timestamp: nowTs });
+    const sig = verifier.sign(body, { timestamp: nowTs, turnId: "t1", callId: "c1" });
     expect(
       verifier.verifyAndDedup({
         rawBody: body,
@@ -200,7 +200,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
       dedupTtlSeconds: 600,
     });
     const body = Buffer.from('{"event":"payment.settled"}');
-    const sig = verifier.sign(body, { timestamp: nowTs });
+    const sig = verifier.sign(body, { timestamp: nowTs, turnId: "turn_async", callId: "call_async" });
 
     // Async path awaits ioredis SET key "1" "EX" ttl "NX"
     expect(
@@ -251,10 +251,11 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
       clock: new FrozenClock({ initialUtc: baseTime }),
       redisClient: asyncOptsRedis,
     });
+    const optSig = optsVerifier.sign(body, { timestamp: nowTs, turnId: "t_opt", callId: "c_opt" });
     expect(() =>
       optsVerifier.verifyAndDedup({
         rawBody: body,
-        signatureHex: sig,
+        signatureHex: optSig,
         turnId: "t_opt",
         callId: "c_opt",
         timestamp: nowTs,
@@ -263,7 +264,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
     expect(
       await optsVerifier.verifyAndDedupAsync({
         rawBody: body,
-        signatureHex: sig,
+        signatureHex: optSig,
         turnId: "t_opt",
         callId: "c_opt",
         timestamp: nowTs,
@@ -275,7 +276,7 @@ describe("Wave B (B-06) Webhook HMAC anti-replay & persistent dedup", () => {
       secret: "webhook-mem-secret-1234567890",
       clock: new FrozenClock({ initialUtc: baseTime }),
     });
-    const memSig = memVerifier.sign(body, { timestamp: nowTs });
+    const memSig = memVerifier.sign(body, { timestamp: nowTs, turnId: "m1", callId: "c1" });
     expect(
       await memVerifier.verifyAndDedupAsync({
         rawBody: body,

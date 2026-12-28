@@ -10,6 +10,7 @@ import { Rational } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
+import { parseCliArgs, runCli } from "../../src/cli.js";
 import {
   BatchJobStatus,
   DEFAULT_DEV_GATE_ADMIN_TOKEN,
@@ -17,23 +18,23 @@ import {
   EightEncodingStreamScrubber,
   GateSettings,
   GeminiBatchHttpAdapter,
-  HttpAuthRejection,
   MimeAndPageCostRouter,
   OpenAIBatchHttpAdapter,
   type TypedSchemaContract,
-  createApp,
   createBatchItemRequest,
-  issueGateBearerToken,
-  parseCliArgs,
   quantizeTwoDecimals,
-  runCli,
   runParallelInputGuardrail,
   runReadonlyShadowTraffic,
   safeJsonParseAndRepair,
   sha256Hex,
   validateTypedPayload,
-  verifyBearerPrincipal,
 } from "../../src/index.js";
+import {
+  HttpAuthRejection,
+  createApp,
+  issueGateBearerToken,
+  verifyBearerPrincipal,
+} from "../../src/server-entry.js";
 
 function withTempEnv(overrides: Record<string, string | undefined>, fn: () => void): void {
   const prev = new Map<string, string | undefined>();

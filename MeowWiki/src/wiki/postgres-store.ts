@@ -14,9 +14,10 @@ import {
   type PgAsyncCursorLike,
 } from "@meowai/core";
 
-import type { RequestContext } from "../domain/context.js";
+import { validateAclRoles, type RequestContext } from "../domain/context.js";
 import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
 import { assertHumanLockedBlocksIntact, type WikiPageRecord } from "./models.js";
+import { formatIndexMarkdown, type IndexPageSummary } from "./store.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 let cachedPgSchemaSql: string | null = null;
@@ -166,9 +167,10 @@ export class PostgresWikiStore {
     tenantId: string,
     aclRoles: Iterable<string>,
   ): Promise<void> {
+    const validatedRoles = validateAclRoles(aclRoles);
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
     await client.query("SELECT set_config('app.acl_roles', $1, true)", [
-      [...new Set(aclRoles)].sort().join(","),
+      [...new Set(validatedRoles)].sort().join(","),
     ]);
   }
 
@@ -184,8 +186,12 @@ export class PostgresWikiStore {
     const callerCtx = options.callerCtx ?? null;
     const allowHumanOverride = options.allowHumanOverride ?? false;
     const fm = page.frontmatter;
+    const validatedPageAclRoles = [...new Set(validateAclRoles(fm.acl_roles))].sort();
     if (callerCtx !== null) {
-      if (fm.tenant_id !== callerCtx.tenant_id || !callerCtx.canAccessRoles(new Set(fm.acl_roles))) {
+      if (
+        fm.tenant_id !== callerCtx.tenant_id ||
+        !callerCtx.canAccessRoles(new Set(validatedPageAclRoles))
+      ) {
         throw new TenantAccessDeniedError(
           `Caller lacks tenant/ACL permission to write wiki_page:${fm.slug}.`,
         );
@@ -353,6 +359,40 @@ export class PostgresWikiStore {
         status: String(r["status"]),
         score: Number(r["score"]),
       }));
+    });
+  }
+
+  public async renderIndexMd(
+    ctx: RequestContext,
+    subIndexThresholdOrOpts: number | { subIndexThreshold?: number } = 500,
+  ): Promise<string> {
+    const threshold =
+      typeof subIndexThresholdOrOpts === "number"
+        ? subIndexThresholdOrOpts
+        : (subIndexThresholdOrOpts.subIndexThreshold ?? 500);
+    const roles = [...ctx.acl_roles].sort();
+
+    return this.withTransaction(async (client) => {
+      await PostgresWikiStore.bindRls(client, ctx.tenant_id, ctx.acl_roles);
+      const res = await client.query(
+        `
+        SELECT slug, title, page_type, summary, aliases
+        FROM wiki_pages
+        WHERE tenant_id = $1
+          AND ('public' = ANY(acl_roles) OR 'admin' = ANY($2::TEXT[]) OR acl_roles && $2::TEXT[])
+        ORDER BY slug
+        LIMIT 5000
+        `,
+        [ctx.tenant_id, roles],
+      );
+      const summaries: IndexPageSummary[] = res.rows.map((r) => ({
+        slug: String(r["slug"]),
+        title: String(r["title"]),
+        type: String(r["page_type"]),
+        summary: String(r["summary"] ?? ""),
+        aliases: Array.isArray(r["aliases"]) ? (r["aliases"] as string[]) : [],
+      }));
+      return formatIndexMarkdown(ctx.tenant_id, summaries, threshold);
     });
   }
 }

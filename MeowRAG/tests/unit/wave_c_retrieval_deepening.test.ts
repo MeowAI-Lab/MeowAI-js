@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { RequestContext, runWithRequestContext } from "../../src/domain/context.js";
 import {
   QueryRequestSchema,
+  TaintLevel,
   createChunk,
   createDocument,
   createRetrievedEvidence,
@@ -75,6 +76,7 @@ describe("Wave C Retrieval Deepening (QueryPlanner, Filter AST, Ledger & chunk:/
         title: "Policy'; DROP TABLE chunks;-- Guide",
         section_path: "Intro",
         content: "content",
+        taint_level: TaintLevel.TRUSTED,
       }),
       score: 0.9,
       source_engine: "hybrid",

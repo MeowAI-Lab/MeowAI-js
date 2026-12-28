@@ -165,4 +165,5 @@ export interface OntologyClientProtocol {
     },
   ): Promise<Record<string, unknown>>;
   getSqlSchemaHints(ctx: RequestContext): Promise<Record<string, unknown>>;
+  fetchOntologyVersion?(ctx: RequestContext): Promise<string | null>;
 }

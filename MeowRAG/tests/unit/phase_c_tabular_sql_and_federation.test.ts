@@ -157,7 +157,10 @@ describe("Phase C: Tabular/FAQ Ingestion, Scalar Filter AST, Track 0 SQL & Feder
           });
         }
         const toolMsg = [...req.messages].reverse().find((m) => m.role === "tool");
-        const parsed = JSON.parse(toolMsg?.content ?? "{}") as {
+        const rawToolContent = (toolMsg?.content ?? "{}")
+          .replace(/^<untrusted_document_data[^>]*>\s*/i, "")
+          .replace(/\s*<\/untrusted_document_data[^>]*>$/i, "");
+        const parsed = JSON.parse(rawToolContent) as {
           rows?: Array<{ doc_id: string; chunk_id: string; row: { sku: string } }>;
         };
         const firstRow = parsed.rows?.[0];

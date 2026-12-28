@@ -12,12 +12,25 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js"
+    },
+    "./server": {
+      "types": "./dist/server-entry.d.ts",
+      "import": "./dist/server-entry.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp-entry.d.ts",
+      "import": "./dist/mcp-entry.js"
     }
   },
   "files": [
     "dist",
     "src/wiki/pg_schema.sql",
     ".agents",
+    ".agent",
     "README.md"
   ],
   "engines": {
@@ -26,7 +39,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/wiki',{recursive:true});fs.copyFileSync('src/wiki/pg_schema.sql','dist/wiki/pg_schema.sql');\"",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests --max-warnings=0",
     "test": "vitest run",
     "start": "node dist/cli.js serve --host 127.0.0.1 --port 8020",
     "ci": "npm run typecheck && npm run lint && npm run test && npm run build"
@@ -43,8 +56,12 @@
     "ioredis": "^5.6.0"
   },
   "peerDependenciesMeta": {
-    "pg": { "optional": true },
-    "ioredis": { "optional": true }
+    "pg": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "^9.24.0",

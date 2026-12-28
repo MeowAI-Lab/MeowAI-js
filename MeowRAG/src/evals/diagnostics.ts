@@ -28,6 +28,10 @@ export type FaultSeverity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
 
 const EXACT_CODE_RE = /\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b/;
 
+function finiteNumberOrNull(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
 export interface FaultSpec {
   readonly code: FaultCode;
   readonly title: string;
@@ -193,10 +197,10 @@ export function diagnoseLowRecallFunnel(trace: Record<string, unknown>): FunnelD
   }
 
   if (candidates.length === 0) {
-    const droppedFilter = Number(dropped["dropped_by_filter"] ?? 0);
+    const droppedFilter = finiteNumberOrNull(dropped["dropped_by_filter"]) ?? 0;
     return {
       step: "step1_coverage",
-      fault_code: droppedFilter === 0 ? "P04" : "P05",
+      fault_code: droppedFilter <= 0 ? "P04" : "P05",
       summary:
         droppedFilter > 0
           ? "前置元数据过滤或权限过滤剔除了全部候选文档。"
@@ -237,8 +241,13 @@ export function diagnoseLowRecallFunnel(trace: Record<string, unknown>): FunnelD
   // Step 2: Chunk Fracture
   const rerankedHitExpected = [...expectedDocs].some((d) => rerankedDocs.has(d));
   const chunkFractured = Boolean(trace["chunk_fractured"]);
-  const faith = trace["faithfulness"] !== undefined ? Number(trace["faithfulness"]) : 1.0;
-  if (chunkFractured || (expectedDocs.size > 0 && rerankedHitExpected && (Boolean(trace["refused"]) || faith < 0.7))) {
+  const faith = finiteNumberOrNull(trace["faithfulness"]);
+  if (
+    chunkFractured ||
+    (expectedDocs.size > 0 &&
+      rerankedHitExpected &&
+      (Boolean(trace["refused"]) || (faith !== null && faith < 0.7)))
+  ) {
     return {
       step: "step2_chunk_fracture",
       fault_code: "P02",
@@ -249,7 +258,7 @@ export function diagnoseLowRecallFunnel(trace: Record<string, unknown>): FunnelD
   }
 
   // Step 3: Lexical vs Semantic Ratio / Rerank Threshold
-  const droppedFloor = Number(dropped["dropped_below_floor"] ?? 0);
+  const droppedFloor = finiteNumberOrNull(dropped["dropped_below_floor"]) ?? 0;
   const rerankDegraded = reranked.some(
     (r) => Boolean(r) && typeof r === "object" && Boolean((r as Record<string, unknown>)["rerank_degraded"]),
   );
@@ -313,11 +322,13 @@ export function classifyFailureP01P12(trace: Record<string, unknown>): FaultDiag
     return build("P08");
   }
   const refusalReason = String(trace["refusal_reason"] ?? "");
+  const faithfulness = finiteNumberOrNull(trace["faithfulness"]);
+  const refused = Boolean(trace["refused"]);
   if (
     trace["citation_failed"] ||
     refusalReason === "CITATION_VERIFICATION_FAILED" ||
     refusalReason === "NLI_ENTAILMENT_FAILED" ||
-    (trace["faithfulness"] !== undefined && Number(trace["faithfulness"]) < 0.7)
+    (!refused && faithfulness !== null && faithfulness < 0.7)
   ) {
     signals.push(refusalReason || "low_faithfulness_or_citation_failed");
     return build("P01");
@@ -330,7 +341,7 @@ export function classifyFailureP01P12(trace: Record<string, unknown>): FaultDiag
     signals.push("router_misclassification");
     return build("P05");
   }
-  if (Number(trace["turns_used"] ?? 0) >= 5 || trace["context_compacted_heavily"]) {
+  if ((finiteNumberOrNull(trace["turns_used"]) ?? 0) >= 5 || trace["context_compacted_heavily"]) {
     signals.push("long_chain_drift");
     return build("P06");
   }

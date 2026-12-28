@@ -5,10 +5,12 @@
  */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Inbox, KeyRound } from "lucide-react";
+import { Clock, Inbox, KeyRound } from "lucide-react";
 import type { ApprovalTicketView, DualAuthorityReceipt } from "@/shared/crypto-types";
+import type { AsyncTaskRecord } from "@/shared/interaction-modes";
 import { SignInGate } from "@/components/auth/SignInGate";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
+import { AsyncTaskCard } from "@/components/interaction/AsyncTaskCard";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
 import { useTheme } from "@/components/ThemeProvider";
 
@@ -20,8 +22,10 @@ export default function ApprovalInboxPage() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const { theme, toggleTheme } = useTheme();
   const [tickets, setTickets] = useState<ApprovalTicketView[]>([]);
+  const [asyncTasks, setAsyncTasks] = useState<AsyncTaskRecord[]>([]);
   const [receipts, setReceipts] = useState<DualAuthorityReceipt[]>([]);
   const [killSwitchLevel, setKillSwitchLevel] = useState("normal");
+  const [inboxTab, setInboxTab] = useState<"all" | "approvals" | "tasks">("all");
 
   const loadAll = useCallback(async () => {
     const authRes = await fetch("/api/auth/persona");
@@ -42,7 +46,10 @@ export default function ApprovalInboxPage() {
       setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
       setAuthRequired(false);
     }
-    const aprRes = await fetch("/api/approvals");
+    const [aprRes, taskRes] = await Promise.all([
+      fetch("/api/approvals"),
+      fetch("/api/inbox/tasks"),
+    ]);
     if (aprRes.ok) {
       const d = (await aprRes.json()) as {
         tickets: ApprovalTicketView[];
@@ -52,6 +59,10 @@ export default function ApprovalInboxPage() {
       setTickets(d.tickets);
       setReceipts(d.auditReceipts);
       setKillSwitchLevel(d.ops.killSwitchLevel);
+    }
+    if (taskRes.ok) {
+      const td = (await taskRes.json()) as { tasks: AsyncTaskRecord[] };
+      setAsyncTasks(td.tasks);
     }
   }, []);
 
@@ -81,7 +92,10 @@ export default function ApprovalInboxPage() {
           setAuthRequired(false);
         }
       }
-      const aprRes = await fetch("/api/approvals");
+      const [aprRes, taskRes] = await Promise.all([
+        fetch("/api/approvals"),
+        fetch("/api/inbox/tasks"),
+      ]);
       if (!active) return;
       if (aprRes.ok) {
         const d = (await aprRes.json()) as {
@@ -94,6 +108,10 @@ export default function ApprovalInboxPage() {
           setReceipts(d.auditReceipts);
           setKillSwitchLevel(d.ops.killSwitchLevel);
         }
+      }
+      if (taskRes.ok) {
+        const td = (await taskRes.json()) as { tasks: AsyncTaskRecord[] };
+        if (active) setAsyncTasks(td.tasks);
       }
     };
     void run();
@@ -187,25 +205,78 @@ export default function ApprovalInboxPage() {
           <div>
             <h1 className="flex items-center gap-2 text-lg font-bold text-white">
               <Inbox className="h-5 w-5 text-amber-400" aria-hidden="true" />
-              <span>异步 HITL 审批收件箱与双权威回执账本</span>
+              <span>环境收件箱（Ambient Inbox）：异步任务卡片 + HITL 加密审批</span>
             </h1>
             <p className="mt-1 text-xs text-slate-400">
-              覆盖小时级长等待工单（SLA T+4h/12h/24h 超时 Fail-Closed）、SoD 防自批、HMAC-SHA256 挑战防篡改与 EMILIA 不确定态安全对账。
+              集中收口 &gt;15s 后台长耗时任务（返回 run_id 允许切走工作）与小时级 L2 审批待办（SoD 防自批、HMAC-SHA256 挑战防篡改、EMILIA 对账）。
             </p>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            {(
+              [
+                ["all", `全部 (${tickets.length + asyncTasks.length})`],
+                ["approvals", `L2 审批 (${tickets.length})`],
+                ["tasks", `后台任务 (${asyncTasks.length})`],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setInboxTab(k)}
+                className={`rounded-lg px-2.5 py-1 font-medium ${
+                  inboxTab === k
+                    ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40"
+                    : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
           </div>
         </div>
 
-        <section className="space-y-3">
-          {tickets.map((t) => (
-            <ApprovalCard
-              key={t.ticketId}
-              ticket={t}
-              csrfToken={csrfToken}
-              currentUserId={principal?.userId}
-              onResolved={() => void loadAll()}
-            />
-          ))}
-        </section>
+        {(inboxTab === "all" || inboxTab === "tasks") && (
+          <section className="space-y-2.5" data-testid="ambient-inbox-tasks-section">
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold text-sky-300">
+              <Clock className="h-4 w-4" aria-hidden="true" />
+              <span>&gt;15s 后台异步任务队列 ({asyncTasks.length})</span>
+            </h2>
+            {asyncTasks.length === 0 ? (
+              <p className="rounded-xl border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
+                当前无运行中或近期升格的后台长耗时任务。当 MeowFlow / MeowHarness 任务耗时超过 15 秒时会自动在此生成异步卡片。
+              </p>
+            ) : (
+              asyncTasks.map((task) => (
+                <AsyncTaskCard
+                  key={task.taskId}
+                  taskId={task.taskId}
+                  title={task.title}
+                  status={task.status}
+                  elapsedSeconds={task.elapsedSeconds}
+                  thresholdSeconds={task.thresholdSeconds}
+                  statusUrl={task.statusUrl}
+                  cancellable={task.cancellable}
+                  csrfToken={csrfToken}
+                  onCancelled={() => void loadAll()}
+                />
+              ))
+            )}
+          </section>
+        )}
+
+        {(inboxTab === "all" || inboxTab === "approvals") && (
+          <section className="space-y-3" data-testid="ambient-inbox-approvals-section">
+            {tickets.map((t) => (
+              <ApprovalCard
+                key={t.ticketId}
+                ticket={t}
+                csrfToken={csrfToken}
+                currentUserId={principal?.userId}
+                onResolved={() => void loadAll()}
+              />
+            ))}
+          </section>
+        )}
 
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
           <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-emerald-300">

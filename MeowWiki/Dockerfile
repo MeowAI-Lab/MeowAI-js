@@ -9,6 +9,7 @@ COPY MeowCore/src /workspace/MeowCore/src
 COPY MeowWiki/package.json MeowWiki/package-lock.json MeowWiki/tsconfig.json /workspace/MeowWiki/
 COPY MeowWiki/src /workspace/MeowWiki/src
 COPY MeowWiki/.agents /workspace/MeowWiki/.agents
+COPY MeowWiki/.agent /workspace/MeowWiki/.agent
 
 RUN cd /workspace/MeowCore \
     && npm ci --no-audit --no-fund \
@@ -35,6 +36,7 @@ COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/package.json /worksp
 COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/dist /workspace/MeowWiki/dist
 COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/node_modules /workspace/MeowWiki/node_modules
 COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/.agents /workspace/MeowWiki/.agents
+COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/.agent /workspace/MeowWiki/.agent
 COPY --from=builder --chown=10001:10001 /workspace/MeowWiki/src/wiki/pg_schema.sql /workspace/MeowWiki/src/wiki/pg_schema.sql
 
 USER 10001:10001

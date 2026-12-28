@@ -6,17 +6,25 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  type AsyncIpResolver,
   type HttpTransportHandler,
   ModelAdapterError,
-  OpenAICompatibleChatAdapter,
-  OpenAICompatibleConfig,
+  type ModelAdapterProtocol,
+  type OpenAICompatibleConfig,
+  type PinnedFetchImpl,
+  type PinnedHttpResponse,
   Rational,
   type ReleaseBundle,
+  type ResponseFormatSpec,
   StandardKillSwitchController,
   StandardKillSwitchLevel,
+  type TypedSchemaContract,
+  VendorAdapterConfig,
   canonicalizeJcs,
+  createModelAdapter,
   createReleaseBundle,
-  resolveLlmProviderMode,
+  logsumexpPair,
+  resolveVendorAdapterProvider,
 } from "@meowai/core";
 
 import {
@@ -38,6 +46,7 @@ import {
   type RiskTier,
   type RouteDecision,
   RouteTarget,
+  ServiceTier,
   StopReason,
   createNormalizedUsage,
   createRawModelResponse,
@@ -53,27 +62,91 @@ import {
 } from "../engines/batch/batch-engine.js";
 import { buildOfflineBatchProvidersFromEnv } from "../engines/batch/http-providers.js";
 import {
+  type OffloadTaskSpec,
+  type SyncAsyncOffloadResult,
+  SyncAsyncOffloadRouter,
+} from "../engines/batch/offload.js";
+import {
   type CompiledPolicyBundle,
   type ComplianceEvaluationResult,
   OfflinePolicyCompiler,
   ZeroLlmComplianceEngine,
 } from "../engines/extraction/compliance-rules.js";
 import {
+  type CrossVerificationResult,
+  type ExtractionModelSpec,
+  ZeroToleranceCrossVerifier,
+} from "../engines/extraction/cross-verify.js";
+import {
   DeterministicInvoiceTableParser,
-  stripEgressFileMetadata,
+  type PageProbeTuple,
 } from "../engines/extraction/document-and-vision.js";
 import {
+  type DualTrackReport,
+  DualTrackSeriousReportEngine,
+  type FormulaAssertion,
+  type LockedMetric,
+  type NarrativeGeneratorFn,
+} from "../engines/extraction/serious-report.js";
+import {
+  type BatchBudgetPreflight,
   FiveWindowFractionBudget,
   ResilientSystem1Gateway,
 } from "../engines/gateway/budget-and-resilience.js";
+import {
+  type LockedPromptPrefix,
+  PromptPrefixAssembler,
+} from "../engines/gateway/caching.js";
+import {
+  type PreparedDocumentIngress,
+  SafeIngressGate,
+} from "../engines/ingress/document-gate.js";
+import { GracefulDegradationController } from "../engines/ops/degradation-and-guard.js";
+import {
+  type CascadeOutcome,
+  type CascadeTierSpec,
+  type NaturalLanguageCompilerFn,
+  type PolicyCompilationOutcome,
+  type ShapeSanityGroundingGate,
+  ThinkingBudgetCascadeEngine,
+} from "../engines/policy/index.js";
 import {
   Fts5StrongSignalIndex,
   type RuleRouteSpec,
   SevenStagePreRouter,
 } from "../engines/routing/router-and-pipelines.js";
-import { CalibratedCheapJudge } from "../engines/sidecar/cheap-judge.js";
+import {
+  CalibratedCheapJudge,
+  JudgeCalibrationGate,
+  type JudgeCalibrationReport,
+} from "../engines/sidecar/cheap-judge.js";
 import { BlindToolOutputGatekeeper } from "../engines/sidecar/gatekeeper.js";
-import { System1DecisionClient } from "../engines/structured/system1-primitives.js";
+import {
+  type BinaryEvalSample,
+  type BusinessCostMatrix,
+  BusinessEconomicsEvaluator,
+  type ClassificationEconomicsReport,
+  type ThresholdOptimizationResult,
+} from "../evals/business-metrics.js";
+import {
+  type DirtySuiteVerificationReport,
+  type HardNegativeEvalReport,
+  HardNegativeLibrary,
+  verifyDirtySuiteAgainstGate,
+} from "../evals/dirty-and-hard-negatives.js";
+import {
+  type StructuredCallResult,
+  StructuredOutputPipeline,
+  toolFreeSettings,
+} from "../engines/structured/schema-and-repair.js";
+import {
+  type DistillationPolicyVerdict,
+  type DistillationServingSpec,
+  SpotCapacityAdvisor,
+  type SpotCapacityPlan,
+  System1DecisionClient,
+  validateDistillationServingSpec,
+} from "../engines/system1/index.js";
 import { MeowGateTelemetry } from "../observability/telemetry.js";
 import {
   type RecordedGatewayCall,
@@ -89,12 +162,15 @@ export class ThreeTierKillSwitch {
   public readonly controller = new StandardKillSwitchController();
   public global_kill = false;
   public shed_lanes = new Set<string>();
+  public shed_tools = new Set<string>();
   public force_human_fallback = false;
 
   public get level(): string {
     if (this.global_kill) return StandardKillSwitchLevel.GLOBAL_KILL;
     if (this.force_human_fallback) return StandardKillSwitchLevel.DEGRADED_READ_ONLY;
-    if (this.shed_lanes.size > 0) return StandardKillSwitchLevel.TOOL_SHEDDING;
+    if (this.shed_lanes.size > 0 || this.shed_tools.size > 0) {
+      return StandardKillSwitchLevel.TOOL_SHEDDING;
+    }
     return StandardKillSwitchLevel.NORMAL;
   }
 
@@ -104,6 +180,7 @@ export class ThreeTierKillSwitch {
     reason?: string;
     updatedBy?: string;
     shedLanes?: readonly string[] | null;
+    shedTools?: readonly string[] | null;
   }): StandardKillSwitchLevel {
     const state = this.controller.update({
       level: params.level,
@@ -115,18 +192,26 @@ export class ThreeTierKillSwitch {
     if (resolved === StandardKillSwitchLevel.NORMAL) {
       this.global_kill = false;
       this.shed_lanes.clear();
+      this.shed_tools.clear();
       this.force_human_fallback = false;
     } else if (resolved === StandardKillSwitchLevel.GLOBAL_KILL) {
       this.global_kill = true;
     } else if (resolved === StandardKillSwitchLevel.TOOL_SHEDDING) {
       this.global_kill = false;
       this.force_human_fallback = false;
-      this.shed_lanes = new Set(
-        params.shedLanes && params.shedLanes.length > 0 ? params.shedLanes : ["batch", "extraction"],
-      );
+      const incomingTools = params.shedTools?.filter((t) => Boolean(t?.trim())) ?? [];
+      this.shed_tools = new Set(incomingTools);
+      if (params.shedLanes && params.shedLanes.length > 0) {
+        this.shed_lanes = new Set(params.shedLanes);
+      } else if (this.shed_tools.size === 0) {
+        this.shed_lanes = new Set(["batch", "extraction"]);
+      } else {
+        this.shed_lanes.clear();
+      }
     } else if (resolved === StandardKillSwitchLevel.DEGRADED_READ_ONLY) {
       this.global_kill = false;
       this.shed_lanes.clear();
+      this.shed_tools.clear();
       this.force_human_fallback = true;
     }
     return resolved;
@@ -201,6 +286,9 @@ export class MeowGateSidecar {
   public readonly env: DeterministicEnv;
   public readonly telemetry: MeowGateTelemetry;
   public readonly kill_switch: ThreeTierKillSwitch;
+  public readonly degradation_controller: GracefulDegradationController;
+  public readonly ingress: SafeIngressGate;
+  public readonly enforce_strict_ingress_guard: boolean;
   public readonly gateway: ResilientSystem1Gateway;
   public readonly decision_client: System1DecisionClient;
   public readonly router: SevenStagePreRouter;
@@ -210,6 +298,7 @@ export class MeowGateSidecar {
   public readonly compliance_engine: ZeroLlmComplianceEngine;
   public readonly default_policy: CompiledPolicyBundle;
   public readonly batch_engine: DualTrackBatchEngine;
+  public offload_router: SyncAsyncOffloadRouter;
 
   public constructor(
     options: {
@@ -218,15 +307,23 @@ export class MeowGateSidecar {
       judge?: CalibratedCheapJudge | null;
       batchEngine?: DualTrackBatchEngine | null;
       gateway?: ResilientSystem1Gateway | null;
+      ingress?: SafeIngressGate | null;
       telemetry?: MeowGateTelemetry | null;
       killSwitch?: ThreeTierKillSwitch | null;
+      degradationController?: GracefulDegradationController | null;
       defaultPolicy?: CompiledPolicyBundle | null;
+      enforceStrictIngressGuard?: boolean;
       env?: DeterministicEnv | null;
     } = {},
   ) {
     this.env = options.env ?? DeterministicEnv.live();
     this.telemetry = options.telemetry ?? new MeowGateTelemetry({ env: this.env });
     this.kill_switch = options.killSwitch ?? new ThreeTierKillSwitch();
+    this.degradation_controller =
+      options.degradationController ??
+      new GracefulDegradationController({ clock: this.env.clock });
+    this.ingress = options.ingress ?? new SafeIngressGate();
+    this.enforce_strict_ingress_guard = options.enforceStrictIngressGuard ?? false;
     this.gateway =
       options.gateway ?? new ResilientSystem1Gateway({ transport: new ScriptedGateway() });
 
@@ -296,15 +393,83 @@ export class MeowGateSidecar {
         ]),
       });
     }
+    this.offload_router = new SyncAsyncOffloadRouter(
+      path.join(os.tmpdir(), "meowgate_offload_spools"),
+    );
+  }
+
+  public prepareDocumentIngress(options: {
+    rawBytes: Buffer | Uint8Array;
+    mimeType?: string;
+    filename?: string;
+    pageProbes?: readonly PageProbeTuple[] | null;
+  }): PreparedDocumentIngress {
+    this.kill_switch.assertAllowed("extract");
+    return this.ingress.prepareDocumentForExtraction(options.rawBytes, {
+      mimeType: options.mimeType,
+      filename: options.filename,
+      pageProbes: options.pageProbes ?? null,
+    });
+  }
+
+  public async fetchUrlSafely(options: {
+    url: string;
+    allowedDomains?: Iterable<string> | null;
+    resolverOverride?: Record<string, string[]>;
+    resolver?: AsyncIpResolver | null;
+    allowHttpPlain?: boolean;
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+    headers?: Record<string, string>;
+    fetchImpl?: PinnedFetchImpl | null;
+  }): Promise<PinnedHttpResponse> {
+    this.kill_switch.assertAllowed("extract");
+    return this.ingress.fetchUrlSafely(options.url, {
+      headers: options.headers,
+      allowedDomains: options.allowedDomains ?? null,
+      resolverOverride: options.resolverOverride,
+      resolver: options.resolver ?? null,
+      allowHttpPlain: options.allowHttpPlain,
+      timeoutMs: options.timeoutMs,
+      maxResponseBytes: options.maxResponseBytes,
+      fetchImpl: options.fetchImpl ?? null,
+    });
+  }
+
+  public unpackBatchZip(options: {
+    rawZip: Buffer | Uint8Array;
+    maxMembers?: number;
+    maxTotalUncompressedBytes?: number;
+    maxSingleFileBytes?: number;
+    maxCompressionRatio?: number;
+    allowNestedZip?: boolean;
+  }): Record<string, Buffer> {
+    this.kill_switch.assertAllowed("batch");
+    return this.ingress.unpackZipSafely(options.rawZip, {
+      maxMembers: options.maxMembers,
+      maxTotalUncompressedBytes: options.maxTotalUncompressedBytes,
+      maxSingleFileBytes: options.maxSingleFileBytes,
+      maxCompressionRatio: options.maxCompressionRatio,
+      allowNestedZip: options.allowNestedZip,
+    });
   }
 
   public async preRoute(options: {
     text: string;
     principal: Principal;
     mimeType?: string;
+    rawBytes?: Buffer | Uint8Array | null;
     traceparent?: string | null;
   }): Promise<[RouteDecision, string]> {
     this.kill_switch.assertAllowed("route");
+    let cleanedText = this.ingress.sanitizeText(options.text);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleanedText, { failMode: FailMode.CLOSED });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+      cleanedText = gv.redacted_text ?? cleanedText;
+    }
     if (this.kill_switch.force_human_fallback) {
       const dec: RouteDecision = Object.freeze({
         target: RouteTarget.HUMAN_REVIEW,
@@ -328,18 +493,31 @@ export class MeowGateSidecar {
       return [dec, childTp];
     }
 
+    const t0 = performance.now();
     const dec = await this.router.route({
-      text: options.text,
+      text: cleanedText,
       principal: options.principal,
       mimeType: options.mimeType ?? "text/plain",
+      rawBytes: options.rawBytes ?? null,
       traceparent: options.traceparent ?? null,
     });
-    const [, childTp] = this.telemetry.recordSpan({
+    const elapsedMs = Math.max(0.01, performance.now() - t0);
+    const [, childTp] = this.telemetry.recordDecisionSpan({
       operationName: "meowgate.pre_route",
+      label: dec.category || dec.target,
+      confidence: dec.calibrated_confidence,
+      abstained: dec.target === RouteTarget.HUMAN_REVIEW,
+      escalated:
+        dec.escalation !== null ||
+        dec.target === RouteTarget.MEOWHARNESS ||
+        dec.target === RouteTarget.HUMAN_REVIEW,
+      jsonValid: true,
+      degradationLevel: this.degradation_controller.effective_level,
+      durationMs: elapsedMs,
       incomingTraceparent: options.traceparent ?? null,
       tenantId: options.principal.tenant_id,
       modelLabel: dec.model_tier || "deterministic",
-      promptTextForHash: options.text,
+      promptTextForHash: cleanedText,
       extraAttributes: {
         "meowgate.route.target": dec.target,
         "meowgate.route.stage": dec.stage_resolved,
@@ -353,19 +531,33 @@ export class MeowGateSidecar {
     principal: Principal;
     mimeType?: string;
     rawBytes?: Buffer | null;
+    filename?: string;
+    pageProbes?: readonly PageProbeTuple[] | null;
     policy?: CompiledPolicyBundle | null;
     traceparent?: string | null;
   }): Promise<[Record<string, unknown>, string]> {
     this.kill_switch.assertAllowed("extract");
+    const cleanedDocText = this.ingress.sanitizeText(options.documentText);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleanedDocText, { failMode: FailMode.CLOSED });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+    }
     let strippedCount = 0;
     let cleanedBytes: Buffer | null = null;
+    let prepared: PreparedDocumentIngress | null = null;
     if (options.rawBytes !== undefined && options.rawBytes !== null) {
-      [cleanedBytes, strippedCount] = stripEgressFileMetadata({
+      prepared = this.ingress.prepareDocumentForExtraction(options.rawBytes, {
         mimeType: options.mimeType ?? "text/plain",
-        raw: options.rawBytes,
+        filename: options.filename,
+        pageProbes: options.pageProbes ?? null,
+        strictJpeg: false,
       });
+      cleanedBytes = prepared.cleaned_bytes;
+      strippedCount = prepared.metadata_segments_stripped;
     }
-    const [rec, mathErrors] = this.invoice_parser.parseText(options.documentText);
+    const [rec, mathErrors] = this.invoice_parser.parseText(cleanedDocText);
     const bundle = options.policy ?? this.default_policy;
     const comp: ComplianceEvaluationResult = this.compliance_engine.evaluate({
       record: rec as unknown as Record<string, unknown>,
@@ -384,12 +576,20 @@ export class MeowGateSidecar {
     if (cleanedBytes !== null) {
       out["cleaned_egress_bytes"] = cleanedBytes;
     }
+    if (prepared !== null) {
+      out["effective_mime"] = prepared.effective_mime;
+      out["page_routes"] = prepared.page_routes.map((pr) => ({
+        page_index: pr.page_index,
+        tier: pr.tier,
+        reason: pr.reason,
+      }));
+    }
     const [, childTp] = this.telemetry.recordSpan({
       operationName: "meowgate.extract_compliance",
       incomingTraceparent: options.traceparent ?? null,
       tenantId: options.principal.tenant_id,
       modelLabel: "deterministic",
-      promptTextForHash: options.documentText,
+      promptTextForHash: cleanedDocText,
       extraAttributes: { "meowgate.compliance.verdict": finalVerdict },
     });
     return [out, childTp];
@@ -488,19 +688,51 @@ export class MeowGateSidecar {
     return [verdict, childTp];
   }
 
-  public releaseBundle(): ReleaseBundle {
+  public releaseBundle(
+    options: {
+      policySha256?: string;
+      modelSnapshots?: Record<string, string>;
+      promptPrefixSha256?: string;
+      calibrationTemperature?: number;
+      decisionThresholds?: Record<string, number>;
+      evalGateDigest?: string;
+    } = {},
+  ): ReleaseBundle {
+    const effTemp =
+      options.calibrationTemperature !== undefined
+        ? options.calibrationTemperature
+        : this.decision_client.scaler.temperature;
+    const effThresholds = options.decisionThresholds ?? {
+      high_conf: this.router.high_conf_threshold,
+      low_conf: this.router.low_conf_threshold,
+      conflict_margin: this.router.conflict_margin_threshold,
+    };
     return createReleaseBundle({
       service: "MeowGate",
       codeVersion: MEOWGATE_VERSION,
-      modelSnapshots: {
+      modelSnapshots: options.modelSnapshots ?? {
         decision_model: this.decision_client.model,
         judge_model: this.judge.judge_model,
       },
-      policySha256: sha256Hex({
-        policy_id: this.default_policy.policy_id,
-        version: this.default_policy.version,
-        rules: this.default_policy.rules,
-      }).slice(0, 16),
+      promptSha256: sha256Hex({
+        service: "MeowGate",
+        decision_model: this.decision_client.model,
+        judge_model: this.judge.judge_model,
+        prompt_prefix_sha256: options.promptPrefixSha256 ?? "",
+        calibration_temperature: Number(effTemp.toFixed(6)),
+        decision_thresholds: effThresholds,
+      }),
+      skillsSha256: sha256Hex("meowgate-system1-primitives-v1"),
+      hooksSha256: sha256Hex("meowgate-blind-gatekeeper-v1"),
+      policySha256:
+        options.policySha256 ||
+        sha256Hex({
+          policy_id: this.default_policy.policy_id,
+          version: this.default_policy.version,
+          rules: this.default_policy.rules,
+          degradation: this.degradation_controller.effective_level,
+          eval_gate_digest: options.evalGateDigest ?? "",
+        }),
       schemaVersion: "v1",
     });
   }
@@ -517,10 +749,20 @@ export class MeowGateSidecar {
     traceparent?: string | null;
   }): Promise<[DecisionVerdict, string]> {
     this.kill_switch.assertAllowed("decide");
+    let cleanedStateText = this.ingress.sanitizeText(options.stateText);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleanedStateText, {
+        failMode: FailMode.CLOSED,
+      });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+      cleanedStateText = gv.redacted_text ?? cleanedStateText;
+    }
     let verdict: DecisionVerdict;
     if (options.predicate && options.predicate.trim()) {
       verdict = await this.decision_client.decideNoul({
-        stateText: options.stateText,
+        stateText: cleanedStateText,
         predicate: options.predicate,
         threshold: options.minConfidence ?? 0.7,
         tenantId: options.principal.tenant_id,
@@ -528,7 +770,7 @@ export class MeowGateSidecar {
     } else {
       const opts = options.options && options.options.length > 0 ? options.options : ["yes", "no"];
       verdict = await this.decision_client.decideChoiceViaLogprobs({
-        stateText: options.stateText,
+        stateText: cleanedStateText,
         options: opts,
         systemRubric: options.systemRubric,
         abstainLabel: options.abstainLabel,
@@ -549,6 +791,282 @@ export class MeowGateSidecar {
       },
     });
     return [verdict, childTp];
+  }
+
+  public async decideScore(options: {
+    stateText: string;
+    principal: Principal;
+    scale?: readonly number[];
+    systemRubric?: string;
+    traceparent?: string | null;
+  }): Promise<[DecisionVerdict, string]> {
+    this.kill_switch.assertAllowed("decide");
+    let cleanedStateText = this.ingress.sanitizeText(options.stateText);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleanedStateText, {
+        failMode: FailMode.CLOSED,
+      });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+      cleanedStateText = gv.redacted_text ?? cleanedStateText;
+    }
+    const verdict = await this.decision_client.decideScore({
+      stateText: cleanedStateText,
+      scale: options.scale,
+      systemRubric: options.systemRubric,
+      tenantId: options.principal.tenant_id,
+    });
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.decide_score",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: verdict.model_used || this.decision_client.model,
+      promptTextForHash: options.stateText,
+      extraAttributes: {
+        "meowgate.decision.label": verdict.label,
+        "meowgate.decision.expected_score": verdict.expected_score ?? null,
+      },
+    });
+    return [verdict, childTp];
+  }
+
+  public recordRouteFeedback(
+    caseId: string,
+    options: { goldLabel: string; shouldHaveEscalated?: boolean | null },
+  ): Record<string, unknown> {
+    const item = this.router.recordHumanOutcome(caseId, options);
+    return {
+      case_id: item.case_id,
+      gold_label: item.gold_label,
+      resolved: item.resolved,
+      false_non_escalations: this.router.metrics.false_non_escalations,
+      false_escalations: this.router.metrics.false_escalations,
+    };
+  }
+
+  public async extractStructured<T extends Record<string, unknown>>(options: {
+    text: string;
+    contract: TypedSchemaContract<T>;
+    principal: Principal;
+    systemPrompt?: string;
+    provider?: ProviderName;
+    model?: string;
+    textVerbosity?: "low" | "medium" | "high" | null;
+    enforceEvidenceFirst?: boolean;
+    traceparent?: string | null;
+  }): Promise<readonly [StructuredCallResult<T>, string]> {
+    this.kill_switch.assertAllowed("extract");
+    let cleaned = this.ingress.sanitizeText(options.text);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleaned, { failMode: FailMode.CLOSED });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+      cleaned = gv.redacted_text ?? cleaned;
+    }
+    const pipe = new StructuredOutputPipeline(this.gateway, { maxRepairRetries: 2 });
+    const result = await pipe.extractTyped({
+      provider: options.provider ?? ProviderName.OPENAI,
+      model: options.model ?? "fast-mini",
+      systemPrompt:
+        options.systemPrompt ??
+        "Extract strictly matching the JSON Schema. Use null when evidence is absent.",
+      userPrompt: cleaned,
+      contract: options.contract,
+      textVerbosity: options.textVerbosity ?? "low",
+      enforceEvidenceFirst: options.enforceEvidenceFirst ?? false,
+      tenantId: options.principal.tenant_id,
+    });
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.extract_structured",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: options.model ?? "fast-mini",
+      promptTextForHash: cleaned,
+      extraAttributes: { "meowgate.extract.repairs": result.repairs_used },
+    });
+    return [result, childTp] as const;
+  }
+
+  public async crossVerifyExtraction<T extends Record<string, unknown>>(options: {
+    documentText: string;
+    contract: TypedSchemaContract<T>;
+    modelA: ExtractionModelSpec;
+    modelB: ExtractionModelSpec;
+    principal: Principal;
+    arithmeticVerifier?: ((rec: Record<string, unknown>) => readonly string[]) | null;
+    docType?: string | null;
+    traceparent?: string | null;
+  }): Promise<readonly [CrossVerificationResult, string]> {
+    this.kill_switch.assertAllowed("extract");
+    const cleaned = this.ingress.sanitizeText(options.documentText);
+    const pipe = new StructuredOutputPipeline(this.gateway, { maxRepairRetries: 2 });
+    const verifier = new ZeroToleranceCrossVerifier({
+      pipelineA: pipe,
+      modelA: options.modelA,
+      modelB: options.modelB,
+    });
+    const outcome = await verifier.verifyAndExtract({
+      documentText: cleaned,
+      contract: options.contract,
+      docType: options.docType ?? null,
+      arithmeticVerifier: options.arithmeticVerifier ?? null,
+    });
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.cross_verify_extraction",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: options.modelA.model,
+      promptTextForHash: cleaned,
+      extraAttributes: {
+        "meowgate.cross_verify.status": outcome.status,
+        "meowgate.cross_verify.diffs": outcome.diffs.length,
+      },
+    });
+    return [outcome, childTp] as const;
+  }
+
+  public async generateDualTrackReport(options: {
+    reportId: string;
+    metrics: readonly LockedMetric[];
+    sourceChunks: Readonly<Record<string, string>>;
+    narrativeGenerator: NarrativeGeneratorFn;
+    principal: Principal;
+    formulaAssertions?: readonly FormulaAssertion[];
+    traceparent?: string | null;
+  }): Promise<readonly [DualTrackReport, string]> {
+    this.kill_switch.assertAllowed("extract");
+    const engine = new DualTrackSeriousReportEngine();
+    const report = await engine.generateReport({
+      reportId: options.reportId,
+      metrics: options.metrics,
+      sourceChunks: options.sourceChunks,
+      narrativeGenerator: options.narrativeGenerator,
+      formulaAssertions: options.formulaAssertions,
+    });
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.dual_track_report",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: report.llm_calls_used === 0 ? "deterministic" : "fast-mini",
+      extraAttributes: { "meowgate.report.status": report.status },
+    });
+    return [report, childTp] as const;
+  }
+
+  public async compilePolicyFromText(options: {
+    policyId: string;
+    version: string;
+    policyText: string;
+    nlCompilerFn?: NaturalLanguageCompilerFn | null;
+    strictRejectUncompilable?: boolean;
+  }): Promise<PolicyCompilationOutcome> {
+    const compiler = new OfflinePolicyCompiler();
+    return compiler.compileFromNaturalLanguage({
+      policyId: options.policyId,
+      version: options.version,
+      policyText: options.policyText,
+      nlCompilerFn: options.nlCompilerFn,
+      strictRejectUncompilable: options.strictRejectUncompilable,
+    });
+  }
+
+  public evaluateComplianceThreeStage(options: {
+    record: Record<string, unknown>;
+    principal: Principal;
+    bundle?: CompiledPolicyBundle | null;
+    gate?: ShapeSanityGroundingGate | null;
+    pageTexts?: Readonly<Record<number, string>> | null;
+    judgedOverrides?: Readonly<Record<string, boolean>> | null;
+    traceparent?: string | null;
+  }): readonly [Record<string, unknown>, string] {
+    this.kill_switch.assertAllowed("extract");
+    const activeBundle = options.bundle ?? this.default_policy;
+    const gateReport = options.gate
+      ? options.gate.evaluate(options.record, { pageTexts: options.pageTexts })
+      : null;
+    const comp = this.compliance_engine.evaluate({
+      bundle: activeBundle,
+      record: options.record,
+      judgedOverrides: options.judgedOverrides,
+    });
+    const verdict = gateReport && !gateReport.passed ? "needs_review" : comp.verdict;
+    const out: Record<string, unknown> = {
+      verdict,
+      gate_report: gateReport
+        ? {
+            passed: gateReport.passed,
+            failed_stage: gateReport.failed_stage,
+            shape_errors: [...gateReport.shape_errors],
+            sanity_errors: [...gateReport.sanity_errors],
+            grounding_errors: [...gateReport.grounding_errors],
+          }
+        : null,
+      compliance: comp,
+      llm_calls_used: 0,
+    };
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.compliance_three_stage",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: "deterministic",
+      extraAttributes: { "meowgate.compliance.verdict": verdict },
+    });
+    return [out, childTp] as const;
+  }
+
+  public async runThinkingCascade<T extends Record<string, unknown>>(options: {
+    systemPrompt: string;
+    userPrompt: string;
+    contract: TypedSchemaContract<T>;
+    principal: Principal;
+    fastTier?: CascadeTierSpec;
+    strongTier?: CascadeTierSpec;
+    gate?: ShapeSanityGroundingGate | null;
+    policyBundle?: CompiledPolicyBundle | null;
+    pageTexts?: Readonly<Record<number, string>> | null;
+    judgedOverrides?: Readonly<Record<string, boolean>> | null;
+    traceparent?: string | null;
+  }): Promise<readonly [CascadeOutcome<T>, string]> {
+    this.kill_switch.assertAllowed("extract");
+    let cleaned = this.ingress.sanitizeText(options.userPrompt);
+    if (this.enforce_strict_ingress_guard) {
+      const gv = this.gatekeeper.inspectTextIngress(cleaned, { failMode: FailMode.CLOSED });
+      if (gv.action !== "allow") {
+        throw new PolicyDeniedError(gv.reason, { ruleId: gv.rule_id });
+      }
+      cleaned = gv.redacted_text ?? cleaned;
+    }
+    const pipe = new StructuredOutputPipeline(this.gateway, { maxRepairRetries: 1 });
+    const engine = new ThinkingBudgetCascadeEngine({
+      pipeline: pipe,
+      fastTier: options.fastTier,
+      strongTier: options.strongTier,
+      complianceEngine: this.compliance_engine,
+    });
+    const outcome = await engine.run({
+      systemPrompt: options.systemPrompt,
+      userPrompt: cleaned,
+      contract: options.contract,
+      gate: options.gate,
+      policyBundle: options.policyBundle,
+      pageTexts: options.pageTexts,
+      judgedOverrides: options.judgedOverrides,
+      tenantId: options.principal.tenant_id,
+    });
+    const [, childTp] = this.telemetry.recordSpan({
+      operationName: "meowgate.thinking_cascade",
+      incomingTraceparent: options.traceparent ?? null,
+      tenantId: options.principal.tenant_id,
+      modelLabel: outcome.tier_used,
+      promptTextForHash: cleaned,
+      extraAttributes: {
+        "meowgate.cascade.status": outcome.status,
+        "meowgate.cascade.llm_calls": outcome.llm_calls_used,
+      },
+    });
+    return [outcome, childTp] as const;
   }
 
   public async runPipeline(options: {
@@ -665,12 +1183,94 @@ export class MeowGateSidecar {
     runId: string;
     items: readonly BatchItemRequest[];
     workerFn: (item: BatchItemRequest) => Promise<Record<string, unknown>>;
+    tenantId?: string;
+    principal?: Principal;
+    schemaVersion?: string;
+    promptVersion?: string;
+    model?: string;
+    skipDlqOnResume?: boolean;
   }): Promise<OnlineBatchReport> {
     this.kill_switch.assertAllowed("batch");
+    const tenantId = options.principal?.tenant_id ?? options.tenantId ?? "tenant_default";
     return this.batch_engine.runOnlineBatch({
       runId: options.runId,
+      tenantId,
       items: options.items,
       workerFn: options.workerFn,
+      schemaVersion: options.schemaVersion,
+      promptVersion: options.promptVersion,
+      model: options.model,
+      skipDlqOnResume: options.skipDlqOnResume,
+    });
+  }
+
+  public async runChunkedMicroBatch(options: {
+    runId: string;
+    items: readonly BatchItemRequest[];
+    fields: readonly string[];
+    batchCallFn: (
+      toonText: string,
+      items: readonly BatchItemRequest[],
+    ) => Promise<Array<Record<string, unknown>>>;
+    tenantId?: string;
+    principal?: Principal;
+    chunkSize?: number;
+    schemaVersion?: string;
+    promptVersion?: string;
+    model?: string;
+  }): Promise<OnlineBatchReport> {
+    this.kill_switch.assertAllowed("batch");
+    const tenantId = options.principal?.tenant_id ?? options.tenantId ?? "tenant_default";
+    return this.batch_engine.runChunkedMicroBatch({
+      ...options,
+      tenantId,
+    });
+  }
+
+  public async replayBatchDlq(options: {
+    runId: string;
+    workerFn: (item: BatchItemRequest) => Promise<Record<string, unknown>>;
+    tenantId?: string;
+    principal?: Principal;
+  }): Promise<OnlineBatchReport> {
+    this.kill_switch.assertAllowed("batch");
+    const tenantId = options.principal?.tenant_id ?? options.tenantId ?? "tenant_default";
+    return this.batch_engine.replayDlq({
+      runId: options.runId,
+      workerFn: options.workerFn,
+      tenantId,
+    });
+  }
+
+  public async executeWithAsyncOffload<TPrimary>(options: {
+    primaryFn: () => Promise<TPrimary>;
+    sideTasks?: readonly OffloadTaskSpec[];
+    sideTasksFromResult?: ((result: TPrimary) => readonly OffloadTaskSpec[]) | null;
+  }): Promise<SyncAsyncOffloadResult<TPrimary>> {
+    return this.offload_router.executeWithOffload(options);
+  }
+
+  public async flushOffloadLane(options: {
+    lane: string;
+    provider: ProviderName;
+    model: string;
+    systemPrompt: string;
+    principal: Principal;
+    batchId?: string | null;
+    jsonSchema?: Record<string, unknown> | null;
+    minItems?: number;
+  }): Promise<BatchJobRecord | null> {
+    this.kill_switch.assertAllowed("batch");
+    return this.offload_router.flushLaneToOfflineBatch({
+      lane: options.lane,
+      batchEngine: this.batch_engine,
+      provider: options.provider,
+      model: options.model,
+      systemPrompt: options.systemPrompt,
+      batchId: options.batchId,
+      jsonSchema: options.jsonSchema,
+      tenantId: options.principal.tenant_id,
+      minItems: options.minItems,
     });
   }
 
@@ -680,6 +1280,7 @@ export class MeowGateSidecar {
     model: string;
     items: readonly BatchItemRequest[];
     systemPrompt: string;
+    jsonSchema?: Record<string, unknown> | null;
     tenantId?: string;
   }): Promise<BatchJobRecord> {
     this.kill_switch.assertAllowed("batch");
@@ -689,6 +1290,7 @@ export class MeowGateSidecar {
       model: options.model,
       items: options.items,
       systemPrompt: options.systemPrompt,
+      jsonSchema: options.jsonSchema,
       tenantId: options.tenantId,
     });
   }
@@ -744,7 +1346,20 @@ export class MeowGateSidecar {
     perItemDynamicTokens: number;
     perItemOutputTokens: number;
     slaHours?: number;
+    modelId?: string | null;
+    allowFlex?: boolean;
   }): BatchCostRecommendation {
+    if (options.modelId) {
+      return BatchVsCachedCostAdvisor.recommendForModel({
+        modelId: options.modelId,
+        itemCount: options.itemCount,
+        sharedPrefixTokens: options.sharedPrefixTokens,
+        perItemDynamicTokens: options.perItemDynamicTokens,
+        perItemOutputTokens: options.perItemOutputTokens,
+        allowFlex: options.allowFlex,
+        slaHours: options.slaHours ?? 24.0,
+      });
+    }
     return BatchVsCachedCostAdvisor.recommend({
       itemCount: options.itemCount,
       sharedPrefixTokens: options.sharedPrefixTokens,
@@ -753,13 +1368,121 @@ export class MeowGateSidecar {
       inputPer1mUsd: Rational.of(3, 1),
       cacheReadPer1mUsd: Rational.of(3, 10),
       outputPer1mUsd: Rational.of(15, 1),
+      allowFlex: options.allowFlex,
       slaHours: options.slaHours ?? 24.0,
     });
+  }
+
+  public static buildLockedPromptPrefix(options: {
+    instructions: string;
+    schemaDefinitions?: string;
+    sharedHandbook?: string;
+    fixedFewShot?: string;
+    strictRejectDynamic?: boolean;
+  }): LockedPromptPrefix {
+    return PromptPrefixAssembler.assemble(options);
+  }
+
+  public preflightBatchBudget(options: {
+    modelId: string;
+    itemCount: number;
+    principal: Principal;
+    batchId?: string;
+    estimatedInputTokensPerItem?: number;
+    estimatedMaxOutputTokensPerItem?: number;
+    tier?: ServiceTier;
+    autoApproveThresholdUsd?: Rational | null;
+  }): BatchBudgetPreflight {
+    return this.gateway.budget.preflightBatch({
+      modelId: options.modelId,
+      itemCount: options.itemCount,
+      estimatedInputTokensPerItem: options.estimatedInputTokensPerItem,
+      estimatedMaxOutputTokensPerItem: options.estimatedMaxOutputTokensPerItem,
+      tier: options.tier,
+      tenantId: options.principal.tenant_id,
+      batchId: options.batchId ?? "default",
+      autoApproveThresholdUsd: options.autoApproveThresholdUsd ?? null,
+    });
+  }
+
+  public expandBudgetCap(window: string, newCapUsd: Rational): Rational {
+    return this.gateway.budget.expandCap(window, newCapUsd);
+  }
+
+  public static evaluateBusinessEconomics(options: {
+    samples: readonly BinaryEvalSample[];
+    costMatrix: BusinessCostMatrix;
+    threshold?: number;
+  }): ClassificationEconomicsReport {
+    return BusinessEconomicsEvaluator.evaluate(options.samples, options.costMatrix, {
+      threshold: options.threshold,
+    });
+  }
+
+  public static optimizeBusinessThreshold(options: {
+    samples: readonly BinaryEvalSample[];
+    costMatrix: BusinessCostMatrix;
+    minRecall?: number | null;
+    maxOverRefusalRate?: number | null;
+  }): ThresholdOptimizationResult {
+    return BusinessEconomicsEvaluator.optimizeThreshold(options.samples, options.costMatrix, {
+      minRecall: options.minRecall ?? null,
+      maxOverRefusalRate: options.maxOverRefusalRate ?? null,
+    });
+  }
+
+  public static verifyJudgeCalibration(options: {
+    humanLabels: readonly boolean[];
+    judgeLabels: readonly boolean[];
+    minSamples?: number;
+    minKappa?: number;
+  }): JudgeCalibrationReport {
+    return JudgeCalibrationGate.evaluate(options);
+  }
+
+  public runDirtyAndHardNegativeChecks(
+    options: {
+      hardNegativeLibrary?: HardNegativeLibrary | null;
+      maxHardNegativeFpr?: number;
+    } = {},
+  ): readonly [DirtySuiteVerificationReport, HardNegativeEvalReport] {
+    const dirtyRep = verifyDirtySuiteAgainstGate({
+      ingress: this.ingress,
+      gatekeeper: this.gatekeeper,
+      invoiceParser: this.invoice_parser,
+    });
+    const lib = options.hardNegativeLibrary ?? HardNegativeLibrary.defaultIngressGuardLibrary();
+    const hnRep = lib.evaluateClassifier(
+      (c) => this.gatekeeper.inspectTextIngress(c.text, { failMode: FailMode.CLOSED }).action !== "allow",
+      { maxFpr: options.maxHardNegativeFpr ?? 0.05 },
+    );
+    return [dirtyRep, hnRep] as const;
+  }
+
+  public static validateDistillationSpec(
+    spec: DistillationServingSpec,
+    options: { strictSmallDataChatBase?: boolean } = {},
+  ): DistillationPolicyVerdict {
+    return validateDistillationServingSpec(spec, options);
+  }
+
+  public static planSpotCapacity(options: {
+    onDemandHourlyUsd: Rational;
+    spotDiscountFactor?: Rational;
+    preemptionNoticeSeconds?: number;
+    perItemCheckpointSeconds?: number;
+    onlinePeakUtilization?: number;
+  }): SpotCapacityPlan {
+    return SpotCapacityAdvisor.plan(options);
   }
 }
 
 const SYNTHETIC_LOGICAL_MODELS: ReadonlySet<string> = new Set([
   "system1-fast",
+  "system1-jev",
+  "decisions-api",
+  "encoder-deberta",
+  "gpt-oss-safeguard",
   "fast-mini",
   "flagship-pro",
   "backup-safe",
@@ -776,9 +1499,9 @@ function mapNormalizedStopReason(
   normStop: string,
   hasRefusal: boolean,
 ): StopReason {
+  if (normStop === "content_filter") return StopReason.CONTENT_FILTER;
   if (hasRefusal || normStop === "refusal") return StopReason.REFUSAL;
   if (normStop === "max_tokens") return StopReason.LENGTH;
-  if (normStop === "content_filter") return StopReason.CONTENT_FILTER;
   if (normStop === "tool_calls") return StopReason.TOOL_USE;
   if (normStop === "stop") return StopReason.COMPLETED;
   return StopReason.ERROR;
@@ -799,10 +1522,10 @@ function extractFirstTokenLogprobs(rawResponse: Record<string, unknown>): Record
     ? (tok0["top_logprobs"] as Array<Record<string, unknown>>)
     : [];
   for (const item of topLps) {
-    const tok = typeof item["token"] === "string" ? item["token"].trim() : "";
+    const tok = typeof item["token"] === "string" ? item["token"].trim().toUpperCase() : "";
     const lp = Number(item["logprob"]);
-    if (tok && Number.isFinite(lp) && !(tok in out)) {
-      out[tok] = lp;
+    if (tok && Number.isFinite(lp)) {
+      out[tok] = tok in out ? logsumexpPair(out[tok]!, lp) : lp;
     }
   }
   if (
@@ -817,22 +1540,54 @@ function extractFirstTokenLogprobs(rawResponse: Record<string, unknown>): Record
 }
 
 export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
+  private readonly defaultProvider: string;
   private readonly config: OpenAICompatibleConfig;
-  private readonly adapter: OpenAICompatibleChatAdapter;
+  private readonly transportHandler: HttpTransportHandler | null;
+  private readonly adapters = new Map<string, ModelAdapterProtocol>();
   private readonly modelAliases: Readonly<Record<string, string>>;
 
   public constructor(
-    config?: OpenAICompatibleConfig | null,
+    config?: VendorAdapterConfig | OpenAICompatibleConfig | null,
     options: {
+      provider?: string | null;
       transport?: HttpTransportHandler | null;
       modelAliases?: Readonly<Record<string, string>> | null;
     } = {},
   ) {
-    this.config = config ?? OpenAICompatibleConfig.fromEnv();
-    this.adapter = new OpenAICompatibleChatAdapter(this.config, {
-      transport: options.transport ?? null,
-    });
+    const rawProv =
+      options.provider ??
+      (config instanceof VendorAdapterConfig ? config.provider : null) ??
+      resolveVendorAdapterProvider();
+    this.defaultProvider = rawProv === "scripted" ? "openai_compat" : rawProv;
+    this.config = config ?? VendorAdapterConfig.fromEnv({ provider: this.defaultProvider });
+    this.transportHandler = options.transport ?? null;
+    this.adapters.set(
+      this.defaultProvider,
+      createModelAdapter(this.defaultProvider, this.config, { transport: this.transportHandler }),
+    );
     this.modelAliases = { ...(options.modelAliases ?? {}) };
+  }
+
+  private adapterFor(provider: ProviderName): ModelAdapterProtocol {
+    let key: string;
+    if (provider === ProviderName.ANTHROPIC) {
+      key = "anthropic";
+    } else if (provider === ProviderName.GEMINI) {
+      key = "gemini";
+    } else if (provider === ProviderName.OPENAI && this.defaultProvider === "openai_responses") {
+      key = "openai_responses";
+    } else {
+      key = this.defaultProvider;
+    }
+    let adapter = this.adapters.get(key);
+    if (!adapter) {
+      const cfg = this.transportHandler
+        ? this.config
+        : VendorAdapterConfig.fromEnv({ provider: key });
+      adapter = createModelAdapter(key, cfg, { transport: this.transportHandler });
+      this.adapters.set(key, adapter);
+    }
+    return adapter;
   }
 
   public resolveTargetModel(logicalModel: string): string {
@@ -853,7 +1608,9 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
   }
 
   public async aclose(): Promise<void> {
-    await this.adapter.aclose();
+    for (const adapter of this.adapters.values()) {
+      await adapter.aclose();
+    }
   }
 
   public async [Symbol.asyncDispose](): Promise<void> {
@@ -868,49 +1625,66 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
     }
     const targetModel = this.resolveTargetModel(params.model);
     const isReasoning = isReasoningModelId(targetModel);
-    let responseFormat: Record<string, unknown> | null = null;
-    if (params.jsonSchema != null) {
-      responseFormat = {
-        type: "json_schema",
-        json_schema: {
-          name: params.schemaName ?? "structured_decision",
-          strict: params.strictSchema ?? true,
-          schema: params.jsonSchema,
-        },
-      };
-    }
-    const extraBody: Record<string, unknown> = {};
+    const safeOpts =
+      params.toolFree === false
+        ? { ...(params.providerOptions ?? {}) }
+        : toolFreeSettings(params.providerOptions);
+    const rawGrammar = safeOpts["grammar"];
+    const rawGrammarMode = safeOpts["grammar_mode"];
+    const responseFormat: ResponseFormatSpec | null =
+      typeof rawGrammar === "string" && rawGrammar.trim().length > 0
+        ? {
+            mode: rawGrammarMode === "guided_grammar" ? "guided_grammar" : "lark_cfg",
+            grammar: rawGrammar,
+          }
+        : params.jsonSchema != null
+          ? {
+              mode: "json_schema",
+              name: params.schemaName ?? "structured_decision",
+              json_schema: params.jsonSchema,
+              strict: params.strictSchema ?? true,
+            }
+          : null;
     const omitTemp = params.temperature === null || isReasoning;
-    if (params.requestLogprobs && !isReasoning) {
-      extraBody["logprobs"] = true;
-      extraBody["top_logprobs"] = 5;
-    }
 
     try {
-      const res = await this.adapter.complete(
-        [
+      const adapter = this.adapterFor(params.provider);
+      const rawTopLp = safeOpts["top_logprobs"];
+      const rawN = safeOpts["n"];
+      const rawVerb = safeOpts["text_verbosity"];
+      const effVerb: "low" | "medium" | "high" | null =
+        rawVerb === "low" || rawVerb === "medium" || rawVerb === "high" ? rawVerb : null;
+      const rawRep = safeOpts["repetition_penalty"];
+      const effRep = typeof rawRep === "number" && Number.isFinite(rawRep) ? rawRep : null;
+      const res = await adapter.completeUnified({
+        messages: [
           { role: "system", content: params.systemPrompt },
           { role: "user", content: params.userPrompt },
         ],
-        {
-          model: targetModel,
-          responseFormat,
-          temperature: omitTemp ? null : (params.temperature ?? 0.0),
-          ...(isReasoning
-            ? { maxCompletionTokens: params.maxTokens ?? 512 }
-            : { maxTokens: params.maxTokens ?? 512 }),
-          extraBody: Object.keys(extraBody).length > 0 ? extraBody : null,
-          signal: params.signal ?? null,
-        },
-      );
+        model: targetModel,
+        response_format: responseFormat,
+        temperature: omitTemp ? null : (params.temperature ?? 0.0),
+        max_tokens: params.maxTokens ?? 512,
+        n: typeof rawN === "number" && Number.isInteger(rawN) ? rawN : null,
+        repetition_penalty: effRep,
+        text_verbosity: effVerb,
+        reasoning_effort: params.reasoningEffort ?? "none",
+        service_tier: params.serviceTier ?? ServiceTier.STANDARD,
+        provider_options: safeOpts,
+        request_logprobs: Boolean(params.requestLogprobs) && !isReasoning,
+        top_logprobs:
+          typeof rawTopLp === "number" && Number.isInteger(rawTopLp) ? rawTopLp : null,
+        signal: params.signal ?? null,
+      });
       const stopReason = mapNormalizedStopReason(res.stop_reason, res.refusal !== null);
       const firstTokenLogprobs =
         params.requestLogprobs && !isReasoning ? extractFirstTokenLogprobs(res.raw_response) : {};
       return createRawModelResponse({
-        response_id: `openai_${res.model}`,
+        response_id: `${res.provider ?? "openai"}_${res.model}`,
         provider: params.provider,
         model: res.model,
         text: res.refusal ?? res.content,
+        candidate_texts: res.candidate_texts ?? [],
         stop_reason: stopReason,
         first_token_logprobs: firstTokenLogprobs,
         usage: createNormalizedUsage({
@@ -935,7 +1709,6 @@ export class OpenAICompatibleGateTransport implements ModelGatewayProtocol {
         });
       }
       if (params.signal?.aborted) {
-        // Caller-initiated abort: do NOT convert to TransientInfraError so circuit breakers stay clean.
         throw err instanceof Error
           ? err
           : new DOMException("Request aborted by caller.", "AbortError");
@@ -1102,15 +1875,14 @@ export function buildDefaultSidecar(
   };
 
   let gw: ResilientSystem1Gateway;
+  const activeVendor = resolveVendorAdapterProvider();
   if (options.gateway) {
     gw = options.gateway;
-  } else if (resolveLlmProviderMode() === "openai_compat") {
-    const oaiCfg = OpenAICompatibleConfig.fromEnv();
-    // Fail closed on unknown real models: standard OpenAI/Anthropic/Gemini models are covered
-    // by DEFAULT_PRICE_CARDS & prefix resolution; never auto-register unknown models at fast-mini rates.
+  } else if (activeVendor !== "scripted") {
+    const cfg = VendorAdapterConfig.fromEnv({ provider: activeVendor });
     const budget = new FiveWindowFractionBudget();
     gw = new ResilientSystem1Gateway({
-      transport: new OpenAICompatibleGateTransport(oaiCfg),
+      transport: new OpenAICompatibleGateTransport(cfg, { provider: activeVendor }),
       budget,
     });
   } else {

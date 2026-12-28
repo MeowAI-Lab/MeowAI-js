@@ -157,6 +157,14 @@ const WikiRevisionRollbackPayloadSchema = z
   })
   .strict();
 
+const WikiSupersedePayloadSchema = z
+  .object({
+    new_slug: z.string().trim().min(1).max(200),
+    reason: z.string().trim().min(1).max(500).optional(),
+    valid_to: z.string().datetime().nullable().optional(),
+  })
+  .strict();
+
 function safeDecodePathParam(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
@@ -443,12 +451,30 @@ export function registerWikiRestRoutes(
     };
   });
 
+  app.post("/v1/wiki/pages/:slug/supersede", async (req: FastifyRequest, reply: FastifyReply) => {
+    const ctx = authCtx(req);
+    requireWikiWriter(ctx);
+    wikiService.control_plane.assertWriteAllowed("wiki_propose_edit");
+    const rawSlug = String((req.params as { slug: string }).slug ?? "");
+    const oldSlug = safeDecodePathParam(rawSlug);
+    if (oldSlug === null) {
+      return reply.code(400).send({ error: "INVALID_URL_ENCODING", detail: "Malformed percent-encoding in slug." });
+    }
+    const body = WikiSupersedePayloadSchema.parse(req.body);
+    return wikiService.ingest_engine.supersedePage(ctx, {
+      oldSlug,
+      newSlug: body.new_slug,
+      reason: body.reason,
+      validTo: body.valid_to ? new Date(body.valid_to) : null,
+    });
+  });
+
   // ------------------------------------------------------------------
   // Standalone Zero-Vector Search, 3-Tier Query & `file-back`
   // ------------------------------------------------------------------
   app.post("/v1/wiki/search", async (req: FastifyRequest) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertToolAvailable("wiki_search");
     const body = WikiSearchPayloadSchema.parse(req.body);
     const res = await wikiService.search_engine.search(ctx, body.query, {
       topK: body.top_k,
@@ -465,6 +491,8 @@ export function registerWikiRestRoutes(
         title: h.page.frontmatter.title,
         type: h.page.frontmatter.type,
         status: h.page.frontmatter.status,
+        tenant_id: h.page.frontmatter.tenant_id,
+        acl_roles: [...h.page.frontmatter.acl_roles],
         version: h.page.frontmatter.version,
         line_count: h.page.line_count,
         score: h.score,
@@ -476,7 +504,7 @@ export function registerWikiRestRoutes(
 
   app.post("/v1/wiki/query", async (req: FastifyRequest, reply: FastifyReply) => {
     const ctx = authCtx(req);
-    wikiService.control_plane.assertServiceAvailable();
+    wikiService.control_plane.assertToolAvailable("wiki_query");
     const body = WikiQueryPayloadSchema.parse(req.body);
     reply.header("Cache-Control", "private, no-store");
     return wikiService.query_engine.query(ctx, body.question, {

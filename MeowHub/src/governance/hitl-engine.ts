@@ -14,6 +14,7 @@ import {
   verifyDualAuthorityReceipt,
 } from "../crypto/jcs-receipts.js";
 import { ApprovalStatus, utcNowIso } from "../models.js";
+import type { HubStateStoreProtocol } from "../storage/protocol.js";
 
 export interface ApprovalTicket {
   readonly ticket_id: string;
@@ -47,6 +48,7 @@ export class ServerAuthoritativeHitlEngine {
   public readonly policy_version: string;
   public readonly max_tickets: number;
   public readonly max_idempotency_keys: number;
+  private readonly _state_store: HubStateStoreProtocol | null;
   private readonly _tickets = new Map<string, ApprovalTicket>();
   private readonly _session_assignment_version = new Map<string, number>();
   private readonly _consumed_idempotency_keys = new Set<string>();
@@ -58,6 +60,7 @@ export class ServerAuthoritativeHitlEngine {
     policy_version?: string;
     max_tickets?: number;
     max_idempotency_keys?: number;
+    state_store?: HubStateStoreProtocol | null;
   }) {
     this._hmac_secret = input.hmac_secret;
     this.key_registry = input.key_registry ?? PinnedKeyRegistry.createDefaultDevRegistry();
@@ -67,9 +70,64 @@ export class ServerAuthoritativeHitlEngine {
       100,
       input.max_idempotency_keys ?? DEFAULT_MAX_IDEMPOTENCY_KEYS,
     );
+    this._state_store = input.state_store ?? null;
+  }
+
+  private persistTicket(ticket: ApprovalTicket): void {
+    if (!this._state_store) return;
+    this._state_store.saveHitlTicket(ticket.ticket_id, ticket.session_id, ticket.org_id, {
+      ticket_id: ticket.ticket_id,
+      session_id: ticket.session_id,
+      org_id: ticket.org_id,
+      tool_call_id: ticket.tool_call_id,
+      tool_name: ticket.tool_name,
+      args: ticket.args,
+      input_digest: ticket.input_digest,
+      action_digest: ticket.action_digest,
+      plan_hash: ticket.plan_hash,
+      assignment_version: ticket.assignment_version,
+      policy_version: ticket.policy_version,
+      hmac_signature: ticket.hmac_signature,
+      status: ticket.status,
+      expires_at: ticket.expires_at,
+      created_at: ticket.created_at,
+      human_receipt: ticket.human_receipt,
+      agent_receipt: ticket.agent_receipt,
+    });
+  }
+
+  private hydrateTicketFromStore(ticketId: string): ApprovalTicket | undefined {
+    if (!this._state_store) return undefined;
+    const raw = this._state_store.getHitlTicket(ticketId);
+    if (!raw) return undefined;
+    const ticket: ApprovalTicket = {
+      ticket_id: String(raw["ticket_id"]),
+      session_id: String(raw["session_id"]),
+      org_id: String(raw["org_id"]),
+      tool_call_id: String(raw["tool_call_id"]),
+      tool_name: String(raw["tool_name"]),
+      args: structuredClone((raw["args"] as Record<string, unknown>) ?? {}),
+      input_digest: String(raw["input_digest"]),
+      action_digest: String(raw["action_digest"]),
+      plan_hash: String(raw["plan_hash"]),
+      assignment_version: Number(raw["assignment_version"] ?? 1),
+      policy_version: String(raw["policy_version"] ?? this.policy_version),
+      hmac_signature: String(raw["hmac_signature"] ?? ""),
+      status: (raw["status"] as ApprovalStatus) ?? ApprovalStatus.PENDING,
+      expires_at: String(raw["expires_at"]),
+      created_at: String(raw["created_at"]),
+      human_receipt: (raw["human_receipt"] as SignedExecutionReceipt | null) ?? null,
+      agent_receipt: (raw["agent_receipt"] as SignedExecutionReceipt | null) ?? null,
+    };
+    this._tickets.set(ticket.ticket_id, ticket);
+    return ticket;
   }
 
   public getTicket(ticketId: string): ApprovalTicket | undefined {
+    if (this._state_store) {
+      const fromStore = this.hydrateTicketFromStore(ticketId);
+      if (fromStore) return fromStore;
+    }
     return this._tickets.get(ticketId);
   }
 
@@ -84,8 +142,9 @@ export class ServerAuthoritativeHitlEngine {
     const ttlSeconds = input.ttl_seconds ?? 900;
     const tid = `mhapr_${crypto.randomBytes(6).toString("hex")}`;
     const assignVer = this._session_assignment_version.get(input.session_id) ?? 1;
-    const inputDigest = sha256JcsHex(input.args);
-    const actionDigest = sha256JcsHex({ tool_name: input.tool_name, args: input.args });
+    const clonedArgs = structuredClone(input.args);
+    const inputDigest = sha256JcsHex(clonedArgs);
+    const actionDigest = sha256JcsHex({ tool_name: input.tool_name, args: clonedArgs });
     const planHash = sha256JcsHex({
       session_id: input.session_id,
       tool_call_id: input.tool_call_id,
@@ -107,7 +166,7 @@ export class ServerAuthoritativeHitlEngine {
       org_id: input.org_id,
       tool_call_id: input.tool_call_id,
       tool_name: input.tool_name,
-      args: { ...input.args },
+      args: clonedArgs,
       input_digest: inputDigest,
       action_digest: actionDigest,
       plan_hash: planHash,
@@ -120,12 +179,17 @@ export class ServerAuthoritativeHitlEngine {
       human_receipt: null,
       agent_receipt: null,
     };
-    while (this._tickets.size >= this.max_tickets) {
-      const oldestKey = this._tickets.keys().next().value;
-      if (oldestKey === undefined) break;
-      this._tickets.delete(oldestKey);
+    if (this._tickets.size >= this.max_tickets) {
+      // Only evict terminal (non-PENDING) tickets so active pending approvals are never dropped
+      for (const [k, existing] of this._tickets.entries()) {
+        if (this._tickets.size < this.max_tickets) break;
+        if (existing.status !== ApprovalStatus.PENDING) {
+          this._tickets.delete(k);
+        }
+      }
     }
     this._tickets.set(tid, ticket);
+    this.persistTicket(ticket);
     return ticket;
   }
 
@@ -141,10 +205,13 @@ export class ServerAuthoritativeHitlEngine {
     idempotency_key?: string | null;
     now?: Date | null;
   }): [boolean, string, ApprovalTicket | null] {
+    if (input.decision !== "approved" && input.decision !== "rejected") {
+      return [false, `INVALID_DECISION:${input.decision}`, null];
+    }
     const approverKeyId = input.approver_key_id ?? "approver-ed25519-k1";
     const agentKeyId = input.agent_key_id ?? "agent-ed25519-k1";
 
-    const ticket = this._tickets.get(input.ticket_id) ?? null;
+    const ticket = this.getTicket(input.ticket_id) ?? null;
     if (!ticket) {
       return [false, "TICKET_NOT_FOUND", null];
     }
@@ -161,12 +228,14 @@ export class ServerAuthoritativeHitlEngine {
     const currentVer = this._session_assignment_version.get(ticket.session_id) ?? 1;
     if (ticket.assignment_version !== currentVer) {
       ticket.status = ApprovalStatus.CANCELLED;
+      this.persistTicket(ticket);
       return [false, "STALE_ASSIGNMENT_VERSION", ticket];
     }
 
     const ts = input.now ?? new Date();
     if (ts.getTime() > new Date(ticket.expires_at).getTime()) {
       ticket.status = ApprovalStatus.EXPIRED;
+      this.persistTicket(ticket);
       return [false, "TICKET_EXPIRED_FAIL_CLOSED", ticket];
     }
 
@@ -191,7 +260,10 @@ export class ServerAuthoritativeHitlEngine {
     }
 
     const idem = input.idempotency_key || `idem_${ticket.ticket_id}`;
-    if (this._consumed_idempotency_keys.has(idem)) {
+    const alreadyConsumed = this._state_store
+      ? this._state_store.hasIdempotencyKey(idem)
+      : this._consumed_idempotency_keys.has(idem);
+    if (alreadyConsumed) {
       return [false, "IDEMPOTENCY_KEY_REPLAY_BLOCKED", ticket];
     }
 
@@ -199,10 +271,12 @@ export class ServerAuthoritativeHitlEngine {
     if (input.decision !== "approved") {
       ticket.status = ApprovalStatus.REJECTED;
       this._session_assignment_version.set(ticket.session_id, currentVer + 1);
+      this.persistTicket(ticket);
       return [true, "REJECTED_AND_VERSION_BUMPED", ticket];
     }
 
     ticket.status = ApprovalStatus.EXECUTING;
+    this.persistTicket(ticket);
     try {
       const humanRcpt = signDualAuthorityReceipt(this.key_registry, {
         receiptType: "human.approval.v1",
@@ -224,6 +298,7 @@ export class ServerAuthoritativeHitlEngine {
       });
       if (!okH) {
         ticket.status = ApprovalStatus.REJECTED;
+        this.persistTicket(ticket);
         return [false, codeH, ticket];
       }
 
@@ -247,30 +322,48 @@ export class ServerAuthoritativeHitlEngine {
       });
       if (!okA) {
         ticket.status = ApprovalStatus.INDETERMINATE;
+        this.persistTicket(ticket);
         return [false, codeA, ticket];
+      }
+
+      // Record idempotency key atomically BEFORE advancing _receipt_chain_head so replays never pollute the chain!
+      if (this._state_store) {
+        if (!this._state_store.recordIdempotencyKeyOnce(idem, ticket.org_id)) {
+          ticket.status = ApprovalStatus.REJECTED;
+          this.persistTicket(ticket);
+          return [false, "IDEMPOTENCY_KEY_REPLAY_BLOCKED", ticket];
+        }
+      } else {
+        if (this._consumed_idempotency_keys.has(idem)) {
+          ticket.status = ApprovalStatus.REJECTED;
+          return [false, "IDEMPOTENCY_KEY_REPLAY_BLOCKED", ticket];
+        }
+        while (this._consumed_idempotency_keys.size >= this.max_idempotency_keys) {
+          const oldest = this._consumed_idempotency_keys.values().next().value;
+          if (oldest === undefined) break;
+          this._consumed_idempotency_keys.delete(oldest);
+        }
+        this._consumed_idempotency_keys.add(idem);
       }
 
       ticket.human_receipt = humanRcpt;
       ticket.agent_receipt = agentRcpt;
       this._receipt_chain_head = agentRcpt.receipt_hash;
-      while (this._consumed_idempotency_keys.size >= this.max_idempotency_keys) {
-        const oldestIdem = this._consumed_idempotency_keys.values().next().value;
-        if (oldestIdem === undefined) break;
-        this._consumed_idempotency_keys.delete(oldestIdem);
-      }
-      this._consumed_idempotency_keys.add(idem);
       ticket.status = ApprovalStatus.SETTLED;
+      this.persistTicket(ticket);
       return [true, "SETTLED_DUAL_AUTHORITY", ticket];
     } catch (err) {
       ticket.status = ApprovalStatus.REJECTED;
+      this.persistTicket(ticket);
       return [false, err instanceof Error ? err.message : String(err), ticket];
     }
   }
 
   public markIndeterminateOnCrash(ticketId: string): void {
-    const ticket = this._tickets.get(ticketId);
+    const ticket = this.getTicket(ticketId);
     if (ticket && ticket.status === ApprovalStatus.EXECUTING) {
       ticket.status = ApprovalStatus.INDETERMINATE;
+      this.persistTicket(ticket);
     }
   }
 

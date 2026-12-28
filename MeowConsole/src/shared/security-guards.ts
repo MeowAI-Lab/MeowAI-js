@@ -21,11 +21,22 @@ const ALLOWED_IMAGE_DEFAULT_HOSTS = new Set(
     .filter(Boolean),
 );
 
+const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001F\u007F\\]/;
+
 /** 1. Strict URL protocol allowlist (Ch18 §18.3): ONLY `https://` and relative `/`. */
 export function isSafeUrl(raw: string): boolean {
-  const cleaned = raw.replace(/[\u0000-\u001F\u007F\s]+/g, "").trim();
+  if (typeof raw !== "string" || CONTROL_OR_BACKSLASH_RE.test(raw)) return false;
+  const cleaned = raw.trim();
   if (!cleaned) return false;
-  if (cleaned.startsWith("/") && !cleaned.startsWith("//")) return true;
+  if (cleaned.startsWith("/")) {
+    if (cleaned.startsWith("//")) return false;
+    try {
+      const resolved = new URL(cleaned, "https://same-origin.invalid");
+      return resolved.origin === "https://same-origin.invalid" && !resolved.pathname.startsWith("//");
+    } catch {
+      return false;
+    }
+  }
   try {
     const parsed = new URL(cleaned);
     return parsed.protocol === "https:";
@@ -44,13 +55,61 @@ export interface ImagePolicyDecision {
 export function checkMarkdownImageUrl(
   rawUrl: string,
   allowedHosts: ReadonlySet<string> = ALLOWED_IMAGE_DEFAULT_HOSTS,
+  expectedOrigin?: string,
 ): ImagePolicyDecision {
-  const cleaned = rawUrl.trim();
-  if (cleaned.startsWith("/") && !cleaned.startsWith("//")) {
-    return { allowed: true, host: "same-origin", reason: "Relative same-origin asset" };
+  if (typeof rawUrl !== "string" || CONTROL_OR_BACKSLASH_RE.test(rawUrl)) {
+    return {
+      allowed: false,
+      host: "malformed",
+      reason: "Blocked image URL containing control characters or backslashes",
+    };
   }
-  if (cleaned.startsWith("blob:")) {
-    return { allowed: true, host: "blob", reason: "Validated local blob URL" };
+  const cleaned = rawUrl.trim();
+  if (!cleaned) {
+    return { allowed: false, host: "malformed", reason: "Empty image URL blocked" };
+  }
+  if (cleaned.startsWith("/")) {
+    if (cleaned.startsWith("//")) {
+      return { allowed: false, host: "external", reason: "Protocol-relative external image URL blocked" };
+    }
+    try {
+      const resolved = new URL(cleaned, "https://same-origin.invalid");
+      if (resolved.origin === "https://same-origin.invalid" && !resolved.pathname.startsWith("//")) {
+        return { allowed: true, host: "same-origin", reason: "Relative same-origin asset" };
+      }
+    } catch {
+      // fall through to blocked
+    }
+    return { allowed: false, host: "malformed", reason: "Malformed relative image URL blocked" };
+  }
+  if (cleaned.toLowerCase().startsWith("blob:")) {
+    try {
+      const outer = new URL(cleaned);
+      const inner = new URL(outer.pathname);
+      const resolvedAppOrigin = (() => {
+        if (expectedOrigin) {
+          return new URL(expectedOrigin).origin;
+        }
+        if (typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null") {
+          return window.location.origin;
+        }
+        if (typeof process !== "undefined" && process.env?.NEXT_PUBLIC_APP_ORIGIN) {
+          return new URL(process.env.NEXT_PUBLIC_APP_ORIGIN).origin;
+        }
+        return null;
+      })();
+      if (
+        outer.protocol === "blob:" &&
+        (inner.protocol === "https:" || inner.protocol === "http:") &&
+        resolvedAppOrigin !== null &&
+        inner.origin === resolvedAppOrigin
+      ) {
+        return { allowed: true, host: "blob", reason: "Validated same-origin local blob URL" };
+      }
+    } catch {
+      // fall through to blocked
+    }
+    return { allowed: false, host: "blob", reason: "Unverified or cross-origin blob image URL blocked" };
   }
   try {
     const url = new URL(cleaned);

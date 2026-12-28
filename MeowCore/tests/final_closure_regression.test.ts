@@ -287,7 +287,7 @@ describe("Track A Final Closure Regression Tests (MeowCore)", () => {
       metricsBearerToken: "",
     });
     const res = await app.inject({ method: "GET", url: "/metrics" });
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(503);
     await app.close();
   });
 

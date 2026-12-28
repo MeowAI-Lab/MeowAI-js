@@ -19,10 +19,10 @@ import {
   START,
   StateGraph,
   StateSchema,
-  createApp,
   createMessage,
-  runFlowCli,
 } from "../../src/index.js";
+import { main as runFlowCli } from "../../src/cli.js";
+import { createApp } from "../../src/server-entry.js";
 
 async function captureCli(argv: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   const outChunks: string[] = [];
@@ -152,7 +152,8 @@ describe("MeowFlow Dual-Mode Surfaces & CLI (SDK / REST / 12-Tool MCP / CLI)", (
 
       // Webhook HMAC + Cron trigger
       const whBody = JSON.stringify({ event: "order_created" });
-      const sig = svc.webhook_verifier.sign(whBody);
+      const whTs = Math.floor(Date.now() / 1000);
+      const sig = svc.webhook_verifier.sign(whBody, { timestamp: whTs, turnId: "t1", callId: "c1" });
       const whRes = await app.inject({
         method: "POST",
         url: "/v1/triggers/webhook",
@@ -160,12 +161,13 @@ describe("MeowFlow Dual-Mode Surfaces & CLI (SDK / REST / 12-Tool MCP / CLI)", (
           host: "localhost",
           "content-type": "application/json",
           "x-meowflow-signature": sig,
+          "x-meowflow-timestamp": String(whTs),
           "x-meowflow-turn-id": "t1",
           "x-meowflow-call-id": "c1",
         },
         payload: whBody,
       });
-      expect(whRes.statusCode).toBe(200);
+      expect(whRes.statusCode).toBe(202);
       expect(whRes.json().accepted).toBe(true);
 
       const cronRes = await app.inject({
@@ -257,7 +259,7 @@ describe("MeowFlow Dual-Mode Surfaces & CLI (SDK / REST / 12-Tool MCP / CLI)", (
       const names = ((listResp["result"] as Record<string, unknown>)["tools"] as Array<{
         name: string;
       }>).map((t) => t.name);
-      expect(names).toHaveLength(12);
+      expect(names).toHaveLength(13);
       for (const expected of [
         "flow_list_sessions",
         "flow_get_run_status",
@@ -270,6 +272,7 @@ describe("MeowFlow Dual-Mode Surfaces & CLI (SDK / REST / 12-Tool MCP / CLI)", (
         "flow_component_policy_check",
         "flow_component_compact",
         "flow_component_route",
+        "flow_component_budget_estimate",
         "flow_component_verify",
       ]) {
         expect(names).toContain(expected);

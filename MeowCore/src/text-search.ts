@@ -99,16 +99,33 @@ export function buildFts5MatchExpr(
   return tokens.map((t) => `"${t}"`).join(" OR ");
 }
 
+const DENSE_CODE_PUNCT = new Set(Array.from("{}[]():;,\"'=<>/\\|"));
+
+function isCjkOrFullwidth(code: number): boolean {
+  return (
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0x3000 && code <= 0x303f) ||
+    (code >= 0x3040 && code <= 0x30ff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xff00 && code <= 0xffef)
+  );
+}
+
 export function estimateCjkAwareTokens(text: string): number {
   if (!text) return 0;
   const chars = Array.from(text);
   let cjkChars = 0;
+  let codePunct = 0;
+  let otherChars = 0;
   for (const ch of chars) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code >= 0x4e00 && code <= 0x9fff) {
+    if (isCjkOrFullwidth(code)) {
       cjkChars += 1;
+    } else if (DENSE_CODE_PUNCT.has(ch)) {
+      codePunct += 1;
+    } else {
+      otherChars += 1;
     }
   }
-  const otherChars = chars.length - cjkChars;
-  return Math.max(1, cjkChars + Math.floor((otherChars + 3) / 4));
+  return Math.max(1, cjkChars + Math.floor((codePunct + 1) / 2) + Math.floor((otherChars + 3) / 4));
 }

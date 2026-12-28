@@ -85,6 +85,78 @@
     "./verifier-kit": {
       "types": "./dist/verifier-kit.d.ts",
       "import": "./dist/verifier-kit.js"
+    },
+    "./structured-contract": {
+      "types": "./dist/structured-contract.d.ts",
+      "import": "./dist/structured-contract.js"
+    },
+    "./tool-registry": {
+      "types": "./dist/tool-registry.d.ts",
+      "import": "./dist/tool-registry.js"
+    },
+    "./loop-kernel": {
+      "types": "./dist/loop-kernel.d.ts",
+      "import": "./dist/loop-kernel.js"
+    },
+    "./context-builder": {
+      "types": "./dist/context-builder.d.ts",
+      "import": "./dist/context-builder.js"
+    },
+    "./vendor-adapters": {
+      "types": "./dist/vendor-adapters.d.ts",
+      "import": "./dist/vendor-adapters.js"
+    },
+    "./billing-store": {
+      "types": "./dist/billing-store.d.ts",
+      "import": "./dist/billing-store.js"
+    },
+    "./tombstone-store": {
+      "types": "./dist/tombstone-store.d.ts",
+      "import": "./dist/tombstone-store.js"
+    },
+    "./durable-async": {
+      "types": "./dist/durable-async.d.ts",
+      "import": "./dist/durable-async.js"
+    },
+    "./compaction": {
+      "types": "./dist/compaction.d.ts",
+      "import": "./dist/compaction.js"
+    },
+    "./evaluation": {
+      "types": "./dist/evaluation.d.ts",
+      "import": "./dist/evaluation.js"
+    },
+    "./eval-runner": {
+      "types": "./dist/eval-runner.d.ts",
+      "import": "./dist/eval-runner.js"
+    },
+    "./llm-gateway": {
+      "types": "./dist/llm-gateway.d.ts",
+      "import": "./dist/llm-gateway.js"
+    },
+    "./preflight": {
+      "types": "./dist/preflight.d.ts",
+      "import": "./dist/preflight.js"
+    },
+    "./schema-version": {
+      "types": "./dist/schema-version.d.ts",
+      "import": "./dist/schema-version.js"
+    },
+    "./workflow-runtime": {
+      "types": "./dist/workflow-runtime.d.ts",
+      "import": "./dist/workflow-runtime.js"
+    },
+    "./tool-validation": {
+      "types": "./dist/tool-validation.d.ts",
+      "import": "./dist/tool-validation.js"
+    },
+    "./otel-exporter": {
+      "types": "./dist/otel-exporter.d.ts",
+      "import": "./dist/otel-exporter.js"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "import": "./dist/adapters.js"
     }
   },
   "files": [
@@ -99,7 +171,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "lint": "eslint src tests",
+    "lint": "eslint src tests --max-warnings=0",
     "test": "vitest run",
     "test:watch": "vitest",
     "ci": "npm run typecheck && npm run lint && npm run test && npm run build"

@@ -32,6 +32,8 @@ export async function GET(
 const PatchSchema = z.object({
   title: z.string().min(1).max(80).optional(),
   tags: z.array(z.string().max(24)).max(10).optional(),
+  starred: z.boolean().optional(),
+  restore: z.boolean().optional(),
 });
 
 export async function PATCH(
@@ -50,7 +52,13 @@ export async function PATCH(
   if (!parsed.success) return NextResponse.json({ error: "INVALID_PATCH" }, { status: 400 });
 
   const { sessionId } = await context.params;
-  const updated = getConsoleRuntime().renameOrTagSession(principal, sessionId, parsed.data);
+  const runtimeSvc = getConsoleRuntime();
+  if (parsed.data.restore) {
+    const restored = runtimeSvc.restoreSession(principal, sessionId);
+    if (!restored) return NextResponse.json({ error: "SESSION_NOT_FOUND" }, { status: 404 });
+    return NextResponse.json({ session: restored, restored: true });
+  }
+  const updated = runtimeSvc.renameOrTagSession(principal, sessionId, parsed.data);
   if (!updated) return NextResponse.json({ error: "SESSION_NOT_FOUND" }, { status: 404 });
   return NextResponse.json({ session: updated });
 }

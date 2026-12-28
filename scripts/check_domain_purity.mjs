@@ -147,6 +147,7 @@ const CHECK_BASENAMES = new Set(["Dockerfile", "Makefile", ".gitleaks.toml"]);
 const SIBLING_PACKAGES = {
   MeowRAG: "@meowai/rag",
   MeowWiki: "@meowai/wiki",
+  MeowOntology: "@meowai/ontology",
   MeowFlow: "@meowai/flow",
   MeowHarness: "@meowai/harness",
   MeowGate: "@meowai/gate",
@@ -188,7 +189,7 @@ function checkSingleRepoIsolation() {
   ];
 
   const RELATIVE_SIBLING_RE =
-    /(?:from|import|require)\s*(?:\(\s*)?["'](?:\.\.\/)+(Meow(?:RAG|Wiki|Flow|Harness|Gate|Voice|Hub|Console))(\/[^"']*)?["']/g;
+    /(?:from|import|require)\s*(?:\(\s*)?["'](?:\.\.\/)+(Meow(?:RAG|Wiki|Ontology|Flow|Harness|Gate|Voice|Hub|Console))(\/[^"']*)?["']/g;
 
   for (const [repoName, ownPkg] of allRepoEntries) {
     const repoRoot = path.join(ROOT, repoName);

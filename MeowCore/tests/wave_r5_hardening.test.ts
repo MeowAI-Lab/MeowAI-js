@@ -88,7 +88,7 @@ describe("Wave R5 MeowCore security & runtime hardening", () => {
     try {
       installStandardHttpGovernance(app, { serviceName: "MeowRAG" });
       const res = await app.inject({ method: "GET", url: "/metrics" });
-      expect(res.statusCode).toBe(401);
+      expect(res.statusCode).toBe(503);
     } finally {
       await app.close();
       if (prevRagEnv === undefined) delete process.env["MEOWRAG_ENVIRONMENT"];

@@ -2,6 +2,8 @@
  * 100% Standalone Zero-RAG 3-Tier Progressive Wiki Query Engine & `file-back` Compounding.
  */
 
+import crypto from "node:crypto";
+
 import type { RequestContext } from "../domain/context.js";
 import {
   type Citation,
@@ -10,7 +12,7 @@ import {
   createRetrievedEvidence,
 } from "../domain/models.js";
 import { VerbatimCitationGate } from "../retrieval/citation-gate.js";
-import { assertNoDirectInjection } from "../security/injection.js";
+import { assertNoDirectInjection, fenceUntrustedWikiEvidence } from "../security/injection.js";
 import { DualEndPIIGateway } from "../security/pii.js";
 import { deriveConservativeCallerAcl, intersectAclRoleSets, slugifySegment } from "./ingest.js";
 import {
@@ -42,6 +44,8 @@ export interface WikiQueryResponse {
   refusal_reason: string | null;
   needs_human_verification: boolean;
   verification_warnings: string[];
+  evidence_fence_nonce: string;
+  fenced_evidence: string[];
 }
 
 export class WikiQueryEngine {
@@ -90,6 +94,7 @@ export class WikiQueryEngine {
       grepHits = await this.search.grepPages(ctx, escapeRegexLiteral(codes[0]), { limit: 10 });
     }
 
+    const evidenceNonce = crypto.randomBytes(16).toString("hex");
     const aboveFloor = searchRes.hits.filter((h) => h.score >= this.scoreFloor);
     if (aboveFloor.length === 0 && grepHits.length === 0) {
       return {
@@ -105,6 +110,8 @@ export class WikiQueryEngine {
         refusal_reason: "INSUFFICIENT_WIKI_EVIDENCE",
         needs_human_verification: false,
         verification_warnings: [],
+        evidence_fence_nonce: evidenceNonce,
+        fenced_evidence: [],
       };
     }
 
@@ -137,6 +144,7 @@ export class WikiQueryEngine {
     const bulletLines: string[] = [];
     const rawSourcesChecked: string[] = [];
     const warnings: string[] = [];
+    const fencedEvidence: string[] = [];
 
     for (const page of consultedPages) {
       const fm = page.frontmatter;
@@ -150,6 +158,13 @@ export class WikiQueryEngine {
         warnings.push(`页面 [[${fm.slug}]] 超过 ${this.staleDays} 天未复核（stale）。`);
       }
 
+      const contribIds = await this.store.listContributingSourceIds(ctx, fm.slug);
+      for (const srcId of contribIds) {
+        const rawObj = await this.store.getRawSource(ctx, srcId);
+        if (rawObj !== null && !rawSourcesChecked.includes(rawObj.rel_path)) {
+          rawSourcesChecked.push(rawObj.rel_path);
+        }
+      }
       for (const rawRef of fm.sources) {
         const basePath = rawRef.split("#", 1)[0] ?? "";
         const srcId = basePath.replace(/^raw\/sources\//, "").replace(/\.md$/, "");
@@ -158,6 +173,12 @@ export class WikiQueryEngine {
           rawSourcesChecked.push(rawObj.rel_path);
         }
       }
+
+      const { fenced } = fenceUntrustedWikiEvidence(page.body, {
+        slug: fm.slug,
+        nonce: evidenceNonce,
+      });
+      fencedEvidence.push(fenced);
 
       const chunkId = `wiki::${fm.slug}::v${fm.version}`;
       const ch = createChunk({
@@ -212,6 +233,8 @@ export class WikiQueryEngine {
       refusal_reason: null,
       needs_human_verification: warnings.length > 0,
       verification_warnings: warnings,
+      evidence_fence_nonce: evidenceNonce,
+      fenced_evidence: fencedEvidence,
     };
   }
 

@@ -14,6 +14,8 @@ export type BackendDelegateFn = (
   extraContext: Record<string, unknown>,
 ) => Promise<Record<string, unknown>>;
 
+export type DecisionsClassifierFn = (transcript: string) => Promise<boolean>;
+
 export interface DelegationOutcome {
   readonly delegated: boolean;
   readonly fallback_level: DelegationFallbackLevel | null;
@@ -21,6 +23,7 @@ export interface DelegationOutcome {
   readonly stale_discarded: boolean;
   readonly backend_result: Record<string, unknown> | null;
   readonly echo_brief: EchoBrief | null;
+  readonly request_id?: string | null;
 }
 
 export class DualBrainDelegator {
@@ -37,17 +40,46 @@ export class DualBrainDelegator {
     "工单",
     "异常",
     "重启",
+    "订单",
+  ] as const;
+
+  public static readonly CONDITIONAL_REPLY_MARKERS = [
+    "前提",
+    "除非",
+    "只要",
+    "但是",
+    "不过",
+    "如果",
+    "要是",
+    "provided",
+    "unless",
+    "as long as",
+    "before ",
+    "if ",
   ] as const;
 
   public readonly dst_store: ExternalDstStore;
   public readonly unclassified_silence_settle_ms: number;
+  private readonly _action_triggers: readonly string[];
+  private readonly _decisions_classifier: DecisionsClassifierFn | null;
 
   public constructor(
     dstStore: ExternalDstStore,
-    options: { unclassifiedSilenceSettleMs?: number } = {},
+    options: {
+      unclassifiedSilenceSettleMs?: number;
+      extraActionTriggers?: readonly string[];
+      decisionsClassifier?: DecisionsClassifierFn | null;
+    } = {},
   ) {
     this.dst_store = dstStore;
     this.unclassified_silence_settle_ms = options.unclassifiedSilenceSettleMs ?? 1800;
+    this._action_triggers = Array.from(
+      new Set([
+        ...DualBrainDelegator.ACTION_TRIGGERS.map((k) => k.toLowerCase()),
+        ...(options.extraActionTriggers ?? []).map((k) => k.toLowerCase()),
+      ]),
+    );
+    this._decisions_classifier = options.decisionsClassifier ?? null;
   }
 
   public determineFallbackLevel(options: {
@@ -59,7 +91,10 @@ export class DualBrainDelegator {
       return DelegationFallbackLevel.NATIVE_DELEGATION;
     }
     const lower = options.transcript.toLowerCase();
-    if (DualBrainDelegator.ACTION_TRIGGERS.some((kw) => lower.includes(kw))) {
+    if (
+      this._action_triggers.some((kw) => lower.includes(kw)) ||
+      DualBrainDelegator.CONDITIONAL_REPLY_MARKERS.some((mk) => lower.includes(mk))
+    ) {
       return DelegationFallbackLevel.TRANSCRIPT_RECOVERY;
     }
     if (
@@ -69,6 +104,43 @@ export class DualBrainDelegator {
       return DelegationFallbackLevel.SETTLED_UNCLASSIFIED;
     }
     return null;
+  }
+
+  public async determineFallbackLevelAsync(options: {
+    frontBrainDelegated: boolean;
+    transcript: string;
+    silenceElapsedMs: number;
+  }): Promise<DelegationFallbackLevel | null> {
+    const syncLevel = this.determineFallbackLevel(options);
+    if (
+      syncLevel === DelegationFallbackLevel.NATIVE_DELEGATION ||
+      syncLevel === DelegationFallbackLevel.TRANSCRIPT_RECOVERY
+    ) {
+      return syncLevel;
+    }
+    if (this._decisions_classifier && options.transcript.trim().length > 0) {
+      try {
+        if (await this._decisions_classifier(options.transcript)) {
+          return DelegationFallbackLevel.TRANSCRIPT_RECOVERY;
+        }
+      } catch {
+        // Fail open to sync fallback level on side-channel classifier error
+      }
+    }
+    return syncLevel;
+  }
+
+  public static buildIdempotentRequestId(
+    sessionId: string,
+    revision: number,
+    transcript: string,
+  ): string {
+    const digest = crypto
+      .createHash("sha256")
+      .update(`${sessionId}:${revision}:${transcript.trim()}`, "utf8")
+      .digest("hex")
+      .slice(0, 12);
+    return `req_${sessionId}_r${revision}_${digest}`;
   }
 
   public async delegateWithRevisionGuard(options: {
@@ -81,7 +153,7 @@ export class DualBrainDelegator {
     requireEchoBrief?: boolean;
     existingRevision?: number | null;
   }): Promise<DelegationOutcome> {
-    const level = this.determineFallbackLevel({
+    const level = await this.determineFallbackLevelAsync({
       frontBrainDelegated: options.frontBrainDelegated,
       transcript: options.transcript,
       silenceElapsedMs: options.silenceElapsedMs,
@@ -96,6 +168,7 @@ export class DualBrainDelegator {
         stale_discarded: false,
         backend_result: null,
         echo_brief: null,
+        request_id: null,
       });
     }
 
@@ -104,12 +177,18 @@ export class DualBrainDelegator {
       options.existingRevision != null
         ? options.existingRevision
         : await this.dst_store.persistRevisionBump(options.sessionId);
+    const requestId = DualBrainDelegator.buildIdempotentRequestId(
+      options.sessionId,
+      persistedRev,
+      options.transcript,
+    );
     const echo = options.requireEchoBrief
       ? DualBrainDelegator.buildEchoBrief(options.transcript)
       : null;
 
     const result = await options.backendFn(options.sessionId, options.transcript, persistedRev, {
       fallback_level: level,
+      request_id: requestId,
       ...(options.extraContext ?? {}),
     });
 
@@ -122,7 +201,27 @@ export class DualBrainDelegator {
         stale_discarded: true,
         backend_result: null,
         echo_brief: echo,
+        request_id: requestId,
       });
+    }
+
+    if (echo) {
+      const entityVal = String(echo.extracted_fields["item_or_code"] ?? "");
+      await this.dst_store.updateSlots(options.sessionId, {
+        currentIntent: level,
+        entityId: entityVal && entityVal !== "UNSPECIFIED" ? entityVal : null,
+        slots: { ...echo.extracted_fields },
+      });
+    } else {
+      const match = /(?:订单|工单|ERR-[A-Z0-9-]+|ITEM-[A-Z0-9-]+)\s*([A-Z0-9-]*)/i.exec(
+        options.transcript,
+      );
+      if (match) {
+        await this.dst_store.updateSlots(options.sessionId, {
+          currentIntent: level,
+          entityId: match[0].trim(),
+        });
+      }
     }
 
     return Object.freeze({
@@ -132,7 +231,27 @@ export class DualBrainDelegator {
       stale_discarded: false,
       backend_result: result,
       echo_brief: echo,
+      request_id: requestId,
     });
+  }
+
+  public static detectMessyDictation(utterance: string): boolean {
+    const text = utterance.trim();
+    if (text.length >= 45) return true;
+    const lower = text.toLowerCase();
+    const markers = [
+      "不对",
+      "算了",
+      "改成",
+      "换成",
+      "更正",
+      "重新说",
+      "不是那个",
+      "actually",
+      "wait no",
+      "instead",
+    ];
+    return markers.some((m) => lower.includes(m));
   }
 
   public static buildEchoBrief(messyDictation: string): EchoBrief {

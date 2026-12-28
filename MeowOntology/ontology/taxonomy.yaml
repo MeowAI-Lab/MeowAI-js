@@ -1,0 +1,25 @@
+nodes:
+  - node_id: tax_root
+    name: "RootConcept"
+    parent_id: null
+    description: "Top-level abstract taxonomy root."
+    synonyms: ["Root", "BaseConcept"]
+    acl_roles: ["public"]
+  - node_id: tax_entity
+    name: "ManagedEntity"
+    parent_id: "tax_root"
+    description: "Category for stateful managed entities."
+    synonyms: ["EntityNode", "ResourceNode"]
+    acl_roles: ["public"]
+  - node_id: tax_record
+    name: "OperationalRecord"
+    parent_id: "tax_root"
+    description: "Category for transactional or analytical records."
+    synonyms: ["RecordNode", "EventRecord"]
+    acl_roles: ["public"]
+  - node_id: tax_restricted
+    name: "RestrictedMetadata"
+    parent_id: "tax_root"
+    description: "Category for internal governance metadata hidden from LLM prompts."
+    synonyms: ["InternalNode"]
+    acl_roles: ["admin"]

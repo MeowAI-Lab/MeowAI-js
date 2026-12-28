@@ -1,9 +1,45 @@
 /**
- * Unified 7-Sibling Template Hub & Enterprise MCP Gateway (w/ Cross-Turn ACL Revocation Erasure).
+ * Unified 8-Sibling Template Hub & Enterprise MCP Gateway (w/ Cross-Turn ACL Revocation Erasure
+ * and dedicated MeowOntology audience-scoped JWT issuance).
  */
+
+import { issueSignedBearerToken } from "@meowai/core";
 
 import type { HubSettings } from "../config.js";
 import { ToolRugPullGuard } from "../governance/fides-taint.js";
+
+export const MEOWONTOLOGY_JWT_AUDIENCE = "https://meowontology.local/api";
+
+export interface IssueOntologyTokenInput {
+  readonly tenantId: string;
+  readonly userId: string;
+  readonly roles?: readonly string[];
+  readonly scopes?: readonly string[];
+  readonly ttlSeconds?: number;
+  readonly nowTs?: number;
+}
+
+export function issueMeowOntologyToken(
+  settings: HubSettings,
+  input: IssueOntologyTokenInput,
+): string {
+  const secret = settings.meowontologyJwtSecret;
+  if (!secret || secret.trim().length === 0) {
+    throw new Error(
+      "MEOWONTOLOGY_JWT_SECRET_REQUIRED: configure meowontologyJwtSecret / MEOWHUB_MEOWONTOLOGY_JWT_SECRET",
+    );
+  }
+  return issueSignedBearerToken({
+    secret,
+    tenantId: input.tenantId,
+    userId: input.userId,
+    roles: input.roles ?? ["service"],
+    scopes: input.scopes ?? ["ontology:read"],
+    audience: MEOWONTOLOGY_JWT_AUDIENCE,
+    ttlSeconds: input.ttlSeconds ?? 300,
+    ...(input.nowTs !== undefined ? { nowTs: input.nowTs } : {}),
+  });
+}
 
 export interface KnowledgeChunkEvidence {
   readonly doc_id: string;
@@ -25,12 +61,12 @@ export class EnterpriseMcpKnowledgeGateway {
     this.settings = settings;
     this.pinned_tools = this.rug_pull_guard.pinCatalog([
       {
-        name: "mcp__meowwiki__query",
+        name: "wiki_query",
         description: "Read-only query to MeowWiki hot-brain knowledge pages",
         input_schema: { type: "object", properties: { question: { type: "string" } } },
       },
       {
-        name: "mcp__meowrag__retrieve",
+        name: "kb_search",
         description: "Tenant-scoped retrieval against MeowRAG with refusal threshold",
         input_schema: { type: "object", properties: { question: { type: "string" } } },
       },
@@ -83,6 +119,21 @@ export class EnterpriseMcpKnowledgeGateway {
       meowharness: this.settings.meowharness_url,
       meowgate: this.settings.meowgate_url,
       meowconsole: this.settings.meowconsole_url,
+      meowontology: this.settings.meowontology_url,
+    };
+  }
+
+  /** Issue an audience-pinned (`aud="https://meowontology.local/api"`) signed token for MeowOntology. */
+  public issueOntologyBearerToken(input: IssueOntologyTokenInput): string {
+    return issueMeowOntologyToken(this.settings, input);
+  }
+
+  /** Build Authorization headers for outbound MeowOntology API calls. */
+  public buildOntologyAuthHeaders(input: IssueOntologyTokenInput): Record<string, string> {
+    const token = this.issueOntologyBearerToken(input);
+    return {
+      Authorization: `Bearer ${token}`,
+      "X-Meow-Audience": MEOWONTOLOGY_JWT_AUDIENCE,
     };
   }
 }

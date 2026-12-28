@@ -4,6 +4,7 @@ import { KillSwitchLevelSchema } from "@/shared/protocol";
 import { resolvePrincipalFromRequest, verifyMutationSecurity } from "@/server/auth/session";
 import {
   broadcastKillSwitchToBackends,
+  broadcastToolSheddingToBackends,
   type BackendBroadcastResult,
 } from "@/server/adapters/backend-adapters";
 import { getConsoleRuntime } from "@/server/runtime";
@@ -42,12 +43,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
-  // Strict RBAC gate: ONLY admin role can mutate 3-level runtime emergency controls!
-  if (!principal.roles.includes("admin")) {
+  // Strict RBAC gate: ONLY admin or platform_admin role can mutate runtime emergency controls!
+  const isPlatformAdmin = principal.roles.includes("platform_admin");
+  const isTenantAdmin = principal.roles.includes("admin");
+  if (!isPlatformAdmin && !isTenantAdmin) {
     return NextResponse.json(
       {
         error: "ADMIN_ROLE_REQUIRED",
-        message: "Only 'admin' role may mutate Kill Switch, Capability Shedding, or Spend Caps.",
+        message: "Only 'admin' or 'platform_admin' role may mutate Kill Switch, Capability Shedding, or Spend Caps.",
       },
       { status: 403 },
     );
@@ -64,17 +67,43 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   let backendBroadcast: BackendBroadcastResult[] | undefined;
 
   if (cmd.action === "set_kill_switch") {
-    runtimeSvc.setKillSwitch(cmd.level, cmd.reason);
-    // W1-10: Broadcast kill switch to all 7 registered backends & return per-service results!
-    backendBroadcast = await broadcastKillSwitchToBackends(
-      principal,
-      trace.traceparent,
-      cmd.level,
-      cmd.reason,
-    );
+    if (isPlatformAdmin) {
+      runtimeSvc.setKillSwitch(cmd.level, cmd.reason);
+      backendBroadcast = await broadcastKillSwitchToBackends(
+        principal,
+        trace.traceparent,
+        cmd.level,
+        cmd.reason,
+      );
+    } else {
+      // Tenant-scoped admin ONLY mutates their own tenantId (never triggers global fleet Kill Switch!)
+      runtimeSvc.setKillSwitch(cmd.level, cmd.reason, principal.tenantId);
+    }
   } else if (cmd.action === "toggle_tool_shedding") {
-    runtimeSvc.toggleToolShedding(cmd.toolName, cmd.shed);
+    if (isPlatformAdmin) {
+      runtimeSvc.toggleToolShedding(cmd.toolName, cmd.shed);
+      const shedTools = Array.from(runtimeSvc.getOpsSnapshot(principal.tenantId).sheddedTools);
+      backendBroadcast = await broadcastToolSheddingToBackends(
+        principal,
+        trace.traceparent,
+        cmd.toolName,
+        cmd.shed,
+        shedTools,
+      );
+    } else {
+      // Tenant-scoped admin ONLY mutates their own tenantId tool shedding!
+      runtimeSvc.toggleToolShedding(cmd.toolName, cmd.shed, principal.tenantId);
+    }
   } else if (cmd.action === "set_quota_hard_exceeded") {
+    if (!cmd.exceeded && !isPlatformAdmin) {
+      return NextResponse.json(
+        {
+          error: "PLATFORM_ADMIN_REQUIRED",
+          message: "Unlocking hard quota requires 'platform_admin' role.",
+        },
+        { status: 403 },
+      );
+    }
     runtimeSvc.setQuotaHardExceeded(cmd.exceeded, principal.tenantId);
   } else if (cmd.action === "update_spend_cap") {
     const res = runtimeSvc.updateSpendCap(principal.tenantId, BigInt(cmd.capMicroUsd));

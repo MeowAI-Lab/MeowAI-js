@@ -12,8 +12,8 @@ import {
 } from "@meowai/core";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { RequestContext } from "../domain/context.js";
-import { AuthContextError, WikiWriteForbiddenError } from "../domain/errors.js";
+import { RequestContext, SAFE_ACL_ROLE_RE } from "../domain/context.js";
+import { AudienceMismatchError, AuthContextError, WikiWriteForbiddenError } from "../domain/errors.js";
 
 export const DEFAULT_DEV_JWT_SECRET = "meowwiki-dev-only-hmac-secret-change-in-production-32b";
 export const DEFAULT_RESOURCE_AUD = "https://meowwiki.local/api";
@@ -24,6 +24,8 @@ export const WIKI_WRITE_ROLES: ReadonlySet<string> = new Set([
   "engineer",
   "writer",
   "maintainer",
+  "wiki:write",
+  "wiki:admin",
 ]);
 
 export function requireWikiWriter(ctx: RequestContext): void {
@@ -53,7 +55,11 @@ export function resolveJwtSecret(
   const runtimeEnv = resolveRuntimeEnvironment(env, {
     explicitEnvironment: options.environment ?? null,
   });
-  const candidate = explicitSecret?.trim() || env["MEOWWIKI_JWT_SECRET"]?.trim() || "";
+  const candidate =
+    explicitSecret?.trim() ||
+    env["MEOWWIKI_JWT_SECRET"]?.trim() ||
+    env["MEOW_HMAC_SECRET"]?.trim() ||
+    "";
   if (!isDevEnvironment(runtimeEnv)) {
     if (!candidate || candidate === DEFAULT_DEV_JWT_SECRET) {
       throw new Error(
@@ -124,7 +130,7 @@ export function buildProtectedResourceMetadata(
     resource: resourceUrl,
     authorization_servers: options.authorizationServers ?? ["https://auth.example.internal"],
     bearer_methods_supported: ["header"],
-    scopes_supported: options.scopesSupported ?? ["kb:read", "kb:write", "kb:admin"],
+    scopes_supported: options.scopesSupported ?? ["wiki:read", "wiki:write", "wiki:admin"],
     resource_documentation: `${resourceUrl}/docs`,
   };
 }
@@ -258,15 +264,35 @@ export class BearerAuthVerifier {
       ? rawAud.some((a) => String(a) === this.expectedAudience)
       : String(rawAud) === this.expectedAudience;
     if (!audMatches) {
-      throw new AuthContextError("Token audience (RFC 8707 aud) mismatch.");
+      throw new AudienceMismatchError("Token audience (RFC 8707 aud) mismatch.");
     }
 
     const rawRoles = claims["acl_roles"];
     const roles = rawRoles === undefined || rawRoles === null ? ["public"] : rawRoles;
-    if (!Array.isArray(roles) || !roles.every((r) => typeof r === "string")) {
+    if (!Array.isArray(roles) || !roles.every((r) => typeof r === "string" && SAFE_ACL_ROLE_RE.test(r))) {
       throw new AuthContextError("Malformed acl_roles claim.");
     }
-    const effectiveRoles = roles.length > 0 ? roles : ["public"];
+    const effectiveRoles = roles.length > 0 ? [...roles] : ["public"];
+
+    // Align OAuth 2.1 scope/scopes claim with RFC 9728 wiki:write / wiki:admin scopes
+    const rawScope = claims["scope"];
+    const rawScopes = claims["scopes"];
+    const parsedScopes: string[] = [];
+    if (typeof rawScope === "string") {
+      parsedScopes.push(...rawScope.split(/\s+/).filter(Boolean));
+    }
+    if (Array.isArray(rawScopes)) {
+      for (const s of rawScopes) {
+        if (typeof s === "string" && s.trim()) {
+          parsedScopes.push(s.trim());
+        }
+      }
+    }
+    for (const scope of parsedScopes) {
+      if ((scope === "wiki:write" || scope === "wiki:admin") && !effectiveRoles.includes(scope)) {
+        effectiveRoles.push(scope);
+      }
+    }
 
     return new RequestContext({
       tenant_id: claims["tenant_id"],
@@ -296,24 +322,33 @@ export function registerDnsRebindingGuard(
       ? [...options.allowedHosts].map(normalizeAllowedHost)
       : [...resolveAllowedHosts("meowwiki")].map(normalizeAllowedHost),
   );
+  const defaultOrigins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://meowconsole:3000",
+    "http://localhost:8020",
+    "http://meowwiki:8020",
+    "https://meowwiki.local",
+  ];
   const allowedOrigins = new Set(
     options.allowedOrigins
-      ? [...options.allowedOrigins].map((o) => o.toLowerCase())
-      : [
-          "http://localhost:3000",
-          "http://127.0.0.1:3000",
-          "http://meowconsole:3000",
-          "http://localhost:8020",
-          "http://meowwiki:8020",
-          "https://meowwiki.local",
-        ],
+      ? [...options.allowedOrigins].map((o) => o.trim().toLowerCase()).filter(Boolean)
+      : defaultOrigins,
   );
+  // Always ensure internal MeowConsole origin is permitted unless explicitly empty
+  if (allowedOrigins.size > 0 && !options.allowedOrigins) {
+    allowedOrigins.add("http://meowconsole:3000");
+  }
 
   const k8sProbePaths = new Set(["/healthz", "/readyz"]);
+  const allowedCorsHeaders =
+    "Authorization, Content-Type, Accept, X-Request-ID, X-Tenant-ID, X-Audience, traceparent, tracestate";
+  const allowedCorsMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const reqPath = (request.url.split("?")[0] ?? "").trim();
-    const isK8sProbe = request.method.toUpperCase() === "GET" && k8sProbePaths.has(reqPath);
+    const method = request.method.toUpperCase();
+    const isK8sProbe = method === "GET" && k8sProbePaths.has(reqPath);
     if (!isK8sProbe) {
       const rawHost = typeof request.headers["host"] === "string" ? request.headers["host"] : null;
       const hostHeader = extractHostnameFromHostHeader(rawHost);
@@ -325,12 +360,23 @@ export function registerDnsRebindingGuard(
       }
     }
 
-    const originHeader = String(request.headers["origin"] ?? "").trim().toLowerCase();
-    if (originHeader && !allowedOrigins.has(originHeader)) {
-      return reply.status(403).send({
-        error: "ORIGIN_BLOCKED",
-        message: "Disallowed Origin header.",
-      });
+    const rawOrigin = typeof request.headers["origin"] === "string" ? request.headers["origin"].trim() : "";
+    const originLower = rawOrigin.toLowerCase();
+    if (originLower) {
+      if (!allowedOrigins.has(originLower)) {
+        return reply.status(403).send({
+          error: "ORIGIN_BLOCKED",
+          message: "Disallowed Origin header.",
+        });
+      }
+      reply.header("Access-Control-Allow-Origin", rawOrigin);
+      reply.header("Vary", "Origin");
+      reply.header("Access-Control-Allow-Credentials", "true");
+      reply.header("Access-Control-Allow-Methods", allowedCorsMethods);
+      reply.header("Access-Control-Allow-Headers", allowedCorsHeaders);
+      if (method === "OPTIONS") {
+        return reply.status(204).send();
+      }
     }
     return undefined;
   });

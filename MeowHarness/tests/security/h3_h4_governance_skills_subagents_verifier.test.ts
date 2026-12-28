@@ -110,7 +110,13 @@ describe("H3 & H4 security governance, skills, MCP, subagents & verifier probes"
       permission_tier: PermissionTier.L2_HIGH_RISK_WRITE,
       mutates_workspace: true,
     });
-    expect(pm.filterToolsForMode([ro, wr]).map((t) => t.name)).toEqual(["read_file"]);
+    expect(pm.filterToolsForMode([ro, wr]).map((t) => t.name)).toEqual(["read_file", "edit_file"]);
+    expect(pm.allowedToolNamesForMode([ro, wr])).toEqual(["read_file"]);
+    const pmStrip = new PlanModeController({
+      mode: PermissionMode.PLAN,
+      preserveStaticToolPrefix: false,
+    });
+    expect(pmStrip.filterToolsForMode([ro, wr]).map((t) => t.name)).toEqual(["read_file"]);
 
     const draft = pm.submitPlanDraft("Step 1: clamp to 254");
     pm.approvePlanAndEnterAct({ expectedPlanHash: draft.plan_hash, approverId: "lead" });

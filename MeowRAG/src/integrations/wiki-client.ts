@@ -78,7 +78,9 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     this.wikiJwtSecret =
       options.wikiJwtSecret !== undefined
         ? options.wikiJwtSecret?.trim() || null
-        : process.env["MEOWWIKI_JWT_SECRET"]?.trim() || null;
+        : process.env["MEOWWIKI_JWT_SECRET"]?.trim() ||
+          process.env["MEOW_HMAC_SECRET"]?.trim() ||
+          null;
     this.wikiAudience = options.wikiAudience ?? "https://meowwiki.local/api";
     this.allowStaticSingleTenantToken = options.allowStaticSingleTenantToken ?? false;
     this.pinnedTenantId = options.pinnedTenantId?.trim() || null;
@@ -134,11 +136,29 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     if (!this.proposeFn && !this.baseUrl) {
       return;
     }
-    await this.promoteRagEvidenceToWiki(ctx, {
-      title: doc.title,
-      bodyMarkdown: doc.content,
-      sourceRefs: [{ rag_doc_id: doc.doc_id, category: doc.category }],
-    });
+    if (performance.now() < this.circuitOpenUntil) {
+      this.degraded_calls += 1;
+      return;
+    }
+    try {
+      await this.promoteRagEvidenceToWiki(ctx, {
+        title: doc.title,
+        bodyMarkdown: doc.content,
+        sourceRefs: [{ rag_doc_id: doc.doc_id, category: doc.category }],
+      });
+      this.consecutiveFailures = 0;
+      this.circuitOpenUntil = 0.0;
+    } catch (err) {
+      if (err instanceof TenantAccessDeniedError) {
+        throw err;
+      }
+      // Graceful isolation: MeowWiki offline/5xx failures must never abort RAG document ingestion
+      this.degraded_calls += 1;
+      this.consecutiveFailures += 1;
+      if (this.consecutiveFailures >= this.circuitFailureThreshold) {
+        this.circuitOpenUntil = performance.now() + this.circuitRecoveryMs;
+      }
+    }
   }
 
   public async retrieve(
@@ -146,7 +166,8 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     query: string,
     options: { topK?: number } = {},
   ): Promise<RetrievedEvidence[]> {
-    const topK = options.topK ?? 6;
+    const rawTopK = options.topK ?? 6;
+    const topK = Number.isFinite(rawTopK) ? Math.max(1, Math.min(20, Math.trunc(rawTopK))) : 6;
     if (performance.now() < this.circuitOpenUntil) {
       this.degraded_calls += 1;
       return [];
@@ -264,8 +285,9 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
     query: string,
     topK: number,
   ): Promise<Array<Record<string, unknown>>> {
+    const clampedTopK = Number.isFinite(topK) ? Math.max(1, Math.min(20, Math.trunc(topK))) : 6;
     if (this.searchFn) {
-      return this.searchFn(ctx, query, topK);
+      return this.searchFn(ctx, query, clampedTopK);
     }
     if (!this.baseUrl) {
       return [];
@@ -280,7 +302,7 @@ export class RemoteWikiHotBrainClient implements GraphOrTreeRetrieverProtocol {
       headers,
       redirect: "manual",
       signal: AbortSignal.timeout(this.timeoutMs),
-      body: JSON.stringify({ query, top_k: topK }),
+      body: JSON.stringify({ query, top_k: clampedTopK }),
     });
     if (!resp.ok) {
       throw new Error(`MeowWiki search failed with HTTP ${resp.status}`);

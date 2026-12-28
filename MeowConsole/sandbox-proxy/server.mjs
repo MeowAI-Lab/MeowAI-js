@@ -18,8 +18,17 @@ const proxyHtmlPath = path.join(__dirname, "public", "sandbox-proxy.html");
 const PLACEHOLDER_RE =
   /\/\*__SANDBOX_ALLOWED_ANCESTORS__\*\/[\s\S]*?\/\*__END_SANDBOX_ALLOWED_ANCESTORS__\*\//;
 
-export function parseAllowedAncestors(raw = process.env.SANDBOX_ALLOWED_ANCESTORS ?? DEFAULT_ANCESTORS) {
-  const parts = String(raw)
+function isStrictProduction() {
+  return (
+    process.env.NODE_ENV === "production" &&
+    process.env.MEOWCONSOLE_RUNTIME_MODE !== "local_demo"
+  );
+}
+
+export function parseAllowedAncestors(raw = process.env.SANDBOX_ALLOWED_ANCESTORS) {
+  const strictProd = isStrictProduction();
+  const effectiveRaw = raw !== undefined ? raw : strictProd ? "" : DEFAULT_ANCESTORS;
+  const parts = String(effectiveRaw)
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -36,7 +45,15 @@ export function parseAllowedAncestors(raw = process.env.SANDBOX_ALLOWED_ANCESTOR
       // Ignore malformed origin entries
     }
   }
-  return origins.length > 0 ? origins : ["http://127.0.0.1:3000", "http://localhost:3000"];
+  if (origins.length === 0) {
+    if (strictProd) {
+      throw new Error(
+        "SANDBOX_ALLOWED_ANCESTORS_REQUIRED_IN_PRODUCTION: SANDBOX_ALLOWED_ANCESTORS must contain at least one valid http(s) origin in production.",
+      );
+    }
+    return ["http://127.0.0.1:3000", "http://localhost:3000"];
+  }
+  return origins;
 }
 
 export function renderSandboxProxyHtml(templateHtml, allowedOrigins) {
@@ -49,6 +66,9 @@ export function renderSandboxProxyHtml(templateHtml, allowedOrigins) {
 
 export async function createSandboxProxyServer(options = {}) {
   const port = Number(options.port ?? process.env.SANDBOX_PROXY_PORT ?? 3001);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`INVALID_SANDBOX_PROXY_PORT: ${String(options.port ?? process.env.SANDBOX_PROXY_PORT)}`);
+  }
   const allowedOrigins = parseAllowedAncestors(options.allowedAncestors);
   const cspAncestors = allowedOrigins.join(" ");
 
@@ -63,16 +83,25 @@ export async function createSandboxProxyServer(options = {}) {
     "style-src 'unsafe-inline'",
     "img-src data: blob:",
     "connect-src 'none'",
-    "frame-src 'self' data: blob:",
+    "frame-src 'self'",
+    "form-action 'none'",
     "base-uri 'none'",
     `frame-ancestors ${cspAncestors}`,
   ].join("; ");
 
   const server = http.createServer((req, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD" });
+      res.end("Method Not Allowed");
+      return;
+    }
+
     const url = (req.url ?? "/").split("?")[0];
     if (url === "/healthz") {
+      const body = JSON.stringify({ status: "ok", role: "mcp-apps-outer-sandbox-proxy", port });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", role: "mcp-apps-outer-sandbox-proxy", port }));
+      res.end(method === "HEAD" ? undefined : body);
       return;
     }
 
@@ -85,12 +114,12 @@ export async function createSandboxProxyServer(options = {}) {
         "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": cspHeader,
       });
-      res.end(cachedHtmlBytes);
+      res.end(method === "HEAD" ? undefined : cachedHtmlBytes);
       return;
     }
 
     res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not Found");
+    res.end(method === "HEAD" ? undefined : "Not Found");
   });
 
   return { server, cachedHtml, allowedOrigins, cspHeader };

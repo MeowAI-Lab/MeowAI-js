@@ -27,14 +27,13 @@ import {
   bradleyTerryRankings,
   buildDefaultSidecar,
   cleanOptionsForFallback,
-  createApp,
   createBatchItemResult,
   createPrincipal,
   hasUnterminatedString,
-  issueGateBearerToken,
   lintStrictSchema,
   validateFieldOrdering,
 } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 describe("MeowGate Wave 5 sidecar contracts & @meowai/core dedup", () => {
   it("rejects floating :latest / -latest aliases in ModelSlotRegistry and registerPriceCard", () => {

@@ -8,6 +8,12 @@
 import { z } from "zod";
 import { CitationRecordSchema, ConflictRecordSchema } from "./citation-types";
 import { ApprovalTicketViewSchema, RiskTierSchema } from "./crypto-types";
+import {
+  ArtifactKindSchema,
+  OutputStyleConfigSchema,
+  PageContextSchema,
+  SelectionAnchorSchema,
+} from "./interaction-modes";
 
 export const BackendKindSchema = z.enum([
   "meowrag",
@@ -17,6 +23,7 @@ export const BackendKindSchema = z.enum([
   "meowgate",
   "meowvoice",
   "meowhub",
+  "meowontology",
   "agui_external",
 ]);
 export type BackendKind = z.infer<typeof BackendKindSchema>;
@@ -35,6 +42,7 @@ export const DoubleTextingStrategySchema = z.enum([
   "interrupt",
   "enqueue",
   "rollback",
+  "rollback_merge",
   "reject",
 ]);
 export type DoubleTextingStrategy = z.infer<typeof DoubleTextingStrategySchema>;
@@ -145,6 +153,42 @@ export const SubagentStepViewSchema = z.object({
 });
 export type SubagentStepView = z.infer<typeof SubagentStepViewSchema>;
 
+export const PlanStepViewSchema = z.object({
+  stepId: z.string(),
+  label: z.string(),
+  status: z.enum(["pending", "running", "completed", "failed"]).default("pending"),
+  detail: z.string().optional(),
+});
+export type PlanStepView = z.infer<typeof PlanStepViewSchema>;
+
+export const McpProgressViewSchema = z.object({
+  progressId: z.string(),
+  toolName: z.string().optional(),
+  progress: z.number().nonnegative().default(0),
+  total: z.number().positive().optional(),
+  etaSeconds: z.number().nonnegative().optional(),
+  message: z.string().default(""),
+  backgroundable: z.boolean().default(true),
+});
+export type McpProgressView = z.infer<typeof McpProgressViewSchema>;
+
+export const McpElicitFieldSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  required: z.boolean().default(false),
+  placeholder: z.string().optional(),
+});
+
+export const McpElicitViewSchema = z.object({
+  elicitId: z.string(),
+  toolName: z.string().optional(),
+  prompt: z.string(),
+  fields: z.array(McpElicitFieldSchema).default([]),
+  responded: z.boolean().default(false),
+  responseSummary: z.string().optional(),
+});
+export type McpElicitView = z.infer<typeof McpElicitViewSchema>;
+
 export const ThinkingBlockViewSchema = z.object({
   blockId: z.string(),
   summary: z.string(),
@@ -178,6 +222,18 @@ export const UIMessagePartSchema = z.discriminatedUnion("type", [
     subagent: SubagentStepViewSchema,
   }),
   z.object({
+    type: z.literal("plan"),
+    steps: z.array(PlanStepViewSchema),
+  }),
+  z.object({
+    type: z.literal("mcp-progress"),
+    progress: McpProgressViewSchema,
+  }),
+  z.object({
+    type: z.literal("mcp-elicit"),
+    elicit: McpElicitViewSchema,
+  }),
+  z.object({
     type: z.literal("approval"),
     ticket: ApprovalTicketViewSchema,
   }),
@@ -192,7 +248,20 @@ export const UIMessagePartSchema = z.discriminatedUnion("type", [
     verbatimQuotes: z.array(z.string()),
     modelInferences: z.array(z.string()),
     proposedGoal: z.string(),
+    constraints: z.array(z.string()).default([]),
+    openQuestions: z.array(z.string()).default([]),
+    revisionsDetected: z.array(z.string()).default([]),
     confirmed: z.boolean().default(false),
+    confirmedAt: z.string().optional(),
+    revisedInput: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("artifact-ref"),
+    artifactId: z.string(),
+    title: z.string(),
+    kind: ArtifactKindSchema,
+    version: z.number().int().positive(),
+    summary: z.string().optional(),
   }),
   z.object({
     type: z.literal("notice"),
@@ -237,6 +306,7 @@ export const SessionSummarySchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   deleted: z.boolean().default(false),
+  starred: z.boolean().default(false),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -255,12 +325,16 @@ export const CanonicalEventTypeSchema = z.enum([
   "tool_call_args_delta",
   "tool_call_result",
   "subagent_delta",
+  "mcp_progress",
+  "mcp_elicit",
   "citation_ready",
   "conflict_detected",
   "approval_required",
   "approval_resolved",
   "a2ui_surface",
+  "async_task_card",
   "echo_brief",
+  "artifact_updated",
   "state_delta",
   "usage_updated",
   "steer_accepted",
@@ -292,6 +366,10 @@ export const StartRunRequestSchema = z.object({
   sessionId: z.string().optional(),
   mode: HarnessModeSchema.optional(),
   strategy: DoubleTextingStrategySchema.default("interrupt"),
+  waitTimeoutSeconds: z.number().positive().max(300).optional(),
+  pageContext: PageContextSchema.optional(),
+  outputStyle: OutputStyleConfigSchema.optional(),
+  selectionAnchor: SelectionAnchorSchema.optional(),
 });
 export type StartRunRequest = z.infer<typeof StartRunRequestSchema>;
 

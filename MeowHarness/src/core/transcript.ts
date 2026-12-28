@@ -6,7 +6,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { ToolResultEnvelope, type ToolResultEnvelopeInput } from "../domain/errors.js";
+import { buildRewindBoundaryNotice } from "@meowai/core";
+
+import { PolicyDeniedError, ToolResultEnvelope, type ToolResultEnvelopeInput } from "../domain/errors.js";
 import {
   ConfidentialityLabel,
   IntegrityLabel,
@@ -170,6 +172,11 @@ export class EventSourcedTranscriptStore {
         session_id TEXT NOT NULL,
         PRIMARY KEY(tenant_id, session_id)
       );
+      CREATE TABLE IF NOT EXISTS session_owners (
+        tenant_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        PRIMARY KEY(tenant_id, session_id)
+      );
     `);
   }
 
@@ -181,9 +188,38 @@ export class EventSourcedTranscriptStore {
     this.close();
   }
 
-  private jsonlPath(sessionId: string): string {
+  public isTombstoned(tenantId: string, sessionId: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS hit FROM session_tombstones WHERE tenant_id = ? AND session_id = ? LIMIT 1",
+      )
+      .get(tenantId, sessionId) as Record<string, unknown> | undefined;
+    return row !== undefined;
+  }
+
+  private jsonlPath(tenantId: string, sessionId: string): string {
+    const safeTenant = assertSafeStorageId(tenantId, "tenant_id");
     const safeId = assertSafeStorageId(sessionId, "session_id");
-    return assertPathContained(this.dir, path.join(this.dir, `${safeId}.v1.jsonl`));
+    const tenantDir = assertPathContained(this.dir, path.join(this.dir, safeTenant));
+    return assertPathContained(tenantDir, path.join(tenantDir, `${safeId}.v1.jsonl`));
+  }
+
+  private resolveTenantForRead(sessionId: string, tenantId?: string): string | null {
+    assertSafeStorageId(sessionId, "session_id");
+    if (tenantId !== undefined && tenantId !== "") {
+      assertSafeStorageId(tenantId, "tenant_id");
+      return tenantId;
+    }
+    const rows = this.db
+      .prepare("SELECT tenant_id FROM session_owners WHERE session_id = ?")
+      .all(sessionId) as Array<Record<string, unknown>>;
+    if (rows.length === 0) {
+      return null;
+    }
+    if (rows.length > 1) {
+      throw new PolicyDeniedError("AMBIGUOUS_TENANT_SESSION: tenantId is required");
+    }
+    return String(rows[0]!["tenant_id"]);
   }
 
   public append(options: {
@@ -194,6 +230,12 @@ export class EventSourcedTranscriptStore {
     parentUuid?: string | null;
     metadata?: Record<string, unknown> | null;
   }): TranscriptEntry {
+    const filePath = this.jsonlPath(options.tenantId, options.sessionId);
+    if (this.isTombstoned(options.tenantId, options.sessionId)) {
+      throw new PolicyDeniedError(
+        `SESSION_TOMBSTONED: cannot append to deleted session '${options.sessionId}'`,
+      );
+    }
     const entry: TranscriptEntry = Object.freeze({
       schema_version: 1,
       entry_id: this.env.id_gen.nextId("ent"),
@@ -205,8 +247,19 @@ export class EventSourcedTranscriptStore {
       message: options.message ?? null,
       metadata: { ...(options.metadata ?? {}) },
     });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const line = `${canonicalJsonBytes(serializeEntry(entry)).toString("utf8")}\n`;
-    fs.appendFileSync(this.jsonlPath(options.sessionId), line, "utf8");
+    const fd = fs.openSync(filePath, "a");
+    try {
+      fs.writeSync(fd, line, undefined, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    this.db
+      .prepare("INSERT OR IGNORE INTO session_owners (tenant_id, session_id) VALUES (?, ?)")
+      .run(options.tenantId, options.sessionId);
 
     if (entry.message !== null && entry.message.content) {
       this.db
@@ -224,16 +277,39 @@ export class EventSourcedTranscriptStore {
     return entry;
   }
 
-  public loadEntries(sessionId: string): TranscriptEntry[] {
-    const filePath = this.jsonlPath(sessionId);
+  public loadEntries(sessionId: string, tenantId?: string): TranscriptEntry[] {
+    const resolvedTenant = this.resolveTenantForRead(sessionId, tenantId);
+    if (resolvedTenant === null) {
+      return [];
+    }
+    if (this.isTombstoned(resolvedTenant, sessionId)) {
+      return [];
+    }
+    const filePath = this.jsonlPath(resolvedTenant, sessionId);
     if (!fs.existsSync(filePath)) {
       return [];
     }
     const rawText = fs.readFileSync(filePath, "utf8");
+    const rawLines = rawText.split(/\r?\n/);
     const entries: TranscriptEntry[] = [];
-    for (const rawLine of rawText.split(/\r?\n/)) {
-      if (rawLine.trim()) {
-        entries.push(deserializeEntry(JSON.parse(rawLine) as Record<string, unknown>));
+    for (let idx = 0; idx < rawLines.length; idx += 1) {
+      const rawLine = rawLines[idx]!;
+      if (!rawLine.trim()) continue;
+      try {
+        const parsed = deserializeEntry(JSON.parse(rawLine) as Record<string, unknown>);
+        if (parsed.tenant_id !== resolvedTenant) {
+          throw new PolicyDeniedError("CROSS_TENANT_TRANSCRIPT_TAMPER_DETECTED");
+        }
+        entries.push(parsed);
+      } catch (err) {
+        if (err instanceof PolicyDeniedError) {
+          throw err;
+        }
+        // Tolerate torn trailing JSON line after crash/power loss
+        if (idx === rawLines.length - 1 || (idx === rawLines.length - 2 && !rawLines[rawLines.length - 1]!.trim())) {
+          break;
+        }
+        throw err;
       }
     }
     return entries;
@@ -242,8 +318,8 @@ export class EventSourcedTranscriptStore {
   /**
    * Pure projection deriving live model messages, halting at rewind_marker & repairing orphan tool_calls.
    */
-  public deriveMessages(sessionId: string): Message[] {
-    const entries = this.loadEntries(sessionId);
+  public deriveMessages(sessionId: string, tenantId?: string): Message[] {
+    const entries = this.loadEntries(sessionId, tenantId);
     if (entries.length === 0) {
       return [];
     }
@@ -281,7 +357,21 @@ export class EventSourcedTranscriptStore {
     tenantId: string;
     upToMessageId?: string | null;
   }): TranscriptEntry[] {
-    const srcEntries = this.loadEntries(options.sourceSessionId);
+    if (this.isTombstoned(options.tenantId, options.sourceSessionId)) {
+      throw new PolicyDeniedError(
+        `SESSION_TOMBSTONED: cannot fork deleted session '${options.sourceSessionId}'`,
+      );
+    }
+    if (this.isTombstoned(options.tenantId, options.targetSessionId)) {
+      throw new PolicyDeniedError(
+        `SESSION_TOMBSTONED: cannot fork into deleted session '${options.targetSessionId}'`,
+      );
+    }
+    const targetPath = this.jsonlPath(options.tenantId, options.targetSessionId);
+    if (fs.existsSync(targetPath)) {
+      throw new Error(`Target session '${options.targetSessionId}' already exists`);
+    }
+    const srcEntries = this.loadEntries(options.sourceSessionId, options.tenantId);
     if (srcEntries.length === 0) {
       throw new Error(`Source session '${options.sourceSessionId}' not found`);
     }
@@ -308,21 +398,32 @@ export class EventSourcedTranscriptStore {
     }
 
     const forked: TranscriptEntry[] = [];
+    const messageIdMap = new Map<string, string>();
     let prevParent: string | null = null;
     for (const ent of selected) {
-      const clonedMsg =
-        ent.message !== null
-          ? createMessage({
-              message_id: this.env.id_gen.nextId("fmsg"),
-              role: ent.message.role,
-              content: ent.message.content,
-              reasoning_blocks: ent.message.reasoning_blocks,
-              tool_calls: ent.message.tool_calls,
-              tool_result: ent.message.tool_result,
-              taint: ent.message.taint,
-              pinned: ent.message.pinned,
-            })
-          : null;
+      let clonedMsg: Message | null = null;
+      if (ent.message !== null) {
+        const newMsgId = this.env.id_gen.nextId("fmsg");
+        messageIdMap.set(ent.message.message_id, newMsgId);
+        clonedMsg = createMessage({
+          message_id: newMsgId,
+          role: ent.message.role,
+          content: ent.message.content,
+          reasoning_blocks: ent.message.reasoning_blocks,
+          tool_calls: ent.message.tool_calls,
+          tool_result: ent.message.tool_result,
+          taint: ent.message.taint,
+          pinned: ent.message.pinned,
+        });
+      }
+
+      let nextMeta: Record<string, unknown> = { ...ent.metadata };
+      if (ent.kind === "rewind_marker" && typeof ent.metadata["up_to_message_id"] === "string") {
+        const mapped = messageIdMap.get(ent.metadata["up_to_message_id"]);
+        if (mapped) {
+          nextMeta = { ...nextMeta, up_to_message_id: mapped };
+        }
+      }
 
       const newEnt = this.append({
         sessionId: options.targetSessionId,
@@ -330,7 +431,7 @@ export class EventSourcedTranscriptStore {
         message: clonedMsg,
         kind: ent.kind,
         parentUuid: prevParent,
-        metadata: ent.metadata,
+        metadata: nextMeta,
       });
       prevParent = newEnt.entry_id;
       forked.push(newEnt);
@@ -340,13 +441,25 @@ export class EventSourcedTranscriptStore {
   }
 
   /**
-   * Append rewind marker (honestly declares Bash/DB/API external effects are NOT auto-reverted).
+   * Append rewind marker (validates message exists & honestly declares Bash/DB/API external effects are NOT auto-reverted).
    */
   public rewindSession(options: {
     sessionId: string;
     tenantId: string;
     upToMessageId: string;
   }): Record<string, unknown> {
+    if (this.isTombstoned(options.tenantId, options.sessionId)) {
+      throw new PolicyDeniedError(
+        `SESSION_TOMBSTONED: cannot rewind deleted session '${options.sessionId}'`,
+      );
+    }
+    const activeMsgs = this.deriveMessages(options.sessionId, options.tenantId);
+    const exists = activeMsgs.some((m) => m.message_id === options.upToMessageId);
+    if (!exists) {
+      throw new Error(
+        `Message '${options.upToMessageId}' not found in session '${options.sessionId}' for tenant '${options.tenantId}'`,
+      );
+    }
     this.append({
       sessionId: options.sessionId,
       tenantId: options.tenantId,
@@ -354,10 +467,11 @@ export class EventSourcedTranscriptStore {
       metadata: { up_to_message_id: options.upToMessageId },
     });
     return {
+      ...buildRewindBoundaryNotice({ mode: "conversation_only" }),
       session_id: options.sessionId,
       rewound_to: options.upToMessageId,
       warning:
-        "Session transcript view rewound; external Bash/DB/API mutations require Git Stash or Saga compensation.",
+        "Session transcript view rewound; /rewind does NOT revert external Bash/DB/API mutations (require Git Stash or Saga compensation) and has no redo; commit verified milestones with `git commit`.",
     };
   }
 
@@ -372,12 +486,16 @@ export class EventSourcedTranscriptStore {
     const tokens = options.query
       .replace(/"/g, " ")
       .split(/\s+/)
-      .filter((t) => t.length > 0);
+      .filter((t) => t.length > 0)
+      .slice(0, 32);
     if (tokens.length === 0) {
       return [];
     }
     const ftsQuery = tokens.map((t) => `"${t}"`).join(" OR ");
-    const limit = options.limit ?? 10;
+    const rawLimit = options.limit ?? 10;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+      : 10;
     const rows = this.db
       .prepare(
         `

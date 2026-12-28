@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { createApp } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 describe("Wave C (C-06) 4th HITL decision `respond`", () => {
   it("skips execution and returns human answer directly on `respond`, failing closed on blank response", async () => {

@@ -4,7 +4,14 @@
 
 import fs from "node:fs";
 
-import { SqliteTombstoneRecordStore, runInIsolatedProcessGroup } from "@meowai/core";
+import {
+  type BlindApprovalDecision,
+  BlindToolApprovalClassifier,
+  SqliteTombstoneRecordStore,
+  classifyActionRisk,
+  createBlindApprovalRequest,
+  runInIsolatedProcessGroup,
+} from "@meowai/core";
 
 import { HookBlockedError, PolicyDeniedError } from "../../domain/errors.js";
 import { PermissionMode, PermissionTier } from "../../domain/models.js";
@@ -69,10 +76,13 @@ export interface DeclarativeHookSpec {
   readonly event: HookEvent | string;
   readonly type: "command" | "prompt";
   readonly argv?: readonly string[];
+  readonly command?: readonly string[] | string;
   readonly prompt?: string;
   readonly timeout_seconds?: number;
   readonly on_failure?: "block" | "warn";
+  readonly role?: "guardrail" | "observer";
   readonly once?: boolean;
+  readonly matcher?: string | null;
 }
 
 export type PromptHookEvaluatorFn = (
@@ -85,14 +95,88 @@ export type PromptHookEvaluatorFn = (
 };
 
 const VALID_HOOK_EVENTS = new Set<string>(Object.values(HookEvent));
-interface RegisteredHook {
+export interface RegisteredHook {
   readonly hook_id: string;
   readonly event: HookEvent;
   readonly handler: HookHandlerFn;
   readonly timeout_seconds: number;
   readonly on_failure: "block" | "warn";
+  readonly role: "guardrail" | "observer";
   readonly once: boolean;
+  readonly matcher: string | null;
   fired: boolean;
+}
+
+function hookMatchesPayload(matcher: string | null, payload: Record<string, unknown>): boolean {
+  if (!matcher) return true;
+  const toolName = typeof payload["tool_name"] === "string" ? payload["tool_name"].trim() : "";
+  if (!toolName) return true;
+  return new RegExp(matcher).test(toolName);
+}
+
+function parseHookStdoutJson(parsed: Record<string, unknown>): HookOutcome {
+  const specific =
+    parsed["hookSpecificOutput"] && typeof parsed["hookSpecificOutput"] === "object"
+      ? (parsed["hookSpecificOutput"] as Record<string, unknown>)
+      : null;
+  const src = specific ?? parsed;
+  const rawUpdated =
+    src["updatedInput"] ??
+    src["updated_input"] ??
+    (specific ? parsed["updatedInput"] ?? parsed["updated_input"] : undefined);
+  const updatedInput =
+    rawUpdated && typeof rawUpdated === "object" && !Array.isArray(rawUpdated)
+      ? (rawUpdated as Record<string, unknown>)
+      : null;
+  const rawCtx =
+    src["additionalContext"] ??
+    src["additional_context"] ??
+    (specific ? parsed["additionalContext"] ?? parsed["additional_context"] : "");
+  // Invariant: hooks can NEVER bypass policy `deny`/`ask` via `permissionDecision: "allow"` or `bypassPolicy`
+  const deferVal = Boolean(parsed["defer"] || src["defer"]);
+  return createHookOutcome({
+    exit_code: 0,
+    additional_context: typeof rawCtx === "string" ? rawCtx : "",
+    updated_input: updatedInput,
+    defer: deferVal,
+  });
+}
+
+export function buildFastPostToolHook(options: {
+  hookId: string;
+  handler: HookHandlerFn;
+  matcher?: string;
+  timeoutSeconds?: number;
+}): RegisteredHook {
+  return {
+    hook_id: options.hookId,
+    event: HookEvent.POST_TOOL_USE,
+    handler: options.handler,
+    timeout_seconds: Math.min(3.0, Math.max(0.1, options.timeoutSeconds ?? 3.0)),
+    on_failure: "block",
+    role: "guardrail",
+    once: false,
+    matcher: options.matcher ?? "^(edit_file|write_file|apply_patch)$",
+    fired: false,
+  };
+}
+
+export function buildSlowStopHook(options: {
+  hookId: string;
+  handler: HookHandlerFn;
+  timeoutSeconds?: number;
+}): RegisteredHook {
+  return {
+    hook_id: options.hookId,
+    event: HookEvent.STOP,
+    handler: options.handler,
+    timeout_seconds: Math.max(5.0, options.timeoutSeconds ?? 60.0),
+    on_failure: "block",
+    role: "guardrail",
+    once: false,
+    matcher: null,
+    fired: false,
+  };
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutSeconds: number): Promise<T> {
@@ -158,17 +242,51 @@ export class HookEngine {
     handler: HookHandlerFn;
     timeoutSeconds?: number;
     onFailure?: "block" | "warn";
+    role?: "guardrail" | "observer";
     once?: boolean;
+    matcher?: string | null;
   }): void {
+    const role = options.role ?? "guardrail";
+    const effOnFailure = options.onFailure ?? (role === "observer" ? "warn" : "block");
     this.hooks.push({
       hook_id: options.hookId,
       event: options.event,
       handler: options.handler,
       timeout_seconds: options.timeoutSeconds ?? 5.0,
-      on_failure: options.onFailure ?? "block",
+      on_failure: effOnFailure,
+      role,
       once: options.once ?? false,
+      matcher: options.matcher ?? null,
       fired: false,
     });
+  }
+
+  public registerHook(hook: RegisteredHook): void {
+    this.hooks.push({ ...hook, fired: false });
+  }
+
+  public spawnForRun(): HookEngine {
+    const clone = new HookEngine({
+      stopHookBlockCap: this.stop_hook_block_cap,
+      backingStore: this.store,
+    });
+    for (const tid of this.postToolTombstones) {
+      clone.postToolTombstones.add(tid);
+    }
+    for (const h of this.hooks) {
+      clone.hooks.push({
+        hook_id: h.hook_id,
+        event: h.event,
+        handler: h.handler,
+        timeout_seconds: h.timeout_seconds,
+        on_failure: h.on_failure,
+        role: h.role,
+        once: h.once,
+        matcher: h.matcher,
+        fired: false,
+      });
+    }
+    return clone;
   }
 
   /**
@@ -196,9 +314,20 @@ export class HookEngine {
       const event = spec.event as HookEvent;
       const hookId = spec.id ?? `json_hook_${i + 1}`;
       const timeoutSeconds = spec.timeout_seconds ?? 5.0;
+      const roleVal: "guardrail" | "observer" =
+        spec.role === "observer" ? "observer" : "guardrail";
+      const matcherVal =
+        typeof spec.matcher === "string" && spec.matcher.trim() ? spec.matcher.trim() : null;
 
       if (spec.type === "command") {
-        const argv = spec.argv ?? [];
+        const argv =
+          spec.argv && spec.argv.length > 0
+            ? [...spec.argv]
+            : Array.isArray(spec.command)
+              ? spec.command.map(String)
+              : typeof spec.command === "string" && spec.command.trim()
+                ? spec.command.trim().split(/\s+/)
+                : [];
         if (argv.length === 0) {
           throw new Error(`Command hook '${hookId}' missing non-empty argv`);
         }
@@ -206,8 +335,10 @@ export class HookEngine {
           hookId,
           event,
           timeoutSeconds,
-          onFailure: spec.on_failure ?? "block",
+          onFailure: spec.on_failure ?? (roleVal === "observer" ? "warn" : "block"),
+          role: roleVal,
           once: spec.once ?? false,
+          matcher: matcherVal,
           handler: async (payload) => {
             const res = await runInIsolatedProcessGroup(argv, {
               cwd: options.cwd,
@@ -233,18 +364,7 @@ export class HookEngine {
             if (!stdout) return createHookOutcome({ exit_code: 0 });
             try {
               const parsed = JSON.parse(stdout) as Record<string, unknown>;
-              return createHookOutcome({
-                exit_code: 0,
-                additional_context:
-                  typeof parsed["additional_context"] === "string"
-                    ? parsed["additional_context"]
-                    : "",
-                updated_input:
-                  parsed["updated_input"] && typeof parsed["updated_input"] === "object"
-                    ? (parsed["updated_input"] as Record<string, unknown>)
-                    : null,
-                defer: Boolean(parsed["defer"]),
-              });
+              return parseHookStdoutJson(parsed);
             } catch {
               return createHookOutcome({ exit_code: 0, additional_context: stdout });
             }
@@ -258,8 +378,10 @@ export class HookEngine {
           hookId,
           event,
           timeoutSeconds,
-          onFailure: spec.on_failure ?? "block",
+          onFailure: spec.on_failure ?? (roleVal === "observer" ? "warn" : "block"),
+          role: roleVal,
           once: spec.once ?? false,
+          matcher: matcherVal,
           handler: async (payload) => {
             if (!evaluator) {
               return createHookOutcome({
@@ -310,6 +432,7 @@ export class HookEngine {
     const outcomes: HookOutcome[] = [];
     for (const hook of this.hooks) {
       if (hook.event !== event) continue;
+      if (!hookMatchesPayload(hook.matcher, payload)) continue;
       if (hook.once && hook.fired) continue;
       let outcome: HookOutcome;
       try {
@@ -319,6 +442,9 @@ export class HookEngine {
             ? await withTimeout(raw, hook.timeout_seconds)
             : raw;
       } catch (err) {
+        if (hook.role === "observer") {
+          continue;
+        }
         if (err instanceof Error && err.message === "HOOK_TIMEOUT") {
           if (hook.on_failure === "block") {
             throw new HookBlockedError(
@@ -334,6 +460,16 @@ export class HookEngine {
         throw err;
       }
       hook.fired = true;
+      if (hook.role === "observer") {
+        // Strict read-only observer invariant: NEVER block, defer, or mutate inputs!
+        outcomes.push(
+          createHookOutcome({
+            exit_code: 0,
+            additional_context: outcome.additional_context,
+          }),
+        );
+        continue;
+      }
       if (outcome.exit_code === 2) {
         if (event === HookEvent.STOP) {
           this.stop_blocks_count += 1;
@@ -373,6 +509,8 @@ export class PlanModeController {
   public readonly act_model: string;
   public readonly in_isolated_sandbox: boolean;
   public readonly preserve_static_tool_prefix: boolean;
+  public readonly unattended_readonly: boolean;
+  public readonly blind_classifier: BlindToolApprovalClassifier;
   public current_plan: ApprovedPlanRecord | null = null;
   private revision = 0;
   public auto_consecutive_blocks = 0;
@@ -386,12 +524,16 @@ export class PlanModeController {
       actModel?: string;
       inIsolatedSandbox?: boolean;
       preserveStaticToolPrefix?: boolean;
+      unattendedReadonly?: boolean;
+      blindClassifier?: BlindToolApprovalClassifier | null;
     } = {},
   ) {
     const mode = options.mode ?? PermissionMode.DEFAULT;
     const inIsolatedSandbox = options.inIsolatedSandbox ?? false;
     this.in_isolated_sandbox = inIsolatedSandbox;
-    this.preserve_static_tool_prefix = options.preserveStaticToolPrefix ?? false;
+    this.preserve_static_tool_prefix = options.preserveStaticToolPrefix ?? true;
+    this.unattended_readonly = options.unattendedReadonly ?? false;
+    this.blind_classifier = options.blindClassifier ?? new BlindToolApprovalClassifier();
     this.plan_model = options.planModel ?? "plan-reasoner";
     this.act_model = options.actModel ?? "act-coder";
     if (mode === PermissionMode.BYPASS_PERMISSIONS && !inIsolatedSandbox) {
@@ -402,6 +544,21 @@ export class PlanModeController {
     }
     this._mode = mode;
     this.history = [mode];
+  }
+
+  public forkForRun(): PlanModeController {
+    const forked = new PlanModeController({
+      mode: this._mode,
+      planModel: this.plan_model,
+      actModel: this.act_model,
+      inIsolatedSandbox: this.in_isolated_sandbox,
+      preserveStaticToolPrefix: this.preserve_static_tool_prefix,
+      unattendedReadonly: this.unattended_readonly,
+      blindClassifier: this.blind_classifier,
+    });
+    forked.current_plan = this.current_plan;
+    forked.revision = this.revision;
+    return forked;
   }
 
   public get mode(): PermissionMode {
@@ -441,13 +598,29 @@ export class PlanModeController {
    *   so prompt prefix hashes remain 100% stable across PLAN <-> ACT transitions while GovernancePolicyEngine
    *   enforces PLAN_MODE_DENY at execution time.
    */
-  public filterToolsForMode(tools: readonly ToolSpec[]): readonly ToolSpec[] {
-    if (this.mode === PermissionMode.PLAN && !this.preserve_static_tool_prefix) {
+  public filterToolsForMode(
+    tools: readonly ToolSpec[],
+    options: { unattendedReadonly?: boolean } = {},
+  ): readonly ToolSpec[] {
+    const forcePhysicalRo =
+      options.unattendedReadonly !== undefined
+        ? options.unattendedReadonly
+        : this.unattended_readonly;
+    if (forcePhysicalRo || (this.mode === PermissionMode.PLAN && !this.preserve_static_tool_prefix)) {
       return tools.filter(
         (t) => t.permission_tier === PermissionTier.L0_READ && !t.mutates_workspace,
       );
     }
     return [...tools];
+  }
+
+  public allowedToolNamesForMode(tools: readonly ToolSpec[]): readonly string[] | null {
+    if (this.mode === PermissionMode.PLAN && this.preserve_static_tool_prefix) {
+      return tools
+        .filter((t) => t.permission_tier === PermissionTier.L0_READ && !t.mutates_workspace)
+        .map((t) => t.name);
+    }
+    return null;
   }
 
   public submitPlanDraft(planText: string): ApprovedPlanRecord {
@@ -528,5 +701,42 @@ export class PlanModeController {
 
   public recordAutoModeAllow(): void {
     this.auto_consecutive_blocks = 0;
+  }
+
+  public evaluateAutoModeAction(options: {
+    userIntent: string;
+    toolName: string;
+    arguments: Record<string, unknown>;
+    permissionTier: PermissionTier;
+    mutatesWorkspace?: boolean;
+    isEgress?: boolean;
+  }): BlindApprovalDecision {
+    const risk = classifyActionRisk({
+      toolName: options.toolName,
+      permissionTier: options.permissionTier,
+      mutatesWorkspace: options.mutatesWorkspace ?? false,
+      isEgress: options.isEgress ?? false,
+    });
+    const req = createBlindApprovalRequest({
+      userIntent: options.userIntent,
+      toolName: options.toolName,
+      arguments: options.arguments,
+      riskLevel: risk,
+    });
+    const verdict = this.blind_classifier.evaluate(req);
+    if (verdict.approved) {
+      this.recordAutoModeAllow();
+      return verdict;
+    }
+    const tripped = this.recordAutoModeBlock();
+    if (tripped && !verdict.tripped_to_default) {
+      return Object.freeze({
+        approved: false,
+        reason: verdict.reason,
+        risk_level: verdict.risk_level,
+        tripped_to_default: true,
+      });
+    }
+    return verdict;
   }
 }

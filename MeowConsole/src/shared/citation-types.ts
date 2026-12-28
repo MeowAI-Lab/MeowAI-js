@@ -25,8 +25,13 @@ export const CitationRecordSchema = z.object({
   sourceUrl: z.string().optional(),
   pageNo: z.number().int().positive().optional(),
   lineRange: z.string().optional(),
+  locationType: z
+    .enum(["char_location", "page_location", "content_block_location"])
+    .optional(),
   charStart: z.number().int().nonnegative().optional(),
   charEnd: z.number().int().nonnegative().optional(),
+  blockStart: z.number().int().nonnegative().optional(),
+  blockEnd: z.number().int().nonnegative().optional(),
   bbox: NormalizedBBoxSchema.optional(),
   /** True only when model visually inspected the PDF page image (PageIndex _SeenPages guard) */
   bboxVisuallyVerified: z.boolean().default(false),

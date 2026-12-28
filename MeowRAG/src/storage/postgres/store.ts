@@ -224,8 +224,17 @@ export class PostgresKnowledgeStore implements DocumentStore, VectorIndex {
   }
 
   private static async bindRls(client: PgClientLike, ctx: RequestContext): Promise<void> {
+    const validatedRoles: string[] = [];
+    for (const role of ctx.acl_roles) {
+      if (!/^[A-Za-z0-9_:-]{1,64}$/.test(role)) {
+        throw new TenantAccessDeniedError(
+          `Invalid ACL role '${role}' rejected before PostgreSQL RLS binding.`,
+        );
+      }
+      validatedRoles.push(role);
+    }
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [ctx.tenant_id]);
-    const rolesCsv = [...ctx.acl_roles].sort().join(",");
+    const rolesCsv = validatedRoles.sort().join(",");
     await client.query("SELECT set_config('app.acl_roles', $1, true)", [rolesCsv]);
   }
 

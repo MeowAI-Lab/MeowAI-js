@@ -4,28 +4,41 @@
  */
 
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import {
   assertSingleWorkerForSqlite,
+  assertStartupPreflight,
   configureRuntimeLogging,
   isMainCliEntry,
+  runLivePreflight,
+  runStaticPreflight,
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { GateSettings } from "./config.js";
 import { FailMode, RiskTier, createPrincipal } from "./domain/models.js";
+import { runStage7CiEvalGate } from "./evals/ci-gate.js";
 import { createApp } from "./surfaces/app.js";
 import { createStatelessMcpServer } from "./surfaces/mcp-server.js";
 import { MeowGateSidecar, buildDefaultSidecar } from "./surfaces/sidecar-sdk.js";
 import { MEOWGATE_VERSION } from "./version.js";
 
 const USAGE_LINE =
-  "Usage: meowgate <info|version|route|pipeline|extract|guard|judge|decide|batch|serve|mcp-stdio> [options]\n";
+  "Usage: meowgate <info|version|preflight|eval-gate|route|pipeline|extract|guard|judge|decide|batch|serve|mcp-stdio> [options]\n";
 
 export type ParsedCliCommand =
   | { readonly kind: "help" }
   | { readonly kind: "info" }
+  | { readonly kind: "preflight"; readonly live: boolean; readonly requireEnv: readonly string[] }
+  | {
+      readonly kind: "eval-gate";
+      readonly promptfooConfig?: string;
+      readonly maxHnFpr: number;
+      readonly minKappa: number;
+    }
   | { readonly kind: "version" }
   | { readonly kind: "route"; readonly text: string; readonly tenantId: string }
   | {
@@ -121,6 +134,8 @@ function parseNonNegInt(raw: string | undefined, name: string): number | string 
 export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   let values: {
     help?: boolean;
+    live?: boolean;
+    "require-env"?: string[];
     host?: string;
     port?: string;
     "sqlite-path"?: string;
@@ -141,6 +156,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     "dynamic-tokens"?: string;
     "output-tokens"?: string;
     "sla-hours"?: string;
+    "promptfoo-config"?: string;
+    "max-hn-fpr"?: string;
+    "min-kappa"?: string;
   };
   let positionals: string[];
 
@@ -149,6 +167,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       args: [...argv],
       options: {
         help: { type: "boolean", short: "h" },
+        live: { type: "boolean" },
+        "require-env": { type: "string", multiple: true },
         host: { type: "string" },
         port: { type: "string" },
         "sqlite-path": { type: "string" },
@@ -169,6 +189,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         "dynamic-tokens": { type: "string" },
         "output-tokens": { type: "string" },
         "sla-hours": { type: "string" },
+        "promptfoo-config": { type: "string" },
+        "max-hn-fpr": { type: "string" },
+        "min-kappa": { type: "string" },
       },
       strict: true,
       allowPositionals: true,
@@ -219,6 +242,45 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return { kind: "error", message: "Unexpected arguments for 'version'\n", exitCode: 2 };
     }
     return { kind: "version" };
+  }
+
+  if (cmd === "preflight" || cmd === "doctor") {
+    const optErr = checkDisallowedOptions(new Set(["live", "require-env"]));
+    if (optErr) return optErr;
+    if (restPositionals.length > 0) {
+      return { kind: "error", message: `Unexpected arguments for '${cmd}'\n`, exitCode: 2 };
+    }
+    return {
+      kind: "preflight",
+      live: Boolean(values.live),
+      requireEnv: values["require-env"] ?? [],
+    };
+  }
+
+  if (cmd === "eval-gate") {
+    const optErr = checkDisallowedOptions(
+      new Set(["promptfoo-config", "max-hn-fpr", "min-kappa"]),
+    );
+    if (optErr) return optErr;
+    if (restPositionals.length > 0) {
+      return { kind: "error", message: "Unexpected arguments for 'eval-gate'\n", exitCode: 2 };
+    }
+    const maxHnFpr = values["max-hn-fpr"] !== undefined ? Number(values["max-hn-fpr"]) : 0.05;
+    const minKappa = values["min-kappa"] !== undefined ? Number(values["min-kappa"]) : 0.75;
+    if (!Number.isFinite(maxHnFpr) || maxHnFpr < 0 || maxHnFpr > 1) {
+      return { kind: "error", message: "Invalid --max-hn-fpr: expected [0, 1]\n", exitCode: 2 };
+    }
+    if (!Number.isFinite(minKappa) || minKappa < -1 || minKappa > 1) {
+      return { kind: "error", message: "Invalid --min-kappa: expected [-1, 1]\n", exitCode: 2 };
+    }
+    return {
+      kind: "eval-gate",
+      ...(values["promptfoo-config"] !== undefined
+        ? { promptfooConfig: values["promptfoo-config"] }
+        : {}),
+      maxHnFpr,
+      minKappa,
+    };
   }
 
   if (cmd === "info") {
@@ -523,6 +585,43 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       process.stdout.write(`meowgate ${MEOWGATE_VERSION}\n`);
       return 0;
 
+    case "eval-gate": {
+      let pfPath: string | null = null;
+      if (parsed.promptfooConfig) {
+        pfPath = parsed.promptfooConfig;
+      } else {
+        const cliDir = path.dirname(fileURLToPath(import.meta.url));
+        const candidate = path.resolve(cliDir, "..", "evals", "promptfooconfig.yaml");
+        if (fs.existsSync(candidate)) {
+          pfPath = candidate;
+        }
+      }
+      const rep = runStage7CiEvalGate({
+        maxHardNegativeFpr: parsed.maxHnFpr,
+        minCohensKappa: parsed.minKappa,
+        promptfooConfigPath: pfPath,
+      });
+      process.stdout.write(`${JSON.stringify(rep.toDict(), null, 2)}\n`);
+      return rep.gate_passed ? 0 : 1;
+    }
+
+    case "preflight": {
+      const settings = new GateSettings();
+      const report = parsed.live
+        ? await runLivePreflight({
+            service: "meowgate",
+            environment: settings.environment,
+            requiredEnvVars: parsed.requireEnv,
+          })
+        : runStaticPreflight({
+            service: "meowgate",
+            environment: settings.environment,
+            requiredEnvVars: parsed.requireEnv,
+          });
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      return report.ok ? 0 : 1;
+    }
+
     case "info": {
       const sc = buildDefaultSidecar();
       const bundle = sc.releaseBundle();
@@ -713,6 +812,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         ...(parsed.port !== undefined ? { port: parsed.port } : {}),
         sqlite_path: parsed.sqlitePath,
       });
+      assertStartupPreflight(
+        runStaticPreflight({ service: "meowgate", environment: settings.environment }),
+      );
       assertSingleWorkerForSqlite({
         databaseUrl: null,
         sqlitePath: settings.sqlite_path,

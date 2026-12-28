@@ -47,13 +47,50 @@ export function sanitizeMetricLabel(
   return options.allowlist.has(value) ? value : (options.fallback ?? "other");
 }
 
+export function extractFinishReasons(
+  attributes: Record<string, unknown> | null | undefined,
+): string[] {
+  if (!attributes) return [];
+  const out: string[] = [];
+  for (const key of ["gen_ai.response.finish_reason", "gen_ai.response.finish_reasons"] as const) {
+    const raw = attributes[key];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === "string") {
+      const v = raw.trim().toLowerCase();
+      if (v) out.push(v);
+    } else if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const v = String(item).trim().toLowerCase();
+        if (v) out.push(v);
+      }
+    }
+  }
+  return out;
+}
+
+export function isTruncationFinishReason(
+  attributes: Record<string, unknown> | null | undefined,
+): boolean {
+  return extractFinishReasons(attributes).some(
+    (r) => r === "length" || r === "max_tokens" || r === "incomplete",
+  );
+}
+
 export class TailBasedSampler {
   public readonly baseSampleRate: number;
   public readonly slowMsThreshold: number;
+  public readonly highCostUsd: Rational | null;
 
-  public constructor(options: { baseSampleRate?: number; slowMsThreshold?: number } = {}) {
+  public constructor(
+    options: {
+      baseSampleRate?: number;
+      slowMsThreshold?: number;
+      highCostUsd?: Rational | null;
+    } = {},
+  ) {
     this.baseSampleRate = options.baseSampleRate ?? 0.1;
     this.slowMsThreshold = options.slowMsThreshold ?? 2000.0;
+    this.highCostUsd = options.highCostUsd ?? null;
   }
 
   public shouldKeep(params: {
@@ -61,16 +98,27 @@ export class TailBasedSampler {
     durationMs?: number;
     attributes?: Record<string, unknown> | null;
     rngUnit?: number;
+    negativeFeedback?: boolean;
+    overBudget?: boolean;
+    costUsd?: Rational | null;
   }): boolean {
-    if (params.status === "ERROR") return true;
+    if (params.status === "ERROR" || params.negativeFeedback || params.overBudget) return true;
     const attrs = params.attributes ?? {};
-    const finish = attrs["gen_ai.response.finish_reason"];
-    if (finish === "length" || finish === "max_tokens") return true;
-    if (attrs["guardrail.action"] === "deny" || attrs["meowgate.guardrail.action"] === "deny") {
+    if (isTruncationFinishReason(attrs)) return true;
+    if (
+      attrs["guardrail.action"] === "deny" ||
+      attrs["meowgate.guardrail.action"] === "deny" ||
+      attrs["policy_blocked"] === true
+    ) {
       return true;
     }
+    if (attrs["over_budget"] === true || attrs["budget.exceeded"] === true) return true;
+    if (attrs["feedback.negative"] === true) return true;
     const score = attrs["judge.score"] ?? attrs["meowgate.judge.score"];
     if (typeof score === "number" && score < 0.5) return true;
+    if (this.highCostUsd !== null && params.costUsd != null && params.costUsd.gte(this.highCostUsd)) {
+      return true;
+    }
     if ((params.durationMs ?? 0) >= this.slowMsThreshold) return true;
     return (params.rngUnit ?? 0) < this.baseSampleRate;
   }
@@ -260,10 +308,19 @@ export interface AuditRecord {
 }
 
 export class DualTrackAuditTrail {
+  private readonly maxRecordsPerTrack: number;
   private readonly authzAudit: AuditRecord[] = [];
   private readonly authzDecisions: AuditRecord[] = [];
+  private auditHeadHash = "0".repeat(64);
+  private decisionsHeadHash = "0".repeat(64);
   private headHash = "0".repeat(64);
   private seq = 0;
+  private auditEvicted = 0;
+  private decisionsEvicted = 0;
+
+  public constructor(options: { maxRecordsPerTrack?: number } = {}) {
+    this.maxRecordsPerTrack = Math.max(32, Math.trunc(options.maxRecordsPerTrack ?? 20_000));
+  }
 
   public appendPolicyMutation(params: {
     orgId: string;
@@ -297,6 +354,7 @@ export class DualTrackAuditTrail {
   ): AuditRecord {
     this.seq += 1;
     const cleanDetail = sanitizeAuditText(params.detail);
+    const prevHash = track === "authz_audit" ? this.auditHeadHash : this.decisionsHeadHash;
     const body = {
       seq: this.seq,
       track,
@@ -305,7 +363,7 @@ export class DualTrackAuditTrail {
       action: params.action,
       outcome: params.outcome,
       detail: cleanDetail,
-      prev_hash: this.headHash,
+      prev_hash: prevHash,
     };
     const recHash = sha256JcsHex(body);
     const rec: AuditRecord = {
@@ -316,23 +374,40 @@ export class DualTrackAuditTrail {
       action: params.action,
       outcome: params.outcome,
       detail: cleanDetail,
-      prev_hash: this.headHash,
+      prev_hash: prevHash,
       record_hash: recHash,
       timestamp: utcNowIso(),
     };
-    this.headHash = recHash;
     if (track === "authz_audit") {
+      if (this.authzAudit.length >= this.maxRecordsPerTrack) {
+        this.authzAudit.shift();
+        this.auditEvicted += 1;
+      }
       this.authzAudit.push(rec);
+      this.auditHeadHash = recHash;
     } else {
+      if (this.authzDecisions.length >= this.maxRecordsPerTrack) {
+        this.authzDecisions.shift();
+        this.decisionsEvicted += 1;
+      }
       this.authzDecisions.push(rec);
+      this.decisionsHeadHash = recHash;
     }
+    this.headHash = sha256JcsHex({
+      authz_audit_head: this.auditHeadHash,
+      authz_decisions_head: this.decisionsHeadHash,
+    });
     return rec;
   }
 
-  public verifyHashChainIntegrity(): boolean {
-    const combined = [...this.authzAudit, ...this.authzDecisions].sort((a, b) => a.seq - b.seq);
-    let prev = "0".repeat(64);
-    for (const rec of combined) {
+  private static verifyTrack(
+    records: readonly AuditRecord[],
+    expectedHead: string,
+    evicted: number,
+  ): boolean {
+    if (records.length === 0) return expectedHead === "0".repeat(64) || evicted > 0;
+    let prev = evicted === 0 ? "0".repeat(64) : records[0]!.prev_hash;
+    for (const rec of records) {
       if (rec.prev_hash !== prev) return false;
       const expected = sha256JcsHex({
         seq: rec.seq,
@@ -347,19 +422,47 @@ export class DualTrackAuditTrail {
       if (rec.record_hash !== expected) return false;
       prev = rec.record_hash;
     }
-    return true;
+    return prev === expectedHead;
   }
 
-  public exportSoc2EvidenceBundle(options: { orgId: string }): Record<string, unknown> {
+  public verifyHashChainIntegrity(): boolean {
+    return (
+      DualTrackAuditTrail.verifyTrack(this.authzAudit, this.auditHeadHash, this.auditEvicted) &&
+      DualTrackAuditTrail.verifyTrack(
+        this.authzDecisions,
+        this.decisionsHeadHash,
+        this.decisionsEvicted,
+      )
+    );
+  }
+
+  public exportSoc2EvidenceBundle(options: {
+    orgId: string;
+    includeRecordsLimit?: number;
+  }): Record<string, unknown> {
     const policyEvents = this.authzAudit.filter((r) => r.org_id === options.orgId);
     const decisionEvents = this.authzDecisions.filter((r) => r.org_id === options.orgId);
+    const lim = Math.max(0, Math.trunc(options.includeRecordsLimit ?? 200));
+    const mapRec = (r: AuditRecord) => ({
+      seq: r.seq,
+      principal_id: r.principal_id,
+      action: r.action,
+      outcome: r.outcome,
+      record_hash: r.record_hash,
+      timestamp: r.timestamp,
+    });
     return {
       org_id: options.orgId,
       standards: ["SOC2_TYPE_II_CC6_CC7", "ISO_27001_A12"],
       hash_chain_intact: this.verifyHashChainIntegrity(),
       chain_head_hash: this.headHash,
+      authz_audit_head_hash: this.auditHeadHash,
+      authz_decisions_head_hash: this.decisionsHeadHash,
+      evicted_records_count: this.auditEvicted + this.decisionsEvicted,
       policy_mutations_count: policyEvents.length,
       access_decisions_count: decisionEvents.length,
+      policy_mutations: lim > 0 ? policyEvents.slice(-lim).map(mapRec) : [],
+      access_decisions: lim > 0 ? decisionEvents.slice(-lim).map(mapRec) : [],
       worm_export_ready: true,
     };
   }

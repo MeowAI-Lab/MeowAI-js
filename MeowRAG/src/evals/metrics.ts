@@ -264,7 +264,9 @@ export type RootCauseLayer =
   | "crystallize_to_script";
 
 export function classifyFailureRootCause(trace: Record<string, unknown>): RootCauseLayer {
-  const recall = trace["retrieval_recall"] !== undefined ? Number(trace["retrieval_recall"]) : 1.0;
+  const rawRecall = trace["retrieval_recall"];
+  const recall =
+    typeof rawRecall === "number" && Number.isFinite(rawRecall) ? rawRecall : 1.0;
   if (recall < 0.5 || Boolean(trace["missing_doc"])) {
     return "knowledge_base";
   }
@@ -289,7 +291,24 @@ export function evaluateKeepRevertRatchet(options: {
   maxCostRegressionRatio?: number;
 }): "KEEP" | "REVERT" {
   const maxRatio = options.maxCostRegressionRatio ?? 1.15;
+  if (
+    !Number.isFinite(options.baselinePassPowK) ||
+    !Number.isFinite(options.candidatePassPowK) ||
+    !Number.isFinite(options.baselineCostPerTask) ||
+    !Number.isFinite(options.candidateCostPerTask) ||
+    !Number.isFinite(maxRatio) ||
+    options.baselinePassPowK < 0 ||
+    options.candidatePassPowK < 0 ||
+    options.baselineCostPerTask < 0 ||
+    options.candidateCostPerTask < 0 ||
+    maxRatio <= 0
+  ) {
+    return "REVERT";
+  }
   if (options.candidatePassPowK < options.baselinePassPowK) {
+    return "REVERT";
+  }
+  if (options.baselineCostPerTask === 0 && options.candidateCostPerTask > 0) {
     return "REVERT";
   }
   if (
@@ -384,10 +403,10 @@ export function mineSimansHardNegatives(options: {
 
 const TRIAD_CLAIM_SPLIT_RE = /[。！？!?;；\n]+/;
 const TRIAD_CIT_STRIP_RE =
-  /\[[A-Za-z0-9_.:/-]+#[A-Za-z0-9_.:/-]+\s*:\s*["“][^"”\n]{2,500}["”]\]|\[[A-Za-z0-9_.:/-]+\/[A-Za-z0-9_.:/-]+\]|\[\d{1,2}\]/g;
+  /\[\[[^\]\n|]+#[^\]\n|]+\|[^\]\n]+\]\]|\[[A-Za-z0-9_.:/-]+#[A-Za-z0-9_.:/-]+\s*:\s*["“][^"”\n]{2,500}["”]\]|\[[A-Za-z0-9_.:/-]+\/[A-Za-z0-9_.:/-]+\]|\[\d{1,2}\]/g;
 const TRIAD_FRAMING_HEADER_RE =
   /^(?:根据|基于|依据|综合|结合|以下|如下|according\s+to|based\s+on|per\s+the)[^。！？!?;；\n]{0,40}[:：]$/i;
-const TRIAD_NUM_RE = /(?<![A-Za-z0-9_.-])\d+(?:\.\d+)?(?![A-Za-z0-9_.-])/g;
+const TRIAD_NUM_RE = /(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?(?![A-Za-z0-9_.-])/g;
 const TRIAD_CODE_RE = /\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b/g;
 const TRIAD_NEG_RE =
   /(?:不支持|不保修|不允许|不可|不能|禁止|严禁|免责|不予|不含|\b(?:cannot|can't|not\s+supported|not\s+covered|prohibited|excluded)\b)/i;

@@ -207,7 +207,9 @@ export class FixtureWorkflowHarness {
     itemId: string;
     unitPrice: string;
     idempotencyKey: string;
+    tenantId?: string;
   }): readonly [SignedReceipt, SignedReceipt] {
+    const tenantId = options.tenantId ?? "tenant_default";
     const toolName = "approve_order_discount";
     const args = {
       request_id: options.requestId,
@@ -224,6 +226,7 @@ export class FixtureWorkflowHarness {
       actionDigest: digest,
       idempotencyKey: options.idempotencyKey,
       issuedAtUtc: this.env.clock.nowUtc(),
+      tenantId,
     });
     const action = signReceipt({
       privateKey: this.agent_private_key,
@@ -236,6 +239,7 @@ export class FixtureWorkflowHarness {
       issuedAtUtc: this.env.clock.nowUtc(),
       parentApprovalRef: approval.receipt_id,
       previousReceiptHash: approval.receiptHash(),
+      tenantId,
     });
     return [approval, action];
   }
@@ -518,6 +522,7 @@ export function buildTestApprovalWorkflow(
           item_id: req.item_id,
           unit_price: finalPrice,
         },
+        expectedTenantId: req.tenant_id,
       });
     }
     return new Command({

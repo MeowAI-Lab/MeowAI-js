@@ -253,6 +253,7 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
   private readonly binaryEmbeddings: boolean;
   private readonly db: DatabaseSync;
   public readonly schema_info: SchemaVersionInfo;
+  private closed = false;
 
   public constructor(
     dbPath = ":memory:",
@@ -334,10 +335,16 @@ export class SQLiteKnowledgeStore implements DocumentStore, VectorIndex, EventSt
   }
 
   public close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
   public [Symbol.dispose](): void {
+    this.close();
+  }
+
+  public async [Symbol.asyncDispose](): Promise<void> {
     this.close();
   }
 

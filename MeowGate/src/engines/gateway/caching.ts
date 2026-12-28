@@ -4,16 +4,18 @@
 
 import {
   ExactContentHashCache as CoreExactContentHashCache,
-  RequestCoalescer as CoreRequestCoalescer,
   buildCjkSearchTokens,
 } from "@meowai/core";
 
+import { TerminalBusinessError } from "../../domain/errors.js";
 import { type NormalizedUsage, ProviderName } from "../../domain/models.js";
 import { type ClockPort, SystemClock, sha256Hex } from "../../domain/ports.js";
 
 interface L1Entry {
   value: unknown;
   expiresMono: number;
+  tenantId: string;
+  promptVersion: string;
 }
 
 export class ExactContentHashCache {
@@ -65,7 +67,11 @@ export class ExactContentHashCache {
     return structuredClone(entry.value) as T;
   }
 
-  public set(key: string, value: unknown, options: { ttlSeconds?: number } = {}): void {
+  public set(
+    key: string,
+    value: unknown,
+    options: { ttlSeconds?: number; tenantId?: string; promptVersion?: string } = {},
+  ): void {
     if (value === null || value === undefined) {
       return;
     }
@@ -74,6 +80,8 @@ export class ExactContentHashCache {
     this.store.set(key, {
       value: structuredClone(value),
       expiresMono: now + Math.max(1.0, options.ttlSeconds ?? 300.0),
+      tenantId: options.tenantId ?? "",
+      promptVersion: options.promptVersion ?? "",
     });
     while (this.store.size > this.maxEntries) {
       const oldestKey = this.store.keys().next().value;
@@ -85,6 +93,20 @@ export class ExactContentHashCache {
     }
   }
 
+  public invalidateScope(options: { tenantId?: string | null; promptVersion?: string | null }): number {
+    if (!options.tenantId && !options.promptVersion) {
+      return this.invalidateAll();
+    }
+    let removed = 0;
+    for (const [k, entry] of [...this.store.entries()]) {
+      if (options.tenantId && entry.tenantId !== options.tenantId) continue;
+      if (options.promptVersion && entry.promptVersion !== options.promptVersion) continue;
+      this.store.delete(k);
+      removed += 1;
+    }
+    return removed;
+  }
+
   public invalidateAll(): number {
     const n = this.store.size;
     this.store.clear();
@@ -92,10 +114,94 @@ export class ExactContentHashCache {
   }
 }
 
+const DYNAMIC_PREFIX_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ["iso_timestamp", /\b20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/],
+  ["uuid", /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
+  ["request_id", /\b(?:request_id|trace_id|correlation_id|nonce)\s*[:=]\s*[A-Za-z0-9_-]{6,}/i],
+];
+
+export interface LockedPromptPrefix {
+  readonly prefix_text: string;
+  readonly prefix_sha256: string;
+  readonly estimated_tokens: number;
+  readonly dynamic_contamination_warnings: readonly string[];
+  buildBreakpointHints(options: {
+    provider: ProviderName;
+    cacheKey?: string | null;
+    expectedReuseCount?: number;
+    use1hTtl?: boolean;
+  }): Record<string, unknown>;
+}
+
+export class PromptPrefixAssembler {
+  public static assemble(options: {
+    instructions: string;
+    schemaDefinitions?: string;
+    sharedHandbook?: string;
+    fixedFewShot?: string;
+    strictRejectDynamic?: boolean;
+  }): LockedPromptPrefix {
+    const sections: string[] = [];
+    const pairs: ReadonlyArray<readonly [string, string]> = [
+      ["INSTRUCTIONS", options.instructions],
+      ["SCHEMA_DEFINITIONS", options.schemaDefinitions ?? ""],
+      ["SHARED_HANDBOOK", options.sharedHandbook ?? ""],
+      ["FIXED_FEW_SHOT", options.fixedFewShot ?? ""],
+    ];
+    for (const [tag, body] of pairs) {
+      const cleaned = body.trim();
+      if (cleaned) {
+        sections.push(`[${tag}]\n${cleaned}`);
+      }
+    }
+    const prefixText = sections.join("\n\n");
+    const warnings: string[] = [];
+    for (const [kind, pat] of DYNAMIC_PREFIX_PATTERNS) {
+      const m = pat.exec(prefixText);
+      if (m !== null) {
+        warnings.push(`DYNAMIC_PREFIX_${kind.toUpperCase()}:matched=${JSON.stringify(m[0])}`);
+      }
+    }
+    if (options.strictRejectDynamic && warnings.length > 0) {
+      throw new TerminalBusinessError(
+        `Dynamic tokens detected inside locked Prompt Cache prefix: ${warnings.join("; ")}`,
+        { errorCode: "DYNAMIC_PREFIX_CONTAMINATION" },
+      );
+    }
+    const prefixSha = sha256Hex(prefixText);
+    const estTokens = prefixText ? Math.max(1, Math.floor(prefixText.length / 3)) : 0;
+    return Object.freeze({
+      prefix_text: prefixText,
+      prefix_sha256: prefixSha,
+      estimated_tokens: estTokens,
+      dynamic_contamination_warnings: Object.freeze(warnings),
+      buildBreakpointHints(hintOpts: {
+        provider: ProviderName;
+        cacheKey?: string | null;
+        expectedReuseCount?: number;
+        use1hTtl?: boolean;
+      }): Record<string, unknown> {
+        const effKey = hintOpts.cacheKey ?? `prefix_${prefixSha.slice(0, 16)}`;
+        const enableWrite = PromptCachePolicyManager.shouldEnableExplicitCacheWrite({
+          expectedReuseCount: hintOpts.expectedReuseCount ?? 10,
+          prefixTokens: estTokens,
+        });
+        return PromptCachePolicyManager.buildProviderCacheHints({
+          provider: hintOpts.provider,
+          cacheKey: effKey,
+          enableExplicitWrite: enableWrite,
+          use1hTtl: hintOpts.use1hTtl,
+        });
+      },
+    });
+  }
+}
+
 export class PromptCachePolicyManager {
   public readonly cliff_drop_threshold: number;
   private readonly maxAlerts: number;
   public last_prefix_hash: string | null = null;
+  private lastPrefixBytes: Buffer | null = null;
   public last_hit_ratio: number | null = null;
   public readonly alerts: Array<Record<string, unknown>> = [];
 
@@ -186,14 +292,38 @@ export class PromptCachePolicyManager {
     usage: NormalizedUsage;
   }): Record<string, unknown> | null {
     const fp = sha256Hex(options.systemPrefix);
+    const curBytes = Buffer.from(options.systemPrefix, "utf8");
     const prev = this.last_prefix_hash;
+    const prevBytes = this.lastPrefixBytes;
     if (prev !== null && fp !== prev) {
-      const alert = { kind: "prefix_mutation", previous: prev.slice(0, 12), current: fp.slice(0, 12) };
+      let firstDiffByte: number | null = null;
+      let diffPreview = "";
+      if (prevBytes !== null) {
+        const limit = Math.min(prevBytes.length, curBytes.length);
+        firstDiffByte = limit;
+        for (let i = 0; i < limit; i += 1) {
+          if (prevBytes[i] !== curBytes[i]) {
+            firstDiffByte = i;
+            break;
+          }
+        }
+        const start = Math.max(0, firstDiffByte - 12);
+        diffPreview = curBytes.subarray(start, firstDiffByte + 24).toString("utf8");
+      }
+      const alert: Record<string, unknown> = {
+        kind: "prefix_mutation",
+        previous: prev.slice(0, 12),
+        current: fp.slice(0, 12),
+        first_diff_byte: firstDiffByte,
+        diff_preview: diffPreview,
+      };
       this.pushAlert(alert);
       this.last_prefix_hash = fp;
+      this.lastPrefixBytes = curBytes;
       return alert;
     }
     this.last_prefix_hash = fp;
+    this.lastPrefixBytes = curBytes;
     if (options.usage.full_input_tokens <= 0) {
       return null;
     }
@@ -259,6 +389,22 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
+function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 0.0;
+  let dot = 0.0;
+  let na = 0.0;
+  let nb = 0.0;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 0.0 ? dot / denom : 0.0;
+}
+
 interface SemanticEntry {
   tenantId: string;
   aclRoles: Set<string>;
@@ -268,6 +414,7 @@ interface SemanticEntry {
   entities: Set<string>;
   response: unknown;
   expiresMono: number;
+  embedding: readonly number[] | null;
 }
 
 export class RestrictedSemanticCache {
@@ -275,6 +422,8 @@ export class RestrictedSemanticCache {
   public readonly similarity_threshold: number;
   private readonly maxEntries: number;
   private readonly clock: ClockPort;
+  private readonly entityPattern: RegExp;
+  private readonly embedFn: ((text: string) => readonly number[]) | null;
   private entries: SemanticEntry[] = [];
 
   public constructor(
@@ -283,12 +432,25 @@ export class RestrictedSemanticCache {
       similarityThreshold?: number;
       maxEntries?: number;
       clock?: ClockPort | null;
+      entityPattern?: RegExp | string | null;
+      embedFn?: ((text: string) => readonly number[]) | null;
     } = {},
   ) {
     this.enabled = options.enabled ?? false;
     this.similarity_threshold = options.similarityThreshold ?? 0.93;
     this.maxEntries = Math.max(1, options.maxEntries ?? 2048);
     this.clock = options.clock ?? new SystemClock();
+    this.embedFn = options.embedFn ?? null;
+    if (typeof options.entityPattern === "string") {
+      this.entityPattern = new RegExp(options.entityPattern, "g");
+    } else if (options.entityPattern instanceof RegExp) {
+      const flags = options.entityPattern.flags.includes("g")
+        ? options.entityPattern.flags
+        : `${options.entityPattern.flags}g`;
+      this.entityPattern = new RegExp(options.entityPattern.source, flags);
+    } else {
+      this.entityPattern = SUBJECT_NOUN_RE;
+    }
   }
 
   public static isEligible(query: string): [boolean, string] {
@@ -305,8 +467,8 @@ export class RestrictedSemanticCache {
     return [true, "eligible"];
   }
 
-  private static extractSubjectNouns(query: string): Set<string> {
-    const nouns = query.match(SUBJECT_NOUN_RE) ?? [];
+  private extractSubjectNouns(query: string): Set<string> {
+    const nouns = query.match(this.entityPattern) ?? [];
     return new Set(nouns.map((n) => n.toLowerCase()));
   }
 
@@ -326,15 +488,19 @@ export class RestrictedSemanticCache {
       return false;
     }
     const now = this.clock.monotonicSeconds();
+    // Prune expired entries BEFORE capping length so stale entries never displace fresh hot entries
+    this.entries = this.entries.filter((e) => now <= e.expiresMono);
+    const embedding = this.embedFn ? [...this.embedFn(options.query)] : null;
     this.entries.push({
       tenantId: options.tenantId,
       aclRoles: new Set(options.aclRoles),
       dataVersion: options.dataVersion,
       queryText: options.query,
       tokens: tokenizeCjkAndWord(options.query),
-      entities: RestrictedSemanticCache.extractSubjectNouns(options.query),
+      entities: this.extractSubjectNouns(options.query),
       response: structuredClone(options.response),
       expiresMono: now + Math.max(1.0, options.ttlSeconds ?? 300.0),
+      embedding,
     });
     if (this.entries.length > this.maxEntries) {
       this.entries = this.entries.slice(-this.maxEntries);
@@ -357,7 +523,8 @@ export class RestrictedSemanticCache {
     }
     const now = this.clock.monotonicSeconds();
     const qTokens = tokenizeCjkAndWord(options.query);
-    const qEntities = RestrictedSemanticCache.extractSubjectNouns(options.query);
+    const qEntities = this.extractSubjectNouns(options.query);
+    const qEmb = this.embedFn ? [...this.embedFn(options.query)] : null;
     const callerRoles = new Set(options.aclRoles);
 
     let bestSim = 0.0;
@@ -369,12 +536,17 @@ export class RestrictedSemanticCache {
       if (ent.aclRoles.size > 0 && ![...ent.aclRoles].every((r) => callerRoles.has(r))) continue;
       if (!setsEqual(ent.entities, qEntities)) continue;
 
-      let inter = 0;
-      for (const tok of qTokens) {
-        if (ent.tokens.has(tok)) inter += 1;
+      let sim = 0.0;
+      if (qEmb !== null && ent.embedding !== null) {
+        sim = cosineSimilarity(qEmb, ent.embedding);
+      } else {
+        let inter = 0;
+        for (const tok of qTokens) {
+          if (ent.tokens.has(tok)) inter += 1;
+        }
+        const unionSize = qTokens.size + ent.tokens.size - inter;
+        sim = unionSize > 0 ? inter / unionSize : 0.0;
       }
-      const unionSize = qTokens.size + ent.tokens.size - inter;
-      const sim = unionSize > 0 ? inter / unionSize : 0.0;
       if (sim >= this.similarity_threshold && sim > bestSim) {
         bestSim = sim;
         bestResp = ent.response;
@@ -389,24 +561,82 @@ export class RestrictedSemanticCache {
 }
 
 export class RequestCoalescer {
-  private readonly core = new CoreRequestCoalescer<unknown>();
-  private readonly activeKeys = new Set<string>();
+  private readonly inflight = new Map<string, Promise<unknown>>();
+  public readonly window_seconds: number;
+  private readonly maxWindowEntries: number;
+  private readonly clock: ClockPort;
+  private readonly recentWindow = new Map<string, readonly [unknown, number]>();
   public coalesced_count = 0;
 
-  public async run<T>(key: string, coroFactory: () => Promise<T>): Promise<T> {
-    const alreadyInflight = this.activeKeys.has(key);
-    if (alreadyInflight) {
-      this.coalesced_count += 1;
-    } else {
-      this.activeKeys.add(key);
+  public constructor(
+    options: { windowSeconds?: number; maxWindowEntries?: number; clock?: ClockPort | null } = {},
+  ) {
+    this.window_seconds = Math.max(0.0, options.windowSeconds ?? 0.0);
+    this.maxWindowEntries = Math.max(1, options.maxWindowEntries ?? 2048);
+    this.clock = options.clock ?? new SystemClock();
+  }
+
+  private getRecent<T>(key: string): readonly [boolean, T | null] {
+    if (this.window_seconds <= 0.0) return [false, null] as const;
+    const entry = this.recentWindow.get(key);
+    if (!entry) return [false, null] as const;
+    const [val, expiresMono] = entry;
+    if (this.clock.monotonicSeconds() > expiresMono) {
+      this.recentWindow.delete(key);
+      return [false, null] as const;
     }
-    try {
-      const res = await this.core.coalesce(key, coroFactory);
-      return structuredClone(res) as T;
-    } finally {
-      if (!alreadyInflight) {
-        this.activeKeys.delete(key);
+    this.recentWindow.delete(key);
+    this.recentWindow.set(key, entry);
+    return [true, structuredClone(val) as T] as const;
+  }
+
+  private putRecent(key: string, value: unknown): void {
+    if (this.window_seconds <= 0.0) return;
+    const now = this.clock.monotonicSeconds();
+    this.recentWindow.delete(key);
+    this.recentWindow.set(key, [structuredClone(value), now + this.window_seconds] as const);
+    while (this.recentWindow.size > this.maxWindowEntries) {
+      const oldest = this.recentWindow.keys().next().value;
+      if (oldest !== undefined) {
+        this.recentWindow.delete(oldest);
+      } else {
+        break;
       }
     }
+  }
+
+  public async runWithMeta<T>(
+    key: string,
+    coroFactory: () => Promise<T>,
+  ): Promise<{ value: T; coalesced: boolean }> {
+    const [recentHit, recentVal] = this.getRecent<T>(key);
+    if (recentHit) {
+      this.coalesced_count += 1;
+      return { value: recentVal as T, coalesced: true };
+    }
+
+    const existing = this.inflight.get(key);
+    if (existing !== undefined) {
+      this.coalesced_count += 1;
+      const res = await existing;
+      return { value: structuredClone(res) as T, coalesced: true };
+    }
+
+    const leaderPromise = Promise.resolve().then(() => coroFactory());
+    this.inflight.set(key, leaderPromise);
+    try {
+      const res = await leaderPromise;
+      this.putRecent(key, res);
+      return { value: structuredClone(res) as T, coalesced: false };
+    } finally {
+      if (this.inflight.get(key) === leaderPromise) {
+        this.inflight.delete(key);
+      }
+    }
+  }
+
+  public async run<T>(key: string, coroFactory: () => Promise<T>): Promise<T> {
+    const { value } = await this.runWithMeta(key, coroFactory);
+    return value;
   }
 }

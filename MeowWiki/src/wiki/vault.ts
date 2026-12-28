@@ -7,6 +7,8 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 import type { RequestContext } from "../domain/context.js";
+import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
+import { requireWikiWriter } from "../transports/auth.js";
 import {
   createWikiLogEntry,
   createWikiPageRecord,
@@ -28,11 +30,51 @@ export const DEFAULT_WIKI_SCHEMA_MD = `# MeowWiki Enterprise LLM Wiki Constituti
 5. Keep every compiled Wiki page <= 400 lines; split oversized topics into hub + atomic sub-pages linked via \`[[wikilinks]]\`.
 `;
 
-const GENERATED_ROOT_FILES: ReadonlySet<string> = new Set([
+export const _GENERATED_ROOT_FILES: ReadonlySet<string> = new Set([
   "index.md",
   "overview.md",
   "log.md",
+  "_dashboard.md",
 ]);
+
+export function renderObsidianDashboardMd(tenantId: string): string {
+  return `# MeowWiki Governance Dashboard (\`${tenantId}\`)
+
+> Auto-generated Obsidian Dataview dashboard. Do not edit manually; excluded from reverse human-edit import.
+
+## Contested / Conflict Pages (\`status = contested\`)
+\`\`\`dataview
+TABLE title, version, updated_at, sources
+FROM "wiki"
+WHERE status = "contested"
+SORT updated_at DESC
+\`\`\`
+
+## Draft / Pending Review Pages (\`status = draft\`)
+\`\`\`dataview
+TABLE title, confidence, updated_at
+FROM "wiki"
+WHERE status = "draft"
+SORT updated_at DESC
+\`\`\`
+
+## Superseded / Archived Pages (\`status = superseded\`)
+\`\`\`dataview
+TABLE title, valid_to, updated_at
+FROM "wiki"
+WHERE status = "superseded"
+SORT valid_to DESC
+\`\`\`
+
+## Stale Pages (> 90 days since \`last_verified\`)
+\`\`\`dataview
+TABLE title, status, last_verified
+FROM "wiki"
+WHERE last_verified < date(today) - dur(90 days) AND status != "superseded"
+SORT last_verified ASC
+\`\`\`
+`;
+}
 
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -125,18 +167,40 @@ export class ObsidianVaultSync {
     await atomicWriteText(resolveWithinRoot(realRoot, "SCHEMA.md"), schemaMd);
     await atomicWriteText(resolveWithinRoot(realRoot, "wiki/index.md"), indexMd);
     await atomicWriteText(resolveWithinRoot(realRoot, "wiki/log.md"), logMd);
+    await atomicWriteText(
+      resolveWithinRoot(realRoot, "wiki/_dashboard.md"),
+      renderObsidianDashboardMd(ctx.tenant_id),
+    );
 
     for (const [dom, content] of subIndexes.entries()) {
       await atomicWriteText(resolveWithinRoot(realRoot, `wiki/sub-index/${dom}.md`), content);
     }
 
     let rawWritten = 0;
+    const manifestLines: string[] = [];
+    const exportedAt = new Date().toISOString();
     for (const src of sources) {
       const fname = safeUtf8Filename(src.source_id, { suffix: ".md" });
-      const target = resolveWithinRoot(realRoot, `raw/sources/${fname}`);
+      const relRawPath = `raw/sources/${fname}`;
+      const target = resolveWithinRoot(realRoot, relRawPath);
       await atomicWriteText(target, src.content);
+      const rawBytes = Buffer.from(src.content, "utf8");
+      manifestLines.push(
+        JSON.stringify({
+          rel_path: relRawPath,
+          source_id: src.source_id,
+          sha256: crypto.createHash("sha256").update(rawBytes).digest("hex"),
+          bytes: rawBytes.length,
+          kind: "source",
+          recorded_at: exportedAt,
+        }),
+      );
       rawWritten += 1;
     }
+    await atomicWriteText(
+      resolveWithinRoot(realRoot, "raw/manifest.jsonl"),
+      manifestLines.length > 0 ? `${manifestLines.join("\n")}\n` : "",
+    );
 
     let pagesWritten = 0;
     for (const page of pages) {
@@ -151,6 +215,8 @@ export class ObsidianVaultSync {
       raw_sources_exported: rawWritten,
       wiki_pages_exported: pagesWritten,
       sub_indexes_exported: subIndexes.size,
+      dashboard_exported: true,
+      manifest_entries: manifestLines.length,
     };
   }
 
@@ -158,6 +224,8 @@ export class ObsidianVaultSync {
     ctx: RequestContext,
     vaultDir: string,
   ): Promise<{ imported_count: number; imported_slugs: string[]; skipped_unchanged: number }> {
+    requireWikiWriter(ctx);
+    const isAdmin = ctx.acl_roles.has("admin");
     const root = (await pathExists(vaultDir))
       ? await fsp.realpath(vaultDir)
       : path.resolve(vaultDir);
@@ -168,7 +236,7 @@ export class ObsidianVaultSync {
       for (const filePath of await walkMarkdownFiles(wikiRoot)) {
         const relFromVault = path.relative(root, filePath).split(path.sep).join("/");
         const relFromWiki = path.relative(wikiRoot, filePath).split(path.sep).join("/");
-        if (GENERATED_ROOT_FILES.has(relFromWiki) || relFromWiki.startsWith("sub-index/")) {
+        if (_GENERATED_ROOT_FILES.has(relFromWiki) || relFromWiki.startsWith("sub-index/")) {
           continue;
         }
         if (isSensitiveOrExcludedPath(relFromVault)) {
@@ -213,11 +281,35 @@ export class ObsidianVaultSync {
         continue;
       }
 
+      if (existing !== null && !isAdmin) {
+        if (existing.frontmatter.locked_by_human && !fm.locked_by_human) {
+          throw new OptimisticLockConflictError(
+            `Non-admin caller cannot unlock locked_by_human on wiki page '${fm.slug}'.`,
+          );
+        }
+        const existingRoles = new Set(existing.frontmatter.acl_roles);
+        const candidateRoles = new Set(fm.acl_roles);
+        if (!existingRoles.has("public") && candidateRoles.has("public")) {
+          throw new TenantAccessDeniedError(
+            `Non-admin caller cannot downgrade restricted wiki page '${fm.slug}' ACL to public.`,
+          );
+        }
+        if (!existingRoles.has("public")) {
+          for (const r of candidateRoles) {
+            if (!existingRoles.has(r)) {
+              throw new TenantAccessDeniedError(
+                `Non-admin caller cannot widen wiki page '${fm.slug}' ACL with role '${r}'.`,
+              );
+            }
+          }
+        }
+      }
+
       const rec = createWikiPageRecord({ frontmatter: fm, body });
       const saved = await this.store.savePage(rec, {
         reason: "human_obsidian_vault_import",
         authorId: ctx.user_id,
-        allowHumanOverride: true,
+        allowHumanOverride: isAdmin,
         callerCtx: ctx,
       });
       importedSlugs.push(saved.frontmatter.slug);

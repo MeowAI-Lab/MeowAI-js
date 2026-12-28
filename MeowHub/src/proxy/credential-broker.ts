@@ -119,6 +119,28 @@ const FORBIDDEN_BODY_SUB_HEADERS: ReadonlySet<string> = new Set([
   "trailer",
 ]);
 
+const PERSONAL_OAUTH_SECRET_MARKERS = [
+  "sk-ant-oat01-",
+  "sk-ant-ort01-",
+  "sk-ant-sid01-",
+  "claudeaioauth",
+  "oauth_personal:",
+  '"refreshtoken"',
+  "sessionkey=sk-ant-",
+] as const;
+
+/** Reject personal consumer OAuth/session credentials from commercial multi-tenant brokering. */
+export function validateCommercialCredentialPolicy(realSecret: string): void {
+  const lower = realSecret.trim().toLowerCase();
+  if (PERSONAL_OAUTH_SECRET_MARKERS.some((m) => lower.includes(m))) {
+    throw new CredentialBrokerError(
+      "COMMERCIAL_COMPLIANCE_PERSONAL_OAUTH_FORBIDDEN: personal subscription OAuth/session " +
+        "credentials must never be registered in a commercial multi-tenant egress broker; " +
+        "use organization API keys, KMS-managed credentials, or cloud IAM/SigV4.",
+    );
+  }
+}
+
 /** Generate a 43-char base64url non-secret placeholder (`meowhc_<43>`). */
 export function generateCredentialPlaceholder(): string {
   return `meowhc_${b64urlEncode(crypto.randomBytes(32))}`;
@@ -246,6 +268,7 @@ export class ZeroCredentialBroker {
     if (Buffer.byteLength(input.real_secret, "utf8") > 64 * 1024) {
       throw new CredentialBrokerError("SECRET_EXCEEDS_64KIB_LIMIT");
     }
+    validateCommercialCredentialPolicy(input.real_secret);
     const hasAnySigv4 = Boolean(
       input.aws_region || input.aws_service || input.aws_access_key_id,
     );
@@ -335,6 +358,7 @@ export class ZeroCredentialBroker {
     headers: Record<string, string>;
     body?: Uint8Array | Buffer;
     query?: string;
+    allowed_binding_ids?: ReadonlySet<string> | null;
   }): BrokeredRequestOutput {
     const normMethod = input.method.toUpperCase();
     const normHost = input.host.toLowerCase().replace(/\.+$/, "");
@@ -365,6 +389,12 @@ export class ZeroCredentialBroker {
       const inBody = outBody.indexOf(phBytes) !== -1;
 
       if (!inHeaders && !inBody) continue;
+
+      if (input.allowed_binding_ids != null && !input.allowed_binding_ids.has(binding.binding_id)) {
+        throw new CredentialBrokerError(
+          `TUNNEL_TOKEN_BINDING_SCOPE_DENIED:binding=${binding.binding_id}`,
+        );
+      }
 
       if (input.port !== 443) {
         throw new CredentialBrokerError(
@@ -417,8 +447,22 @@ export class ZeroCredentialBroker {
             throw new CredentialBrokerError(`BODY_SUB_REJECTED_SIGNED_DIGEST:${hname}`);
           }
         }
+        const secretBytes = Buffer.from(binding.real_secret, "utf8");
+        let matchCount = 0;
+        let searchOffset = 0;
+        while (searchOffset < outBody.byteLength) {
+          const foundIdx = outBody.indexOf(phBytes, searchOffset);
+          if (foundIdx === -1) break;
+          matchCount += 1;
+          searchOffset = foundIdx + phBytes.byteLength;
+        }
+        const projectedLen =
+          outBody.byteLength + matchCount * (secretBytes.byteLength - phBytes.byteLength);
+        if (projectedLen > this.max_body_bytes) {
+          throw new CredentialBrokerError("BODY_SUBSTITUTION_EXCEEDS_16MIB_LIMIT");
+        }
         const prevLen = outBody.byteLength;
-        outBody = replaceBufferAll(outBody, phBytes, Buffer.from(binding.real_secret, "utf8"));
+        outBody = replaceBufferAll(outBody, phBytes, secretBytes);
         if (outBody.byteLength !== prevLen) {
           normalizedHeaders.delete("content-length");
         }
@@ -526,8 +570,11 @@ export class ZeroCredentialBroker {
   }): ScopedExchangeToken {
     const ttlSeconds = input.ttl_seconds ?? 600;
     const maxRequests = input.max_requests ?? 200;
-    if (ttlSeconds < 300 || ttlSeconds > 900) {
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 300 || ttlSeconds > 900) {
       throw new CredentialBrokerError("RFC8693_TTL_MUST_BE_BETWEEN_300_AND_900_SECONDS");
+    }
+    if (!Number.isInteger(maxRequests) || maxRequests < 1) {
+      throw new CredentialBrokerError("RFC8693_MAX_REQUESTS_MUST_BE_POSITIVE_INTEGER");
     }
     const parentSet = new Set(input.parent_scopes);
     const narrowed = Array.from(new Set(input.requested_scopes))
@@ -572,7 +619,18 @@ export class ZeroCredentialBroker {
     const tok = this._exchanged_tokens.get(jti);
     if (!tok) return false;
     const now = options.now_ts ?? Date.now() / 1000;
-    if (now > tok.expires_at || tok.audience !== options.expected_audience) {
+    if (
+      !Number.isFinite(now) ||
+      !Number.isFinite(tok.expires_at) ||
+      !Number.isFinite(tok.max_requests)
+    ) {
+      return false;
+    }
+    if (now > tok.expires_at) {
+      this._exchanged_tokens.delete(jti);
+      return false;
+    }
+    if (tok.audience !== options.expected_audience) {
       return false;
     }
     if (tok.used_requests >= tok.max_requests) {

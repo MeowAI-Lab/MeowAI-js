@@ -2,6 +2,7 @@
  * Wave C-01: Shared CJK-Aware Token Estimator & Structured Compaction Summary Builder (ADR-001 Layer-0).
  */
 
+import { canonicalizeJcs } from "./crypto.js";
 import { estimateCjkAwareTokens } from "./text-search.js";
 
 const EXACT_ID_RE =
@@ -15,12 +16,18 @@ const CONSTRAINT_HINTS = [
   "NEVER",
   "DO NOT",
   "FORBIDDEN",
+  "PROHIBITED",
   "必须",
   "严禁",
   "禁止",
   "不可",
+  "不得",
   "约束",
+  "红线",
 ];
+
+const ORIG_Q_RE = /<original_question>([\s\S]*?)<\/original_question>/;
+const PROHIBITION_BLOCK_RE = /<l1_prohibitions>([\s\S]*?)<\/l1_prohibitions>/;
 
 function msgField(msg: unknown, name: string, fallback: unknown = undefined): unknown {
   if (msg !== null && typeof msg === "object") {
@@ -70,7 +77,7 @@ export function extractArtifactPaths(
 
 export function estimateMessagesTokensCjk(
   messages: readonly unknown[],
-  options: { underestimateFactor?: number } = {},
+  options: { underestimateFactor?: number; tools?: readonly unknown[] } = {},
 ): number {
   const underestimateFactor = options.underestimateFactor ?? 1.0;
   let total = 0;
@@ -84,32 +91,45 @@ export function estimateMessagesTokensCjk(
     for (const tc of toolCalls) {
       const tcName = String(msgField(tc, "name", "") ?? "");
       const tcArgs = msgField(tc, "arguments", null);
-      const argsStr = tcArgs != null ? JSON.stringify(tcArgs) : "";
+      const argsStr = tcArgs != null ? canonicalizeJcs(tcArgs) : "";
       total += estimateCjkAwareTokens(`${tcName} ${argsStr}`);
     }
+  }
+  for (const tool of options.tools ?? []) {
+    const tName = String(msgField(tool, "name", "") ?? "");
+    const tDesc = String(msgField(tool, "description", "") ?? "");
+    const tSchema = msgField(tool, "input_schema", null) ?? msgField(tool, "parameters", null);
+    const schemaStr = tSchema != null ? canonicalizeJcs(tSchema) : "";
+    total += estimateCjkAwareTokens(`${tName} ${tDesc} ${schemaStr}`);
   }
   return Math.max(1, Math.trunc(Math.max(1, total) * Math.max(1.0, underestimateFactor)));
 }
 
 export class StructuredCompactionSummary {
   public readonly goal: string;
+  public readonly l1_prohibitions: string[];
   public readonly hard_constraints: string[];
   public readonly decisions: string[];
   public readonly artifacts: string[];
   public readonly exact_ids: string[];
+  public readonly narrative_summary: string;
 
   public constructor(params: {
     goal?: string;
+    l1_prohibitions?: string[];
     hard_constraints?: string[];
     decisions?: string[];
     artifacts?: string[];
     exact_ids?: string[];
+    narrative_summary?: string;
   } = {}) {
     this.goal = params.goal ?? "";
+    this.l1_prohibitions = [...(params.l1_prohibitions ?? [])];
     this.hard_constraints = [...(params.hard_constraints ?? [])];
     this.decisions = [...(params.decisions ?? [])];
     this.artifacts = [...(params.artifacts ?? [])];
     this.exact_ids = [...(params.exact_ids ?? [])];
+    this.narrative_summary = params.narrative_summary ?? "";
   }
 
   public renderXml(): string {
@@ -120,6 +140,11 @@ export class StructuredCompactionSummary {
       `<original_question>${safeGoal}</original_question>`,
       '<compaction_summary read_only="true">',
       `<goal>${safeGoal}</goal>`,
+      "<l1_prohibitions>",
+      ...(this.l1_prohibitions.length > 0
+        ? this.l1_prohibitions.map((item) => `- ${esc(item)}`)
+        : ["- (none)"]),
+      "</l1_prohibitions>",
       "<hard_constraints>",
       ...(this.hard_constraints.length > 0
         ? this.hard_constraints.map((item) => `- ${esc(item)}`)
@@ -140,6 +165,9 @@ export class StructuredCompactionSummary {
         ? this.exact_ids.map((item) => `- ${esc(item)}`)
         : ["- (none)"]),
       "</exact_ids>",
+      ...(this.narrative_summary.trim()
+        ? ["<narrative_summary>", esc(this.narrative_summary.trim()), "</narrative_summary>"]
+        : []),
       "</compaction_summary>",
     ];
     return lines.join("\n");
@@ -148,10 +176,14 @@ export class StructuredCompactionSummary {
 
 export function buildStructuredCompactionSummary(
   messages: readonly unknown[],
-  options: { maxItemChars?: number } = {},
+  options: {
+    maxItemChars?: number;
+    llmSummarizer?: ((msgs: readonly unknown[]) => string) | null;
+  } = {},
 ): StructuredCompactionSummary {
   const maxItemChars = options.maxItemChars ?? 240;
   let goal = "";
+  const l1Prohibitions: string[] = [];
   const hardConstraints: string[] = [];
   const decisions: string[] = [];
   const artifacts: string[] = [];
@@ -164,7 +196,38 @@ export function buildStructuredCompactionSummary(
     }
   };
 
+  // Anti-recursive-summary guard: carry forward anchors from prior read-only summaries, never re-summarize them!
+  const rawNonSummary: unknown[] = [];
   for (const msg of messages) {
+    const msgId = String(msgField(msg, "message_id", "") ?? "");
+    const content = String(msgField(msg, "content", "") ?? "");
+    const isPriorSummary =
+      msgId.startsWith("compact_summary_") || content.includes("<compaction_summary");
+    if (isPriorSummary) {
+      if (!goal) {
+        const mQ = ORIG_Q_RE.exec(content);
+        if (mQ?.[1]?.trim()) {
+          goal = sliceSafe(mQ[1].trim(), maxItemChars * 2);
+        }
+      }
+      const mProh = PROHIBITION_BLOCK_RE.exec(content);
+      if (mProh?.[1]) {
+        for (const ln of mProh[1].split(/\r?\n/)) {
+          const cleaned = ln.trim().replace(/^-\s*/, "").trim();
+          if (cleaned && cleaned !== "(none)") {
+            appendUnique(l1Prohibitions, sliceSafe(cleaned, maxItemChars), 16);
+          }
+        }
+      }
+      for (const foundId of extractExactIdentifiers(content)) {
+        appendUnique(exactIds, foundId, 32);
+      }
+      continue;
+    }
+    rawNonSummary.push(msg);
+  }
+
+  for (const msg of rawNonSummary) {
     const role = String(msgField(msg, "role", "") ?? "").toLowerCase();
     const content = String(msgField(msg, "content", "") ?? "");
     const pinned = Boolean(msgField(msg, "pinned", false));
@@ -173,9 +236,18 @@ export function buildStructuredCompactionSummary(
       goal = sliceSafe(content.trim(), maxItemChars * 2);
     }
 
-    if (pinned && role !== "system" && content.trim()) {
-      appendUnique(hardConstraints, `PINNED_SAFETY: ${sliceSafe(content, maxItemChars)}`, 16);
-    } else if ((role === "system" || role === "developer" || role === "user") && content) {
+    if ((role === "system" || pinned) && content.trim()) {
+      for (const line of content.split(/\r?\n/)) {
+        const stripped = line.trim();
+        const upper = stripped.toUpperCase();
+        if (stripped && CONSTRAINT_HINTS.some((tok) => stripped.includes(tok) || upper.includes(tok))) {
+          appendUnique(l1Prohibitions, sliceSafe(stripped, maxItemChars), 16);
+        }
+      }
+      if (pinned && role !== "system") {
+        appendUnique(hardConstraints, `PINNED_SAFETY: ${sliceSafe(content, maxItemChars)}`, 16);
+      }
+    } else if ((role === "developer" || role === "user") && content) {
       for (const line of content.split(/\r?\n/)) {
         const stripped = line.trim();
         const upper = stripped.toUpperCase();
@@ -199,7 +271,7 @@ export function buildStructuredCompactionSummary(
       const tcArgs = msgField(tc, "arguments", null);
       if (tcId) appendUnique(exactIds, tcId, 32);
       if (tcArgs !== null && typeof tcArgs === "object" && !Array.isArray(tcArgs)) {
-        const argsText = JSON.stringify(tcArgs);
+        const argsText = canonicalizeJcs(tcArgs);
         for (const foundId of extractExactIdentifiers(argsText)) {
           appendUnique(exactIds, foundId, 32);
         }
@@ -211,7 +283,7 @@ export function buildStructuredCompactionSummary(
     }
   }
 
-  for (const msg of messages.slice(-6)) {
+  for (const msg of rawNonSummary.slice(-6)) {
     const role = String(msgField(msg, "role", "") ?? "").toLowerCase();
     const content = String(msgField(msg, "content", "") ?? "").trim();
     if (content && (role === "assistant" || role === "user")) {
@@ -219,11 +291,25 @@ export function buildStructuredCompactionSummary(
     }
   }
 
+  let narrativeSummary = "";
+  if (options.llmSummarizer && rawNonSummary.length > 0) {
+    try {
+      const raw = options.llmSummarizer(rawNonSummary);
+      if (typeof raw === "string" && raw.trim()) {
+        narrativeSummary = sliceSafe(raw.trim(), maxItemChars * 8);
+      }
+    } catch {
+      narrativeSummary = "";
+    }
+  }
+
   return new StructuredCompactionSummary({
     goal,
+    l1_prohibitions: l1Prohibitions,
     hard_constraints: hardConstraints,
     decisions,
     artifacts,
     exact_ids: exactIds,
+    narrative_summary: narrativeSummary,
   });
 }

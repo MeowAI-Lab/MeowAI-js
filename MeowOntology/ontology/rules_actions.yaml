@@ -1,0 +1,67 @@
+rules:
+  - rule_id: "rule_high_priority_review"
+    name: "High Priority Entity Review"
+    target_type: "GenericEntity"
+    conditions:
+      - field: "priority_score"
+        op: "gte"
+        value: 80
+      - field: "status"
+        op: "eq"
+        value: "degraded"
+    consequence: "Escalate GenericEntity for operator review and controlled state update."
+    severity: "CRITICAL"
+    recommended_action: "update_entity_status"
+    acl_roles: ["public"]
+
+  - rule_id: "rule_entity_frozen_block"
+    name: "Frozen Entity Mutation Block"
+    target_type: "GenericEntity"
+    conditions:
+      - field: "status"
+        op: "eq"
+        value: "frozen"
+    consequence: "Block automated mutations while entity is frozen."
+    severity: "CRITICAL"
+    recommended_action: null
+    acl_roles: ["public"]
+
+actions:
+  - action_name: "inspect_entity_summary"
+    target_type: "GenericEntity"
+    permission_level: "L0_READ"
+    description: "Read-only inspection of GenericEntity summary."
+    required_params: []
+    required_roles: ["public"]
+    requires_hitl_approval: false
+    idempotent: true
+    precondition_rule_ids: []
+    blocking_rule_ids: []
+    requires_optimistic_lock: false
+    bound_tool_name: "ontology_get_object"
+
+  - action_name: "update_entity_status"
+    target_type: "GenericEntity"
+    permission_level: "L2_APPROVAL"
+    description: "Controlled status transition requiring dual-authority HITL approval."
+    required_params: ["new_status", "reason"]
+    required_roles: ["ops", "admin"]
+    requires_hitl_approval: true
+    idempotent: true
+    precondition_rule_ids: []
+    blocking_rule_ids: ["rule_entity_frozen_block"]
+    requires_optimistic_lock: true
+    bound_tool_name: "entity_status_updater"
+
+  - action_name: "purge_entity_permanently"
+    target_type: "GenericEntity"
+    permission_level: "L3_FORBIDDEN"
+    description: "Permanently forbidden destructive operation."
+    required_params: ["reason"]
+    required_roles: ["admin"]
+    requires_hitl_approval: true
+    idempotent: false
+    precondition_rule_ids: []
+    blocking_rule_ids: []
+    requires_optimistic_lock: true
+    bound_tool_name: null

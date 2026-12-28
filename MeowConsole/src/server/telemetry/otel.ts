@@ -135,4 +135,88 @@ export class TelemetryRecorder {
   listFeedbacks(tenantId: string, limit = 40): FeedbackScoreRecord[] {
     return this.feedbacks.filter((f) => f.tenantId === tenantId).slice(0, limit);
   }
+
+  /**
+   * Correlates tenant spans & explicit/implicit feedback records by `traceId` into
+   * NDJSON (JSONL) strictly preserving `contentMode: "metadata_only"` (zero raw prompts or PII).
+   */
+  exportEvalDatasetJsonl(tenantId: string, limit = 200): string {
+    const tenantSpans = this.spans.filter((s) => s.tenantId === tenantId).slice(0, limit);
+    const tenantFeedbacks = this.feedbacks.filter((f) => f.tenantId === tenantId).slice(0, limit);
+    const feedbackByTrace = new Map<string, FeedbackScoreRecord[]>();
+    for (const fb of tenantFeedbacks) {
+      const list = feedbackByTrace.get(fb.traceId) ?? [];
+      list.push(fb);
+      feedbackByTrace.set(fb.traceId, list);
+    }
+
+    const emittedTraces = new Set<string>();
+    const lines: string[] = [];
+
+    for (const span of tenantSpans) {
+      emittedTraces.add(span.traceId);
+      const attachedFeedbacks = feedbackByTrace.get(span.traceId) ?? [];
+      lines.push(
+        JSON.stringify({
+          schema_version: "meowconsole.eval_case.v1",
+          content_mode: "metadata_only",
+          tenant_id: span.tenantId,
+          trace_id: span.traceId,
+          span_id: span.spanId,
+          operation: span.operation,
+          backend: span.backend,
+          status: span.status,
+          stop_reason: span.stopReason ?? null,
+          ttft_ms: span.ttftMs ?? null,
+          duration_ms: span.durationMs,
+          cost_micro_usd: span.costMicroUsd,
+          cache_hit_ratio: span.cacheHitRatio,
+          alert_triggered: span.alertTriggered,
+          alert_reason: span.alertReason ?? null,
+          feedbacks: attachedFeedbacks.map((f) => ({
+            kind: f.kind,
+            score: f.score,
+            reason: f.reason ?? "",
+            run_id: f.runId,
+            created_at: f.createdAt,
+          })),
+          created_at: span.createdAt,
+        }),
+      );
+    }
+
+    // Include feedback-only traces (e.g. standalone approval rejections / implicit frustration)
+    for (const [traceId, fbs] of feedbackByTrace.entries()) {
+      if (emittedTraces.has(traceId)) continue;
+      lines.push(
+        JSON.stringify({
+          schema_version: "meowconsole.eval_case.v1",
+          content_mode: "metadata_only",
+          tenant_id: tenantId,
+          trace_id: traceId,
+          span_id: null,
+          operation: "feedback_only",
+          backend: "meowconsole",
+          status: "UNSET",
+          stop_reason: null,
+          ttft_ms: null,
+          duration_ms: 0,
+          cost_micro_usd: "0",
+          cache_hit_ratio: 0,
+          alert_triggered: fbs.some((f) => f.score < 0.5),
+          alert_reason: fbs.some((f) => f.score < 0.5) ? "NEGATIVE_FEEDBACK" : null,
+          feedbacks: fbs.map((f) => ({
+            kind: f.kind,
+            score: f.score,
+            reason: f.reason ?? "",
+            run_id: f.runId,
+            created_at: f.createdAt,
+          })),
+          created_at: fbs[0]?.createdAt ?? new Date().toISOString(),
+        }),
+      );
+    }
+
+    return lines.join("\n");
+  }
 }

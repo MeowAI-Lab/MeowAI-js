@@ -2,10 +2,17 @@
  * Slot 2: Exact Rational 5-Window USD Hard Budget Controller & Doom-Loop Circuit Breaker.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
 import {
+  DEFAULT_MODEL_PRICING,
   LoopDetectedError as CoreLoopDetectedError,
   LoopDetector as CoreLoopDetector,
   Rational,
+  WRAP_UP_FINAL_REMINDER,
+  estimateMessagesTokensCjk,
   validatePinnedModelId,
 } from "@meowai/core";
 
@@ -17,14 +24,21 @@ import {
   UnpricedModelError,
 } from "../../domain/errors.js";
 import {
+  type Message,
   type ModelResponse,
   StopReason,
   type ToolResult,
-  type UsageMetrics,
+  UsageMetrics,
+  createMessage,
 } from "../../domain/models.js";
 import { type ClockPort, SystemClock, sha256Hex } from "../../domain/ports.js";
 import { BaseCapability, type ModelCallNext } from "../bus.js";
-import type { ModelRequest, RunContext, ToolExecutionRequest } from "../context.js";
+import type {
+  AgentRunOutcome,
+  ModelRequest,
+  RunContext,
+  ToolExecutionRequest,
+} from "../context.js";
 
 const ONE_MILLION = Rational.of(1_000_000);
 
@@ -137,7 +151,17 @@ export class ModelPricingRegistry {
       cacheReadPerM: Rational.of(1, 40),
       cacheWritePerM: Rational.of(5, 16),
     });
+    const entries: Record<string, ModelPrice> = {};
+    for (const [mName, corePrice] of Object.entries(DEFAULT_MODEL_PRICING)) {
+      entries[mName] = new ModelPrice({
+        inputPerM: corePrice.input_per_1m,
+        outputPerM: corePrice.output_per_1m,
+        cacheReadPerM: corePrice.cache_read_per_1m,
+        cacheWritePerM: corePrice.cache_write_per_1m,
+      });
+    }
     return new ModelPricingRegistry({
+      ...entries,
       "frontier-default": frontier,
       "mock-frontier": frontier,
       "fallback-frontier": frontier,
@@ -219,9 +243,116 @@ export class FiveWindowBudgetStore {
   private readonly held = new Map<string, Rational>();
   private readonly reservations = new Map<string, PendingReservation>();
   public auxiliary_spent_usd: Rational = Rational.ZERO;
+  private db: DatabaseSync | null = null;
 
-  public constructor(limits?: BudgetWindowLimits | null) {
+  public constructor(
+    limits?: BudgetWindowLimits | null,
+    options: { sqlitePath?: string | null } = {},
+  ) {
     this.limits = limits ?? createBudgetWindowLimits();
+    if (options.sqlitePath) {
+      const dbPath = options.sqlitePath;
+      if (dbPath !== ":memory:") {
+        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      }
+      this.db = new DatabaseSync(dbPath);
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      if (dbPath !== ":memory:") {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS budget_window_totals (
+          scoped_key TEXT PRIMARY KEY,
+          spent_num TEXT NOT NULL,
+          spent_den TEXT NOT NULL,
+          held_num TEXT NOT NULL,
+          held_den TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS budget_aux_totals (
+          singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+          aux_num TEXT NOT NULL,
+          aux_den TEXT NOT NULL
+        );
+      `);
+      this.loadFromSqlite();
+    }
+  }
+
+  private loadFromSqlite(): void {
+    if (!this.db) return;
+    const rows = this.db
+      .prepare(
+        "SELECT scoped_key, spent_num, spent_den, held_num, held_den FROM budget_window_totals",
+      )
+      .all() as Array<{
+      scoped_key: string;
+      spent_num: string;
+      spent_den: string;
+      held_num: string;
+      held_den: string;
+    }>;
+    for (const r of rows) {
+      this.spent.set(r.scoped_key, Rational.of(BigInt(r.spent_num), BigInt(r.spent_den)));
+      this.held.set(r.scoped_key, Rational.of(BigInt(r.held_num), BigInt(r.held_den)));
+    }
+    const auxRow = this.db
+      .prepare("SELECT aux_num, aux_den FROM budget_aux_totals WHERE singleton_id = 1")
+      .get() as { aux_num: string; aux_den: string } | undefined;
+    if (auxRow) {
+      this.auxiliary_spent_usd = Rational.of(BigInt(auxRow.aux_num), BigInt(auxRow.aux_den));
+    }
+  }
+
+  private persistKeys(scopedKeys: readonly string[]): void {
+    if (!this.db) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const upsertWin = this.db.prepare(`
+        INSERT INTO budget_window_totals (scoped_key, spent_num, spent_den, held_num, held_den)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(scoped_key) DO UPDATE SET
+          spent_num = excluded.spent_num,
+          spent_den = excluded.spent_den,
+          held_num = excluded.held_num,
+          held_den = excluded.held_den
+      `);
+      for (const key of scopedKeys) {
+        const sp = this.spent.get(key) ?? Rational.ZERO;
+        const hd = this.held.get(key) ?? Rational.ZERO;
+        upsertWin.run(
+          key,
+          sp.numerator.toString(),
+          sp.denominator.toString(),
+          hd.numerator.toString(),
+          hd.denominator.toString(),
+        );
+      }
+      this.db
+        .prepare(
+          `
+          INSERT INTO budget_aux_totals (singleton_id, aux_num, aux_den)
+          VALUES (1, ?, ?)
+          ON CONFLICT(singleton_id) DO UPDATE SET
+            aux_num = excluded.aux_num,
+            aux_den = excluded.aux_den
+        `,
+        )
+        .run(
+          this.auxiliary_spent_usd.numerator.toString(),
+          this.auxiliary_spent_usd.denominator.toString(),
+        );
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  public close(): void {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
   }
 
   private windowCap(window: string): Rational | null {
@@ -269,6 +400,7 @@ export class FiveWindowBudgetStore {
         (this.held.get(scopedKey) ?? Rational.ZERO).add(options.amountUsd),
       );
     }
+    this.persistKeys(Object.values(options.windowKeys));
     const res: PendingReservation = {
       reservation_id: options.reservationId,
       model: options.model,
@@ -299,19 +431,32 @@ export class FiveWindowBudgetStore {
         (this.spent.get(scopedKey) ?? Rational.ZERO).add(options.actualUsd),
       );
     }
+    this.persistKeys(Object.values(res.window_keys));
     res.settled = true;
     return options.actualUsd;
   }
 
   public async lockHoldFailClosed(options: { reservationId: string }): Promise<Rational> {
     const res = this.reservations.get(options.reservationId);
-    if (!res || res.settled) return Rational.ZERO;
+    if (!res || res.settled || res.locked_on_failure) return Rational.ZERO;
     res.locked_on_failure = true;
+    this.persistKeys(Object.values(res.window_keys));
     return res.reserved_usd;
   }
 
-  public async recordAuxiliaryCost(amountUsd: Rational): Promise<void> {
+  public async recordAuxiliaryCost(
+    amountUsd: Rational,
+    options: { windowKeys?: Record<string, string> | null } = {},
+  ): Promise<void> {
     this.auxiliary_spent_usd = this.auxiliary_spent_usd.add(amountUsd);
+    const keys: string[] = [];
+    if (options.windowKeys) {
+      for (const scopedKey of Object.values(options.windowKeys)) {
+        this.spent.set(scopedKey, (this.spent.get(scopedKey) ?? Rational.ZERO).add(amountUsd));
+        keys.push(scopedKey);
+      }
+    }
+    this.persistKeys(keys);
   }
 
   public spentUsd(scopedKey: string): Rational {
@@ -365,6 +510,10 @@ export class PerRunBudgetController {
     this.startedAt = this.clock.monotonicSeconds();
   }
 
+  public resolveWindowKeys(ctx: RunContext<unknown>): Record<string, string> {
+    return this.windowKeys(ctx);
+  }
+
   private windowKeys(ctx: RunContext<unknown>): Record<string, string> {
     const iso = ctx.env.clock.nowUtc().toISOString();
     const today = iso.slice(0, 10);
@@ -379,11 +528,24 @@ export class PerRunBudgetController {
     };
   }
 
-  public check4dLimits(): void {
+  public spawnForRun(): PerRunBudgetController {
+    return new PerRunBudgetController({
+      pricing: this.pricing,
+      store: this.store,
+      clock: this.clock,
+      maxSteps: this.max_steps,
+      maxTotalTokens: this.max_total_tokens,
+      maxCostUsd: this.max_cost_usd,
+      maxWallSeconds: this.max_wall_seconds,
+      wrapUpRatio: this.wrap_up_ratio,
+    });
+  }
+
+  public check4dLimits(options: { allowWrapUp?: boolean } = {}): void {
     if (this.blocked) {
       throw new BudgetExceededError(`Budget controller locked fail-closed: ${this.block_reason}`);
     }
-    if (this.steps_used >= this.max_steps) {
+    if (!options.allowWrapUp && this.steps_used >= this.max_steps) {
       throw new BudgetExceededError(
         `Step budget exhausted (${this.steps_used}/${this.max_steps})`,
         { errorCode: "MAX_STEPS_EXCEEDED" },
@@ -425,8 +587,9 @@ export class PerRunBudgetController {
     estimatedInputTokens: number;
     maxOutputTokens: number;
     isBatch?: boolean;
+    allowWrapUp?: boolean;
   }): Promise<PendingReservation> {
-    this.check4dLimits();
+    this.check4dLimits({ allowWrapUp: options.allowWrapUp });
     const price = this.pricing.get(options.model);
     const worst = price.worstCaseCost({
       estimatedInputTokens: options.estimatedInputTokens,
@@ -447,15 +610,30 @@ export class PerRunBudgetController {
     usage: UsageMetrics;
     actualModel?: string | null;
     isBatch?: boolean;
+    incrementStep?: boolean;
+    usageBreakdown?: ReadonlyArray<readonly [string, UsageMetrics]> | null;
   }): Promise<Rational> {
-    const billedModel = options.actualModel || options.reservation.model;
-    const price = this.pricing.get(billedModel);
-    const actual = price.calculateCost(options.usage, { isBatch: options.isBatch ?? false });
+    let actual: Rational;
+    if (options.usageBreakdown && options.usageBreakdown.length > 0) {
+      actual = Rational.ZERO;
+      for (const [segModel, segUsage] of options.usageBreakdown) {
+        const segPrice = this.pricing.get(segModel);
+        actual = actual.add(
+          segPrice.calculateCost(segUsage, { isBatch: options.isBatch ?? false }),
+        );
+      }
+    } else {
+      const billedModel = options.actualModel || options.reservation.model;
+      const price = this.pricing.get(billedModel);
+      actual = price.calculateCost(options.usage, { isBatch: options.isBatch ?? false });
+    }
     await this.store.settle({
       reservationId: options.reservation.reservation_id,
       actualUsd: actual,
     });
-    this.steps_used += 1;
+    if (options.incrementStep !== false) {
+      this.steps_used += 1;
+    }
     this.tokens_used += options.usage.total_tokens;
     this.settled_usd = this.settled_usd.add(actual);
     return actual;
@@ -497,6 +675,14 @@ export class DoomLoopDetector {
       softRepeat: this.soft_repeat_threshold,
       hardRepeat: this.hard_repeat_threshold,
       maxErrorStreak: this.mistake_hitl_threshold + 100,
+    });
+  }
+
+  public spawnForRun(): DoomLoopDetector {
+    return new DoomLoopDetector({
+      softRepeatThreshold: this.soft_repeat_threshold,
+      hardRepeatThreshold: this.hard_repeat_threshold,
+      mistakeHitlThreshold: this.mistake_hitl_threshold,
     });
   }
 
@@ -566,6 +752,7 @@ export class DoomLoopDetector {
 
 export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
   public override readonly capability_id = "budget_and_loop";
+  public override readonly capability_role = "guardrail" as const;
   public override readonly runs_after = ["observability"] as const;
   public override readonly runs_before = [
     "security_guardrails",
@@ -574,8 +761,12 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     "policy_authz",
     "verifier_gate",
   ] as const;
-  public readonly controller: PerRunBudgetController;
-  public readonly loop_detector: DoomLoopDetector;
+  private readonly templateController: PerRunBudgetController;
+  private readonly templateLoopDetector: DoomLoopDetector;
+  public controller: PerRunBudgetController;
+  public loop_detector: DoomLoopDetector;
+  private readonly runControllers = new Map<string, PerRunBudgetController>();
+  private readonly runDetectors = new Map<string, DoomLoopDetector>();
 
   public constructor(
     options: {
@@ -584,18 +775,99 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     } = {},
   ) {
     super();
-    this.controller = options.controller ?? new PerRunBudgetController();
-    this.loop_detector = options.loopDetector ?? new DoomLoopDetector();
+    this.templateController = options.controller ?? new PerRunBudgetController();
+    this.templateLoopDetector = options.loopDetector ?? new DoomLoopDetector();
+    this.controller = this.templateController;
+    this.loop_detector = this.templateLoopDetector;
+  }
+
+  private controllerFor(ctx: RunContext<unknown>): PerRunBudgetController {
+    return this.runControllers.get(ctx.run_id) ?? this.controller;
+  }
+
+  private detectorFor(ctx: RunContext<unknown>): DoomLoopDetector {
+    return this.runDetectors.get(ctx.run_id) ?? this.loop_detector;
+  }
+
+  private syncTemplateTelemetry(ctrl: PerRunBudgetController): void {
+    if (ctrl === this.templateController) return;
+    this.templateController.blocked = ctrl.blocked;
+    this.templateController.block_reason = ctrl.block_reason;
+    this.templateController.steps_used = ctrl.steps_used;
+    this.templateController.tokens_used = ctrl.tokens_used;
+    this.templateController.settled_usd = ctrl.settled_usd;
+    this.templateController.locked_hold_usd = ctrl.locked_hold_usd;
+  }
+
+  public getRunController(runId: string): PerRunBudgetController | null {
+    return this.runControllers.get(runId) ?? null;
+  }
+
+  public override async onRunStart(
+    ctx: RunContext<unknown>,
+    messages: Message[],
+  ): Promise<Message[]> {
+    const ctrl = this.templateController.spawnForRun();
+    const det = this.templateLoopDetector.spawnForRun();
+    this.runControllers.set(ctx.run_id, ctrl);
+    this.runDetectors.set(ctx.run_id, det);
+    if (this.runControllers.size === 1) {
+      this.controller = ctrl;
+      this.loop_detector = det;
+    }
+    return messages;
+  }
+
+  public override async onRunEnd(
+    ctx: RunContext<unknown>,
+    _outcome: AgentRunOutcome | null,
+  ): Promise<void> {
+    const finished = this.runControllers.get(ctx.run_id);
+    const rawAux = ctx.metadata["auxiliary_model_usages"];
+    delete ctx.metadata["auxiliary_model_usages"];
+    if (finished !== undefined && Array.isArray(rawAux)) {
+      const wkeys = finished.resolveWindowKeys(ctx);
+      for (const item of rawAux) {
+        if (Array.isArray(item) && item.length === 2 && item[1] instanceof UsageMetrics) {
+          const auxModel = String(item[0]);
+          const auxUsage = item[1];
+          const price = finished.pricing.get(auxModel);
+          const auxCost = price.calculateCost(auxUsage);
+          await finished.store.recordAuxiliaryCost(auxCost, { windowKeys: wkeys });
+          finished.settled_usd = finished.settled_usd.add(auxCost);
+        }
+      }
+    }
+    if (finished !== undefined) {
+      this.runControllers.delete(ctx.run_id);
+      if (this.runControllers.size === 0) {
+        this.syncTemplateTelemetry(finished);
+      }
+    }
+    this.runDetectors.delete(ctx.run_id);
   }
 
   public override async onBeforeModelRequest(
     ctx: RunContext<unknown>,
     request: ModelRequest,
   ): Promise<ModelRequest> {
-    this.controller.check4dLimits();
-    if (ctx.options.wrap_up_on_limit && this.controller.isInWrapUpWindow()) {
+    const ctrl = this.controllerFor(ctx);
+    const allowWrapUp = Boolean(ctx.metadata["is_wrap_up_turn"]);
+    ctrl.check4dLimits({ allowWrapUp });
+    if (ctx.options.wrap_up_on_limit && ctrl.isInWrapUpWindow()) {
       request.tool_choice = "none";
-      ctx.emitEvent("budget_wrap_up_activated", { steps_used: this.controller.steps_used });
+      request.allowed_tools = [];
+      if (!request.messages.slice(-2).some((m) => m.content.includes(WRAP_UP_FINAL_REMINDER))) {
+        request.messages = [
+          ...request.messages,
+          createMessage({
+            message_id: ctx.env.id_gen.nextId("wrap"),
+            role: "user",
+            content: WRAP_UP_FINAL_REMINDER,
+          }),
+        ];
+      }
+      ctx.emitEvent("budget_wrap_up_activated", { steps_used: ctrl.steps_used });
     }
     return request;
   }
@@ -605,17 +877,40 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     request: ModelRequest,
     callNext: ModelCallNext,
   ): Promise<ModelResponse> {
-    const estInput = Math.max(
-      1,
-      Math.floor(request.messages.reduce((acc, m) => acc + m.content.length, 0) / 4),
+    const ctrl = this.controllerFor(ctx);
+    const allowWrapUp = Boolean(ctx.metadata["is_wrap_up_turn"]);
+    const estInput = estimateMessagesTokensCjk(
+      request.messages,
+      request.tools.length > 0 ? { tools: request.tools } : {},
     );
-    const reservation = await this.controller.preCallReserve({
+    const reservation = await ctrl.preCallReserve({
       ctx,
       model: request.model,
       estimatedInputTokens: estInput,
       maxOutputTokens: request.max_tokens,
       isBatch: Boolean(request.metadata["is_batch"]),
+      allowWrapUp,
     });
+    const extraReservations: PendingReservation[] = [];
+    const reserveExtra = async (extraReq: ModelRequest): Promise<PendingReservation> => {
+      const extraEst = estimateMessagesTokensCjk(
+        extraReq.messages,
+        extraReq.tools.length > 0 ? { tools: extraReq.tools } : {},
+      );
+      const extraRes = await ctrl.preCallReserve({
+        ctx,
+        model: extraReq.model,
+        estimatedInputTokens: extraEst,
+        maxOutputTokens: extraReq.max_tokens,
+        isBatch: Boolean(extraReq.metadata["is_batch"]),
+        allowWrapUp: true,
+      });
+      extraReservations.push(extraRes);
+      return extraRes;
+    };
+    const prevReserveFn = ctx.metadata["_budget_reserve_extra_fn"];
+    ctx.metadata["_budget_reserve_extra_fn"] = reserveExtra;
+
     let response: ModelResponse;
     try {
       response = await callNext(ctx, request);
@@ -623,9 +918,10 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
       // Local rate-limiter 429 occurred before any upstream LLM call: release reservation cleanly instead of locking budget!
       if (
         err instanceof TransientInfraError &&
-        (err.error_code === "RPM_LIMIT" || err.error_code === "TPM_LIMIT")
+        (err.error_code === "RPM_LIMIT" || err.error_code === "TPM_LIMIT") &&
+        extraReservations.length === 0
       ) {
-        await this.controller.store.settle({
+        await ctrl.store.settle({
           reservationId: reservation.reservation_id,
           actualUsd: Rational.ZERO,
         });
@@ -633,47 +929,66 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
       }
       const name = err instanceof Error ? err.name : "Error";
       const msg = err instanceof Error ? err.message : String(err);
-      await this.controller.blockFailClosed({
-        reservation,
-        reason: `Provider call failed (${name}): ${msg}`,
-      });
+      const reason = `Provider call failed (${name}): ${msg}`;
+      await ctrl.blockFailClosed({ reservation, reason });
+      for (const ex of extraReservations) {
+        await ctrl.blockFailClosed({ reservation: ex, reason });
+      }
       throw err;
+    } finally {
+      if (prevReserveFn === undefined) {
+        delete ctx.metadata["_budget_reserve_extra_fn"];
+      } else {
+        ctx.metadata["_budget_reserve_extra_fn"] = prevReserveFn;
+      }
     }
 
     if (
       response.stop_reason === StopReason.ABORTED ||
       response.stop_reason === StopReason.BUDGET_EXCEEDED
     ) {
-      await this.controller.blockFailClosed({
-        reservation,
-        reason: `Incomplete response stop_reason=${response.stop_reason}`,
-      });
+      const reason = `Incomplete response stop_reason=${response.stop_reason}`;
+      await ctrl.blockFailClosed({ reservation, reason });
+      for (const ex of extraReservations) {
+        await ctrl.blockFailClosed({ reservation: ex, reason });
+      }
       return response;
     }
 
     const billedModel = response.model || request.model;
+    const rawBreakdown = ctx.metadata["_model_usage_breakdown"];
+    delete ctx.metadata["_model_usage_breakdown"];
+    const usageBreakdown =
+      Array.isArray(rawBreakdown) && rawBreakdown.length > 0
+        ? (rawBreakdown as ReadonlyArray<readonly [string, UsageMetrics]>)
+        : null;
     let actual: Rational;
     try {
-      actual = await this.controller.postCallSettle({
+      actual = await ctrl.postCallSettle({
         reservation,
         usage: response.usage,
         actualModel: billedModel,
         isBatch: Boolean(request.metadata["is_batch"]),
+        usageBreakdown,
       });
+      for (const ex of extraReservations) {
+        await ctrl.store.settle({ reservationId: ex.reservation_id, actualUsd: Rational.ZERO });
+      }
     } catch (err) {
       const name = err instanceof Error ? err.name : "Error";
       const msg = err instanceof Error ? err.message : String(err);
-      await this.controller.blockFailClosed({
-        reservation,
-        reason: `Post-call settlement failed (${name}): ${msg}`,
-      });
+      const reason = `Post-call settlement failed (${name}): ${msg}`;
+      await ctrl.blockFailClosed({ reservation, reason });
+      for (const ex of extraReservations) {
+        await ctrl.blockFailClosed({ reservation: ex, reason });
+      }
       throw err;
     }
     ctx.metadata["last_model_cost_usd"] = actual.toString();
     ctx.emitEvent("budget_settled", {
       model: billedModel,
       actual_usd: actual.toString(),
-      total_settled_usd: this.controller.settled_usd.toString(),
+      total_settled_usd: ctrl.settled_usd.toString(),
     });
     return response;
   }
@@ -683,7 +998,8 @@ export class ExactBudgetAndLoopGuardCapability extends BaseCapability {
     toolReq: ToolExecutionRequest,
     result: ToolResult,
   ): Promise<ToolResult> {
-    const warning = this.loop_detector.observeToolCall({
+    const det = this.detectorFor(ctx);
+    const warning = det.observeToolCall({
       toolName: toolReq.call.name,
       arguments: toolReq.call.arguments,
       isError: result.is_error || !result.envelope.ok,

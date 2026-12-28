@@ -327,9 +327,100 @@ function safeJsonAclPredicate(
 ): string {
   return (
     `(CASE WHEN json_valid(${colExpr}) AND json_type(${colExpr}) = 'array' ` +
-    `THEN (${isAdmin ? "1 = 1 OR " : ""}json_array_length(${colExpr}) = 0 OR EXISTS (SELECT 1 FROM json_each(${colExpr}) AS r WHERE r.value IN (${rolePlaceholders}))) ` +
+    `THEN (${isAdmin ? "1 = 1 OR " : ""}EXISTS (SELECT 1 FROM json_each(${colExpr}) AS r WHERE r.value IN (${rolePlaceholders}))) ` +
     `ELSE 0 END)`
   );
+}
+
+function clampPagination(
+  options: { limit?: number; offset?: number },
+  defaultLimit: number,
+  maxLimit: number,
+): { limit: number; offset: number } {
+  const rawLimit = options.limit ?? defaultLimit;
+  const rawOffset = options.offset ?? 0;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(maxLimit, Math.trunc(rawLimit)))
+    : defaultLimit;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+  return { limit, offset };
+}
+
+export interface IndexPageSummary {
+  readonly slug: string;
+  readonly title: string;
+  readonly type: string;
+  readonly summary: string;
+  readonly aliases?: readonly string[];
+}
+
+export function formatIndexMarkdown(
+  tenantId: string,
+  pages: readonly IndexPageSummary[],
+  subIndexThreshold = 500,
+): string {
+  const threshold = Number.isFinite(subIndexThreshold)
+    ? Math.max(1, Math.trunc(subIndexThreshold))
+    : 500;
+  if (pages.length > threshold) {
+    const domainCounts = new Map<string, number>();
+    for (const p of pages) {
+      const dom = p.slug.includes("/") ? p.slug.split("/", 1)[0]! : "root";
+      domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+    }
+    const sortedDomains = [...domainCounts.entries()].sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0]),
+    );
+    const maxDomainsShown = 20;
+    const shown = sortedDomains.slice(0, maxDomainsShown);
+    const remaining = sortedDomains.slice(maxDomainsShown);
+    const lines = [
+      `# Wiki Index (\`${tenantId}\`)`,
+      "",
+      `> Total authorized pages: ${pages.length} (degraded sub-index directory; threshold=${threshold})`,
+      "",
+      "## Domain Sub-Indexes",
+    ];
+    for (const [dom, count] of shown) {
+      lines.push(`- [[sub-index/${dom}|${dom}]] (${count} pages)`);
+    }
+    if (remaining.length > 0) {
+      const remPages = remaining.reduce((acc, [, c]) => acc + c, 0);
+      lines.push(`- *(${remaining.length} more domains, ${remPages} pages — query via \`wiki_map(domain=...)\`)*`);
+    }
+    lines.push("");
+    lines.push("Use `wiki_map(domain=...)` or `[[sub-index/<domain>]]` to drill into a specific domain.");
+    return `${lines.join("\n").trim()}\n`;
+  }
+
+  const lines = [
+    `# Wiki Index (\`${tenantId}\`)`,
+    "",
+    `> Total authorized pages: ${pages.length}`,
+    "",
+  ];
+  const byType = new Map<string, IndexPageSummary[]>();
+  for (const p of pages) {
+    const arr = byType.get(p.type) ?? [];
+    arr.push(p);
+    byType.set(p.type, arr);
+  }
+  for (const ptype of ["source", "entity", "concept", "synthesis", "decision"] as const) {
+    const group = byType.get(ptype);
+    if (!group || group.length === 0) {
+      continue;
+    }
+    lines.push(`## ${ptype}`);
+    for (const p of group) {
+      const summary = p.summary || p.title;
+      const aliases = p.aliases ?? [];
+      const aliasesStr =
+        aliases.length > 0 ? ` (aliases: ${aliases.slice(0, 3).join(", ")})` : "";
+      lines.push(`- [[${p.slug}|${p.title}]]: ${summary.slice(0, 50)}${aliasesStr}`);
+    }
+    lines.push("");
+  }
+  return `${lines.join("\n").trim()}\n`;
 }
 
 export class SQLiteWikiStore {
@@ -564,15 +655,22 @@ export class SQLiteWikiStore {
 
   public async listRawSources(
     ctx: RequestContext,
-    options: { category?: string | null } = {},
+    options: { category?: string | null; limit?: number; offset?: number } = {},
   ): Promise<RawSource[]> {
-    let sql = "SELECT * FROM wiki_raw_sources WHERE tenant_id = ?";
-    const params: SQLInputValue[] = [ctx.tenant_id];
+    const { limit, offset } = clampPagination(options, 2000, 5000);
+    const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
+    const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
+    const clauses = [
+      "tenant_id = ?",
+      safeJsonAclPredicate("acl_roles", rolePlaceholders, ctx.acl_roles.has("admin")),
+    ];
+    const params: SQLInputValue[] = [ctx.tenant_id, ...allowedRoles];
     if (options.category != null) {
-      sql += " AND category = ?";
+      clauses.push("category = ?");
       params.push(options.category);
     }
-    sql += " ORDER BY source_id";
+    params.push(limit, offset);
+    const sql = `SELECT * FROM wiki_raw_sources WHERE ${clauses.join(" AND ")} ORDER BY source_id LIMIT ? OFFSET ?`;
 
     const rows = await this.globalLock.run(
       () => this.conn.prepare(sql).all(...params) as DbRow[],
@@ -756,7 +854,9 @@ export class SQLiteWikiStore {
                 `Wiki page '${fm.slug}' version mismatch: expected ${expectedVersion}, actual ${curVer}.`,
               );
             }
-            if (Boolean(Number(existingRow["locked_by_human"])) && !allowHumanOverride) {
+            const effectiveHumanOverride =
+              allowHumanOverride && (callerCtx === null || callerCtx.acl_roles.has("admin"));
+            if (Boolean(Number(existingRow["locked_by_human"])) && !effectiveHumanOverride) {
               throw new OptimisticLockConflictError(
                 `Wiki page '${fm.slug}' is locked_by_human=true; human override required.`,
               );
@@ -775,11 +875,13 @@ export class SQLiteWikiStore {
           const updatedFm = { ...fm, version: nextVersion, updated_at: now };
           const renderedMd = renderWikiMarkdown(updatedFm, page.body);
           if (existingRow) {
+            const effectiveHumanOverride =
+              allowHumanOverride && (callerCtx === null || callerCtx.acl_roles.has("admin"));
             assertHumanLockedBlocksIntact({
               slug: fm.slug,
               existingMarkdown: String(existingRow["markdown"]),
               candidateMarkdown: renderedMd,
-              allowHumanOverride,
+              allowHumanOverride: effectiveHumanOverride,
             });
           }
           const finalPage = createWikiPageRecord({
@@ -964,10 +1066,18 @@ export class SQLiteWikiStore {
       tag?: string | null;
       status?: string | null;
       domainPrefix?: string | null;
+      limit?: number;
+      offset?: number;
     } = {},
   ): Promise<WikiPageRecord[]> {
-    const clauses = ["tenant_id = ?"];
-    const params: SQLInputValue[] = [ctx.tenant_id];
+    const { limit, offset } = clampPagination(options, 2000, 5000);
+    const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
+    const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
+    const clauses = [
+      "tenant_id = ?",
+      safeJsonAclPredicate("acl_roles", rolePlaceholders, ctx.acl_roles.has("admin")),
+    ];
+    const params: SQLInputValue[] = [ctx.tenant_id, ...allowedRoles];
     if (options.pageType != null) {
       clauses.push("page_type = ?");
       params.push(options.pageType);
@@ -980,8 +1090,15 @@ export class SQLiteWikiStore {
       clauses.push("slug LIKE ? ESCAPE '\\'");
       params.push(`${escapeSqlLikePattern(options.domainPrefix.replace(/\/+$/, ""))}/%`);
     }
+    if (options.tag != null) {
+      clauses.push(
+        "(CASE WHEN json_valid(tags) AND json_type(tags) = 'array' THEN EXISTS (SELECT 1 FROM json_each(tags) AS t WHERE t.value = ?) ELSE 0 END)",
+      );
+      params.push(options.tag);
+    }
+    params.push(limit, offset);
 
-    const sql = `SELECT * FROM wiki_pages WHERE ${clauses.join(" AND ")} ORDER BY slug`;
+    const sql = `SELECT * FROM wiki_pages WHERE ${clauses.join(" AND ")} ORDER BY slug LIMIT ? OFFSET ?`;
     const rows = await this.globalLock.run(
       () => this.conn.prepare(sql).all(...params) as DbRow[],
     );
@@ -1069,11 +1186,16 @@ export class SQLiteWikiStore {
       .map((r) => String(r["slug"]));
   }
 
-  public async listRevisions(ctx: RequestContext, slug: string): Promise<WikiPageRevision[]> {
+  public async listRevisions(
+    ctx: RequestContext,
+    slug: string,
+    options: { limit?: number; offset?: number } = {},
+  ): Promise<WikiPageRevision[]> {
     const page = await this.getPage(ctx, slug);
     if (!page) {
       return [];
     }
+    const { limit, offset } = clampPagination(options, 200, 1000);
     const rows = await this.globalLock.run(
       () =>
         this.conn
@@ -1082,9 +1204,10 @@ export class SQLiteWikiStore {
             SELECT * FROM wiki_page_revisions
             WHERE tenant_id = ? AND slug = ?
             ORDER BY version DESC
+            LIMIT ? OFFSET ?
             `,
           )
-          .all(ctx.tenant_id, slug) as DbRow[],
+          .all(ctx.tenant_id, slug, limit, offset) as DbRow[],
     );
     const out: WikiPageRevision[] = [];
     for (const r of rows) {
@@ -1251,39 +1374,26 @@ export class SQLiteWikiStore {
   // ------------------------------------------------------------------
   // Dynamic ACL-Filtered `index.md`, `sub-index/<domain>.md`, `log.md`
   // ------------------------------------------------------------------
-  public async renderIndexMd(ctx: RequestContext): Promise<string> {
-    const pages = await this.listPages(ctx);
-    const lines = [
-      `# Wiki Index (\`${ctx.tenant_id}\`)`,
-      "",
-      `> Total authorized pages: ${pages.length}`,
-      "",
-    ];
-    const byType = new Map<string, WikiPageRecord[]>();
-    for (const p of pages) {
-      const arr = byType.get(p.frontmatter.type) ?? [];
-      arr.push(p);
-      byType.set(p.frontmatter.type, arr);
-    }
-    for (const ptype of ["source", "entity", "concept", "synthesis", "decision"] as const) {
-      const group = byType.get(ptype);
-      if (!group || group.length === 0) {
-        continue;
-      }
-      lines.push(`## ${ptype}`);
-      for (const p of group) {
-        const summary = p.frontmatter.summary || p.frontmatter.title;
-        const aliasesStr =
-          p.frontmatter.aliases.length > 0
-            ? ` (aliases: ${p.frontmatter.aliases.slice(0, 3).join(", ")})`
-            : "";
-        lines.push(
-          `- [[${p.frontmatter.slug}|${p.frontmatter.title}]]: ${summary.slice(0, 50)}${aliasesStr}`,
-        );
-      }
-      lines.push("");
-    }
-    return `${lines.join("\n").trim()}\n`;
+  public async renderIndexMd(
+    ctx: RequestContext,
+    subIndexThresholdOrOpts: number | { subIndexThreshold?: number } = 500,
+  ): Promise<string> {
+    const threshold =
+      typeof subIndexThresholdOrOpts === "number"
+        ? subIndexThresholdOrOpts
+        : (subIndexThresholdOrOpts.subIndexThreshold ?? 500);
+    const pages = await this.listPages(ctx, { limit: 5000 });
+    return formatIndexMarkdown(
+      ctx.tenant_id,
+      pages.map((p) => ({
+        slug: p.frontmatter.slug,
+        title: p.frontmatter.title,
+        type: p.frontmatter.type,
+        summary: p.frontmatter.summary,
+        aliases: p.frontmatter.aliases,
+      })),
+      threshold,
+    );
   }
 
   public async renderSubIndexMd(ctx: RequestContext, domain: string): Promise<string> {
@@ -1415,8 +1525,9 @@ export class SQLiteWikiStore {
 
   public async listReviews(
     ctx: RequestContext,
-    options: { status?: string | null } = { status: "open" },
+    options: { status?: string | null; limit?: number; offset?: number } = { status: "open" },
   ): Promise<WikiReviewItem[]> {
+    const { limit, offset } = clampPagination(options, 500, 2000);
     const allowedRoles = [...new Set([...ctx.acl_roles, "public"])].sort();
     const rolePlaceholders = allowedRoles.map(() => "?").join(", ");
     let sql =
@@ -1428,7 +1539,8 @@ export class SQLiteWikiStore {
       sql += " AND status = ?";
       params.push(status);
     }
-    sql += " ORDER BY created_at DESC";
+    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    params.push(limit, offset);
     const rows = await this.globalLock.run(
       () => this.conn.prepare(sql).all(...params) as DbRow[],
     );

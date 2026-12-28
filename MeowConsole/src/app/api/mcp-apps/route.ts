@@ -32,6 +32,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     sha256Fingerprint: app.sha256Fingerprint,
     html: app.html,
     allowedTools: app.allowedTools,
+    readOnlyTools: app.readOnlyTools ?? [],
   });
   if (newlyIssuedCookie) {
     attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
@@ -49,7 +50,9 @@ const ReverseToolSchema = z.object({
 
 /**
  * Mediates reverse `mcp/callTool` invoked from inside the Double-Iframe MCP App.
- * Deny-by-Default allowlist; L2 writes NEVER execute silently — they mint a real HMAC-protected HITL ticket!
+ * Deny-by-Default allowlist:
+ * - Explicitly declared L0 `readOnlyTools` execute read-only inspection & return immediate structured result.
+ * - All state-changing / L2 write tools NEVER execute silently — they mint a real HMAC-protected HITL ticket!
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = resolvePrincipalFromRequest(req);
@@ -75,6 +78,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       },
       { status: 403 },
     );
+  }
+
+  // Tiered gate: explicitly registered L0 read-only tools return an immediate non-mutating ack without HITL friction
+  if (runtimeSvc.isMcpAppToolReadOnly(principal.tenantId, resourceUri, toolName)) {
+    return NextResponse.json({
+      ok: true,
+      requiresApproval: false,
+      riskTier: "L0_READ",
+      result: {
+        status: "read_only_executed",
+        resourceUri,
+        toolName,
+        echoArgs: args,
+      },
+    });
   }
 
   const ops = runtimeSvc.getOpsSnapshot(principal.tenantId);

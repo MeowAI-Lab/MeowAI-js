@@ -8,10 +8,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  type BlindApprovalDecision,
   CoreShellAstGuard,
+  PrincipalSpoofingError,
   ShellDecision,
   StandardKillSwitchController,
   StandardKillSwitchLevel,
+  assertNoPrincipalSpoofing,
+  intersectOnBehalfOfScopes,
 } from "@meowai/core";
 
 import {
@@ -41,10 +45,31 @@ export class RuntimeControlPlane {
   public level: KillSwitchLevel = KillSwitchLevel.NORMAL;
   public reason = "";
   public readonly shed_tools = new Set<string>();
+  public readonly shed_lanes = new Set<string>();
 
-  public setLevel(level: KillSwitchLevel, options: { reason?: string } = {}): void {
+  public setLevel(
+    level: KillSwitchLevel,
+    options: {
+      reason?: string;
+      updatedBy?: string;
+      shedTools?: readonly string[];
+      shedLanes?: readonly string[];
+    } = {},
+  ): void {
     this.level = level;
     this.reason = options.reason ?? "";
+    if (options.shedTools !== undefined) {
+      this.shed_tools.clear();
+      for (const t of options.shedTools) {
+        if (t.trim()) this.shed_tools.add(t.trim());
+      }
+    }
+    if (options.shedLanes !== undefined) {
+      this.shed_lanes.clear();
+      for (const l of options.shedLanes) {
+        if (l.trim()) this.shed_lanes.add(l.trim());
+      }
+    }
     const stdLevel =
       level === KillSwitchLevel.GLOBAL_KILL
         ? StandardKillSwitchLevel.GLOBAL_KILL
@@ -53,18 +78,39 @@ export class RuntimeControlPlane {
           : level === KillSwitchLevel.TOOL_SHEDDING
             ? StandardKillSwitchLevel.TOOL_SHEDDING
             : StandardKillSwitchLevel.NORMAL;
-    this.controller.update({ level: stdLevel, reason: this.reason });
+    this.controller.update({
+      level: stdLevel,
+      reason: this.reason,
+      updatedBy: options.updatedBy ?? "ops",
+    });
   }
 
   public applyStandard(
     level: StandardKillSwitchLevel,
-    options: { reason?: string; updatedBy?: string } = {},
+    options: {
+      reason?: string;
+      updatedBy?: string;
+      shedTools?: readonly string[];
+      shedLanes?: readonly string[];
+    } = {},
   ): void {
     this.controller.update({
       level,
       reason: options.reason ?? "",
       updatedBy: options.updatedBy ?? "ops",
     });
+    if (options.shedTools !== undefined) {
+      this.shed_tools.clear();
+      for (const t of options.shedTools) {
+        if (t.trim()) this.shed_tools.add(t.trim());
+      }
+    }
+    if (options.shedLanes !== undefined) {
+      this.shed_lanes.clear();
+      for (const l of options.shedLanes) {
+        if (l.trim()) this.shed_lanes.add(l.trim());
+      }
+    }
     const mapped =
       level === StandardKillSwitchLevel.GLOBAL_KILL
         ? KillSwitchLevel.GLOBAL_KILL
@@ -77,16 +123,22 @@ export class RuntimeControlPlane {
     this.reason = this.controller.state.reason;
   }
 
+  public get standardState(): Record<string, unknown> {
+    return {
+      ...this.controller.state.toDict(),
+      shed_tools: [...this.shed_tools].sort(),
+      shed_lanes: [...this.shed_lanes].sort(),
+    };
+  }
+
   public restoreAll(): void {
     this.setLevel(KillSwitchLevel.NORMAL, { reason: "" });
     this.shed_tools.clear();
+    this.shed_lanes.clear();
   }
 
   public assertModelAllowed(): void {
-    if (
-      this.level === KillSwitchLevel.GLOBAL_KILL ||
-      this.level === KillSwitchLevel.HUMAN_FALLBACK
-    ) {
+    if (this.level === KillSwitchLevel.GLOBAL_KILL) {
       throw new PolicyDeniedError(`Runtime halted (${this.level}): ${this.reason}`, {
         ruleId: "KILL_SWITCH",
       });
@@ -98,9 +150,13 @@ export class RuntimeControlPlane {
     if (this.shed_tools.has(toolName)) {
       throw new PolicyDeniedError(`Tool '${toolName}' shed.`, { ruleId: "TOOL_SHED" });
     }
-    if (this.level === KillSwitchLevel.TOOL_SHEDDING && tier !== PermissionTier.L0_READ) {
+    if (
+      (this.level === KillSwitchLevel.TOOL_SHEDDING ||
+        this.level === KillSwitchLevel.HUMAN_FALLBACK) &&
+      tier !== PermissionTier.L0_READ
+    ) {
       throw new PolicyDeniedError(
-        `Tool Capability Shedding active: write tool '${toolName}' disabled; L0 reads preserved.`,
+        `Tool Capability Shedding / Degraded Read-Only active: write tool '${toolName}' disabled; L0 reads preserved.`,
         { ruleId: "TOOL_CAPABILITY_SHEDDING" },
       );
     }
@@ -169,7 +225,17 @@ export function createPolicyDecision(input: {
   });
 }
 
-const FORBIDDEN_VERBS = new Set(["sudo", "mkfs", "dd", "shutdown", "reboot", "chmod"]);
+const FORBIDDEN_VERBS = new Set([
+  "sudo",
+  "mkfs",
+  "dd",
+  "shutdown",
+  "reboot",
+  "chmod",
+  "dig",
+  "nslookup",
+  "host",
+]);
 const READONLY_VERBS = new Set([
   "ls",
   "cat",
@@ -181,11 +247,36 @@ const READONLY_VERBS = new Set([
   "rg",
   "grep",
 ]);
-const DANGEROUS_ENV_EXACT = new Set(["NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH"]);
+const DANGEROUS_ENV_EXACT = new Set([
+  "PATH",
+  "IFS",
+  "NODE_OPTIONS",
+  "BASH_ENV",
+  "ENV",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "JAVA_TOOL_OPTIONS",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+  "PERL5OPT",
+  "RUBYOPT",
+]);
+const NESTED_SHELL_VERBS = new Set(["sh", "bash", "zsh", "dash", "ksh", "csh", "fish", "pwsh"]);
+const PRIVILEGE_ESCALATION_VERBS = new Set(["su", "doas", "sudo"]);
 
 function isDangerousEnvName(name: string): boolean {
   const upper = name.toUpperCase();
-  return upper.startsWith("LD_") || upper.startsWith("DYLD_") || DANGEROUS_ENV_EXACT.has(upper);
+  return (
+    upper.startsWith("LD_") ||
+    upper.startsWith("DYLD_") ||
+    upper.startsWith("GIT_") ||
+    upper.startsWith("PYTHON") ||
+    upper.startsWith("NODE_") ||
+    upper.startsWith("PERL") ||
+    upper.startsWith("RUBY") ||
+    DANGEROUS_ENV_EXACT.has(upper)
+  );
 }
 
 function hasUnquotedRedirect(cmd: string): boolean {
@@ -267,6 +358,7 @@ interface ParsedShellToken {
   readonly value: string;
   readonly hasUnquotedGlob: boolean;
   readonly hasExpandableVar: boolean;
+  readonly hasAnsiCQuote: boolean;
 }
 
 function shlexSplitDetailed(segment: string): ParsedShellToken[] {
@@ -277,6 +369,7 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
   let hasToken = false;
   let hasUnquotedGlob = false;
   let hasExpandableVar = false;
+  let hasAnsiCQuote = false;
 
   const isVarStarter = (ch: string | undefined): boolean =>
     ch !== undefined && /[A-Za-z0-9_{?*@#!-]/.test(ch);
@@ -309,6 +402,11 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
         }
         current += ch;
       }
+    } else if (ch === "$" && (segment[i + 1] === "'" || segment[i + 1] === '"')) {
+      hasExpandableVar = true;
+      hasAnsiCQuote = true;
+      current += ch;
+      hasToken = true;
     } else if (ch === "'") {
       inSingle = true;
       hasToken = true;
@@ -325,16 +423,19 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
       i += 1;
     } else if (/\s/.test(ch)) {
       if (hasToken) {
-        tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar });
+        tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar, hasAnsiCQuote });
         current = "";
         hasToken = false;
         hasUnquotedGlob = false;
         hasExpandableVar = false;
+        hasAnsiCQuote = false;
       }
     } else {
       if (ch === "*" || ch === "?" || ch === "[" || ch === "{" || ch === "}") {
         hasUnquotedGlob = true;
       } else if (ch === "$" && isVarStarter(segment[i + 1])) {
+        hasExpandableVar = true;
+      } else if (ch === "~" && current === "") {
         hasExpandableVar = true;
       }
       current += ch;
@@ -346,7 +447,7 @@ function shlexSplitDetailed(segment: string): ParsedShellToken[] {
     throw new Error("Unclosed quote");
   }
   if (hasToken) {
-    tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar });
+    tokens.push({ value: current, hasUnquotedGlob, hasExpandableVar, hasAnsiCQuote });
   }
   return tokens;
 }
@@ -380,6 +481,15 @@ function tokenTouchesProtectedPath(tok: string): boolean {
   if (eqIdx >= 0 && eqIdx + 1 < tok.length) {
     if (isProtectedPath(tok.slice(eqIdx + 1))) return true;
   }
+  // Short-option attached path e.g. `grep -f.env`, `env -C.git`, `cat -b.env`
+  if (/^-[A-Za-z](.+)$/.test(tok)) {
+    const attached = tok.slice(2);
+    if (isProtectedPath(attached)) return true;
+  }
+  const multiShortMatch = /^-[A-Za-z]+([./~].+)$/.exec(tok);
+  if (multiShortMatch && isProtectedPath(multiShortMatch[1]!)) {
+    return true;
+  }
   return false;
 }
 
@@ -388,13 +498,31 @@ function tokenTouchesProtectedPath(tok: string): boolean {
  */
 export class ShellAstGuard {
   public readonly allowed_prefixes: readonly string[];
+  public readonly block_interactive_commands: boolean;
+  public readonly block_readonly_tool_bypass: boolean;
   private readonly coreGuard: CoreShellAstGuard;
 
-  public constructor(options: { allowedPrefixes?: readonly string[] } = {}) {
+  public constructor(options: {
+    allowedPrefixes?: readonly string[];
+    blockInteractiveCommands?: boolean;
+    blockReadonlyToolBypass?: boolean;
+  } = {}) {
     this.allowed_prefixes = [...(options.allowedPrefixes ?? [])];
+    this.block_interactive_commands = options.blockInteractiveCommands ?? true;
+    this.block_readonly_tool_bypass = options.blockReadonlyToolBypass ?? false;
     this.coreGuard = new CoreShellAstGuard({
       allowedReadPrefixes: this.allowed_prefixes.length > 0 ? this.allowed_prefixes : undefined,
       denyNetworkTools: false,
+      blockInteractiveCommands: this.block_interactive_commands,
+      blockReadonlyToolBypass: this.block_readonly_tool_bypass,
+    });
+  }
+
+  public static strictAci(options: { allowedPrefixes?: readonly string[] } = {}): ShellAstGuard {
+    return new ShellAstGuard({
+      allowedPrefixes: options.allowedPrefixes,
+      blockInteractiveCommands: true,
+      blockReadonlyToolBypass: true,
     });
   }
 
@@ -477,20 +605,6 @@ export class ShellAstGuard {
     }
 
     const coreEval = this.coreGuard.evaluate(command);
-    if (
-      coreEval.decision === ShellDecision.DENY &&
-      (coreEval.reason.startsWith("DESTRUCTIVE_GIT_") ||
-        coreEval.reason === "RG_PREPROCESSOR_EXEC" ||
-        coreEval.reason.startsWith("NESTED_SHELL_EXEC_"))
-    ) {
-      return createPolicyDecision({
-        action: PolicyAction.DENY,
-        rule_id: coreEval.reason,
-        reason: `CoreShellAstGuard denied destructive command (${coreEval.reason}).`,
-        bypass_immune: true,
-      });
-    }
-
     const segs = this.splitCompound(command);
     if (segs.length === 0) {
       return createPolicyDecision({
@@ -644,6 +758,14 @@ export class ShellAstGuard {
               continue;
             }
             if (!endOpts && a.startsWith("-")) {
+              if (tokenTouchesProtectedPath(a)) {
+                return createPolicyDecision({
+                  action: PolicyAction.DENY,
+                  rule_id: "SHELL_PROTECTED_PATH",
+                  reason: `Protected path '${a}' in env option.`,
+                  bypass_immune: true,
+                });
+              }
               cursor += 1;
               continue;
             }
@@ -738,7 +860,18 @@ export class ShellAstGuard {
       const verb = path.posix.basename(verbRaw).toLowerCase();
       const args = toks.slice(idx + 1);
 
-      for (const tok of toks.slice(idx)) {
+      for (const pt of parsedToks) {
+        if (pt.hasAnsiCQuote) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "SHELL_ANSIC_QUOTE_FORBIDDEN",
+            reason: "ANSI-C ($'...') or localized ($\"...\") quoting forbidden.",
+            bypass_immune: true,
+          });
+        }
+      }
+
+      for (const tok of toks) {
         if (tokenTouchesProtectedPath(tok)) {
           return createPolicyDecision({
             action: PolicyAction.DENY,
@@ -748,13 +881,47 @@ export class ShellAstGuard {
           });
         }
       }
-      if (FORBIDDEN_VERBS.has(verb) || verb === "rm") {
+      if (FORBIDDEN_VERBS.has(verb) || verb === "rm" || PRIVILEGE_ESCALATION_VERBS.has(verb)) {
         return createPolicyDecision({
           action: PolicyAction.DENY,
           rule_id: "SHELL_FORBIDDEN_VERB",
           reason: `Verb '${verb}' denied.`,
           bypass_immune: true,
         });
+      }
+      if (NESTED_SHELL_VERBS.has(verb)) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "NESTED_SHELL_EXEC_DENY",
+          reason: `Nested shell interpreter '${verb}' denied.`,
+          bypass_immune: true,
+        });
+      }
+      if (verb === "rg" && args.some((a) => a === "--pre" || a.startsWith("--pre="))) {
+        return createPolicyDecision({
+          action: PolicyAction.DENY,
+          rule_id: "RG_PREPROCESSOR_EXEC",
+          reason: "ripgrep --pre preprocessor execution denied.",
+          bypass_immune: true,
+        });
+      }
+      if (verb === "git") {
+        const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase() ?? "";
+        const joined = args.join(" ");
+        if (
+          (sub === "reset" && args.includes("--hard")) ||
+          (sub === "push" && (args.includes("--force") || args.includes("-f") || args.includes("--force-with-lease"))) ||
+          (sub === "clean" && args.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force")) ||
+          (sub === "checkout" && (joined.includes("-- .") || args.includes("-f") || args.includes("--force"))) ||
+          (sub === "branch" && args.includes("-D"))
+        ) {
+          return createPolicyDecision({
+            action: PolicyAction.DENY,
+            rule_id: "DESTRUCTIVE_GIT_DENY",
+            reason: `Destructive git operation '${sub}' denied.`,
+            bypass_immune: true,
+          });
+        }
       }
       if (verb === "sed") {
         for (const a of args) {
@@ -770,11 +937,12 @@ export class ShellAstGuard {
         }
       }
 
-      const hasDynamicExpansion = parsedToks
-        .slice(idx)
-        .some((t) => t.hasExpandableVar || t.hasUnquotedGlob);
+      const hasDynamicExpansion = parsedToks.some(
+        (t) => t.hasExpandableVar || t.hasUnquotedGlob,
+      );
+      const isBareVerb = !verbRaw.includes("/") && !verbRaw.includes("\\");
       const prefixAllowed = this.allowed_prefixes.some((p) => seg === p || seg.startsWith(`${p} `));
-      if (READONLY_VERBS.has(verb) || prefixAllowed) {
+      if ((READONLY_VERBS.has(verb) && isBareVerb) || prefixAllowed) {
         if (hasDynamicExpansion) {
           verdicts.push(
             createPolicyDecision({
@@ -805,6 +973,20 @@ export class ShellAstGuard {
 
     for (const v of verdicts) {
       if (v.action === PolicyAction.DENY) return v;
+    }
+    if (coreEval.decision === ShellDecision.DENY) {
+      let reasonMsg = `CoreShellAstGuard denied command (${coreEval.reason}).`;
+      if (coreEval.reason.startsWith("READONLY_TOOL_BYPASS_FORBIDDEN:")) {
+        const parts = coreEval.reason.split(":");
+        const suggested = parts[2]?.replace(/^use_/, "") ?? "dedicated ACI read tool";
+        reasonMsg = `Shell read-only bypass '${parts[1] ?? ""}' blocked; use dedicated ACI tool '${suggested}' instead.`;
+      }
+      return createPolicyDecision({
+        action: PolicyAction.DENY,
+        rule_id: coreEval.reason.split(":")[0]!,
+        reason: reasonMsg,
+        bypass_immune: true,
+      });
     }
     for (const v of verdicts) {
       if (v.action === PolicyAction.ASK) return v;
@@ -956,6 +1138,7 @@ export interface SignedReceiptInput {
   expires_at_utc: Date;
   parent_approval_ref?: string | null;
   previous_receipt_hash?: string;
+  plan_hash?: string | null;
   signature_b64: string;
   inline_public_key_b64?: string | null;
 }
@@ -971,6 +1154,7 @@ export class SignedReceipt {
   public readonly expires_at_utc: Date;
   public readonly parent_approval_ref: string | null;
   public readonly previous_receipt_hash: string;
+  public readonly plan_hash: string | null;
   public readonly signature_b64: string;
   public readonly inline_public_key_b64: string | null;
 
@@ -988,13 +1172,14 @@ export class SignedReceipt {
     this.expires_at_utc = input.expires_at_utc;
     this.parent_approval_ref = input.parent_approval_ref ?? null;
     this.previous_receipt_hash = input.previous_receipt_hash ?? "";
+    this.plan_hash = input.plan_hash ?? null;
     this.signature_b64 = input.signature_b64;
     this.inline_public_key_b64 = input.inline_public_key_b64 ?? null;
     Object.freeze(this);
   }
 
   public signableBytes(): Buffer {
-    return canonicalJsonBytes({
+    const payload: Record<string, unknown> = {
       receipt_type: this.receipt_type,
       receipt_id: this.receipt_id,
       key_id: this.key_id,
@@ -1005,7 +1190,11 @@ export class SignedReceipt {
       expires_at_utc: this.expires_at_utc.toISOString(),
       parent_approval_ref: this.parent_approval_ref,
       previous_receipt_hash: this.previous_receipt_hash,
-    });
+    };
+    if (this.plan_hash !== null) {
+      payload["plan_hash"] = this.plan_hash;
+    }
+    return canonicalJsonBytes(payload);
   }
 
   public receiptHash(): string {
@@ -1052,6 +1241,7 @@ export function signReceipt(options: {
   ttlSeconds?: number;
   parentApprovalRef?: string | null;
   previousReceiptHash?: string;
+  planHash?: string | null;
 }): SignedReceipt {
   const ttlMs = Math.round((options.ttlSeconds ?? 300.0) * 1000);
   const expiresAtUtc = new Date(options.issuedAtUtc.getTime() + ttlMs);
@@ -1066,6 +1256,7 @@ export function signReceipt(options: {
     expires_at_utc: expiresAtUtc,
     parent_approval_ref: options.parentApprovalRef ?? null,
     previous_receipt_hash: options.previousReceiptHash ?? "",
+    plan_hash: options.planHash ?? null,
     signature_b64: "pending",
   });
   const sig = crypto.sign(null, draft.signableBytes(), options.privateKey);
@@ -1080,6 +1271,7 @@ export function signReceipt(options: {
     expires_at_utc: draft.expires_at_utc,
     parent_approval_ref: draft.parent_approval_ref,
     previous_receipt_hash: draft.previous_receipt_hash,
+    plan_hash: draft.plan_hash,
     signature_b64: sig.toString("base64"),
   });
 }
@@ -1089,6 +1281,8 @@ export class DualAuthorityReceiptVerifier {
   public readonly expected_policy_version: string;
   private readonly clock: ClockPort;
   private readonly consumed = new Set<string>();
+  private readonly revokedReceiptIds = new Set<string>();
+  private readonly revokedKeyIds = new Set<string>();
   private db: DatabaseSync | null = null;
 
   public constructor(options: {
@@ -1114,6 +1308,14 @@ export class DualAuthorityReceiptVerifier {
         );
       `);
     }
+  }
+
+  public revokeReceipt(receiptId: string): void {
+    this.revokedReceiptIds.add(receiptId);
+  }
+
+  public revokeKey(keyId: string): void {
+    this.revokedKeyIds.add(keyId);
   }
 
   public close(): void {
@@ -1162,6 +1364,7 @@ export class DualAuthorityReceiptVerifier {
     receipt: SignedReceipt,
     expectedType: ReceiptType,
     expectedDigest: string,
+    expectedPlanHash: string | null = null,
   ): void {
     if (receipt.receipt_type !== expectedType) {
       throw new ReceiptVerificationError("Receipt type mismatch", { errorCode: "TYPE_MISMATCH" });
@@ -1169,12 +1372,42 @@ export class DualAuthorityReceiptVerifier {
     if (receipt.policy_version !== this.expected_policy_version) {
       throw new ReceiptVerificationError("Stale policy_version", { errorCode: "STALE_POLICY" });
     }
-    if (receipt.expires_at_utc.getTime() <= this.clock.nowUtc().getTime()) {
+    if (this.revokedReceiptIds.has(receipt.receipt_id)) {
+      throw new ReceiptVerificationError(`Receipt '${receipt.receipt_id}' has been revoked.`, {
+        errorCode: "RECEIPT_REVOKED",
+      });
+    }
+    if (this.revokedKeyIds.has(receipt.key_id)) {
+      throw new ReceiptVerificationError(`Signing key '${receipt.key_id}' has been revoked.`, {
+        errorCode: "KEY_REVOKED",
+      });
+    }
+    const nowMs = this.clock.nowUtc().getTime();
+    if (
+      !Number.isFinite(receipt.issued_at_utc.getTime()) ||
+      !Number.isFinite(receipt.expires_at_utc.getTime()) ||
+      receipt.expires_at_utc.getTime() <= receipt.issued_at_utc.getTime()
+    ) {
+      throw new ReceiptVerificationError("Invalid receipt timestamp window", {
+        errorCode: "INVALID_TIMESTAMPS",
+      });
+    }
+    if (receipt.issued_at_utc.getTime() > nowMs + 60_000) {
+      throw new ReceiptVerificationError("Receipt issued_at_utc is in the future", {
+        errorCode: "FUTURE_RECEIPT",
+      });
+    }
+    if (receipt.expires_at_utc.getTime() <= nowMs) {
       throw new ReceiptVerificationError("Receipt expired", { errorCode: "EXPIRED" });
     }
     if (receipt.action_digest !== expectedDigest) {
       throw new ReceiptVerificationError("Action digest mismatch", {
         errorCode: "DIGEST_MISMATCH",
+      });
+    }
+    if (expectedPlanHash !== null && receipt.plan_hash !== expectedPlanHash) {
+      throw new ReceiptVerificationError("Plan hash mismatch (TOCTOU)", {
+        errorCode: "PLAN_HASH_MISMATCH",
       });
     }
     const pool =
@@ -1188,10 +1421,17 @@ export class DualAuthorityReceiptVerifier {
         { errorCode: "UNPINNED_KEY" },
       );
     }
-    if (!/^[A-Za-z0-9+/]+=*$/.test(receipt.signature_b64)) {
+    const isStdBase64 = /^[A-Za-z0-9+/]+=*$/.test(receipt.signature_b64);
+    const isBase64Url = /^[A-Za-z0-9_-]+$/.test(receipt.signature_b64);
+    if (!isStdBase64 && !isBase64Url) {
       throw new ReceiptVerificationError("Invalid Ed25519 signature", { errorCode: "BAD_SIG" });
     }
-    const sigBuf = Buffer.from(receipt.signature_b64, "base64");
+    const sigBuf = Buffer.from(
+      receipt.signature_b64,
+      isBase64Url && (receipt.signature_b64.includes("-") || receipt.signature_b64.includes("_") || !receipt.signature_b64.includes("="))
+        ? "base64url"
+        : "base64",
+    );
     const ok = crypto.verify(null, receipt.signableBytes(), pub, sigBuf);
     if (!ok) {
       throw new ReceiptVerificationError("Invalid Ed25519 signature", { errorCode: "BAD_SIG" });
@@ -1204,13 +1444,23 @@ export class DualAuthorityReceiptVerifier {
     toolName: string;
     arguments: Record<string, unknown>;
     consume?: boolean;
+    expectedPlanHash?: string | null;
   }): void {
     const digest = sha256Hex({ tool_name: options.toolName, arguments: options.arguments });
-    this.verifyOne(options.approval, "human.approval.v1", digest);
-    this.verifyOne(options.action, "agent.action.v1", digest);
+    const expectedPlan = options.expectedPlanHash ?? null;
+    this.verifyOne(options.approval, "human.approval.v1", digest, expectedPlan);
+    this.verifyOne(options.action, "agent.action.v1", digest, expectedPlan);
     if (options.action.parent_approval_ref !== options.approval.receipt_id) {
       throw new ReceiptVerificationError("Broken parent_approval_ref chain", {
         errorCode: "BROKEN_CHAIN",
+      });
+    }
+    if (
+      options.action.previous_receipt_hash &&
+      options.action.previous_receipt_hash !== options.approval.receiptHash()
+    ) {
+      throw new ReceiptVerificationError("Broken previous_receipt_hash chain", {
+        errorCode: "BROKEN_HASH_CHAIN",
       });
     }
     if (options.action.idempotency_key !== options.approval.idempotency_key) {
@@ -1261,10 +1511,38 @@ export class GovernancePolicyEngine {
     consecaAllowed?: ReadonlySet<string> | null;
     receipts?: readonly [SignedReceipt, SignedReceipt] | null;
     consumeReceipt?: boolean;
+    agentScopes?: readonly string[] | null;
+    nonInteractive?: boolean;
+    userIntent?: string;
+    planModeController?: {
+      evaluateAutoModeAction(opts: {
+        userIntent: string;
+        toolName: string;
+        arguments: Record<string, unknown>;
+        permissionTier: PermissionTier;
+        mutatesWorkspace?: boolean;
+        isEgress?: boolean;
+      }): BlindApprovalDecision;
+    } | null;
+    expectedPlanHash?: string | null;
   }): Promise<PolicyDecision> {
     const { spec, arguments: args, principal, mode } = options;
     this.control_plane.assertToolAllowed(spec.name, spec.permission_tier);
     this.trust_ladder.assertPermitted(principal, spec.permission_tier);
+
+    // Option A: Fail-Closed anti-spoofing (model MUST NOT forge user_id/tenant_id/org_id in args)
+    try {
+      assertNoPrincipalSpoofing(args, {
+        authenticatedTenantId: principal.tenant_id,
+        authenticatedUserId: principal.user_id,
+      });
+    } catch (err) {
+      if (err instanceof PrincipalSpoofingError) {
+        this.trust_ladder.penalize(principal, 100);
+        throw new PolicyDeniedError(err.message, { ruleId: "PRINCIPAL_SPOOFING_DENIED" });
+      }
+      throw err;
+    }
 
     if (spec.permission_tier === PermissionTier.L3_FORBIDDEN) {
       throw new PolicyDeniedError(`L3 tool '${spec.name}' unconditionally denied.`, {
@@ -1279,10 +1557,14 @@ export class GovernancePolicyEngine {
         ruleId: "PLAN_MODE_DENY",
       });
     }
-    if (spec.permission_tier !== PermissionTier.L0_READ && !principal.scopes.includes("write")) {
-      throw new PolicyDeniedError(`Principal lacks write scope for '${spec.name}'.`, {
-        ruleId: "SCOPE_DENY",
-      });
+
+    // On-Behalf-Of permission intersection (`user_scopes ∩ agent_scopes`)
+    const effectiveScopes = intersectOnBehalfOfScopes(principal.scopes, options.agentScopes);
+    if (spec.permission_tier !== PermissionTier.L0_READ && !effectiveScopes.includes("write")) {
+      throw new PolicyDeniedError(
+        `Principal/Agent On-Behalf-Of intersection lacks write scope for '${spec.name}'.`,
+        { ruleId: "SCOPE_DENY" },
+      );
     }
     if (options.consecaAllowed && !options.consecaAllowed.has(spec.name)) {
       throw new PolicyDeniedError(`Tool '${spec.name}' outside ConSecA intent policy.`, {
@@ -1320,6 +1602,28 @@ export class GovernancePolicyEngine {
           rule_id: "ACCEPT_EDITS_ALLOW",
           reason: "acceptEdits.",
         });
+      } else if (mode === PermissionMode.AUTO && options.planModeController) {
+        const verdict = options.planModeController.evaluateAutoModeAction({
+          userIntent: options.userIntent ?? "",
+          toolName: spec.name,
+          arguments: args,
+          permissionTier: spec.permission_tier,
+          mutatesWorkspace: spec.mutates_workspace,
+          isEgress: spec.is_egress,
+        });
+        decision = verdict.approved
+          ? createPolicyDecision({
+              action: PolicyAction.ALLOW,
+              rule_id: "AUTO_BLIND_CLASSIFIER_ALLOW",
+              reason: verdict.reason,
+            })
+          : createPolicyDecision({
+              action: PolicyAction.ASK,
+              rule_id: verdict.tripped_to_default
+                ? "AUTO_BLIND_CLASSIFIER_TRIPPED"
+                : "AUTO_BLIND_CLASSIFIER_ASK",
+              reason: verdict.reason,
+            });
       } else {
         decision = createPolicyDecision({
           action: PolicyAction.ASK,
@@ -1357,10 +1661,16 @@ export class GovernancePolicyEngine {
     }
 
     if (decision.action === PolicyAction.ASK) {
-      if (mode === PermissionMode.DONT_ASK) {
-        throw new PolicyDeniedError(`Headless dontAsk mode auto-denied '${spec.name}'.`, {
-          ruleId: "DONT_ASK_DENY",
-        });
+      if (mode === PermissionMode.DONT_ASK || options.nonInteractive) {
+        throw new PolicyDeniedError(
+          `Non-interactive/headless mode auto-denied '${spec.name}' (never waits for stdin).`,
+          {
+            ruleId:
+              mode === PermissionMode.DONT_ASK
+                ? "DONT_ASK_DENY"
+                : "NON_INTERACTIVE_APPROVAL_DENY",
+          },
+        );
       }
       if (options.receipts && this.receipt_verifier !== null) {
         this.receipt_verifier.verifyAndConsume({
@@ -1369,6 +1679,7 @@ export class GovernancePolicyEngine {
           toolName: spec.name,
           arguments: args,
           consume: options.consumeReceipt ?? true,
+          expectedPlanHash: options.expectedPlanHash ?? null,
         });
         return createPolicyDecision({
           action: PolicyAction.ALLOW,

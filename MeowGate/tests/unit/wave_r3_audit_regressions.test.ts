@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { OpenAICompatibleConfig, Rational } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
+import { parseCliArgs } from "../../src/cli.js";
 import {
   BatchJobStatus,
   BreakerState,
@@ -34,16 +35,14 @@ import {
   ThreeStateCircuitBreaker,
   TransientInfraError,
   UnpricedModelError,
-  createApp,
   createBatchItemRequest,
   createNormalizedUsage,
   createRawModelResponse,
-  issueGateBearerToken,
-  normalizeMcpRiskTier,
-  parseCliArgs,
   stripJpegExifAndComments,
   stripPdfMetadataAnnotations,
 } from "../../src/index.js";
+import { normalizeMcpRiskTier } from "../../src/mcp-entry.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 async function withEnv(
   overrides: Record<string, string | undefined>,

@@ -1,0 +1,72 @@
+object_types:
+  - type_name: "GenericEntity"
+    description: "Domain-agnostic managed entity."
+    primary_key: "entity_id"
+    properties_schema:
+      status: "string"
+      priority_score: "number"
+      owner_email: "string"
+    mapped_sql_table: "generic_entities"
+    mapped_columns:
+      status: "status"
+      priority_score: "priority_score"
+      owner_email: "owner_email"
+    acl_roles: ["public"]
+    pii_fields: ["owner_email"]
+    hidden_from_llm: false
+    authoritative_source: "core_registry"
+    taxonomy_node: "tax_entity"
+    aliases: ["Entity", "PrimaryObject"]
+
+  - type_name: "GenericRecord"
+    description: "Domain-agnostic operational record linked to an entity."
+    primary_key: "record_id"
+    properties_schema:
+      category: "string"
+      metric_value: "number"
+      reviewed: "boolean"
+    mapped_sql_table: "generic_records"
+    mapped_columns:
+      category: "category"
+      metric_value: "metric_value"
+      reviewed: "reviewed"
+    acl_roles: ["public"]
+    pii_fields: []
+    hidden_from_llm: false
+    authoritative_source: "record_ledger"
+    taxonomy_node: "tax_record"
+    aliases: ["Record", "ActivityRecord"]
+
+  - type_name: "GenericInternalSecret"
+    description: "Internal governance object hidden from LLM context and schema hints."
+    primary_key: "secret_id"
+    properties_schema:
+      token_hash: "string"
+    mapped_sql_table: "internal_secrets"
+    mapped_columns:
+      token_hash: "token_hash"
+    acl_roles: ["admin"]
+    pii_fields: ["token_hash"]
+    hidden_from_llm: true
+    authoritative_source: "vault_service"
+    taxonomy_node: "tax_restricted"
+    aliases: []
+
+link_types:
+  - link_name: "HAS_RECORD"
+    source_type: "GenericEntity"
+    target_type: "GenericRecord"
+    description: "Associates a GenericEntity with its operational GenericRecord items."
+    directed: true
+    cardinality: "1:N"
+    temporality: "static"
+    acl_roles: ["public"]
+
+  - link_name: "ASSIGNED_OWNER_ENTITY"
+    source_type: "GenericRecord"
+    target_type: "GenericEntity"
+    description: "Dynamic single-valued assignment of a GenericRecord to a primary GenericEntity."
+    directed: true
+    cardinality: "N:1"
+    temporality: "dynamic"
+    acl_roles: ["public"]

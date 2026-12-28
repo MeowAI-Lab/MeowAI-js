@@ -336,6 +336,23 @@ export class IsolatedMediaWorker {
     this.close();
   }
 
+  public async [Symbol.asyncDispose](): Promise<void> {
+    this.closed = true;
+    if (this.worker !== null) {
+      const w = this.worker;
+      this.worker = null;
+      this.failPendingForWorker(w, new Error("Media worker closed"));
+      w.unref();
+      await w.terminate().catch(() => undefined);
+    } else {
+      for (const [id, entry] of [...this.pending.entries()]) {
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new Error("Media worker closed"));
+      }
+    }
+  }
+
   public get stats(): Record<string, number> {
     return {
       inflight_packets: this.inflightPackets,

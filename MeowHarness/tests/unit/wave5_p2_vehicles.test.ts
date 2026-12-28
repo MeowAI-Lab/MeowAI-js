@@ -304,6 +304,8 @@ describe("Wave 4 MeowHarness P0-P2: Slim Core Loop, Deduplication & 8 Heavy Vehi
 
       const principal = new Principal({ tenant_id: "t1", user_id: "eng", scopes: ["read", "write"] });
       const patchTool = gptTools.find((t) => t instanceof ApplyPatchTool) as ApplyPatchTool;
+      // Read-before-Write is strictly enforced by ApplyPatchTool
+      await wfs.readFile("app.ts");
       const diff = [
         "--- a/app.ts",
         "+++ b/app.ts",
@@ -609,7 +611,12 @@ describe("Wave 4 MeowHarness P0-P2: Slim Core Loop, Deduplication & 8 Heavy Vehi
       // 2. LongHorizonScaffolder & Entropy Doc Gardening
       const scaffolder = new LongHorizonScaffolder();
       const initRes = scaffolder.initWorkspace(path.join(tmp, "proj"), { projectName: "demo" });
-      expect(initRes.files_created).toEqual(["init.sh", "features.json", "progress.txt"]);
+      expect(initRes.files_created).toEqual([
+        "init.sh",
+        "features.json",
+        "progress.txt",
+        "PLANS.md",
+      ]);
       const smokeRes = await scaffolder.runSmoke(path.join(tmp, "proj"));
       expect(smokeRes["passed"]).toBe(true);
 

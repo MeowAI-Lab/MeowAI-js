@@ -21,6 +21,120 @@ export class HarnessCapabilityError extends Error {
   }
 }
 
+export type ExecutionTopology =
+  | "in_sandbox_fullstack"
+  | "sandbox_as_tool"
+  | "state_graph_interrupt"
+  | "embedded_in_process";
+
+export interface HarnessBoundarySpec {
+  readonly execution_topology: ExecutionTopology;
+  readonly is_thread_safe: boolean;
+  readonly requires_per_request_instance: boolean;
+  readonly force_quiet_mode: boolean;
+  readonly supports_byom: boolean;
+  readonly supports_hot_switch: boolean;
+  readonly requires_explicit_conversation_id: boolean;
+  readonly supports_interrupt_hitl: boolean;
+  readonly preview_status: "ga" | "preview";
+  readonly preview_constraints: readonly string[];
+}
+
+export function createHarnessBoundarySpec(
+  overrides: Partial<HarnessBoundarySpec> = {},
+): HarnessBoundarySpec {
+  return Object.freeze({
+    execution_topology: overrides.execution_topology ?? "in_sandbox_fullstack",
+    is_thread_safe: overrides.is_thread_safe ?? true,
+    requires_per_request_instance: overrides.requires_per_request_instance ?? false,
+    force_quiet_mode: overrides.force_quiet_mode ?? false,
+    supports_byom: overrides.supports_byom ?? true,
+    supports_hot_switch: overrides.supports_hot_switch ?? true,
+    requires_explicit_conversation_id: overrides.requires_explicit_conversation_id ?? false,
+    supports_interrupt_hitl: overrides.supports_interrupt_hitl ?? false,
+    preview_status: overrides.preview_status ?? "ga",
+    preview_constraints: [...(overrides.preview_constraints ?? [])],
+  });
+}
+
+export interface NormalizedInterruptApproval {
+  readonly tool_call_id: string;
+  readonly tool_name: string;
+  readonly args: Record<string, unknown>;
+  readonly interrupt_id: string;
+  readonly reason: string;
+}
+
+export function mapInterruptToHitlRequest(
+  interruptPayload: Record<string, unknown>,
+  options: { fallbackCallId: string },
+): NormalizedInterruptApproval {
+  const toolName = String(
+    interruptPayload["tool_name"] ??
+      interruptPayload["action"] ??
+      interruptPayload["node"] ??
+      "graph_interrupt_action",
+  ).trim();
+  const rawArgs =
+    interruptPayload["args"] ?? interruptPayload["arguments"] ?? interruptPayload["value"];
+  const args: Record<string, unknown> =
+    rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? { ...(rawArgs as Record<string, unknown>) }
+      : { value: rawArgs ?? null };
+  const callId = String(
+    interruptPayload["tool_call_id"] ?? interruptPayload["interrupt_id"] ?? options.fallbackCallId,
+  );
+  const interruptId = String(interruptPayload["interrupt_id"] ?? callId);
+  const reason = String(interruptPayload["reason"] ?? "state_graph_interrupt");
+  return {
+    tool_call_id: callId,
+    tool_name: toolName,
+    args,
+    interrupt_id: interruptId,
+    reason,
+  };
+}
+
+export function enforceHarnessBoundaryConstraints(
+  spec: HarnessBoundarySpec,
+  options: {
+    conversationId?: string | null;
+    customModelByom?: boolean;
+    hotSwitchFromHarness?: HarnessKind | null;
+    targetHarness?: HarnessKind | null;
+  } = {},
+): Record<string, unknown> {
+  if (
+    spec.requires_explicit_conversation_id &&
+    !(options.conversationId && options.conversationId.trim())
+  ) {
+    throw new HarnessCapabilityError(
+      "PREVIEW_BOUNDARY_CONVERSATION_ID_REQUIRED: this preview harness requires an explicit conversation_id (never rely on previous_response_id)",
+    );
+  }
+  if (options.customModelByom && !spec.supports_byom) {
+    throw new HarnessCapabilityError(
+      "PREVIEW_BOUNDARY_BYOM_UNSUPPORTED: custom BYOM model override is forbidden for this harness",
+    );
+  }
+  if (
+    options.hotSwitchFromHarness != null &&
+    options.targetHarness != null &&
+    options.hotSwitchFromHarness !== options.targetHarness &&
+    !spec.supports_hot_switch
+  ) {
+    throw new HarnessCapabilityError(
+      `PREVIEW_BOUNDARY_HOT_SWITCH_FORBIDDEN: cannot hot-switch existing agent from ${options.hotSwitchFromHarness} to ${options.targetHarness}`,
+    );
+  }
+  return {
+    instantiate_per_request: !spec.is_thread_safe || spec.requires_per_request_instance,
+    quiet_mode: !spec.is_thread_safe || spec.force_quiet_mode,
+    execution_topology: spec.execution_topology,
+    preview_status: spec.preview_status,
+  };
+}
+
 /** Canonical required input keys for the 8 Vercel HarnessV1 common tools. */
 export const STANDARD_TOOL_REQUIRED_FIELDS: Readonly<
   Record<CommonToolName, ReadonlySet<string>>
@@ -284,7 +398,16 @@ export abstract class BaseHarnessV1Adapter {
   public supports_builtin_approvals = true;
   public supports_manual_compaction = true;
   public supports_lossless_suspend = true;
+  public readonly boundary_spec: HarnessBoundarySpec = createHarnessBoundarySpec();
   public abstract readonly builtin_tool_map: Partial<Record<CommonToolName, string>>;
+
+  public resolveRequestAdapter(): BaseHarnessV1Adapter {
+    if (!this.boundary_spec.is_thread_safe || this.boundary_spec.requires_per_request_instance) {
+      const Ctor = this.constructor as new () => BaseHarnessV1Adapter;
+      return new Ctor();
+    }
+    return this;
+  }
 
   /** Execute Ed25519 challenge-response before any `start`/`resume` command crosses bridge. */
   public handshakeEd25519Bridge(input: {

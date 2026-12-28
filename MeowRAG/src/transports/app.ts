@@ -9,6 +9,7 @@ import {
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
   registerMcpBearerAuthHook,
+  registerStreamingBodyLimitHook,
   writeWebResponseToFastify,
 } from "@meowai/core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -45,7 +46,7 @@ function statusCodeForError(exc: MeowRAGError): number {
     return 400;
   }
   if (exc instanceof AuthContextError) {
-    return 401;
+    return exc.statusCode;
   }
   if (
     exc instanceof TenantAccessDeniedError ||
@@ -108,27 +109,35 @@ async function handleStatelessMcpRequest(
       });
   }
 
-  const execMcp = async (): Promise<Response> => {
-    const perReqServer = buildMcpServer(options.container);
-    const transport = new WebStandardStreamableHTTPServerTransport({
-      enableJsonResponse: true,
-    });
-    await perReqServer.connect(transport);
-    try {
+  const perReqServer = buildMcpServer(options.container);
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    enableJsonResponse: true,
+  });
+  await perReqServer.connect(transport);
+  try {
+    const execMcp = async (): Promise<Response> => {
       const webReq = buildWebRequestFromFastify(request);
       return await transport.handleRequest(webReq);
-    } finally {
+    };
+
+    const webResp = verifiedCtx
+      ? await runWithRequestContext(verifiedCtx, execMcp)
+      : await execMcp();
+
+    reply.header("Cache-Control", "private, no-store");
+    return await writeWebResponseToFastify(reply, webResp);
+  } finally {
+    try {
       await transport.close();
-      await perReqServer.close();
+    } catch {
+      // Isolate transport close error so perReqServer still closes cleanly
     }
-  };
-
-  const webResp = verifiedCtx
-    ? await runWithRequestContext(verifiedCtx, execMcp)
-    : await execMcp();
-
-  reply.header("Cache-Control", "private, no-store");
-  return await writeWebResponseToFastify(reply, webResp);
+    try {
+      await perReqServer.close();
+    } catch {
+      // Isolate server close error
+    }
+  }
 }
 
 export function createApp(
@@ -161,11 +170,48 @@ export function createApp(
   baseApp.decorate("mcpServer", mcpServer);
   const app = baseApp as unknown as MeowRAGApp;
 
+  const defaultAllowedOrigins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://meowconsole:3000",
+    "http://localhost:8000",
+    "http://meowrag:8000",
+    "https://meowrag.local",
+  ];
+  const resolvedAllowedOrigins = new Set(
+    (options.allowedOrigins ? [...options.allowedOrigins] : defaultAllowedOrigins).map((o) =>
+      o.trim().toLowerCase(),
+    ),
+  );
+
   // 1. DNS-Rebinding & Origin guard (first onRequest hook; exempts GET /healthz & /readyz Host for K8s probes)
   registerDnsRebindingGuard(app, {
     allowedHosts: options.allowedHosts,
-    allowedOrigins: options.allowedOrigins,
+    allowedOrigins: resolvedAllowedOrigins,
   });
+
+  // 1b. CORS preflight & response headers (supports MeowConsole, W3C traceparent, X-Audience)
+  const corsAllowHeaders =
+    "Authorization, Content-Type, Accept, X-Request-Id, X-Org-Id, X-Tenant-Id, X-Idempotency-Key, Last-Event-ID, traceparent, tracestate, X-Audience";
+  const corsAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const rawOrigin =
+      typeof request.headers["origin"] === "string" ? request.headers["origin"].trim() : "";
+    if (rawOrigin && resolvedAllowedOrigins.has(rawOrigin.toLowerCase())) {
+      reply.header("Access-Control-Allow-Origin", rawOrigin);
+      reply.header("Access-Control-Allow-Credentials", "true");
+      reply.header("Access-Control-Allow-Headers", corsAllowHeaders);
+      reply.header("Access-Control-Allow-Methods", corsAllowMethods);
+      reply.header("Vary", "Origin");
+    }
+    if (request.method.toUpperCase() === "OPTIONS") {
+      return reply.code(204).send();
+    }
+    return undefined;
+  });
+
+  // 1c. Streaming request-body byte cap (Content-Length + chunked Transfer-Encoding DoS protection)
+  registerStreamingBodyLimitHook(app, { maxBodyBytes: maxUploadBytes + 262_144 });
 
   // 2. Standard HTTP governance (rate-limiting + Prometheus /metrics) MUST run BEFORE `/mcp` auth
   //    so unauthenticated `/mcp` floods hit 429 instead of bypassing rate limits with 401.
@@ -232,8 +278,17 @@ export function createApp(
   app.route({ method: ["GET", "POST", "DELETE"], url: "/mcp", handler: mcpHandler });
   app.route({ method: ["GET", "POST", "DELETE"], url: "/mcp/", handler: mcpHandler });
 
-  // 7. Graceful shutdown hook
+  // 7. Startup & graceful shutdown hooks
+  app.addHook("onReady", async () => {
+    await container.startup();
+  });
+
   app.addHook("onClose", async () => {
+    try {
+      await mcpServer.close();
+    } catch {
+      // Isolate MCP server close error
+    }
     await container.shutdown();
   });
 

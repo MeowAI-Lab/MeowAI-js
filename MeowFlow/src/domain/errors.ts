@@ -19,6 +19,10 @@ export interface ToolResultEnvelopeData {
   readonly has_more: boolean;
   readonly next_cursor: string | null;
   readonly idempotency_key: string | null;
+  readonly response_format: "concise" | "detailed" | null;
+  readonly tool_references: readonly string[];
+  readonly dry_run: boolean;
+  readonly retryable: boolean | null;
 }
 
 export class ToolResultEnvelope implements ToolResultEnvelopeData {
@@ -31,6 +35,10 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
   public readonly has_more: boolean;
   public readonly next_cursor: string | null;
   public readonly idempotency_key: string | null;
+  public readonly response_format: "concise" | "detailed" | null;
+  public readonly tool_references: readonly string[];
+  public readonly dry_run: boolean;
+  public readonly retryable: boolean | null;
 
   public constructor(input: {
     status: "success" | "partial" | "error";
@@ -42,6 +50,10 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
     has_more?: boolean;
     next_cursor?: string | null;
     idempotency_key?: string | null;
+    response_format?: "concise" | "detailed" | null;
+    tool_references?: readonly string[];
+    dry_run?: boolean;
+    retryable?: boolean | null;
   }) {
     if (input.status === "error") {
       if (input.ok) {
@@ -66,6 +78,10 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
     this.has_more = input.has_more ?? false;
     this.next_cursor = input.next_cursor ?? null;
     this.idempotency_key = input.idempotency_key ?? null;
+    this.response_format = input.response_format ?? null;
+    this.tool_references = Object.freeze([...(input.tool_references ?? [])]);
+    this.dry_run = input.dry_run ?? false;
+    this.retryable = input.retryable !== undefined ? input.retryable : null;
     Object.freeze(this);
   }
 
@@ -76,6 +92,9 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
       hasMore?: boolean;
       nextCursor?: string | null;
       idempotencyKey?: string | null;
+      responseFormat?: "concise" | "detailed" | null;
+      toolReferences?: readonly string[];
+      dryRun?: boolean;
     } = {},
   ): ToolResultEnvelope {
     const truncated = options.truncated ?? false;
@@ -88,6 +107,9 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
       has_more: hasMore,
       next_cursor: options.nextCursor ?? null,
       idempotency_key: options.idempotencyKey ?? null,
+      response_format: options.responseFormat ?? null,
+      tool_references: options.toolReferences ?? [],
+      dry_run: options.dryRun ?? false,
     });
   }
 
@@ -96,6 +118,7 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
     hint: string;
     data?: unknown;
     idempotencyKey?: string | null;
+    retryable?: boolean | null;
   }): ToolResultEnvelope {
     return new ToolResultEnvelope({
       status: "error",
@@ -104,6 +127,7 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
       error_code: options.errorCode,
       hint: options.hint,
       idempotency_key: options.idempotencyKey ?? null,
+      retryable: options.retryable !== undefined ? options.retryable : null,
     });
   }
 
@@ -118,6 +142,10 @@ export class ToolResultEnvelope implements ToolResultEnvelopeData {
       has_more: this.has_more,
       next_cursor: this.next_cursor,
       idempotency_key: this.idempotency_key,
+      response_format: this.response_format,
+      tool_references: [...this.tool_references],
+      dry_run: this.dry_run,
+      retryable: this.retryable,
     };
   }
 }

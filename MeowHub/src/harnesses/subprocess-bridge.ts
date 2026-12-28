@@ -16,6 +16,8 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+import { type HeadlessCiAuditResult, auditHeadlessCiConfig } from "@meowai/core";
+
 import { CommonToolName, type HarnessEventFrame, HarnessKind } from "../models.js";
 import type { EightEncodingStreamRedactor } from "../proxy/dlp-redactor.js";
 import {
@@ -38,6 +40,18 @@ const SECRET_ENV_SUBSTRINGS = [
   "AUTH",
   "COOKIE",
   "DATABASE_URL",
+] as const;
+
+const FORBIDDEN_PERSONAL_OAUTH_ENV_KEYS: ReadonlySet<string> = new Set([
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_AI_OAUTH",
+  "ANTHROPIC_OAUTH_TOKEN",
+]);
+
+const PERSONAL_OAUTH_VALUE_PREFIXES = [
+  "sk-ant-oat01-",
+  "sk-ant-ort01-",
+  "sk-ant-sid01-",
 ] as const;
 
 const DEFAULT_MAX_STDOUT_LINE_BYTES = 1024 * 1024; // 1 MiB per line
@@ -104,11 +118,13 @@ export function buildScrubbedCliEnv(input: {
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
     HOME: input.isolated_home,
+    CLAUDE_CONFIG_DIR: path.join(input.isolated_home, ".claude"),
     XDG_CONFIG_HOME: path.join(input.isolated_home, ".config"),
     XDG_CACHE_HOME: path.join(input.isolated_home, ".cache"),
   };
   if (input.egress_proxy_url) {
     clean["MEOWHUB_EGRESS_PROXY_URL"] = input.egress_proxy_url;
+    clean["MEOWHUB_EGRESS_FORWARD_URL"] = `${input.egress_proxy_url.replace(/\/+$/, "")}/proxy/forward`;
     if (input.set_http_proxy_env) {
       clean["HTTP_PROXY"] = input.egress_proxy_url;
       clean["HTTPS_PROXY"] = input.egress_proxy_url;
@@ -120,6 +136,15 @@ export function buildScrubbedCliEnv(input: {
   }
   for (const [k, v] of Object.entries(input.placeholder_env ?? {})) {
     const upperK = k.toUpperCase();
+    const lowerV = v.trim().toLowerCase();
+    if (
+      FORBIDDEN_PERSONAL_OAUTH_ENV_KEYS.has(upperK) ||
+      PERSONAL_OAUTH_VALUE_PREFIXES.some((pfx) => lowerV.startsWith(pfx))
+    ) {
+      throw new HarnessCapabilityError(
+        `COMMERCIAL_COMPLIANCE_PERSONAL_OAUTH_FORBIDDEN: refusing personal OAuth env var '${k}'`,
+      );
+    }
     if (SECRET_ENV_SUBSTRINGS.some((s) => upperK.includes(s)) && !v.startsWith("meowhc_")) {
       throw new HarnessCapabilityError(
         `ZERO_SECRET_VIOLATION: refusing to inject raw secret into CLI env var '${k}'`,
@@ -145,6 +170,8 @@ export interface CliLaunchSpec {
   readonly max_total_stdout_bytes: number;
   readonly max_events: number;
   readonly dlp_redactor?: EightEncodingStreamRedactor | null;
+  readonly uses_interactive_oauth?: boolean;
+  readonly ci_job_has_contents_write?: boolean;
 }
 
 export function createCliLaunchSpec(
@@ -167,6 +194,8 @@ export function createCliLaunchSpec(
     max_total_stdout_bytes: input.max_total_stdout_bytes ?? DEFAULT_MAX_TOTAL_STDOUT_BYTES,
     max_events: input.max_events ?? DEFAULT_MAX_EVENTS,
     dlp_redactor: input.dlp_redactor ?? null,
+    uses_interactive_oauth: input.uses_interactive_oauth ?? false,
+    ci_job_has_contents_write: input.ci_job_has_contents_write ?? false,
   });
 }
 
@@ -265,6 +294,22 @@ export class SubprocessCliHarnessBridge extends BaseHarnessV1Adapter {
     return cmd;
   }
 
+  public static auditHeadlessSafety(options: {
+    isolatedHome: string;
+    hasApiKey?: boolean;
+    usesInteractiveOAuth?: boolean;
+    jobHasContentsWrite?: boolean;
+  }): HeadlessCiAuditResult {
+    return auditHeadlessCiConfig({
+      hasApiKey: options.hasApiKey ?? true,
+      usesInteractiveOAuth: options.usesInteractiveOAuth ?? false,
+      claudeConfigDir: path.join(options.isolatedHome, ".claude"),
+      hostHomeDir: process.env["HOME"] ?? null,
+      jobHasContentsWrite: options.jobHasContentsWrite ?? false,
+      stdinDevnull: true,
+    });
+  }
+
   public async doStart(options: HarnessStartOptions): Promise<HarnessSessionHandle> {
     const nativePerm = resolveNativePermissionConfig({
       harness_kind: this.harness_kind,
@@ -296,21 +341,29 @@ export class SubprocessCliHarnessBridge extends BaseHarnessV1Adapter {
       throw new HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello");
     }
 
-    const cmd = this.buildCommand(options.prompt);
-    const itemId = `cli_${crypto.randomBytes(5).toString("hex")}`;
-    const events: HarnessEventFrame[] = [
-      handle.emit("item_started", {
-        item_id: itemId,
-        harness: this.harness_kind,
-        executable: this.spec.executable,
-      }),
-    ];
-
     const safeSessionId = handle.session_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "session";
     const isolatedHome = fs.mkdtempSync(
       path.join(os.tmpdir(), `meowhub_cli_${safeSessionId}_`),
     );
     try {
+      const audit = SubprocessCliHarnessBridge.auditHeadlessSafety({
+        isolatedHome,
+        hasApiKey: !(this.spec.uses_interactive_oauth ?? false),
+        usesInteractiveOAuth: this.spec.uses_interactive_oauth ?? false,
+        jobHasContentsWrite: this.spec.ci_job_has_contents_write ?? false,
+      });
+      if (!audit.ok) {
+        throw new HarnessCapabilityError(`HEADLESS_CI_AUDIT_FAILED:${audit.violations.join(",")}`);
+      }
+      const cmd = this.buildCommand(options.prompt);
+      const itemId = `cli_${crypto.randomBytes(5).toString("hex")}`;
+      const events: HarnessEventFrame[] = [
+        handle.emit("item_started", {
+          item_id: itemId,
+          harness: this.harness_kind,
+          executable: this.spec.executable,
+        }),
+      ];
       const env = buildScrubbedCliEnv({
         isolated_home: isolatedHome,
         egress_proxy_url: this.spec.egress_proxy_url,
@@ -537,6 +590,7 @@ export function buildCliBridgeForHarness(
   options: {
     workdir?: string | null;
     egress_proxy_url?: string | null;
+    tunnel_token?: string | null;
     placeholder_env?: Record<string, string> | null;
     extra_args?: readonly string[];
     timeout_seconds?: number;
@@ -566,6 +620,7 @@ export function buildCliBridgeForHarness(
     workdir: options.workdir ?? null,
     egress_proxy_url:
       options.egress_proxy_url !== undefined ? options.egress_proxy_url : "http://127.0.0.1:8041",
+    tunnel_token: options.tunnel_token ?? null,
     placeholder_env: options.placeholder_env ?? {},
     timeout_seconds: options.timeout_seconds ?? 120.0,
     dlp_redactor: options.dlp_redactor ?? null,

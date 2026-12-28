@@ -220,7 +220,7 @@ describe("MeowHarness Final Closure Regressions (P0/P1/P2)", () => {
 
       const editedArgs = { target: "staging" };
       const editedDigest = sha256Hex({ tool_name: "write_release", arguments: editedArgs });
-      const resumed = svc.resumeRun({
+      const resumed = await svc.resumeRun({
         principal: approver,
         runId: rv.run_id,
         ticketId: rv.pending_ticket_id!,

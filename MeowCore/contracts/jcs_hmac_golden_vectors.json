@@ -1,5 +1,5 @@
 {
-  "version": "1.0",
+  "version": "1.1",
   "jcs_vectors": [
     {
       "name": "basic_sorted_keys",
@@ -33,7 +33,7 @@
         ],
         "price": 12.5,
         "zero": 0,
-        "intFloat": 1.0,
+        "intFloat": 1,
         "meta": {
           "b": "中",
           "a": "文"
@@ -55,6 +55,18 @@
       },
       "expected_jcs": "{\"arguments\":{\"batch\":12,\"rollback\":true,\"version\":\"3.2.1\"},\"target\":\"gateway-01\",\"tool_name\":\"deploy_release_prod\"}",
       "expected_sha256": "c469bae66538b086152e81a668db1b1d89c3684b0f6a9261d896fff852547455"
+    },
+    {
+      "name": "es2015_float_canonicalization",
+      "input": {
+        "negZero": 0,
+        "small": 1e-7,
+        "tenth": 0.1,
+        "large": 1e+21,
+        "intTwenty": 100000000000000000000
+      },
+      "expected_jcs": "{\"intTwenty\":100000000000000000000,\"large\":1e+21,\"negZero\":0,\"small\":1e-7,\"tenth\":0.1}",
+      "expected_sha256": "12f0c7b69d539eec331d86661ebc0a99ae1d8519def9398b56d75d1d815911dd"
     }
   ],
   "hmac_challenge_vectors": [
@@ -71,6 +83,29 @@
         "nonce": "golden_nonce_99"
       },
       "expected_challenge": "eyJhY3Rpb25EaWdlc3QiOiJjNDY5YmFlNjY1MzhiMDg2MTUyZTgxYTY2OGRiMWIxZDg5YzM2ODRiMGY2YTkyNjFkODk2ZmZmODUyNTQ3NDU1IiwiZXhwZWN0ZWRWZXJzaW9uIjo3LCJleHBpcmVzQXQiOiIyMDk5LTAxLTAxVDAwOjAwOjAwLjAwMFoiLCJub25jZSI6ImdvbGRlbl9ub25jZV85OSIsInBvbGljeVZlcnNpb24iOiJwb2wtMjAyNi4wNCIsInRlbmFudElkIjoib3JnLWRlZmF1bHQiLCJ0aWNrZXRJZCI6ImFwcl9nb2xkZW5fMDAxIn0.3b92fc95a3a1400de28bd67cc320f32dba68a4aa4a3107d6ac0a1d4620cb076b"
+    }
+  ],
+  "ed25519_receipt_vectors": [
+    {
+      "name": "dual_authority_human_approval_v1",
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n",
+      "receipt": {
+        "receipt_type": "human.approval.v1",
+        "receipt_id": "rcpt_golden_001",
+        "key_id": "golden_human_ed25519_v1",
+        "ticket_id": "apr_golden_001",
+        "org_id": "org-default",
+        "policy_version": "pol-2026.04",
+        "action_digest": "c469bae66538b086152e81a668db1b1d89c3684b0f6a9261d896fff852547455",
+        "plan_hash": "plan_golden_001",
+        "idempotency_key": "idem_golden_001",
+        "parent_approval_ref": null,
+        "previous_receipt_hash": "GENESIS",
+        "issued_at": "2026-04-01T00:00:00.000Z",
+        "expires_at": "2099-01-01T00:00:00.000Z",
+        "signature_b64url": "JavgWMtk0fIpHm8YLpFQlBlw8AM5hIXYu7wQEk5BJ3AW6WcTfKYM_O2J5Mn2cNqJ-nJGULzJrX-NAtDgSde2Bg",
+        "receipt_hash": "2e15c444ee571d22e3d47d10ecbd442e48d3fd881d3711730b1f282d6e363bc9"
+      }
     }
   ]
 }

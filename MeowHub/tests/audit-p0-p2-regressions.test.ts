@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { createControlApp } from "../src/api/control-app.js";
 import { HubSettings, RuntimeProfile } from "../src/config.js";
-import { HarnessKind } from "../src/models.js";
+import { createPrincipalRecord, HarnessKind } from "../src/models.js";
 import { CredentialBrokerError, ZeroCredentialBroker } from "../src/proxy/credential-broker.js";
 import { EightEncodingStreamRedactor } from "../src/proxy/dlp-redactor.js";
 import { createEgressProxyApp, type EgressUpstreamResponse } from "../src/proxy/egress-app.js";
@@ -21,6 +21,7 @@ const PROD_TEST_KEYS = {
   vault_master_key_hex: "f4a19c8e7b2d50361a94e8c7b3f52019d6e4a8c2f1b73590e2c4a6d8b0f12345",
   admin_bearer_token: "Adm!9xQ2pL7vR4wZ8bN5cF1jM",
   scim_bearer_token: "Scm!8yW3qK6uS5xA9cP2dG4hN",
+  webhook_signing_secret: "Whk!6vN4qT9yW2pS7zC1xB5mK",
 };
 
 describe("MeowHub P0/P1/P2 Audit Regression Suite", () => {
@@ -178,14 +179,32 @@ describe("MeowHub P0/P1/P2 Audit Regression Suite", () => {
     expect(devSession.external_proxy_synced).toBe(false);
     devRt.close();
 
+    const approverKp = crypto.generateKeyPairSync("ed25519");
+    const agentKp = crypto.generateKeyPairSync("ed25519");
     const prodSettings = new HubSettings({
       profile: RuntimeProfile.PRODUCTION,
       ...PROD_TEST_KEYS,
+      pinned_approver_private_key: approverKp.privateKey
+        .export({ type: "pkcs8", format: "pem" })
+        .toString(),
+      pinned_agent_private_key: agentKp.privateKey
+        .export({ type: "pkcs8", format: "pem" })
+        .toString(),
     });
     const prodRt = new MeowHubRuntime(prodSettings, {
       sync_external_proxy: true,
       proxy_fetch: failingFetch,
     });
+    prodRt.identity.upsertPrincipal(
+      createPrincipalRecord({
+        principal_id: "usr_lead_eng",
+        org_id: "org-default",
+        team_id: "platform-team",
+        kind: "human",
+        capabilities: ["harness.session.create", "harness.session.read", "harness.session.prompt"],
+        allowed_harnesses: Object.values(HarnessKind),
+      }),
+    );
     await expect(
       prodRt.createHostedSession({ harness_kind: HarnessKind.SCRIPTED }),
     ).rejects.toThrow(/EGRESS_PROXY_SYNC_FAILED/);
@@ -245,7 +264,7 @@ describe("MeowHub P0/P1/P2 Audit Regression Suite", () => {
       // /metrics is protected in production profile (401 when MEOWHUB_METRICS_BEARER_TOKEN unset)
       delete process.env["MEOWHUB_METRICS_BEARER_TOKEN"];
       const metricsRes = await prodApp.inject({ method: "GET", url: "/metrics" });
-      expect(metricsRes.statusCode).toBe(401);
+      expect(metricsRes.statusCode).toBe(503);
 
       // K8s probes /healthz and /readyz accept Pod-IP Host header; /readyz returns 503 during GLOBAL_KILL
       expect(

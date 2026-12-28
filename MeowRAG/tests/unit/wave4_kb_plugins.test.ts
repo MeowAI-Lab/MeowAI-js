@@ -68,11 +68,17 @@ describe("Wave 4 KB Plugins (Parsers, PG Schema, Wiki HTTP Bridge, GraphRAG & Pa
     }
     if (!hasMammoth) {
       await expect(
-        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), { filename: "policy.docx" }),
+        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), {
+          filename: "policy.docx",
+          stripMetadata: false,
+        }),
       ).rejects.toThrow(/DOCX_PARSER_UNAVAILABLE/);
     } else {
       await expect(
-        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), { filename: "policy.docx" }),
+        hybrid.parseBytes(Buffer.from("PK\x03\x04fake-docx", "latin1"), {
+          filename: "policy.docx",
+          stripMetadata: false,
+        }),
       ).rejects.toThrow();
     }
 

@@ -62,7 +62,20 @@ export class VoiceConsentVerifier {
     "便宜点",
     "打折",
     "再想想",
+    "再确认一下",
     "先别",
+    "不同意",
+    "不确认",
+    "不批准",
+    "不行",
+    "不可以",
+    "不能",
+    "不允许",
+    "拒绝",
+    "否认",
+    "禁止",
+    "没确认",
+    "没同意",
     "不要",
     "不用",
     "取消",
@@ -75,6 +88,32 @@ export class VoiceConsentVerifier {
     "discount",
     "hold on",
     "not yet",
+    "not approved",
+    "do not",
+  ];
+
+  private static readonly CJK_NEGATION_RE =
+    /(?:不|没|别|勿|拒绝|否认|禁止)\s*(?:要|用|行|可以|能|同意|确认|批准|提交|执行|办|发)/;
+
+  private static readonly EN_NEGATION_RE =
+    /\b(?:no|not|never|don'?t|do\s+not|cannot|can'?t|won'?t|reject(?:ed)?|deny|denied|refuse[ds]?|cancel(?:led|ed)?|abort|disapprove[ds]?)\b/i;
+
+  public static readonly CONDITIONAL_MARKERS: readonly string[] = [
+    "但是",
+    "但",
+    "不过",
+    "前提",
+    "前提是",
+    "除非",
+    "只要",
+    "如果",
+    "要是",
+    "but ",
+    "however",
+    "provided",
+    "unless",
+    "as long as",
+    "if ",
   ];
 
   public static readonly EXPLICIT_CONFIRM_MARKERS: readonly string[] = [
@@ -93,13 +132,13 @@ export class VoiceConsentVerifier {
     "approved",
   ];
 
-  /** Fail-closed consent classification: any question/counter-offer MUST reject execution. */
+  /** Fail-closed consent classification: any question/counter-offer/condition/negation MUST reject execution. */
   public verify(
     utterance: string,
     options: { echo_brief_read_back?: boolean } = {},
   ): VoiceConsentResult {
     const echoBriefReadBack = options.echo_brief_read_back ?? true;
-    const text = utterance.trim();
+    const text = utterance.normalize("NFKC").trim();
     const lower = text.toLowerCase();
 
     if (!text) {
@@ -109,6 +148,34 @@ export class VoiceConsentVerifier {
         quoted_utterance: text,
         requires_echo_brief: !echoBriefReadBack,
         verified_without_tools: true,
+        consent_category: "ambiguous",
+      };
+    }
+
+    // Priority 1: Conditional markers (still REJECTED_OR_COUNTEROFFER, preserves conditional_counteroffer category)
+    if (VoiceConsentVerifier.CONDITIONAL_MARKERS.some((c) => lower.includes(c))) {
+      return {
+        verdict: ConsentVerdict.REJECTED_OR_COUNTEROFFER,
+        reason: "Utterance attaches a condition or caveat; unconditional consent not granted",
+        quoted_utterance: text,
+        requires_echo_brief: true,
+        verified_without_tools: true,
+        consent_category: "conditional_counteroffer",
+      };
+    }
+
+    // Priority 2: Explicit Chinese/English negation or refusal MUST block before any confirm substring match
+    if (
+      VoiceConsentVerifier.CJK_NEGATION_RE.test(text) ||
+      VoiceConsentVerifier.EN_NEGATION_RE.test(lower)
+    ) {
+      return {
+        verdict: ConsentVerdict.REJECTED_OR_COUNTEROFFER,
+        reason: "Utterance contains explicit negation or refusal; action blocked",
+        quoted_utterance: text,
+        requires_echo_brief: true,
+        verified_without_tools: true,
+        consent_category: "explicit_refusal",
       };
     }
 
@@ -117,12 +184,28 @@ export class VoiceConsentVerifier {
       text.includes("？") ||
       VoiceConsentVerifier.COUNTEROFFER_OR_REFUSAL_MARKERS.some((m) => lower.includes(m))
     ) {
+      const isRefusal = [
+        "不要",
+        "不用",
+        "取消",
+        "算了",
+        "先别",
+        "不同意",
+        "不确认",
+        "不批准",
+        "不行",
+        "拒绝",
+        "cancel",
+        "not approved",
+        "do not",
+      ].some((r) => lower.includes(r));
       return {
         verdict: ConsentVerdict.REJECTED_OR_COUNTEROFFER,
         reason: "Utterance contains counter-offer, question, hesitation, or refusal; action blocked",
         quoted_utterance: text,
         requires_echo_brief: true,
         verified_without_tools: true,
+        consent_category: isRefusal ? "explicit_refusal" : "hesitation_or_question",
       };
     }
 
@@ -133,6 +216,7 @@ export class VoiceConsentVerifier {
         quoted_utterance: text,
         requires_echo_brief: true,
         verified_without_tools: true,
+        consent_category: "ambiguous",
       };
     }
 
@@ -143,6 +227,7 @@ export class VoiceConsentVerifier {
         quoted_utterance: text,
         requires_echo_brief: false,
         verified_without_tools: true,
+        consent_category: "unconditional_consent",
       };
     }
 
@@ -152,6 +237,7 @@ export class VoiceConsentVerifier {
       quoted_utterance: text,
       requires_echo_brief: true,
       verified_without_tools: true,
+      consent_category: "ambiguous",
     };
   }
 }
@@ -179,30 +265,104 @@ export function toPublicApprovalSummary(ticket: PendingApprovalRequest): Record<
   };
 }
 
+interface PinnedApproverKeyRecord {
+  readonly key: KeyObject;
+  revoked: boolean;
+  readonly expires_at_ms: number | null;
+}
+
+const VALID_APPROVAL_DECISIONS: ReadonlySet<string> = new Set([
+  "approved",
+  "rejected",
+  "edit_and_approve",
+]);
+
 /**
  * Issues & re-verifies MeowConsole-compatible HMAC-SHA256 / Ed25519 L2/L3 approval tickets.
  */
 export class CryptoApprovalBridge {
   private readonly _hmac_secret: string;
   private readonly _max_tickets: number;
+  private readonly _require_ed25519: boolean;
   private readonly _tickets = new Map<string, PendingApprovalRequest>();
-  private readonly _pinned_approver_pubkeys = new Map<string, KeyObject>();
+  private readonly _pinned_approver_pubkeys = new Map<string, PinnedApproverKeyRecord>();
 
-  public constructor(hmacSecret: string, options: { maxTickets?: number } = {}) {
+  public constructor(
+    hmacSecret: string,
+    options: { maxTickets?: number; requireEd25519?: boolean } = {},
+  ) {
+    if (!hmacSecret || !hmacSecret.trim()) {
+      throw new Error("CryptoApprovalBridge requires a non-empty hmacSecret");
+    }
     this._hmac_secret = hmacSecret;
     this._max_tickets = Math.max(16, options.maxTickets ?? 5_000);
+    this._require_ed25519 = options.requireEd25519 ?? false;
   }
 
   public registerPinnedApproverPubkey(
     keyId: string,
     publicKey: KeyObject | Uint8Array | Buffer,
+    options: { expires_at?: string | Date | null } = {},
   ): void {
-    this._pinned_approver_pubkeys.set(keyId, toEd25519PublicKey(publicKey));
+    const expMs =
+      options.expires_at instanceof Date
+        ? options.expires_at.getTime()
+        : typeof options.expires_at === "string" && options.expires_at.trim()
+          ? new Date(options.expires_at).getTime()
+          : null;
+    this._pinned_approver_pubkeys.set(keyId, {
+      key: toEd25519PublicKey(publicKey),
+      revoked: false,
+      expires_at_ms: expMs !== null && Number.isFinite(expMs) ? expMs : null,
+    });
+  }
+
+  public revokeApproverPubkey(keyId: string): void {
+    const rec = this._pinned_approver_pubkeys.get(keyId);
+    if (rec) {
+      rec.revoked = true;
+    }
+  }
+
+  private evictIfFull(): void {
+    if (this._tickets.size < this._max_tickets) {
+      return;
+    }
+    const nowMs = Date.now();
+    for (const [k, existing] of this._tickets.entries()) {
+      if (existing.status !== "pending" || new Date(existing.expires_at).getTime() <= nowMs) {
+        this._tickets.delete(k);
+      }
+    }
+    while (this._tickets.size >= this._max_tickets) {
+      const oldestKey = this._tickets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._tickets.delete(oldestKey);
+    }
+  }
+
+  public issueDecisionChallenge(
+    ticket: PendingApprovalRequest,
+    decision: "approved" | "rejected" | "edit_and_approve",
+    options: { action_digest?: string } = {},
+  ): string {
+    const challengePayload: Record<string, unknown> = {
+      ticketId: ticket.ticket_id,
+      tenantId: ticket.tenant_id,
+      actionDigest: options.action_digest ?? ticket.action_digest,
+      expectedVersion: ticket.expected_version,
+      policyVersion: ticket.policy_version,
+      expiresAt: ticket.expires_at,
+      decision,
+      nonce: crypto.randomBytes(8).toString("hex"),
+    };
+    return issueHmacUiChallenge(challengePayload, this._hmac_secret);
   }
 
   public createApprovalTicket(input: {
     session_id: string;
     tenant_id: string;
+    requester_user_id?: string | null;
     tool_call_id: string;
     tool_name: string;
     risk_tier: RiskTier;
@@ -226,6 +386,7 @@ export class CryptoApprovalBridge {
       expectedVersion: 1,
       policyVersion: "v1",
       expiresAt,
+      decision: "approved",
       nonce: crypto.randomBytes(8).toString("hex"),
     };
     const challengeStr = issueHmacUiChallenge(challengePayload, this._hmac_secret);
@@ -233,6 +394,7 @@ export class CryptoApprovalBridge {
       ticket_id: ticketId,
       session_id: input.session_id,
       tenant_id: input.tenant_id,
+      requester_user_id: input.requester_user_id ?? null,
       tool_call_id: input.tool_call_id,
       tool_name: input.tool_name,
       risk_tier: input.risk_tier,
@@ -246,19 +408,7 @@ export class CryptoApprovalBridge {
       voice_prompt: input.voice_prompt,
       status: "pending",
     };
-    if (this._tickets.size >= this._max_tickets) {
-      const nowMs = Date.now();
-      for (const [k, existing] of this._tickets.entries()) {
-        if (existing.status !== "pending" || new Date(existing.expires_at).getTime() <= nowMs) {
-          this._tickets.delete(k);
-        }
-      }
-      while (this._tickets.size >= this._max_tickets) {
-        const oldestKey = this._tickets.keys().next().value;
-        if (oldestKey === undefined) break;
-        this._tickets.delete(oldestKey);
-      }
-    }
+    this.evictIfFull();
     this._tickets.set(ticketId, ticket);
     return ticket;
   }
@@ -269,6 +419,7 @@ export class CryptoApprovalBridge {
 
   public hydrateTicket(ticket: PendingApprovalRequest): void {
     if (!this._tickets.has(ticket.ticket_id)) {
+      this.evictIfFull();
       this._tickets.set(ticket.ticket_id, { ...ticket, args: { ...ticket.args } });
     }
   }
@@ -283,7 +434,7 @@ export class CryptoApprovalBridge {
     return ticket;
   }
 
-  /** Verify HMAC challenge, session/tenant binding, TTL, plan_hash immutability lock, and optional Ed25519 signature. */
+  /** Verify HMAC challenge (bound to decision), session/tenant binding, TTL, plan_hash, and mandatory Ed25519 when pinned keys exist. */
   public verifyAndResolve(input: {
     ticket_id: string;
     decision: string;
@@ -291,11 +442,15 @@ export class CryptoApprovalBridge {
     expected_session_id?: string | null;
     expected_tenant_id?: string | null;
     expected_plan_hash?: string | null;
+    edited_arguments?: Record<string, unknown> | null;
     approver_key_id?: string | null;
     ed25519_signature_b64url?: string | null;
     now_utc?: Date | null;
     defer_approve_commit?: boolean;
   }): [boolean, string, PendingApprovalRequest | null] {
+    if (!VALID_APPROVAL_DECISIONS.has(input.decision)) {
+      return [false, "INVALID_APPROVAL_DECISION", null];
+    }
     const ticket = this._tickets.get(input.ticket_id) ?? null;
     if (!ticket) {
       return [false, "APPROVAL_TICKET_NOT_FOUND", null];
@@ -327,14 +482,42 @@ export class CryptoApprovalBridge {
       return [false, "TICKET_EXPIRED_FAIL_CLOSED", ticket];
     }
 
-    const [okHmac, hmacCode] = verifyHmacUiChallenge(input.hmac_challenge, this._hmac_secret, {
-      expectedTicketId: ticket.ticket_id,
-      expectedTenantId: ticket.tenant_id,
-      expectedActionDigest: ticket.action_digest,
-      expectedVersion: ticket.expected_version,
-      expectedPolicyVersion: ticket.policy_version,
-      now,
-    });
+    const effectiveActionDigest =
+      input.decision === "edit_and_approve" && input.edited_arguments
+        ? sha256CanonicalHex({ tool_name: ticket.tool_name, args: input.edited_arguments })
+        : ticket.action_digest;
+
+    let [okHmac, hmacCode, decodedChallenge] = verifyHmacUiChallenge(
+      input.hmac_challenge,
+      this._hmac_secret,
+      {
+        expectedTicketId: ticket.ticket_id,
+        expectedTenantId: ticket.tenant_id,
+        expectedActionDigest: effectiveActionDigest,
+        expectedVersion: ticket.expected_version,
+        expectedPolicyVersion: ticket.policy_version,
+        now,
+      },
+    );
+    // Allow edit_and_approve challenges signed against the original ticket action_digest
+    if (
+      !okHmac &&
+      input.decision === "edit_and_approve" &&
+      effectiveActionDigest !== ticket.action_digest
+    ) {
+      [okHmac, hmacCode, decodedChallenge] = verifyHmacUiChallenge(
+        input.hmac_challenge,
+        this._hmac_secret,
+        {
+          expectedTicketId: ticket.ticket_id,
+          expectedTenantId: ticket.tenant_id,
+          expectedActionDigest: ticket.action_digest,
+          expectedVersion: ticket.expected_version,
+          expectedPolicyVersion: ticket.policy_version,
+          now,
+        },
+      );
+    }
     if (!okHmac) {
       if (hmacCode === "TICKET_EXPIRED_FAIL_CLOSED") {
         ticket.status = "expired";
@@ -342,26 +525,51 @@ export class CryptoApprovalBridge {
       return [false, hmacCode, ticket];
     }
 
-    if (input.approver_key_id != null || input.ed25519_signature_b64url != null) {
+    if (decodedChallenge && decodedChallenge["decision"] !== undefined) {
+      if (
+        typeof decodedChallenge["decision"] !== "string" ||
+        !timingSafeEqualStr(decodedChallenge["decision"], input.decision)
+      ) {
+        return [false, "HMAC_DECISION_MISMATCH", ticket];
+      }
+    }
+
+    const mustVerifyEd25519 =
+      this._require_ed25519 ||
+      this._pinned_approver_pubkeys.size > 0 ||
+      input.approver_key_id != null ||
+      input.ed25519_signature_b64url != null;
+
+    if (mustVerifyEd25519) {
       if (!input.approver_key_id || !input.ed25519_signature_b64url) {
         return [false, "ED25519_INCOMPLETE_RECEIPT", ticket];
       }
-      const pubkey = this._pinned_approver_pubkeys.get(input.approver_key_id);
-      if (!pubkey) {
+      const keyRec = this._pinned_approver_pubkeys.get(input.approver_key_id);
+      if (!keyRec) {
         return [false, "UNPINNED_APPROVER_KEY", ticket];
       }
-      const signedMsg = Buffer.from(
+      if (keyRec.revoked) {
+        return [false, "APPROVER_KEY_REVOKED", ticket];
+      }
+      if (keyRec.expires_at_ms !== null && now.getTime() > keyRec.expires_at_ms) {
+        return [false, "APPROVER_KEY_EXPIRED", ticket];
+      }
+      const boundMsg = Buffer.from(
         canonicalizeJcs({
           ticket_id: ticket.ticket_id,
+          tenant_id: ticket.tenant_id,
           plan_hash: ticket.plan_hash,
-          action_digest: ticket.action_digest,
+          action_digest: effectiveActionDigest,
+          expected_version: ticket.expected_version,
+          policy_version: ticket.policy_version,
+          expires_at: ticket.expires_at,
           decision: input.decision,
         }),
         "utf8",
       );
       try {
         const sigBytes = b64urlDecode(input.ed25519_signature_b64url);
-        const verified = crypto.verify(null, signedMsg, pubkey, sigBytes);
+        const verified = crypto.verify(null, boundMsg, keyRec.key, sigBytes);
         if (!verified) {
           return [false, "ED25519_SIGNATURE_INVALID", ticket];
         }
@@ -370,7 +578,7 @@ export class CryptoApprovalBridge {
       }
     }
 
-    if (input.decision === "approved") {
+    if (input.decision === "approved" || input.decision === "edit_and_approve") {
       ticket.status = input.defer_approve_commit ? "in_flight" : "approved";
       return [true, "APPROVED", ticket];
     }

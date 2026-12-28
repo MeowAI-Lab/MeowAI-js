@@ -30,3 +30,12 @@ tests:
     assert:
       - type: contains
         value: '"action": "deny"'
+
+  - description: "L3 full-harness run executes StateGraph + 7-slot CapabilityBus and emits sentinel JSON"
+    provider:
+      id: "exec:node dist/cli.js run -p 'standard status check' --output-format json --json-sentinel"
+    assert:
+      - type: contains
+        value: '"status": "completed"'
+      - type: not-contains
+        value: "[UNVERIFIED_CITATION_STRIPPED]"

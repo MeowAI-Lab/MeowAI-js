@@ -148,7 +148,10 @@ describe("Stage 8: BM25, GraphRAG Pruning, Text2SQL, Agentic Paradigms, RemoteOn
             });
           }
           const toolMsg = [...req.messages].reverse().find((m) => m.role === "tool")!;
-          const comm = (JSON.parse(toolMsg.content) as { communities: Array<Record<string, string>> })
+          const rawToolContent = toolMsg.content
+            .replace(/^<untrusted_document_data[^>]*>\s*/i, "")
+            .replace(/\s*<\/untrusted_document_data[^>]*>$/i, "");
+          const comm = (JSON.parse(rawToolContent) as { communities: Array<Record<string, string>> })
             .communities[0]!;
           return new LLMResponse({
             content: `根据已授权知识库证据：${comm["summary"]!}`,

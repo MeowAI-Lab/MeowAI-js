@@ -2,6 +2,8 @@
  * Core zero-framework Protocols for MeowHarness (Strict ToolSpec, LLM, Tool, Workspace, Sandbox, Verifier).
  */
 
+import { lintStrictSchema as coreLintStrictSchema } from "@meowai/core";
+
 import type { ToolResultEnvelope } from "./errors.js";
 import {
   type Message,
@@ -12,27 +14,9 @@ import {
 } from "./models.js";
 
 function checkStrictSchema(schema: Record<string, unknown>, depth = 0): void {
-  if (depth > 5) {
-    throw new Error("Strict JSON Schema nesting depth cannot exceed 5");
-  }
-  if (schema["type"] === "object") {
-    if (schema["additionalProperties"] !== false) {
-      throw new Error("Strict JSON Schema object must set additionalProperties=false");
-    }
-    const props = (schema["properties"] as Record<string, unknown> | undefined) ?? {};
-    const reqList = (schema["required"] as readonly string[] | undefined) ?? [];
-    const req = new Set(reqList);
-    const missing = Object.keys(props)
-      .filter((k) => !req.has(k))
-      .sort();
-    if (missing.length > 0) {
-      throw new Error(`Strict JSON Schema missing required keys: ${JSON.stringify(missing)}`);
-    }
-    for (const child of Object.values(props)) {
-      if (child !== null && typeof child === "object" && !Array.isArray(child)) {
-        checkStrictSchema(child as Record<string, unknown>, depth + 1);
-      }
-    }
+  const errs = coreLintStrictSchema(schema, depth);
+  if (errs.length > 0) {
+    throw new Error(errs.join("; "));
   }
 }
 
@@ -44,6 +28,13 @@ export interface ToolSpecInput {
   permission_tier?: PermissionTier;
   bypass_immune?: boolean;
   mutates_workspace?: boolean;
+  defer_loading?: boolean;
+  is_egress?: boolean;
+  requires_idempotency_key?: boolean;
+  supports_dry_run?: boolean;
+  allow_in_ptc?: boolean | null;
+  parallel_safe?: boolean | null;
+  tags?: readonly string[];
   timeout_seconds?: number;
 }
 
@@ -55,6 +46,13 @@ export class ToolSpec {
   public readonly permission_tier: PermissionTier;
   public readonly bypass_immune: boolean;
   public readonly mutates_workspace: boolean;
+  public readonly defer_loading: boolean;
+  public readonly is_egress: boolean;
+  public readonly requires_idempotency_key: boolean;
+  public readonly supports_dry_run: boolean;
+  public readonly allow_in_ptc: boolean | null;
+  public readonly parallel_safe: boolean | null;
+  public readonly tags: readonly string[];
   public readonly timeout_seconds: number;
 
   public constructor(input: ToolSpecInput) {
@@ -65,8 +63,8 @@ export class ToolSpec {
       throw new Error("ToolSpec description must be non-empty");
     }
     const timeout = input.timeout_seconds ?? 30.0;
-    if (timeout <= 0) {
-      throw new Error("ToolSpec timeout_seconds must be > 0");
+    if (!Number.isFinite(timeout) || timeout <= 0) {
+      throw new Error("ToolSpec timeout_seconds must be a finite number > 0");
     }
     this.name = input.name;
     this.description = input.description;
@@ -80,6 +78,13 @@ export class ToolSpec {
     this.permission_tier = input.permission_tier ?? PermissionTier.L0_READ;
     this.bypass_immune = input.bypass_immune ?? false;
     this.mutates_workspace = input.mutates_workspace ?? false;
+    this.defer_loading = input.defer_loading ?? false;
+    this.is_egress = input.is_egress ?? false;
+    this.requires_idempotency_key = input.requires_idempotency_key ?? false;
+    this.supports_dry_run = input.supports_dry_run ?? false;
+    this.allow_in_ptc = input.allow_in_ptc ?? null;
+    this.parallel_safe = input.parallel_safe ?? null;
+    this.tags = input.tags ? [...input.tags] : [];
     this.timeout_seconds = timeout;
 
     if (this.strict) {
@@ -143,6 +148,7 @@ export interface ToolProtocol {
     arguments: Record<string, unknown>;
     principal: Principal;
     idempotencyKey?: string | null;
+    signal?: AbortSignal;
   }): Promise<ToolResultEnvelope>;
 }
 

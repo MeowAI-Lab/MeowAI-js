@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-  createApp,
-  issueOntologyJwt,
   OntologyContext,
   OntologyEngine,
 } from "../src/index.js";
+import {
+  createApp,
+  issueOntologyJwt,
+} from "../src/server-entry.js";
 
 function seedEngine(engine: OntologyEngine): void {
   const admin = new OntologyContext({
@@ -17,7 +19,7 @@ function seedEngine(engine: OntologyEngine): void {
     userId: "admin_1",
     aclRoles: ["admin", "ops", "public"],
   });
-  engine.registerObjectType({
+  engine.registerObjectType(admin, {
     type_name: "Controller",
     description: "核心工业控制器",
     primary_key: "controller_id",
@@ -25,13 +27,13 @@ function seedEngine(engine: OntologyEngine): void {
     mapped_sql_table: "controllers",
     mapped_columns: { status: "status", voltage_v: "voltage_v" },
   });
-  engine.registerObjectType({
+  engine.registerObjectType(admin, {
     type_name: "ProductionLine",
     description: "产线实体",
     primary_key: "line_id",
     mapped_sql_table: "production_lines",
   });
-  engine.registerLinkType({
+  engine.registerLinkType(admin, {
     link_name: "CONTROLS",
     source_type: "Controller",
     target_type: "ProductionLine",
@@ -57,8 +59,8 @@ function seedEngine(engine: OntologyEngine): void {
   engine.upsertObject(admin, {
     object_id: "SECRET-01",
     tenant_id: "tenant_default",
-    type_name: "Controller",
-    display_name: "机密军工控制器",
+    type_name: "ProductionLine",
+    display_name: "机密受控产线",
     properties: { status: "ok", voltage_v: 24.0 },
     acl_roles: ["security_only"],
   });
@@ -107,7 +109,7 @@ function seedEngine(engine: OntologyEngine): void {
 }
 
 describe("MeowOntology Standalone Engine & REST API", () => {
-  it("enforces ACL pre-filtering, traversal, causal rules, action gate, SQLite WAL persistence & SQL schema hints", () => {
+  it("enforces ACL pre-filtering, traversal, causal rules, action gate, SQLite WAL persistence & tenant-scoped SQL schema hints", () => {
     const dir = mkdtempSync(join(tmpdir(), "meowonto-"));
     const dbPath = join(dir, "onto.db");
     try {
@@ -136,9 +138,12 @@ describe("MeowOntology Standalone Engine & REST API", () => {
       expect(visitedIds).toEqual(new Set(["CTL-02", "LINE-A"]));
       expect(visitedIds.has("SECRET-01")).toBe(false);
 
-      // Cross-tenant isolation
+      // Cross-tenant isolation (objects, search, AND SQL schema hints)
       expect(engine.getObject(otherTenant, "CTL-02")).toBeNull();
       expect(engine.search(otherTenant, "CTL-02")).toEqual([]);
+      const otherHints = engine.exportSqlSchemaHints(otherTenant);
+      expect(otherHints.tables).toEqual([]);
+      expect(otherHints.er_links).toEqual([]);
 
       // Deterministic causal rule evaluation
       const evals = engine.evaluateRules(opsCtx, "CTL-02");
@@ -176,20 +181,22 @@ describe("MeowOntology Standalone Engine & REST API", () => {
       expect(hits[0]?.object_id).toBe("CTL-02");
       expect(hits[0]?.triggered_rules).toHaveLength(1);
 
-      const hints = engine.exportSqlSchemaHints();
+      const hints = engine.exportSqlSchemaHints(opsCtx);
       expect(hints.tables.map((t) => t.table_name)).toContain("controllers");
       expect(hints.er_links.map((e) => e.link_name)).toContain("CONTROLS");
 
-      engine.close();
+      engine[Symbol.dispose]();
       const reloaded = new OntologyEngine(dbPath);
       expect(reloaded.getObject(opsCtx, "CTL-02")?.display_name).toBe("二号总线控制器");
+      expect(reloaded.exportSqlSchemaHints(opsCtx).tables.map((t) => t.table_name)).toContain("controllers");
+      expect(reloaded.exportSqlSchemaHints(otherTenant).tables).toEqual([]);
       reloaded.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("exposes authenticated REST endpoints via Fastify app.inject()", async () => {
+  it("exposes authenticated REST endpoints & ops governance via Fastify app.inject()", async () => {
     const engine = new OntologyEngine();
     seedEngine(engine);
     const secret = "test_onto_secret_32_bytes_minimum!";
@@ -204,6 +211,14 @@ describe("MeowOntology Standalone Engine & REST API", () => {
     const h = await app.inject({ method: "GET", url: "/healthz" });
     expect(h.statusCode).toBe(200);
     expect(h.json()["service"]).toBe("MeowOntology");
+
+    const r = await app.inject({ method: "GET", url: "/readyz" });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()["ready"]).toBe(true);
+
+    const wk = await app.inject({ method: "GET", url: "/.well-known/oauth-protected-resource" });
+    expect(wk.statusCode).toBe(200);
+    expect(wk.json()["resource"]).toBe("https://meowontology.local/api");
 
     const s = await app.inject({
       method: "POST",

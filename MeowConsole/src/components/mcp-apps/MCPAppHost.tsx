@@ -14,6 +14,7 @@
 
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Layers, ShieldAlert, ShieldCheck } from "lucide-react";
+import { isSafeUrl } from "@/shared/security-guards";
 
 interface MCPAppHostProps {
   readonly resourceUri: string;
@@ -26,6 +27,11 @@ interface MCPAppHostProps {
   readonly csrfToken: string;
   readonly sandboxOriginOverride?: string;
   readonly onApprovalTicketCreated?: () => void;
+  readonly onModelContextUpdate?: (update: {
+    readonly resourceUri: string;
+    readonly summary: string;
+    readonly contextPatch: Record<string, unknown>;
+  }) => void;
 }
 
 const DEFAULT_SANDBOX_ORIGIN =
@@ -85,6 +91,7 @@ export function MCPAppHost({
   csrfToken,
   sandboxOriginOverride,
   onApprovalTicketCreated,
+  onModelContextUpdate,
 }: MCPAppHostProps) {
   const configuredOrigin = sandboxOriginOverride ?? DEFAULT_SANDBOX_ORIGIN;
   const hostOrigin = useSyncExternalStore(
@@ -95,6 +102,7 @@ export function MCPAppHost({
   const originCheck = resolveDistinctSandboxOrigin(configuredOrigin, hostOrigin);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const themeRef = useRef(theme);
+  const mountNonceRef = useRef<string>("");
   const [height, setHeight] = useState(280);
   const [rawProxyStatus, setProxyStatus] = useState<
     "loading" | "mounted" | "rug_pull_blocked" | "proxy_offline"
@@ -116,7 +124,7 @@ export function MCPAppHost({
     themeRef.current = theme;
   }, [theme]);
 
-  // Fetch verified app HTML from BFF
+  // Fetch verified app HTML from BFF (with Host-side early SHA-256 pre-check when fingerprint is provided)
   useEffect(() => {
     if (!originCheck.checked || !originCheck.ok) return;
     let active = true;
@@ -127,8 +135,21 @@ export function MCPAppHost({
         }
         return r.json();
       })
-      .then((d: { html?: string }) => {
-        if (active && d.html) setCachedHtml(d.html);
+      .then((d: { html?: string; sha256Fingerprint?: string }) => {
+        if (!active) return;
+        if (
+          typeof d.sha256Fingerprint === "string" &&
+          d.sha256Fingerprint.trim() &&
+          expectedSha256.trim() &&
+          d.sha256Fingerprint.toLowerCase() !== expectedSha256.toLowerCase()
+        ) {
+          setProxyStatus("rug_pull_blocked");
+          setBridgeLog(
+            `宿主前置验签拦截：BFF 返回指纹 (${d.sha256Fingerprint.slice(0, 12)}…) 与预期 (${expectedSha256.slice(0, 12)}…) 不一致！`,
+          );
+          return;
+        }
+        if (d.html) setCachedHtml(d.html);
       })
       .catch(() => {
         if (active) setBridgeLog("拉取 MCP App HTML 失败。");
@@ -136,7 +157,7 @@ export function MCPAppHost({
     return () => {
       active = false;
     };
-  }, [originCheck.checked, originCheck.ok, resourceUri]);
+  }, [expectedSha256, originCheck.checked, originCheck.ok, resourceUri]);
 
   const sandboxOrigin = originCheck.origin;
 
@@ -180,6 +201,54 @@ export function MCPAppHost({
         return;
       }
 
+      if (msg.method === "ui/update-model-context" && msg.params) {
+        const incomingNonce =
+          typeof msg.params.mountNonce === "string" ? msg.params.mountNonce : undefined;
+        if (incomingNonce && mountNonceRef.current && incomingNonce !== mountNonceRef.current) {
+          return;
+        }
+        const summary =
+          typeof msg.params.summary === "string" ? msg.params.summary.slice(0, 4000) : "";
+        const contextPatch =
+          msg.params.contextPatch &&
+          typeof msg.params.contextPatch === "object" &&
+          !Array.isArray(msg.params.contextPatch)
+            ? (msg.params.contextPatch as Record<string, unknown>)
+            : {};
+        onModelContextUpdate?.({ resourceUri, summary, contextPatch });
+        iframeRef.current.contentWindow?.postMessage(
+          { jsonrpc: "2.0", id: msg.id, result: { ok: true, synced: true } },
+          sandboxOrigin,
+        );
+        setBridgeLog(`已将沙箱画布/组件上下文回写至对话上下文：${summary || Object.keys(contextPatch).join(", ")}`);
+        return;
+      }
+
+      if (msg.method === "ui/open-link" && msg.params && typeof msg.params.url === "string") {
+        const targetUrl = msg.params.url.trim();
+        if (!isSafeUrl(targetUrl)) {
+          iframeRef.current.contentWindow?.postMessage(
+            {
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32602, message: "Blocked unsafe URL protocol in ui/open-link." },
+            },
+            sandboxOrigin,
+          );
+          setBridgeLog(`安全拦截：MCP App 尝试打开非法协议链接 (${targetUrl.slice(0, 32)})`);
+          return;
+        }
+        if (typeof window !== "undefined" && typeof window.open === "function") {
+          window.open(targetUrl, "_blank", "noopener,noreferrer");
+        }
+        iframeRef.current.contentWindow?.postMessage(
+          { jsonrpc: "2.0", id: msg.id, result: { ok: true, opened: targetUrl } },
+          sandboxOrigin,
+        );
+        setBridgeLog(`已审核并安全打开链接：${targetUrl}`);
+        return;
+      }
+
       if (msg.method === "mcp/callTool" && msg.params) {
         const toolName = String(msg.params.toolName ?? "");
         const args = (msg.params.arguments as Record<string, unknown> | undefined) ?? {};
@@ -196,7 +265,7 @@ export function MCPAppHost({
           return;
         }
 
-        // Route reverse L2 tool call through Host BFF -> creates HMAC-signed HITL approval ticket!
+        // Route reverse tool call through Host BFF -> L0 read-only executes immediately; L2 writes mint HMAC HITL ticket!
         try {
           const res = await fetch("/api/mcp-apps", {
             method: "POST",
@@ -214,7 +283,9 @@ export function MCPAppHost({
           });
           const data = (await res.json()) as {
             ok?: boolean;
+            requiresApproval?: boolean;
             ticket?: { ticketId: string };
+            result?: Record<string, unknown>;
             message?: string;
             error?: string;
           };
@@ -225,21 +296,28 @@ export function MCPAppHost({
               id: msg.id,
               result:
                 res.ok && data.ok
-                  ? {
-                      status: "approval_ticket_created",
-                      ticketId: data.ticket?.ticketId,
-                      note: "已转为宿主加密 HITL 审批单，请前往审批卡或收件箱签批！",
-                    }
+                  ? data.requiresApproval === false
+                    ? {
+                        status: "read_only_executed",
+                        result: data.result ?? {},
+                      }
+                    : {
+                        status: "approval_ticket_created",
+                        ticketId: data.ticket?.ticketId,
+                        note: "已转为宿主加密 HITL 审批单，请前往审批卡或收件箱签批！",
+                      }
                   : { status: "denied", message: data.message ?? data.error ?? `HTTP ${res.status}` },
             },
             sandboxOrigin,
           );
           setBridgeLog(
             res.ok && data.ok
-              ? `反向工具 ${toolName} 已安全转入宿主加密审批单 ${data.ticket?.ticketId}（零静默执行）！`
+              ? data.requiresApproval === false
+                ? `L0 只读工具 ${toolName} 已安全执行并回传沙箱结果。`
+                : `反向工具 ${toolName} 已安全转入宿主加密审批单 ${data.ticket?.ticketId}（零静默执行）！`
               : `反向工具调用被拒绝：${data.message ?? data.error ?? `HTTP ${res.status}`}`,
           );
-          if (res.ok && data.ok) {
+          if (res.ok && data.ok && data.requiresApproval !== false) {
             onApprovalTicketCreated?.();
           }
         } catch (err) {
@@ -264,6 +342,7 @@ export function MCPAppHost({
     csrfToken,
     expectedSha256,
     onApprovalTicketCreated,
+    onModelContextUpdate,
     originCheck.checked,
     originCheck.ok,
     resourceUri,
@@ -275,6 +354,11 @@ export function MCPAppHost({
   // Mount HTML ONCE when proxyReady & cachedHtml are available (decoupled from theme toggles!)
   useEffect(() => {
     if (!originCheck.ok || !proxyReady || !cachedHtml || !iframeRef.current?.contentWindow) return;
+    const nonce =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `mn_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    mountNonceRef.current = nonce;
     iframeRef.current.contentWindow.postMessage(
       {
         jsonrpc: "2.0",
@@ -283,6 +367,7 @@ export function MCPAppHost({
           html: cachedHtml,
           expectedSha256,
           theme: themeRef.current,
+          mountNonce: nonce,
         },
       },
       sandboxOrigin,

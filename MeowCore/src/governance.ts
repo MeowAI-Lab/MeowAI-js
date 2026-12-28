@@ -602,3 +602,273 @@ export class CrashSafeToolEffectLedger {
     return out;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 5: On-Behalf-Of (OBO) Intersection, Principal Anti-Spoofing,
+// Pre-Action Risk Tiering (Never Default LOW) & Blind Approval Classifier
+// ---------------------------------------------------------------------------
+
+export class PrincipalSpoofingError extends Error {
+  public readonly error_code = "PRINCIPAL_SPOOFING_DENIED";
+  public readonly field_name: string;
+
+  public constructor(fieldName: string, expected: string, got: string) {
+    super(
+      `PRINCIPAL_SPOOFING_DENIED: tool argument '${fieldName}'=${JSON.stringify(got)} conflicts with authenticated principal value ${JSON.stringify(expected)}.`,
+    );
+    this.name = "PrincipalSpoofingError";
+    this.field_name = fieldName;
+  }
+}
+
+export function intersectOnBehalfOfScopes(
+  userScopes: readonly string[],
+  agentScopes?: readonly string[] | null,
+): readonly string[] {
+  const cleanUser: string[] = [];
+  for (const s of userScopes) {
+    const trimmed = s.trim();
+    if (trimmed && !cleanUser.includes(trimmed)) {
+      cleanUser.push(trimmed);
+    }
+  }
+  if (agentScopes == null) {
+    return Object.freeze(cleanUser);
+  }
+  const agentSet = new Set(agentScopes.map((s) => s.trim()).filter(Boolean));
+  return Object.freeze(cleanUser.filter((s) => agentSet.has(s)));
+}
+
+const DEFAULT_TENANT_IDENTITY_KEYS = new Set([
+  "tenant_id",
+  "org_id",
+  "tenantid",
+  "orgid",
+]);
+const DEFAULT_USER_IDENTITY_KEYS = new Set([
+  "user_id",
+  "principal_id",
+  "actor_id",
+  "userid",
+  "principalid",
+  "actorid",
+]);
+
+function normalizeIdentityKey(k: string): string {
+  return k.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+export function assertNoPrincipalSpoofing(
+  args: Record<string, unknown>,
+  options: {
+    authenticatedTenantId: string;
+    authenticatedUserId: string;
+    tenantKeys?: ReadonlySet<string>;
+    userKeys?: ReadonlySet<string>;
+  },
+): void {
+  const tenantKeys = options.tenantKeys
+    ? new Set([...options.tenantKeys].map(normalizeIdentityKey))
+    : DEFAULT_TENANT_IDENTITY_KEYS;
+  const userKeys = options.userKeys
+    ? new Set([...options.userKeys].map(normalizeIdentityKey))
+    : DEFAULT_USER_IDENTITY_KEYS;
+
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node !== null && typeof node === "object") {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        const keyLow = normalizeIdentityKey(k);
+        const keyCompact = keyLow.replace(/_/g, "");
+        const isTenantKey = tenantKeys.has(keyLow) || tenantKeys.has(keyCompact);
+        const isUserKey = userKeys.has(keyLow) || userKeys.has(keyCompact);
+        if (isTenantKey || isUserKey) {
+          if (v === undefined || v === null) continue;
+          const expected = isTenantKey ? options.authenticatedTenantId : options.authenticatedUserId;
+          if (typeof v !== "string") {
+            throw new PrincipalSpoofingError(keyLow, expected, String(v));
+          }
+          const val = v.trim();
+          if (!val || val !== expected) {
+            throw new PrincipalSpoofingError(keyLow, expected, val);
+          }
+        } else {
+          walk(v);
+        }
+      }
+    }
+  };
+
+  walk(args);
+}
+
+export enum ActionRiskLevel {
+  LOW = "low",
+  MEDIUM = "medium",
+  HIGH = "high",
+  CRITICAL = "critical",
+}
+
+const KNOWN_LOW_RISK_READ_TOOLS = new Set([
+  "read_file",
+  "ls_dir",
+  "ls",
+  "glob_files",
+  "glob",
+  "grep_search",
+  "grep",
+  "tool_search",
+  "read_spilled_output",
+  "todo_write",
+]);
+
+export function classifyActionRisk(options: {
+  toolName: string;
+  permissionTier?: string | null;
+  mutatesWorkspace?: boolean;
+  isEgress?: boolean;
+  explicitRisk?: ActionRiskLevel | null;
+}): ActionRiskLevel {
+  if (options.explicitRisk != null) {
+    return options.explicitRisk;
+  }
+  const tierNorm = (options.permissionTier ?? "").trim().toUpperCase();
+  if (tierNorm === "L3_FORBIDDEN" || tierNorm === "L3_MUTATE") {
+    return ActionRiskLevel.CRITICAL;
+  }
+  if (tierNorm === "L2_HIGH_RISK_WRITE" || tierNorm === "L2_DRAFT" || options.isEgress) {
+    return ActionRiskLevel.HIGH;
+  }
+  if (tierNorm === "L1_REVERSIBLE_WRITE" || options.mutatesWorkspace) {
+    return ActionRiskLevel.MEDIUM;
+  }
+  if (
+    (tierNorm === "L0_READ" || tierNorm === "L1_READ") &&
+    KNOWN_LOW_RISK_READ_TOOLS.has(options.toolName.trim().toLowerCase())
+  ) {
+    return ActionRiskLevel.LOW;
+  }
+  return ActionRiskLevel.MEDIUM;
+}
+
+export interface BlindApprovalRequest {
+  readonly user_intent: string;
+  readonly tool_name: string;
+  readonly arg_keys: readonly string[];
+  readonly arg_summary: string;
+  readonly risk_level: ActionRiskLevel;
+}
+
+export function createBlindApprovalRequest(options: {
+  userIntent: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  riskLevel: ActionRiskLevel;
+  maxSummaryChars?: number;
+}): BlindApprovalRequest {
+  const maxSummary = options.maxSummaryChars ?? 240;
+  const keys = Object.keys(options.arguments).sort();
+  const parts = keys.map((k) => `${k}=${String(options.arguments[k]).slice(0, 60)}`);
+  return Object.freeze({
+    user_intent: options.userIntent.trim().slice(0, 300),
+    tool_name: options.toolName.trim(),
+    arg_keys: Object.freeze(keys),
+    arg_summary: parts.join(", ").slice(0, maxSummary),
+    risk_level: options.riskLevel,
+  });
+}
+
+export interface BlindApprovalDecision {
+  readonly approved: boolean;
+  readonly reason: string;
+  readonly risk_level: ActionRiskLevel;
+  readonly tripped_to_default: boolean;
+}
+
+export type BlindClassifierFn = (request: BlindApprovalRequest) => readonly [boolean, string];
+
+export class BlindToolApprovalClassifier {
+  private readonly evaluator: BlindClassifierFn | null;
+  public readonly consecutive_block_limit: number;
+  public readonly total_block_limit: number;
+  public consecutive_blocks = 0;
+  public total_blocks = 0;
+  public tripped_to_default = false;
+
+  public constructor(
+    options: {
+      evaluator?: BlindClassifierFn | null;
+      consecutiveBlockLimit?: number;
+      totalBlockLimit?: number;
+    } = {},
+  ) {
+    this.evaluator = options.evaluator ?? null;
+    this.consecutive_block_limit = Math.max(1, options.consecutiveBlockLimit ?? 3);
+    this.total_block_limit = Math.max(this.consecutive_block_limit, options.totalBlockLimit ?? 20);
+  }
+
+  public resetCircuit(): void {
+    this.consecutive_blocks = 0;
+    this.total_blocks = 0;
+    this.tripped_to_default = false;
+  }
+
+  public evaluate(request: BlindApprovalRequest): BlindApprovalDecision {
+    if (this.tripped_to_default) {
+      return Object.freeze({
+        approved: false,
+        reason: "AUTO_MODE_CIRCUIT_TRIPPED: reverted to DEFAULT manual approval.",
+        risk_level: request.risk_level,
+        tripped_to_default: true,
+      });
+    }
+
+    let ok = false;
+    let reason = "";
+    if (request.risk_level === ActionRiskLevel.CRITICAL) {
+      ok = false;
+      reason = "CRITICAL_RISK_FORBIDDEN_IN_AUTO_MODE";
+    } else if (this.evaluator !== null) {
+      try {
+        [ok, reason] = this.evaluator(request);
+      } catch (err) {
+        ok = false;
+        reason = `BLIND_CLASSIFIER_FAIL_CLOSED:${err instanceof Error ? err.name : "Error"}`;
+      }
+    } else if (request.risk_level === ActionRiskLevel.LOW) {
+      ok = true;
+      reason = "LOW_RISK_AUTO_APPROVED";
+    } else {
+      ok = false;
+      reason = `AUTO_CLASSIFIER_BLOCKED_${request.risk_level.toUpperCase()}_RISK`;
+    }
+
+    if (ok) {
+      this.consecutive_blocks = 0;
+      return Object.freeze({
+        approved: true,
+        reason,
+        risk_level: request.risk_level,
+        tripped_to_default: false,
+      });
+    }
+
+    this.consecutive_blocks += 1;
+    this.total_blocks += 1;
+    if (
+      this.consecutive_blocks >= this.consecutive_block_limit ||
+      this.total_blocks >= this.total_block_limit
+    ) {
+      this.tripped_to_default = true;
+    }
+    return Object.freeze({
+      approved: false,
+      reason,
+      risk_level: request.risk_level,
+      tripped_to_default: this.tripped_to_default,
+    });
+  }
+}

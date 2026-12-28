@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { CommonToolName, type HarnessEventFrame, HarnessKind } from "../models.js";
 import {
   BaseHarnessV1Adapter,
+  createHarnessBoundarySpec,
   HarnessCapabilityError,
   HarnessSessionHandle,
   type HarnessStartOptions,
@@ -21,6 +22,13 @@ export class CodexAdapter extends BaseHarnessV1Adapter {
   public override supports_builtin_approvals = false;
   public override supports_manual_compaction = false;
   public override supports_lossless_suspend = true;
+  public override readonly boundary_spec = createHarnessBoundarySpec({
+    execution_topology: "sandbox_as_tool",
+    is_thread_safe: true,
+    supports_byom: true,
+    supports_hot_switch: true,
+    supports_interrupt_hitl: false,
+  });
   public readonly builtin_tool_map: Partial<Record<CommonToolName, string>> = {
     [CommonToolName.BASH]: "shell",
     [CommonToolName.WEB_SEARCH]: "web_search",

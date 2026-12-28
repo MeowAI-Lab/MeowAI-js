@@ -491,6 +491,15 @@ export class ActiveRunRegistry {
     }
   }
 
+  public abortAll(): void {
+    for (const [runId, ctrl] of this.abortControllers.entries()) {
+      this.cancelled.add(runId);
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+      }
+    }
+  }
+
   public isAborted(runId: string): boolean {
     const ctrl = this.abortControllers.get(runId);
     return this.cancelled.has(runId) || Boolean(ctrl?.signal.aborted);
@@ -634,6 +643,8 @@ export class ServiceContainer {
   public ready = true;
   public corpus_version = "v1";
   private started = false;
+  private startupPromise: Promise<void> | null = null;
+  private shutdownPromise: Promise<void> | null = null;
 
   public async verifyVectorProvenance(): Promise<number | null> {
     const storeLike = this.doc_store as unknown as {
@@ -665,10 +676,18 @@ export class ServiceContainer {
     if (this.started) {
       return;
     }
-    const { validateEmbeddingProvider } = await import("../ingestion/embedding-guard.js");
-    await validateEmbeddingProvider(this.embedding);
-    await this.verifyVectorProvenance();
-    this.started = true;
+    if (!this.startupPromise) {
+      this.startupPromise = (async () => {
+        const { validateEmbeddingProvider } = await import("../ingestion/embedding-guard.js");
+        await validateEmbeddingProvider(this.embedding);
+        await this.verifyVectorProvenance();
+        this.started = true;
+      })().catch((err) => {
+        this.startupPromise = null;
+        throw err;
+      });
+    }
+    await this.startupPromise;
   }
 
   public constructor(options: ServiceContainerOptions) {
@@ -828,6 +847,7 @@ export class ServiceContainer {
           ? options.wikiJwtSecret
           : options.wikiBaseUrl
             ? process.env["MEOWWIKI_JWT_SECRET"]?.trim() ||
+              process.env["MEOW_HMAC_SECRET"]?.trim() ||
               (!options.wikiServiceToken
                 ? resolveJwtSecret({
                     envVarName: "MEOWWIKI_JWT_SECRET",
@@ -854,7 +874,10 @@ export class ServiceContainer {
     const ontoClient = ontoUrl
       ? new RemoteOntologyClient({
           ontologyBaseUrl: ontoUrl,
-          ontologyJwtSecret: process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() || null,
+          ontologyJwtSecret:
+            process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() ||
+            process.env["MEOW_HMAC_SECRET"]?.trim() ||
+            null,
         })
       : null;
 
@@ -983,7 +1006,10 @@ export class ServiceContainer {
         const ontoClient = cfg.meowontology_url
           ? new RemoteOntologyClient({
               ontologyBaseUrl: cfg.meowontology_url,
-              ontologyJwtSecret: process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() || null,
+              ontologyJwtSecret:
+                process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() ||
+                process.env["MEOW_HMAC_SECRET"]?.trim() ||
+                null,
             })
           : null;
 
@@ -1061,12 +1087,141 @@ export class ServiceContainer {
       }
     }
 
-    return ServiceContainer.createLocalOffline({
-      storageMode: cfg.sqlite_path ? "sqlite" : "memory",
-      sqlitePath: cfg.sqlite_path || ":memory:",
-      auxRetriever: effectiveAux,
-      wikiBaseUrl: cfg.meowwiki_url,
-      ontologyBaseUrl: cfg.meowontology_url,
+    // SQLite / Memory mode: preserve ALL RAGSettings security & pipeline configuration
+    const effectiveSqlite = cfg.sqlite_path ? cfg.sqlite_path : ":memory:";
+    const isSqlite = Boolean(cfg.sqlite_path);
+
+    let docStore: DocumentStore;
+    let vectorIndex: VectorIndex;
+    let eventStore: EventStore;
+    let sessionStore: SessionStore;
+    let memoryDbPath = ":memory:";
+
+    if (isSqlite) {
+      const sq = new SQLiteKnowledgeStore(effectiveSqlite);
+      docStore = sq;
+      vectorIndex = sq;
+      eventStore = cfg.redis_url ? await RedisEventStore.fromUrl(cfg.redis_url) : sq;
+      sessionStore = new SessionStore({ sqlitePath: effectiveSqlite });
+      memoryDbPath = effectiveSqlite;
+    } else {
+      const mem = new InMemoryKnowledgeStore();
+      docStore = mem;
+      vectorIndex = mem;
+      eventStore = cfg.redis_url
+        ? await RedisEventStore.fromUrl(cfg.redis_url)
+        : new InMemoryEventStore();
+      sessionStore = new SessionStore();
+    }
+
+    let model: ModelProvider;
+    let embedding: EmbeddingProvider;
+    let reranker: RerankerProvider;
+    if (resolveLlmProviderMode() === "openai_compat") {
+      const llmCfg = OpenAICompatibleConfig.fromEnv();
+      model = new OpenAICompatibleRAGModel(llmCfg);
+      embedding = new OpenAICompatibleRAGEmbedding(llmCfg, {
+        queryInstruction: cfg.embedding_query_instruction,
+        documentInstruction: cfg.embedding_document_instruction,
+        taskTypeMode: cfg.embedding_task_type_mode,
+      });
+      reranker = llmCfg.rerankBaseUrl ? new HttpRAGReranker(llmCfg) : new MockRerankerProvider();
+    } else {
+      model = new MockLLMProvider();
+      embedding = new MockEmbeddingProvider();
+      reranker = new MockRerankerProvider();
+    }
+
+    const control = new RuntimeControlPlane();
+    const sqlTrack = new SafeReadOnlySQLTrack({ seedRows: [] });
+    let aux: GraphOrTreeRetrieverProtocol | null = null;
+    if (effectiveAux === "graph_rag") {
+      aux = new LightweightGraphRAGRetriever();
+    } else if (effectiveAux === "page_index") {
+      aux = new PageIndexTreeRetriever();
+    } else if (effectiveAux === "wiki_hot_brain" && cfg.meowwiki_url) {
+      aux = new RemoteWikiHotBrainClient({
+        wikiBaseUrl: cfg.meowwiki_url,
+        wikiJwtSecret: resolveJwtSecret({
+          envVarName: "MEOWWIKI_JWT_SECRET",
+          devFallback: "meowwiki-dev-only-hmac-secret-change-in-production-32b",
+          environment: cfg.environment,
+        }),
+      });
+    }
+
+    const ontoClient = cfg.meowontology_url
+      ? new RemoteOntologyClient({
+          ontologyBaseUrl: cfg.meowontology_url,
+          ontologyJwtSecret:
+            process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() ||
+            process.env["MEOW_HMAC_SECRET"]?.trim() ||
+            null,
+        })
+      : null;
+
+    const plugins = createOptionalPluginRegistry({
+      wiki_compiler: null,
+      graph_or_tree_retriever: aux,
+      ontology_client: ontoClient,
+      heavy_document_parser: buildDocumentParserFromEnv(),
+      sql_track: sqlTrack,
+    });
+
+    const durableSqlitePath =
+      cfg.sqlite_path && cfg.sqlite_path !== ":memory:" ? cfg.sqlite_path : null;
+    const spillDir =
+      cfg.spill_dir ||
+      process.env["MEOWRAG_SPILL_DIR"]?.trim() ||
+      (durableSqlitePath ? path.join(path.dirname(durableSqlitePath), ".meowrag_spills") : null);
+    const spillStore: BlobSpillStore = spillDir
+      ? new LocalFileBlobSpillStore(spillDir)
+      : new InMemoryBlobSpillStore();
+
+    const planner = new QueryPlanner({
+      rewriter: new QueryRewriter(),
+      selfQueryExtractor: cfg.enable_self_query ? new SelfQueryExtractor() : null,
+      enableSelfQuery: cfg.enable_self_query,
+    });
+    const rerankPipe = new SixStepRerankPipeline(reranker, {
+      rerankCandidatePool: cfg.rerank_candidate_pool,
+      enablePreRerankDedup: cfg.enable_pre_rerank_dedup,
+      refinementMode: cfg.post_retrieval_refinement,
+      maxChunksPerDoc: cfg.max_chunks_per_doc,
+      enableContextualCompression: cfg.enable_contextual_compression,
+      compressionTriggerTokens: cfg.compression_trigger_tokens,
+    });
+
+    return new ServiceContainer({
+      docStore,
+      vectorIndex,
+      spillStore,
+      eventStore,
+      llm: model,
+      embedding,
+      reranker,
+      memoryStore: new PersistentMemoryStore(memoryDbPath),
+      sessionStore,
+      controlPlane: control,
+      approvalManager: new ApprovalManager({
+        registry: new RAGPinnedKeyRegistry(),
+        controlPlane: control,
+      }),
+      sqlTrack,
+      plugins,
+      queryPlanner: planner,
+      rerankPipeline: rerankPipe,
+      faqCacheThreshold: cfg.faq_cache_threshold,
+      faqCacheTtlSeconds: cfg.faq_cache_ttl_seconds,
+      enablePreLlmRefusalGate: cfg.enable_pre_llm_refusal_gate,
+      enableTcRagStack: cfg.enable_tc_rag_stack,
+      enableNliGate: cfg.enable_nli_faithfulness_gate,
+      synthesisMode: cfg.synthesis_mode,
+      strictXmlFenceAllTools: cfg.strict_xml_fence_all_tools,
+      allowedEgressDomains: cfg.allowed_egress_domains
+        .split(",")
+        .map((d) => d.trim())
+        .filter(Boolean),
     });
   }
 
@@ -1318,30 +1473,52 @@ export class ServiceContainer {
   }
 
   public async shutdown(): Promise<void> {
-    this.ready = false;
-    this.sessions.close();
-    this.flywheel.close();
-    this.memory_store.close();
-    this.sql_track.close();
-    if (this.doc_store instanceof SQLiteKnowledgeStore) {
-      this.doc_store.close();
-    } else if ("close" in this.doc_store && typeof this.doc_store.close === "function") {
-      await (this.doc_store.close as () => Promise<void> | void)();
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
     }
-    if (
-      this.event_store !== (this.doc_store as unknown) &&
-      "close" in this.event_store &&
-      typeof this.event_store.close === "function"
-    ) {
-      await (this.event_store.close as () => Promise<void> | void)();
-    }
-    for (const adapter of [this.llm, this.embedding, this.reranker]) {
-      if ("close" in adapter && typeof adapter.close === "function") {
-        await (adapter.close as () => Promise<void> | void)();
-      } else if ("aclose" in adapter && typeof adapter.aclose === "function") {
-        await (adapter.aclose as () => Promise<void> | void)();
+    this.shutdownPromise = (async () => {
+      this.ready = false;
+      const safeRun = async (fn: () => unknown): Promise<void> => {
+        try {
+          await fn();
+        } catch {
+          // Isolate per-resource shutdown errors so all remaining resources still close cleanly
+        }
+      };
+
+      const closeable = async (obj: unknown): Promise<void> => {
+        if (!obj || typeof obj !== "object") return;
+        const rec = obj as { close?: () => unknown; aclose?: () => unknown };
+        if (typeof rec.close === "function") {
+          await safeRun(() => rec.close!());
+        } else if (typeof rec.aclose === "function") {
+          await safeRun(() => rec.aclose!());
+        }
+      };
+
+      await safeRun(() => this.active_runs.abortAll());
+      await safeRun(() => this.sessions.close());
+      await safeRun(() => this.flywheel.close());
+      await safeRun(() => this.memory_store.close());
+      await safeRun(() => this.sql_track.close());
+      if (this.doc_store instanceof SQLiteKnowledgeStore) {
+        await safeRun(() => (this.doc_store as SQLiteKnowledgeStore).close());
+      } else {
+        await closeable(this.doc_store);
       }
-    }
+      if (this.event_store !== (this.doc_store as unknown)) {
+        await closeable(this.event_store);
+      }
+      for (const adapter of [this.llm, this.embedding, this.reranker]) {
+        await closeable(adapter);
+      }
+      await closeable(this.plugins.ontology_client);
+      await closeable(this.plugins.graph_or_tree_retriever);
+      for (const fed of this.plugins.federated_retrievers) {
+        await closeable(fed);
+      }
+    })();
+    return this.shutdownPromise;
   }
 
   public async close(): Promise<void> {

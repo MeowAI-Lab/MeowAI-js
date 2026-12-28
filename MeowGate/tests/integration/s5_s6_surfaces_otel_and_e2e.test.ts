@@ -26,17 +26,16 @@ import {
   TailBasedSampler,
   ZeroLlmComplianceEngine,
   buildDefaultSidecar,
-  createApp,
   createBatchItemRequest,
   createNormalizedUsage,
   createPrincipal,
   createRawModelResponse,
   isStickyCanaryTenant,
-  issueGateBearerToken,
   parseW3cTraceparent,
   runReadonlyShadowTraffic,
   stripJpegExifAndComments,
 } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 describe("S5/S6 Surfaces, OTel, Shadow/Canary & System-1 E2E", () => {
   it("validates OTel single-side billing, tail sampling, shadow & sticky canary", async () => {

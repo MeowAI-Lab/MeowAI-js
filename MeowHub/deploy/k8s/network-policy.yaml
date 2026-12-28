@@ -1,0 +1,96 @@
+# Stage 2 & 4 Zero-Trust NetworkPolicy for Session Pods & Gateway
+# Locks DNS Port 53 strictly to controlled CoreDNS (with domain audit logging) and forces
+# all external HTTPS traffic through the TLS Egress Proxy (:8041) blocking IMDS/RFC1918.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meowhub-session-pod-zero-trust-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: meowhub-session-pod
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: meowhub-gateway
+      ports:
+        - protocol: TCP
+          port: 8040
+  egress:
+    # Port 53 strictly locked to controlled cluster CoreDNS (prevents raw DNS exfiltration)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # All external egress forced through MeowHub :8041 Zero-Credential TLS Egress Proxy
+    - to:
+        - podSelector:
+            matchLabels:
+              app: meowhub-egress-proxy
+      ports:
+        - protocol: TCP
+          port: 8041
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meowhub-gateway-zero-trust-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: meowhub-gateway
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8040
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: meowhub-infra
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app: meowhub-session-pod
+      ports:
+        - protocol: TCP
+          port: 8040
+    - to:
+        - podSelector:
+            matchLabels:
+              app: meowhub-egress-proxy
+      ports:
+        - protocol: TCP
+          port: 8041

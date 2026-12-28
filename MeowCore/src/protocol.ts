@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { Transform } from "node:stream";
 import { z } from "zod";
 
 import {
@@ -207,9 +208,19 @@ export const KillSwitchPayloadSchema = z.object({
   reason: z.string().optional().default(""),
   updated_by: z.string().optional().default("ops"),
   shed_lanes: z.array(z.string()).nullable().optional(),
+  shed_tools: z.array(z.string()).nullable().optional(),
 });
 
 export type KillSwitchPayload = z.output<typeof KillSwitchPayloadSchema>;
+
+export function escapeSseData(rawJson: string): string {
+  return rawJson
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029")
+    .replace(/\u0085/g, "\\u0085")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+}
 
 export function formatAguiSse(
   eventType: string,
@@ -232,7 +243,7 @@ export function formatAguiSse(
     lines.push(`id: ${options.seq}`);
   }
   lines.push(`event: ${eventType}`);
-  lines.push(`data: ${JSON.stringify(frame)}`);
+  lines.push(`data: ${escapeSseData(JSON.stringify(frame))}`);
   return `${lines.join("\n")}\n\n`;
 }
 
@@ -252,6 +263,17 @@ export function parseOrgAndTraceHeaders(
     request_id: lower["x-request-id"] || "",
   };
 }
+
+export const CANONICAL_SSE_EVENTS: readonly string[] = Object.freeze([
+  "plan_updated",
+  "tool_call",
+  "ui_card",
+  "approval_required",
+  "token_delta",
+  "async_task_card",
+  "completed",
+  "failed",
+]);
 
 export function sseResponseHeaders(): Record<string, string> {
   return {
@@ -274,7 +296,11 @@ export function registerStreamingBodyLimitHook(
   app: FastifyInstance,
   options: { maxBodyBytes?: number } = {},
 ): void {
-  const maxBodyBytes = Math.max(1024, Math.trunc(options.maxBodyBytes ?? 2 * 1024 * 1024));
+  const rawLimit = options.maxBodyBytes ?? 2 * 1024 * 1024;
+  const maxBodyBytes =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.max(1024, Math.trunc(rawLimit))
+      : 2 * 1024 * 1024;
   const payload = {
     code: "PAYLOAD_TOO_LARGE",
     message: `Request body exceeded limit (${maxBodyBytes} bytes)`,
@@ -283,8 +309,19 @@ export function registerStreamingBodyLimitHook(
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     const rawLen = request.headers["content-length"];
-    if (typeof rawLen === "string" && /^\d+$/.test(rawLen.trim())) {
-      if (Number.parseInt(rawLen.trim(), 10) > maxBodyBytes) {
+    if (rawLen !== undefined) {
+      const lenStr = Array.isArray(rawLen) ? rawLen[0] : rawLen;
+      const trimmed = typeof lenStr === "string" ? lenStr.trim() : "";
+      if (!/^\d+$/.test(trimmed)) {
+        reply.code(400).send({
+          code: "INVALID_CONTENT_LENGTH",
+          message: "Content-Length header must be a non-negative integer",
+          retryable: false,
+        });
+        return reply;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(parsed) || parsed > maxBodyBytes) {
         reply.code(413).send(payload);
         return reply;
       }
@@ -292,21 +329,27 @@ export function registerStreamingBodyLimitHook(
     return undefined;
   });
 
-  app.addHook("preParsing", async (request: FastifyRequest, reply: FastifyReply, stream) => {
+  app.addHook("preParsing", async (_request: FastifyRequest, _reply: FastifyReply, stream) => {
     let seen = 0;
-    stream.on("data", (chunk: Buffer | string) => {
-      seen += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
-      if (seen > maxBodyBytes) {
-        const err = Object.assign(new Error(payload.message), {
-          statusCode: 413,
-          code: "FST_ERR_CTP_BODY_TOO_LARGE",
-        });
-        stream.destroy(err);
-      }
+    const limiter = new Transform({
+      transform(chunk: Buffer | string, _encoding, callback) {
+        const size = Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+        seen += size;
+        if (seen > maxBodyBytes) {
+          const err = Object.assign(new Error(payload.message), {
+            statusCode: 413,
+            code: "FST_ERR_CTP_BODY_TOO_LARGE",
+          });
+          callback(err);
+          return;
+        }
+        callback(null, chunk);
+      },
     });
-    void request;
-    void reply;
-    return stream;
+    stream.on("error", (err) => {
+      limiter.destroy(err);
+    });
+    return stream.pipe(limiter);
   });
 }
 

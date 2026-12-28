@@ -6,9 +6,11 @@ import {
   buildWebRequestFromFastify,
   getMcpAuthPrincipal,
   installStandardHttpGovernance,
+  isDevEnvironment,
   registerMcpBearerAuthHook,
   registerStreamingBodyLimitHook,
   resolveAllowedHosts,
+  validateProductionSecret,
   verifySignedBearerToken,
   writeWebResponseToFastify,
 } from "@meowai/core";
@@ -145,7 +147,36 @@ export function createApp(
   // Streaming body cap defending against both Content-Length and chunked OOM DoS (HTTP 413).
   registerStreamingBodyLimitHook(app, { maxBodyBytes });
 
-  // Expose Mcp-Method / Mcp-Name echo headers for gateway observability/rate-limiting (2026-07-28 spec)
+  // Expose Mcp-Method / Mcp-Name echo headers + CORS headers (with traceparent & X-Audience)
+  const rawCorsOrigins =
+    process.env["MEOWGATE_CORS_ORIGINS"] ??
+    process.env["MEOW_CORS_ORIGINS"] ??
+    (isDevEnvironment(resolvedEnv) ? "http://localhost:3000,http://127.0.0.1:3000" : "");
+  const allowedCorsOrigins = new Set(
+    rawCorsOrigins
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  const corsAllowHeaders =
+    "Authorization, Content-Type, traceparent, X-Audience, X-Meow-Tenant-Id, Mcp-Method, Mcp-Name";
+  const corsExposeHeaders = "traceparent, X-Observed-mcp-method, X-Observed-mcp-name";
+
+  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    const origin = typeof request.headers["origin"] === "string" ? request.headers["origin"].trim() : "";
+    if (origin && (allowedCorsOrigins.has("*") || allowedCorsOrigins.has(origin))) {
+      reply.header("Access-Control-Allow-Origin", origin);
+      reply.header("Vary", "Origin");
+      reply.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      reply.header("Access-Control-Allow-Headers", corsAllowHeaders);
+      reply.header("Access-Control-Expose-Headers", corsExposeHeaders);
+    }
+    if (request.method.toUpperCase() === "OPTIONS") {
+      return reply.code(204).send();
+    }
+    return undefined;
+  });
+
   app.addHook("onSend", async (request: FastifyRequest, reply: FastifyReply, payload) => {
     const reqPath = request.url.split("?")[0] ?? "";
     if (reqPath === "/mcp" || reqPath.startsWith("/mcp/")) {
@@ -160,16 +191,23 @@ export function createApp(
   });
 
   // Install standard HTTP governance (rate-limiting & Prometheus metrics) BEFORE MCP bearer auth hook!
+  const effectiveRedisUrl =
+    options.redisUrl ??
+    (process.env["MEOWGATE_REDIS_URL"]?.trim() || process.env["REDIS_URL"]?.trim() || null);
   installStandardHttpGovernance(app, {
     serviceName: "MeowGate",
     maxRequestsPerMinute: options.rateLimitRpm ?? null,
-    redisUrl: options.redisUrl ?? process.env["MEOWGATE_REDIS_URL"] ?? null,
+    redisUrl: effectiveRedisUrl,
     metricsBearerToken: options.metricsBearerToken,
     environment: resolvedEnv,
     killSwitchProvider: () => sc.kill_switch.level,
   });
 
   const resolvedMcpSecret = resolveGateHmacSecret(options.authHmacSecret);
+  validateProductionSecret(resolvedMcpSecret, {
+    fieldName: "MEOWGATE_HMAC_SECRET",
+    environment: resolvedEnv,
+  });
 
   registerMcpBearerAuthHook(app, {
     verifier: (auth) => {

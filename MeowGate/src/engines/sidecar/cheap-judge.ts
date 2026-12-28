@@ -92,6 +92,102 @@ export function computeCohensKappa(
   return Number(((pO - pE) / (1.0 - pE)).toFixed(6));
 }
 
+export function inferModelFamily(modelId: string): string {
+  const low = modelId.trim().toLowerCase();
+  const base = low.includes("/") ? low.slice(low.lastIndexOf("/") + 1) : low;
+  if (
+    base.startsWith("gpt-") ||
+    base.startsWith("o1") ||
+    base.startsWith("o3") ||
+    base.startsWith("o4")
+  ) {
+    return "openai";
+  }
+  if (base.startsWith("claude")) return "anthropic";
+  if (base.startsWith("gemini")) return "google";
+  if (base.startsWith("qwen") || base.startsWith("qwq")) return "qwen";
+  if (base.startsWith("deepseek")) return "deepseek";
+  if (base.startsWith("glm")) return "glm";
+  if (base.startsWith("llama") || base.startsWith("meta-llama")) return "llama";
+  const dash = base.indexOf("-");
+  return (dash > 0 ? base.slice(0, dash) : base) || "unknown";
+}
+
+export interface JudgeCalibrationReport {
+  readonly sample_count: number;
+  readonly min_samples_required: number;
+  readonly cohens_kappa: number;
+  readonly min_kappa_required: number;
+  readonly agreement_rate: number;
+  readonly human_pass_rate: number;
+  readonly judge_pass_rate: number;
+  readonly disagreement_indices: readonly number[];
+  readonly passed: boolean;
+  readonly failures: readonly string[];
+}
+
+export class JudgeCalibrationGate {
+  public static evaluate(options: {
+    humanLabels: readonly boolean[];
+    judgeLabels: readonly boolean[];
+    minSamples?: number;
+    minKappa?: number;
+  }): JudgeCalibrationReport {
+    const minSamples = Math.max(1, Math.trunc(options.minSamples ?? 50));
+    const minKappa = options.minKappa ?? 0.75;
+    if (options.humanLabels.length !== options.judgeLabels.length) {
+      throw new RangeError(
+        `humanLabels (${options.humanLabels.length}) and judgeLabels (${options.judgeLabels.length}) must have equal length.`,
+      );
+    }
+    const n = options.humanLabels.length;
+    if (n === 0) {
+      return Object.freeze({
+        sample_count: 0,
+        min_samples_required: minSamples,
+        cohens_kappa: 0.0,
+        min_kappa_required: minKappa,
+        agreement_rate: 0.0,
+        human_pass_rate: 0.0,
+        judge_pass_rate: 0.0,
+        disagreement_indices: Object.freeze([]),
+        passed: false,
+        failures: Object.freeze([`INSUFFICIENT_CALIBRATION_SAMPLES:0<${minSamples}`]),
+      });
+    }
+    const kappa = computeCohensKappa(options.humanLabels, options.judgeLabels);
+    const disagreements: number[] = [];
+    let hTrue = 0;
+    let jTrue = 0;
+    for (let i = 0; i < n; i += 1) {
+      const h = Boolean(options.humanLabels[i]);
+      const j = Boolean(options.judgeLabels[i]);
+      if (h) hTrue += 1;
+      if (j) jTrue += 1;
+      if (h !== j) disagreements.push(i);
+    }
+    const failures: string[] = [];
+    if (n < minSamples) {
+      failures.push(`INSUFFICIENT_CALIBRATION_SAMPLES:${n}<${minSamples}`);
+    }
+    if (kappa < minKappa) {
+      failures.push(`COHENS_KAPPA_BELOW_THRESHOLD:${kappa.toFixed(4)}<${minKappa.toFixed(4)}`);
+    }
+    return Object.freeze({
+      sample_count: n,
+      min_samples_required: minSamples,
+      cohens_kappa: kappa,
+      min_kappa_required: minKappa,
+      agreement_rate: Number(((n - disagreements.length) / n).toFixed(6)),
+      human_pass_rate: Number((hTrue / n).toFixed(6)),
+      judge_pass_rate: Number((jTrue / n).toFixed(6)),
+      disagreement_indices: Object.freeze(disagreements),
+      passed: failures.length === 0,
+      failures: Object.freeze(failures),
+    });
+  }
+}
+
 function bigComb(n: number, k: number): bigint {
   if (k < 0 || k > n) return 0n;
   const kk = Math.min(k, n - k);
@@ -271,6 +367,9 @@ export class CalibratedCheapJudge {
     expectedReference?: string | null;
     deterministicChecks?: ReadonlyArray<readonly [string, (text: string) => boolean, number]>;
     blockerIds?: ReadonlySet<string>;
+    rubricWeights?: Readonly<Record<string, number>> | null;
+    candidateModel?: string | null;
+    strictHeterogeneous?: boolean;
     trailingCachePrefix?: string | null;
     tenantId?: string;
     failSoftOnJudgeError?: boolean;
@@ -278,6 +377,21 @@ export class CalibratedCheapJudge {
     const blockerIds = options.blockerIds ?? new Set<string>();
     const deterministicChecks = options.deterministicChecks ?? [];
     const failSoft = options.failSoftOnJudgeError ?? false;
+    const biasWarnings: string[] = [];
+
+    if (options.candidateModel) {
+      const candFam = inferModelFamily(options.candidateModel);
+      const judgeFam = inferModelFamily(this.judge_model);
+      if (candFam === judgeFam) {
+        if (options.strictHeterogeneous) {
+          throw new PolicyDeniedError(
+            `Same-family LLM-as-a-Judge blocked: candidate='${options.candidateModel}' and judge='${this.judge_model}' share family '${judgeFam}'.`,
+            { ruleId: "SAME_FAMILY_JUDGE_BIAS_BLOCKED" },
+          );
+        }
+        biasWarnings.push(`same_family_judge_bias:${judgeFam}`);
+      }
+    }
 
     // Path 0: Zero-cost deterministic code assertions ALWAYS run first!
     if (deterministicChecks.length > 0) {
@@ -301,10 +415,10 @@ export class CalibratedCheapJudge {
           path_used: "deterministic",
           criteria: Object.freeze(detCriteria),
           gotchas: Object.freeze(
-            detCriteria
-              .filter((c) => !c.passed)
-              .map((c) => `det_fail:${c.criterion_id}`)
-              .slice(0, 5),
+            [
+              ...biasWarnings,
+              ...detCriteria.filter((c) => !c.passed).map((c) => `det_fail:${c.criterion_id}`),
+            ].slice(0, 5),
           ),
           prompt_injection_detected: false,
           contested: false,
@@ -332,6 +446,8 @@ export class CalibratedCheapJudge {
           systemPrompt: options.trailingCachePrefix,
           userPrompt: fencedPrompt,
           contract: RAW_JUDGE_CONTRACT,
+          enforceEvidenceFirst: true,
+          recursiveFieldOrder: true,
           reasoningEffort: "none",
           maxTokens: 384,
           tenantId: options.tenantId,
@@ -359,6 +475,8 @@ export class CalibratedCheapJudge {
           systemPrompt: "You are an impartial, heterogeneous binary-rubric evaluator.",
           userPrompt: fencedPrompt,
           contract: RAW_JUDGE_CONTRACT,
+          enforceEvidenceFirst: true,
+          recursiveFieldOrder: true,
           reasoningEffort: "low",
           maxTokens: 384,
           tenantId: options.tenantId,
@@ -380,7 +498,7 @@ export class CalibratedCheapJudge {
           score: 0.0,
           path_used: "isolated_low_effort",
           criteria: Object.freeze([]),
-          gotchas: Object.freeze([`judge_infra_error:${msg.slice(0, 120)}`]),
+          gotchas: Object.freeze([...biasWarnings, `judge_infra_error:${msg.slice(0, 120)}`].slice(0, 5)),
           prompt_injection_detected: false,
           contested: true,
           stop_block_cap_reached: false,
@@ -389,13 +507,14 @@ export class CalibratedCheapJudge {
       }
     }
 
+    const weightsMap = options.rubricWeights ?? {};
     const criteria: JudgeCriterionVerdict[] = rawOut.criteria.map((c) =>
       Object.freeze({
         criterion_id: c.criterion_id,
         verbatim_evidence: c.verbatim_evidence,
         reason: c.reason,
         passed: c.passed,
-        weight: 1.0,
+        weight: Math.max(0.0, weightsMap[c.criterion_id] ?? 1.0),
       }),
     );
     let [score, passed] = recomputeHostScore(criteria, { blockerIds });
@@ -409,7 +528,7 @@ export class CalibratedCheapJudge {
       score,
       path_used: pathUsed,
       criteria: Object.freeze(criteria),
-      gotchas: Object.freeze(rawOut.gotchas.slice(0, 5)),
+      gotchas: Object.freeze([...biasWarnings, ...rawOut.gotchas].slice(0, 5)),
       prompt_injection_detected: rawOut.prompt_injection_detected,
       contested: false,
       stop_block_cap_reached: false,
@@ -438,7 +557,8 @@ export class CalibratedCheapJudge {
       trailingCachePrefix: options.trailingCachePrefix ?? null,
       tenantId: options.tenantId,
     });
-    if (!verdict.passed) {
+    // Never charge infra faults (`reward_valid=false`) against stop_hook_block_cap!
+    if (!verdict.passed && verdict.reward_valid) {
       const now = this.nowMs();
       const prev = this.stopBlocksByScope.get(scopeKey);
       const validPrev = prev && now - prev.updatedAtMs <= this.scopeTtlMs ? prev.count : 0;

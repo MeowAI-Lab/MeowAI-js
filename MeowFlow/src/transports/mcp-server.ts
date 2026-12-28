@@ -262,6 +262,30 @@ export function buildMcpServer(
   );
 
   mcp.registerTool(
+    "flow_component_budget_estimate",
+    {
+      description:
+        "Atomic Slot-2 Exact Rational worst-case USD budget estimation aligned with REST /v1/components/budget-estimate.",
+      inputSchema: {
+        model: z.string(),
+        estimated_input_tokens: z.number().int().min(0),
+        max_output_tokens: z.number().int().min(0),
+        is_batch: z.boolean().optional().default(false),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ model, estimated_input_tokens, max_output_tokens, is_batch }) => {
+      const res = service.componentBudgetEstimate({
+        model,
+        estimatedInputTokens: estimated_input_tokens,
+        maxOutputTokens: max_output_tokens,
+        isBatch: is_batch,
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify(res) }] };
+    },
+  );
+
+  mcp.registerTool(
     "flow_component_verify",
     {
       description: "Atomic Slot-7 StructuredVerifier check for JSON keys and required substrings.",
@@ -289,19 +313,30 @@ export function buildMcpServer(
       description: "MeowFlow service status, kill switch level, and A2A agent card.",
       mimeType: "application/json",
     },
-    async () => ({
-      contents: [
-        {
-          uri: "flow://status",
-          mimeType: "application/json",
-          text: JSON.stringify({
-            service: "MeowFlow",
-            kill_switch_level: service.control_plane.level,
-            agent_card: service.agentCard(),
-          }),
-        },
-      ],
-    }),
+    async () => {
+      if (
+        !principal.scopes.includes("read") &&
+        !principal.scopes.includes("admin") &&
+        !principal.roles.includes("admin")
+      ) {
+        throw new PolicyDeniedError("Read scope required for flow://status.", {
+          ruleId: "OAUTH_INSUFFICIENT_SCOPE",
+        });
+      }
+      return {
+        contents: [
+          {
+            uri: "flow://status",
+            mimeType: "application/json",
+            text: JSON.stringify({
+              service: "MeowFlow",
+              kill_switch_level: service.control_plane.level,
+              agent_card: service.agentCard(),
+            }),
+          },
+        ],
+      };
+    },
   );
 
   mcp.registerPrompt(

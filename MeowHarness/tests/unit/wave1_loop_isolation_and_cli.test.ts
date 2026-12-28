@@ -15,12 +15,12 @@ import {
   ToolResultEnvelope,
   ToolSpec,
   UsageMetrics,
-  createApp,
   createMessage,
   createModelResponse,
   createToolCall,
-  parseCliArgs,
 } from "../../src/index.js";
+import { parseCliArgs } from "../../src/cli.js";
+import { createApp } from "../../src/server-entry.js";
 
 function parseRat(raw: string): Rational {
   if (raw.includes("/")) {

@@ -33,18 +33,26 @@ describe("Cross-provider wire schema and 50%-discount batch contracts", () => {
         schemaName: "Verdict",
         maxTokens: 8, // Must be clamped up to >=16!
         temperature: 0.0,
+        seed: 42,
+        repetitionPenalty: 1.3,
       });
 
-      expect(Number(wire["max_output_tokens"])).toBeGreaterThanOrEqual(16);
-      expect(wire["assistant_prefill_disabled"]).toBe(true);
+      // Option A: zero non-standard marker keys leak into real HTTP wire payloads!
+      expect("assistant_prefill_disabled" in wire).toBe(false);
+      expect("repetition_penalty" in wire).toBe(false);
       if (provider === ProviderName.OPENAI) {
+        expect(Number(wire["max_output_tokens"])).toBeGreaterThanOrEqual(16);
         expect("temperature" in wire).toBe(false); // GPT-5 rejects temperature=0!
+        expect("seed" in wire).toBe(false); // GPT-5 rejects seed!
         const textObj = wire["text"] as Record<string, Record<string, unknown>>;
         expect(textObj["format"]?.["strict"]).toBe(true);
       } else if (provider === ProviderName.ANTHROPIC) {
+        expect(Number(wire["max_tokens"])).toBeGreaterThanOrEqual(16);
         const outCfg = wire["output_config"] as Record<string, Record<string, unknown>>;
         expect(outCfg["format"]?.["type"]).toBe("json_schema");
       } else if (provider === ProviderName.GEMINI) {
+        const genCfg = wire["generationConfig"] as Record<string, unknown>;
+        expect(Number(genCfg["maxOutputTokens"])).toBeGreaterThanOrEqual(16);
         expect(wire["response_mime_type"]).toBe("application/json");
         const respSchema = wire["response_schema"] as Record<string, unknown>;
         expect("additionalProperties" in respSchema).toBe(false);

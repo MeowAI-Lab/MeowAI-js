@@ -4,12 +4,16 @@
  */
 
 import crypto from "node:crypto";
+import readline from "node:readline";
 import { parseArgs } from "node:util";
 
 import {
   assertSingleWorkerForSqlite,
+  assertStartupPreflight,
   configureRuntimeLogging,
   isMainCliEntry,
+  runLivePreflight,
+  runStaticPreflight,
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
@@ -144,8 +148,131 @@ function emitOutput(payload: Record<string, unknown>, options: { jsonSentinel?: 
   }
 }
 
+export async function runChatRepl(options: {
+  service: MeowFlowService;
+  principal: Principal;
+  workflowName?: string | null;
+  sessionId?: string | null;
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+}): Promise<{ session_id: string | null; turns: number }> {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const rl = readline.createInterface({
+    input,
+    output,
+    terminal: Boolean((input as { isTTY?: boolean }).isTTY),
+  });
+  let currentSessionId = options.sessionId ?? null;
+  let lastInterruptedRunId: string | null = null;
+  let turns = 0;
+
+  output.write(
+    `MeowFlow interactive chat REPL (v${MEOWFLOW_VERSION}). Type /help for commands, /exit to quit.\n`,
+  );
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line === "/exit" || line === "/quit") {
+        output.write("Bye.\n");
+        break;
+      }
+      if (line === "/help") {
+        output.write(
+          "Commands: /help, /session, /workflows, /approve <ticket_id>, /reject <ticket_id>, /exit\n",
+        );
+        continue;
+      }
+      if (line === "/session") {
+        output.write(`${JSON.stringify({ session_id: currentSessionId })}\n`);
+        continue;
+      }
+      if (line === "/workflows") {
+        output.write(`${JSON.stringify({ workflows: options.service.listWorkflows() })}\n`);
+        continue;
+      }
+      if (line.startsWith("/approve ") || line.startsWith("/reject ")) {
+        const isApprove = line.startsWith("/approve ");
+        const ticketId = line.slice(isApprove ? 9 : 8).trim();
+        if (!lastInterruptedRunId || !ticketId) {
+          output.write("No interrupted run or missing ticket_id.\n");
+          continue;
+        }
+        const resumed = await options.service.aresumeRun({
+          principal: options.principal,
+          runId: lastInterruptedRunId,
+          ticketId,
+          decision: isApprove ? "approve" : "reject",
+          allowSelfApproval: true,
+        });
+        if (resumed.status !== "interrupted") {
+          lastInterruptedRunId = null;
+        }
+        output.write(`[${resumed.status}] ${resumed.answer || JSON.stringify(resumed.pending_interrupt)}\n`);
+        continue;
+      }
+      const rec = await options.service.astartRun({
+        principal: options.principal,
+        query: line,
+        sessionId: currentSessionId,
+        workflowName: options.workflowName ?? null,
+      });
+      currentSessionId = rec.session_id;
+      turns += 1;
+      if (rec.status === "interrupted") {
+        lastInterruptedRunId = rec.run_id;
+        const tid = String(rec.pending_interrupt?.["ticket_id"] ?? "");
+        output.write(
+          `[interrupted run=${rec.run_id} ticket=${tid}] Use /approve ${tid} or /reject ${tid}\n`,
+        );
+      } else {
+        lastInterruptedRunId = null;
+        output.write(`${rec.answer || `[${rec.status}]`}\n`);
+      }
+    }
+  } finally {
+    rl.close();
+  }
+  return { session_id: currentSessionId, turns };
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const cmd = argv[0];
+
+  if (cmd === "preflight" || cmd === "doctor") {
+    const { values } = parseArgs({
+      args: [...argv.slice(1)],
+      strict: true,
+      allowPositionals: false,
+      options: {
+        live: { type: "boolean" },
+        "require-env": { type: "string", multiple: true },
+        "embedding-dim": { type: "string" },
+      },
+    });
+    const settings = new FlowSettings();
+    const reqEnvs = Array.isArray(values["require-env"]) ? values["require-env"] : [];
+    const embDim =
+      values["embedding-dim"] && /^\d+$/.test(values["embedding-dim"].trim())
+        ? Number.parseInt(values["embedding-dim"].trim(), 10)
+        : null;
+    const report = values.live
+      ? await runLivePreflight({
+          service: "meowflow",
+          environment: settings.environment,
+          requiredEnvVars: reqEnvs,
+          expectedEmbeddingDim: embDim,
+        })
+      : runStaticPreflight({
+          service: "meowflow",
+          environment: settings.environment,
+          requiredEnvVars: reqEnvs,
+          configuredEmbeddingDim: embDim,
+        });
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.ok ? 0 : 1;
+  }
 
   if (cmd === "info") {
     const svc = new MeowFlowService();
@@ -196,6 +323,32 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     emitOutput({ sessions: list });
     await svc.aclose();
     return 0;
+  }
+
+  if (cmd === "chat") {
+    const { values } = parseArgs({
+      args: [...argv.slice(1)],
+      strict: true,
+      allowPositionals: false,
+      options: {
+        workflow: { type: "string" },
+        "session-id": { type: "string" },
+        "sqlite-path": { type: "string" },
+        "tenant-id": { type: "string" },
+      },
+    });
+    const svc = new MeowFlowService({ sqlitePath: values["sqlite-path"] ?? null });
+    try {
+      await runChatRepl({
+        service: svc,
+        principal: cliPrincipal(values["tenant-id"]),
+        workflowName: values.workflow ?? null,
+        sessionId: values["session-id"] ?? null,
+      });
+      return 0;
+    } finally {
+      await svc.aclose();
+    }
   }
 
   if (cmd === "run") {
@@ -412,6 +565,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       sqlite_path: parsed.sqlitePath,
     });
+    assertStartupPreflight(
+      runStaticPreflight({ service: "meowflow", environment: settings.environment }),
+    );
     assertSingleWorkerForSqlite({
       databaseUrl: null,
       sqlitePath: parsed.sqlitePath,
@@ -450,7 +606,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   process.stderr.write(
-    "Usage: meowflow <info|version|run|workflows|resume|sessions|component|serve|mcp-stdio> [options]\n",
+    "Usage: meowflow <info|version|chat|run|workflows|resume|sessions|component|serve|mcp-stdio> [options]\n",
   );
   return 1;
 }

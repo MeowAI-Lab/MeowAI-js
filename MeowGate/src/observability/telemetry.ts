@@ -14,6 +14,10 @@ import {
 } from "@meowai/core";
 
 import { DeterministicEnv, sha256Hex } from "../domain/ports.js";
+import {
+  EarlyDegradationMonitor,
+  type EarlyDegradationReport,
+} from "./drift-monitor.js";
 
 export { formatW3cTraceparent, parseW3cTraceparent, sanitizeMetricLabel };
 
@@ -44,7 +48,10 @@ export class TailBasedSampler {
     });
   }
 
-  public shouldKeep(span: GenAISpanRecord, options: { rngUnit: number }): boolean {
+  public shouldKeep(
+    span: GenAISpanRecord,
+    options: { rngUnit: number; negativeFeedback?: boolean; overBudget?: boolean },
+  ): boolean {
     const attrs = span.attributes;
     if (attrs["meowgate.guardrail.action"] === "deny") {
       return true;
@@ -58,6 +65,8 @@ export class TailBasedSampler {
       durationMs: span.duration_ms,
       attributes: attrs,
       rngUnit: options.rngUnit,
+      negativeFeedback: options.negativeFeedback,
+      overBudget: options.overBudget,
     });
   }
 }
@@ -65,6 +74,7 @@ export class TailBasedSampler {
 export class MeowGateTelemetry {
   public readonly env: DeterministicEnv;
   public readonly sampler: TailBasedSampler;
+  public readonly drift_monitor: EarlyDegradationMonitor;
   public readonly content_mode: "metadata_only" | "scrubbed";
   public readonly allowed_models: ReadonlySet<string>;
   private readonly buffer: GenAISpanRecord[] = [];
@@ -82,6 +92,7 @@ export class MeowGateTelemetry {
     options: {
       env?: DeterministicEnv;
       sampler?: TailBasedSampler;
+      driftMonitor?: EarlyDegradationMonitor;
       contentMode?: "metadata_only" | "scrubbed";
       allowedModels?: ReadonlySet<string>;
       maxBufferSize?: number;
@@ -90,6 +101,7 @@ export class MeowGateTelemetry {
   ) {
     this.env = options.env ?? DeterministicEnv.live();
     this.sampler = options.sampler ?? new TailBasedSampler();
+    this.drift_monitor = options.driftMonitor ?? new EarlyDegradationMonitor();
     this.content_mode = options.contentMode ?? "metadata_only";
     this.maxBufferSize = Math.max(100, options.maxBufferSize ?? 10_000);
     this.maxExportedSpans = Math.max(100, options.maxExportedSpans ?? 10_000);
@@ -97,6 +109,10 @@ export class MeowGateTelemetry {
       options.allowedModels ??
       new Set([
         "system1-fast",
+        "system1-jev",
+        "decisions-api",
+        "encoder-deberta",
+        "gpt-oss-safeguard",
         "fast-mini",
         "balanced-sonnet",
         "frontier-strong",
@@ -104,6 +120,7 @@ export class MeowGateTelemetry {
         "zero_llm_fts5",
         "zero_llm_meowwiki_probe",
         "encoder_prototype",
+        "semantic_embedding",
       ]);
   }
 
@@ -164,7 +181,9 @@ export class MeowGateTelemetry {
         safeModel === "deterministic" ||
         safeModel === "zero_llm_fts5" ||
         safeModel === "zero_llm_meowwiki_probe" ||
-        safeModel === "encoder_prototype"
+        safeModel === "encoder_prototype" ||
+        safeModel === "semantic_embedding" ||
+        safeModel === "encoder-deberta"
       ) {
         this.zero_llm_requests += 1;
       }
@@ -235,6 +254,65 @@ export class MeowGateTelemetry {
     return exporter.exportSpans(otelSpans);
   }
 
+  public recordDecisionSpan(options: {
+    operationName: string;
+    label: string;
+    confidence: number;
+    abstained?: boolean;
+    escalated?: boolean;
+    jsonValid?: boolean;
+    degradationLevel?: string;
+    durationMs?: number;
+    costUsd?: Rational;
+    modelLabel?: string;
+    tenantId?: string;
+    incomingTraceparent?: string | null;
+    promptTextForHash?: string | null;
+    extraAttributes?: Record<string, unknown> | null;
+  }): [GenAISpanRecord, string] {
+    const abstained = Boolean(options.abstained ?? false);
+    const escalated = Boolean(options.escalated ?? false);
+    const jsonValid = options.jsonValid ?? true;
+    const degradationLevel = options.degradationLevel ?? "L0_FRONTIER";
+    const durationMs = options.durationMs ?? 1.0;
+
+    this.drift_monitor.recordEvent({
+      label: options.label,
+      confidence: options.confidence,
+      abstained,
+      escalated,
+      jsonValid,
+      degradationLevel,
+      latencyMs: durationMs,
+    });
+    const attrs: Record<string, unknown> = {
+      "meowgate.decision.label": options.label,
+      "meowgate.decision.confidence": Number(
+        Math.max(0.0, Math.min(1.0, options.confidence)).toFixed(6),
+      ),
+      "meowgate.decision.abstained": abstained,
+      "meowgate.decision.escalated": escalated,
+      "meowgate.schema.valid": jsonValid,
+      "meowgate.degradation.level": degradationLevel,
+      ...(options.extraAttributes ?? {}),
+    };
+    return this.recordSpan({
+      operationName: options.operationName,
+      incomingTraceparent: options.incomingTraceparent ?? null,
+      status: jsonValid ? "OK" : "ERROR",
+      durationMs,
+      costUsd: options.costUsd ?? Rational.ZERO,
+      modelLabel: options.modelLabel ?? "deterministic",
+      tenantId: options.tenantId ?? "default",
+      promptTextForHash: options.promptTextForHash ?? null,
+      extraAttributes: attrs,
+    });
+  }
+
+  public earlyDegradationSnapshot(): EarlyDegradationReport {
+    return this.drift_monitor.snapshot();
+  }
+
   public unitEconomicsSnapshot(): Record<string, unknown> {
     return computeUnitEconomics({
       totalRequests: this.total_requests,
@@ -243,5 +321,52 @@ export class MeowGateTelemetry {
       errorCount: this.error_count,
       totalServerCostUsd: this.total_server_cost_usd,
     });
+  }
+
+  public exportEvalCandidates(options: { maxItems?: number } = {}): Array<Record<string, unknown>> {
+    const maxItems = Math.max(1, Math.trunc(options.maxItems ?? 200));
+    const candidates: Array<Record<string, unknown>> = [];
+    const combined = [...this.exported_spans, ...this.buffer];
+    for (const sp of combined) {
+      const attrs = sp.attributes;
+      const reasons: string[] = [];
+      if (sp.status === "ERROR") reasons.push("span_error");
+      const finishReasons = attrs["gen_ai.response.finish_reasons"];
+      if (
+        (Array.isArray(finishReasons) &&
+          finishReasons.some((r) => r === "max_tokens" || r === "length")) ||
+        attrs["gen_ai.response.finish_reason"] === "max_tokens" ||
+        attrs["gen_ai.response.finish_reason"] === "length"
+      ) {
+        reasons.push("truncation");
+      }
+      if (
+        attrs["meowgate.guardrail.action"] === "deny" ||
+        attrs["guardrail.action"] === "deny"
+      ) {
+        reasons.push("guardrail_deny");
+      }
+      const score = attrs["meowgate.judge.score"] ?? attrs["judge.score"];
+      if (typeof score === "number" && score < 0.5) reasons.push("low_judge_score");
+      if (attrs["feedback.negative"] === true) reasons.push("negative_feedback");
+      if (attrs["over_budget"] === true) reasons.push("over_budget");
+      if (reasons.length === 0) continue;
+
+      candidates.push({
+        trace_id: sp.trace_id,
+        span_id: sp.span_id,
+        operation: sp.operation_name,
+        tenant_id: typeof attrs["tenant.id"] === "string" ? attrs["tenant.id"] : "default",
+        model:
+          typeof attrs["gen_ai.request.model"] === "string"
+            ? attrs["gen_ai.request.model"]
+            : "unknown",
+        prompt_sha256: attrs["prompt.sha256"] ?? null,
+        duration_ms: sp.duration_ms,
+        reasons,
+      });
+      if (candidates.length >= maxItems) break;
+    }
+    return candidates;
   }
 }

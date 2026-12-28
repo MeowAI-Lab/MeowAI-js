@@ -1,0 +1,52 @@
+# Stage 2 Kubernetes HPA — Concurrency, Queue Backlog & P95 Latency Scaling
+# CRITICAL ANTI-PATTERN: NEVER scale Agent Pods purely on CPU utilization!
+# Agent pods spend >80% of wall-clock time waiting on LLM/tool network I/O (<20% CPU)
+# while exhausting connection pools and concurrency slots.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: meowhub-gateway-concurrency-hpa
+  labels:
+    app: meowhub-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: meowhub-session-gateway
+  minReplicas: 2
+  maxReplicas: 30
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 20
+          periodSeconds: 60
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: meowhub_inflight_sessions
+        target:
+          type: AverageValue
+          averageValue: "10"
+    - type: External
+      external:
+        metric:
+          name: meowhub_queue_backlog_depth
+        target:
+          type: AverageValue
+          averageValue: "25"
+    - type: Pods
+      pods:
+        metric:
+          name: meowhub_turn_p95_latency_ms
+        target:
+          type: AverageValue
+          averageValue: "4500"

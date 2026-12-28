@@ -38,15 +38,14 @@ import {
   WorkflowJournal,
   buildDefaultSidecar,
   checkEgressMarkdownImages,
-  createApp,
   createBatchItemRequest,
   createNormalizedUsage,
   createPrincipal,
   createRawModelResponse,
-  issueGateBearerToken,
   safeJsonParseAndRepair,
   stripJpegExifAndComments,
 } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 function withEnv(overrides: Record<string, string | undefined>, fn: () => void | Promise<void>): Promise<void> {
   const prev = new Map<string, string | undefined>();
@@ -418,15 +417,15 @@ describe("Wave R2 MeowGate Hardening Regressions", () => {
   });
 
   it("P0-12: handles crafted JPEG segLen < 2 and standalone markers without infinite loop", () => {
-    // segLen = 0 (crafted infinite-loop DoS payload)
+    // segLen = 0 (crafted infinite-loop DoS payload; explicit non-strict mode verifies no infinite loop)
     const zeroLenJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x00, 0xff, 0xd9]);
-    const [out1, cnt1] = stripJpegExifAndComments(zeroLenJpg);
+    const [out1, cnt1] = stripJpegExifAndComments(zeroLenJpg, { strictJpeg: false });
     expect(out1.length).toBeGreaterThanOrEqual(2);
     expect(cnt1).toBe(0);
 
     // segLen = 1
     const oneLenJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01, 0xff, 0xd9]);
-    const [out2] = stripJpegExifAndComments(oneLenJpg);
+    const [out2] = stripJpegExifAndComments(oneLenJpg, { strictJpeg: false });
     expect(out2.length).toBeGreaterThanOrEqual(2);
 
     // Standalone markers (RST0 0xD0, TEM 0x01) followed by valid EXIF APP1 segment

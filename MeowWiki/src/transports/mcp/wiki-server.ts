@@ -19,6 +19,7 @@ import { z } from "zod";
 
 import { getRequestContext, type RequestContext } from "../../domain/context.js";
 import { MeowWikiError } from "../../domain/errors.js";
+import { fenceUntrustedWikiEvidence } from "../../security/injection.js";
 import { MEOWWIKI_VERSION } from "../../version.js";
 import { deriveConservativeCallerAcl } from "../../wiki/ingest.js";
 import { createRawSource } from "../../wiki/models.js";
@@ -271,6 +272,9 @@ export function registerWikiMcp(
         const [safeText, truncated] = truncateUtf8Bytes(numbered, {
           maxBytes: maxResponseBytes,
         });
+        const { fenced: fencedContent, nonce: fenceNonce } = fenceUntrustedWikiEvidence(safeText, {
+          slug: page.frontmatter.slug,
+        });
         const backlinks = await wikiService.store.getBacklinks(ctx, slug);
         return toolJsonResult({
           found: true,
@@ -283,6 +287,8 @@ export function registerWikiMcp(
           outlinks: page.wikilinks,
           backlinks,
           content: safeText,
+          fenced_content: fencedContent,
+          fence_nonce: fenceNonce,
           truncated: truncated || nextCursor !== null,
           next_cursor: nextCursor,
         });
@@ -328,12 +334,17 @@ export function registerWikiMcp(
           maxBytes: Math.min(30720, maxResponseBytes),
         });
         const [safeText, truncated] = truncateUtf8Bytes(text, { maxBytes: maxResponseBytes });
+        const { fenced: fencedContent, nonce: fenceNonce } = fenceUntrustedWikiEvidence(safeText, {
+          sourceId: src.source_id,
+        });
         return toolJsonResult({
           found: true,
           source_id: src.source_id,
           title: src.title,
           rel_path: src.rel_path,
           content: safeText,
+          fenced_content: fencedContent,
+          fence_nonce: fenceNonce,
           truncated: truncated || nextCursor !== null,
           next_cursor: nextCursor,
         });

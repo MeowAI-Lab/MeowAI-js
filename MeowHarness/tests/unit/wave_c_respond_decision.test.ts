@@ -16,11 +16,11 @@ import {
   type ToolProtocol,
   ToolResultEnvelope,
   ToolSpec,
-  createApp,
   createMessage,
   createModelResponse,
   createToolCall,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 class CountingRiskyTool implements ToolProtocol {
   public readonly spec = new ToolSpec({

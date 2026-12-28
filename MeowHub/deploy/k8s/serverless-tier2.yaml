@@ -1,0 +1,44 @@
+# Tier 2 Serverless Scale-to-Zero Reference Manifest (Cloud Run / Modal-compatible)
+# Reuses the EXACT same `meowai/meowhub-harness-base` image.
+# Security Redlines:
+# 1. Public endpoint MUST enforce Bearer Auth (no unauthenticated invocation!).
+# 2. Long-running agent loops MUST dispatch via `POST /v1/async/runs` (202 Accepted) rather than blocking.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: meowhub-serverless-tier2
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "20"
+        autoscaling.knative.dev/target: "8"
+    spec:
+      containerConcurrency: 8
+      timeoutSeconds: 180
+      containers:
+        - image: meowai/meowhub-harness-base:0.1.0
+          ports:
+            - containerPort: 8040
+          env:
+            - name: PORT
+              value: "8040"
+            - name: MEOWHUB_ENVIRONMENT
+              value: "production"
+            - name: MEOWHUB_HOSTING_TIER
+              value: "tier2_serverless"
+            - name: MEOWHUB_REQUIRE_STRONG_SANDBOX_IN_PROD
+              value: "true"
+            - name: RUN_LIVE_API_CALLS
+              value: "false"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8040
+          readinessProbe:
+            httpGet:
+              path: /health?check=readiness
+              port: 8040

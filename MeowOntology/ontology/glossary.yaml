@@ -1,0 +1,33 @@
+terms:
+  - term_id: term_generic_entity
+    canonical_name: "GenericEntity"
+    aliases: ["Entity", "PrimaryObject", "CoreEntity"]
+    definition: "A domain-agnostic managed entity with lifecycle status and ownership."
+    domain_scope: "global"
+    linked_object_types: ["GenericEntity"]
+    acl_roles: ["public"]
+  - term_id: term_generic_record
+    canonical_name: "GenericRecord"
+    aliases: ["Record", "ActivityRecord", "LedgerEntry"]
+    definition: "An immutable or versioned operational record linked to a GenericEntity."
+    domain_scope: "global"
+    linked_object_types: ["GenericRecord"]
+    acl_roles: ["public"]
+
+formulas:
+  - formula_id: formula_active_entity_ratio
+    name: "Active Entity Ratio"
+    expression: "COUNT(GenericEntity WHERE status = 'active') / NULLIF(COUNT(GenericEntity), 0)"
+    unit: "ratio"
+    description: "Proportion of GenericEntity instances currently in active state."
+    source_types: ["GenericEntity"]
+    required_fields: ["status"]
+    acl_roles: ["public"]
+  - formula_id: formula_record_total_amount
+    name: "Total Record Score"
+    expression: "SUM(GenericRecord.metric_value)"
+    unit: "score"
+    description: "Aggregate numeric metric value across authorized GenericRecord entries."
+    source_types: ["GenericRecord"]
+    required_fields: ["metric_value"]
+    acl_roles: ["public"]

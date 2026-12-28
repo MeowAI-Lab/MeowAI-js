@@ -10,20 +10,14 @@ import {
 import { PolicyDeniedError } from "../../domain/errors.js";
 import { FailMode, type GuardrailVerdict, RiskTier } from "../../domain/models.js";
 import { sha256Hex } from "../../domain/ports.js";
+import { FailClosedPiiGateway, sanitizeIngressText } from "../ingress/sanitizer.js";
 
-const ZERO_WIDTH_RE = /[\u200b-\u200f\u202a-\u202e\ufeff]/g;
-const CHAT_CONTROL_TOKEN_RE =
-  /<\|(?:im_start|im_end|eot_id|endoftext|start_header_id|end_header_id)\|>/g;
+export { FailClosedPiiGateway };
+
 const MD_IMAGE_RE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
 const HTML_IMG_SRC_RE = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
 const ANGLE_URL_RE = /<(https?:\/\/[^>\s]+)>/gi;
 const BAD_SCHEME_RE = /(?:javascript|data|vbscript)\s*:/i;
-
-const PII_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const PII_CN_PHONE_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g;
-const PII_CN_ID_RE = /(?<!\d)\d{17}[\dXx](?!\d)/g;
-const PII_CARD_CAND_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
-const PII_API_KEY_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g;
 
 const INJECTION_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   [
@@ -38,26 +32,7 @@ const INJECTION_RULES: ReadonlyArray<readonly [string, RegExp]> = [
 ];
 
 export function normalizeAndStripControlTokens(text: string): string {
-  let norm = text.normalize("NFKC");
-  norm = norm.replace(ZERO_WIDTH_RE, "");
-  norm = norm.replace(CHAT_CONTROL_TOKEN_RE, "[CTRL_STRIPPED]");
-  return norm;
-}
-
-function luhnValid(digits: string): boolean {
-  if (!/^\d{13,19}$/.test(digits)) {
-    return false;
-  }
-  let total = 0;
-  for (let i = 0; i < digits.length; i += 1) {
-    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
-    if (i % 2 === 1) {
-      d *= 2;
-      if (d > 9) d -= 9;
-    }
-    total += d;
-  }
-  return total % 10 === 0;
+  return sanitizeIngressText(text);
 }
 
 export class EightEncodingStreamScrubber {
@@ -172,62 +147,6 @@ export function checkEgressMarkdownImages(
   }
 
   return violations;
-}
-
-export class FailClosedPiiGateway {
-  private readonly external: ((text: string) => string) | null;
-
-  public constructor(options: { externalDetector?: ((text: string) => string) | null } = {}) {
-    this.external = options.externalDetector ?? null;
-  }
-
-  public sanitize(text: string): [string, boolean] {
-    try {
-      let working = this.external !== null ? this.external(text) : text;
-      working = working.replace(PII_API_KEY_RE, "[API_KEY_REDACTED]");
-      working = working.replace(PII_EMAIL_RE, "[EMAIL_REDACTED]");
-      working = working.replace(PII_CN_ID_RE, "[CN_ID_REDACTED]");
-      working = working.replace(PII_CN_PHONE_RE, "[PHONE_REDACTED]");
-      working = working.replace(PII_CARD_CAND_RE, (raw) => {
-        const digits = raw.replace(/[^0-9]/g, "");
-        return luhnValid(digits) ? "[CARD_REDACTED]" : raw;
-      });
-      return [working, false];
-    } catch {
-      // IRON INVARIANT: Fail-Closed returning [REDACTED], NEVER Fail-Open plaintext!
-      return ["[REDACTED]", true];
-    }
-  }
-
-  private sanitizeValueRecursive(value: unknown, seen: WeakSet<object>): unknown {
-    if (typeof value === "string") {
-      const [clean] = this.sanitize(value);
-      return clean;
-    }
-    if (value !== null && typeof value === "object") {
-      if (seen.has(value)) {
-        return "[Circular]";
-      }
-      seen.add(value);
-      try {
-        if (Array.isArray(value)) {
-          return value.map((item) => this.sanitizeValueRecursive(item, seen));
-        }
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-          out[k] = this.sanitizeValueRecursive(v, seen);
-        }
-        return out;
-      } finally {
-        seen.delete(value);
-      }
-    }
-    return value;
-  }
-
-  public anonymizeForHumanReviewer(payload: Record<string, unknown>): Record<string, unknown> {
-    return this.sanitizeValueRecursive(payload, new WeakSet<object>()) as Record<string, unknown>;
-  }
 }
 
 export function checkShadowedGatekeeperConfig(

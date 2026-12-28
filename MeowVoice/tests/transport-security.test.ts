@@ -233,13 +233,16 @@ describe("Transport & Security Boundaries", () => {
     expect("audio_b64" in ev.payload).toBe(false);
     expect(ev.payload["audio_pcm_stripped"]).toBe(true);
 
-    // AbortSignal immediately cleans up subscribeSse without waiting 15s heartbeat
+    // Stage 1: initial `: ping\n\n` flushes immediately, then AbortSignal cleans up without waiting 60s heartbeat
     const ac = new AbortController();
     const gen = bus.subscribeSse("vs_shared", {
       last_event_id: ev.seq,
       heartbeat_seconds: 60,
       signal: ac.signal,
     });
+    const initialPing = await gen.next();
+    expect(initialPing.done).toBe(false);
+    expect(initialPing.value).toBe(": ping\n\n");
     const nextPromise = gen.next();
     const startedAt = Date.now();
     ac.abort();
@@ -349,6 +352,7 @@ describe("Transport & Security Boundaries", () => {
       // profile === PRODUCTION promotes environment to 'production' so /metrics & governance stay fail-closed
       const prodProfileCfg = new VoiceSettings({
         profile: RuntimeProfile.PRODUCTION,
+        hmac_secret: "M1$qR5tW8zB3vN7xK2mP6jF4cY9hL0eD",
         hitl_hmac_secret: "K9$mP2vQ8xR4nT7wL3jF6bY1cZ5hN0qD",
         auth_bearer_token: "A7#xL9mQ2vR4nT8wP3jF6bY1cZ",
         admin_bearer_token: "B8$yM1nR3wS5pU9xQ4kG7cZ2dA",
@@ -418,7 +422,7 @@ describe("Transport & Security Boundaries", () => {
       process.env["MEOWWIKI_JWT_SECRET"] = "wiki-secret-for-test-32bytes-minimum!!";
       process.env["MEOWRAG_JWT_SECRET"] = "rag-secret-for-test-32bytes-minimum!!";
       process.env["MEOWGATE_HMAC_SECRET"] = "gate-secret-for-test-32bytes-minimum!";
-      process.env["MEOWFLOW_DEV_TOKEN"] = "flow-custom-test-token";
+      process.env["MEOWFLOW_HMAC_SECRET"] = "flow-secret-for-test-32bytes-minimum!";
 
       const seen: Array<{ url: string; headers: Record<string, string> }> = [];
       const fakeFetch: typeof fetch = async (input, init) => {
@@ -480,8 +484,13 @@ describe("Transport & Security Boundaries", () => {
       });
       expect(gateClaims.audience).toBe("meowgate");
 
-      // 4. MeowFlow bearer token
-      expect(seen[3]!.headers["authorization"]).toBe("Bearer flow-custom-test-token");
+      // 4. MeowFlow signed v1.* bearer token (no static token fallback)
+      const flowAuth = seen[3]!.headers["authorization"]!;
+      const flowClaims = verifySignedBearerToken(flowAuth, {
+        secret: "flow-secret-for-test-32bytes-minimum!",
+        expectedAudience: "https://meowflow.local/mcp",
+      });
+      expect(flowClaims.audience).toBe("https://meowflow.local/mcp");
     });
   });
 });

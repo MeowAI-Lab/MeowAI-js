@@ -27,26 +27,42 @@ export const HARNESS_MCP_TOOL_NAMES = [
   "harness_list_skills",
   "harness_activate_skill",
   "harness_repo_map",
+  "harness_component_garden",
+  "harness_component_budget_estimate",
+  "harness_component_browser_check",
+  "harness_component_browser_ax_truncate",
+  "harness_component_browser_crop",
 ] as const;
+
+export function resolveStdioPrincipal(envVars: NodeJS.ProcessEnv = process.env): Principal {
+  const tenantId = (envVars["MEOWHARNESS_STDIO_TENANT_ID"] ?? "").trim() || "tenant_default";
+  const userId = (envVars["MEOWHARNESS_STDIO_USER_ID"] ?? "").trim() || "mcp_caller";
+  const rawRoles = (envVars["MEOWHARNESS_STDIO_ROLES"] ?? "").trim();
+  const roles = rawRoles
+    ? rawRoles
+        .split(",")
+        .map((r) => r.trim())
+        .filter(Boolean)
+    : ["engineer"];
+  return new Principal({
+    tenant_id: tenantId,
+    user_id: userId,
+    roles: roles.length > 0 ? roles : ["engineer"],
+    scopes: ["read", "write"],
+  });
+}
 
 export function buildMcpServer(
   service: MeowHarnessService,
   options: { defaultPrincipal?: Principal | null } = {},
 ): McpServer {
-  const principal =
-    options.defaultPrincipal ??
-    new Principal({
-      tenant_id: "tenant_default",
-      user_id: "mcp_caller",
-      roles: ["engineer"],
-      scopes: ["read", "write"],
-    });
+  const principal = options.defaultPrincipal ?? resolveStdioPrincipal();
 
   const mcp = new McpServer(
     { name: "meowharness", version: VERSION },
     {
       instructions:
-        "MeowHarness Pure-Harness Dual-Mode MCP Server (14 governed run-control & atomic vehicle tools).",
+        "MeowHarness Pure-Harness Dual-Mode MCP Server (19 governed run-control, atomic vehicle & browser-slot tools).",
     },
   );
 
@@ -117,12 +133,22 @@ export function buildMcpServer(
         response_text: z.string().nullable().optional(),
         action_digest: z.string().nullable().optional(),
         edited_args: z.record(z.string(), z.unknown()).nullable().optional(),
+        edited_arguments: z.record(z.string(), z.unknown()).nullable().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ run_id, ticket_id, decision, reason, response_text, action_digest, edited_args }) =>
+    async ({
+      run_id,
+      ticket_id,
+      decision,
+      reason,
+      response_text,
+      action_digest,
+      edited_args,
+      edited_arguments,
+    }) =>
       jsonReply(
-        service.resumeRun({
+        await service.resumeRun({
           principal,
           runId: run_id,
           ticketId: ticket_id,
@@ -130,7 +156,7 @@ export function buildMcpServer(
           reason,
           responseText: response_text ?? null,
           actionDigest: action_digest ?? null,
-          editedArgs: edited_args ?? null,
+          editedArgs: edited_args ?? edited_arguments ?? null,
         }),
       ),
   );
@@ -273,7 +299,8 @@ export function buildMcpServer(
       inputSchema: { name: z.string() },
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
-    async ({ name }) => jsonReply(service.componentActivateSkill({ name })),
+    async ({ name }) =>
+      jsonReply(service.componentActivateSkill({ name, tenantId: principal.tenant_id })),
   );
 
   mcp.registerTool(
@@ -287,6 +314,133 @@ export function buildMcpServer(
     },
     async ({ max_map_tokens }) =>
       jsonReply(service.componentRepoMap({ maxMapTokens: max_map_tokens })),
+  );
+
+  mcp.registerTool(
+    "harness_component_garden",
+    {
+      description: "Run entropy doc-gardening check against the configured workspace.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async () => jsonReply(service.componentDocGardening()),
+  );
+
+  mcp.registerTool(
+    "harness_component_budget_estimate",
+    {
+      description: "Estimate exact Rational USD cost for a candidate model and token profile (Vehicle 7).",
+      inputSchema: {
+        model: z.string().min(1),
+        input_tokens: z.number().int().min(0).optional().default(0),
+        output_tokens: z.number().int().min(0).optional().default(0),
+        cache_read_tokens: z.number().int().min(0).optional().default(0),
+        cache_write_tokens: z.number().int().min(0).optional().default(0),
+        is_batch: z.boolean().optional().default(false),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({
+      model,
+      input_tokens,
+      output_tokens,
+      cache_read_tokens,
+      cache_write_tokens,
+      is_batch,
+    }) =>
+      jsonReply(
+        service.componentBudgetEstimate({
+          model,
+          inputTokens: input_tokens,
+          outputTokens: output_tokens,
+          cacheReadTokens: cache_read_tokens,
+          cacheWriteTokens: cache_write_tokens,
+          isBatch: is_batch,
+        }),
+      ),
+  );
+
+  mcp.registerTool(
+    "harness_component_browser_check",
+    {
+      description: "Check a URL against the independent Dual CDP domain guard and soft-block markers.",
+      inputSchema: {
+        url: z.string().min(1),
+        allowed_domains: z.array(z.string()).nullable().optional(),
+        html_or_text: z.string().nullable().optional(),
+        status_code: z.number().int().min(100).max(599).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ url, allowed_domains, html_or_text, status_code }) =>
+      jsonReply(
+        service.componentBrowserCheckUrl({
+          url,
+          allowedDomains: allowed_domains ?? null,
+          htmlOrText: html_or_text ?? null,
+          statusCode: status_code,
+        }),
+      ),
+  );
+
+  mcp.registerTool(
+    "harness_component_browser_ax_truncate",
+    {
+      description: "Truncate Accessibility Tree (AXTree) lines with 80/20 head/tail preservation.",
+      inputSchema: {
+        lines: z.array(z.string()),
+        max_lines: z.number().int().min(1).max(10_000).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ lines, max_lines }) =>
+      jsonReply(service.componentBrowserAxTruncate({ lines, maxLines: max_lines })),
+  );
+
+  mcp.registerTool(
+    "harness_component_browser_crop",
+    {
+      description: "Validate and map absolute-pixel (or server-prescale) crop coordinates.",
+      inputSchema: {
+        image_width: z.number().int().min(1),
+        image_height: z.number().int().min(1),
+        x1: z.number().int(),
+        y1: z.number().int(),
+        x2: z.number().int(),
+        y2: z.number().int(),
+        prescale: z.boolean().optional().default(false),
+        max_edge: z.number().int().min(1).optional(),
+        max_tokens: z.number().int().min(1).optional(),
+        patch_size: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({
+      image_width,
+      image_height,
+      x1,
+      y1,
+      x2,
+      y2,
+      prescale,
+      max_edge,
+      max_tokens,
+      patch_size,
+    }) =>
+      jsonReply(
+        service.componentBrowserCrop({
+          imageWidth: image_width,
+          imageHeight: image_height,
+          x1,
+          y1,
+          x2,
+          y2,
+          prescale,
+          maxEdge: max_edge,
+          maxTokens: max_tokens,
+          patchSize: patch_size,
+        }),
+      ),
   );
 
   mcp.registerResource(

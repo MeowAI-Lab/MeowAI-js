@@ -140,12 +140,12 @@ export class Principal {
       throw new Error("Principal user_id must be non-empty");
     }
     const depth = input.delegation_depth ?? 0;
-    if (depth < 0) {
-      throw new Error("Principal delegation_depth must be >= 0");
+    if (!Number.isInteger(depth) || depth < 0) {
+      throw new Error("Principal delegation_depth must be a finite integer >= 0");
     }
     const trustScore = input.trust_score ?? 800;
-    if (trustScore < 0 || trustScore > 1000) {
-      throw new Error("Principal trust_score must be in [0, 1000]");
+    if (!Number.isFinite(trustScore) || trustScore < 0 || trustScore > 1000) {
+      throw new Error("Principal trust_score must be a finite number in [0, 1000]");
     }
     this.tenant_id = input.tenant_id;
     this.user_id = input.user_id;
@@ -165,6 +165,9 @@ export class Principal {
     } = {},
   ): Principal {
     const maxDepth = options.maxDepth ?? 2;
+    if (!Number.isInteger(maxDepth) || maxDepth < 0) {
+      throw new Error("Subagent maxDepth must be a finite integer >= 0");
+    }
     const nextDepth = this.delegation_depth + 1;
     if (nextDepth > maxDepth) {
       throw new Error(`Subagent delegation depth ${nextDepth} exceeds cap ${maxDepth}`);
@@ -180,6 +183,19 @@ export class Principal {
       scopes,
       human_sponsor: this.human_sponsor ?? this.user_id,
       delegation_depth: nextDepth,
+      trust_score: this.trust_score,
+    });
+  }
+
+  public intersectOnBehalfOf(agentScopes: readonly string[]): Principal {
+    const allowed = new Set(agentScopes.map((s) => s.trim()).filter(Boolean));
+    return new Principal({
+      tenant_id: this.tenant_id,
+      user_id: this.user_id,
+      roles: this.roles,
+      scopes: this.scopes.filter((s) => allowed.has(s)),
+      human_sponsor: this.human_sponsor,
+      delegation_depth: this.delegation_depth,
       trust_score: this.trust_score,
     });
   }
@@ -420,8 +436,8 @@ export function createRunEvent(input: {
   timestamp_utc: Date;
   payload?: Record<string, unknown>;
 }): RunEvent {
-  if (input.seq < 1) {
-    throw new Error("RunEvent seq must be >= 1");
+  if (!Number.isInteger(input.seq) || input.seq < 1) {
+    throw new Error("RunEvent seq must be a finite integer >= 1");
   }
   return Object.freeze({
     seq: input.seq,

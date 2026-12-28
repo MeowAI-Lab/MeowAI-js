@@ -6,7 +6,9 @@ import crypto from "node:crypto";
 import { b64urlEncode, Rational } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
+import { EngineMode, VoiceSettings } from "../src/config.js";
 import { VoiceEvalHarness } from "../src/evaluation/runner.js";
+import { MeowVoiceRuntime } from "../src/runtime.js";
 import {
   ComplianceViolationError,
   FailClosedPiiRedactor,
@@ -114,8 +116,12 @@ describe("HITL, Tool Slots, Compliance, OTel, Rational Budget & Crawl-Walk-Run E
     const sigMsg = Buffer.from(
       canonicalizeJcs({
         ticket_id: ticket.ticket_id,
+        tenant_id: ticket.tenant_id,
         plan_hash: ticket.plan_hash,
         action_digest: ticket.action_digest,
+        expected_version: ticket.expected_version,
+        policy_version: ticket.policy_version,
+        expires_at: ticket.expires_at,
         decision: "approved",
       }),
       "utf8",
@@ -221,5 +227,46 @@ describe("HITL, Tool Slots, Compliance, OTel, Rational Budget & Crawl-Walk-Run E
     const report = await new VoiceEvalHarness().runFullSuite(2);
     expect(report.all_passed).toBe(true);
     expect(report.pass_hat_k).toEqual({ crawl: 1.0, walk: 1.0, run: 1.0 });
+  });
+
+  it("publishes echo_brief event on control_bus when dual-brain triggers L2 dictation", async () => {
+    const rt = new MeowVoiceRuntime(new VoiceSettings());
+    try {
+      const ctx = await rt.createSession({
+        tenant_id: "org-default",
+        direction: "webrtc",
+        engine_mode: EngineMode.DUAL_BRAIN_DELEGATION,
+      });
+      await rt.processUserTurn(ctx.session_id, {
+        utterance: "高危审批：发两台 ERR-SYS-402 到华南仓加急",
+        use_scripted: true,
+        front_brain_delegated: true,
+      });
+      const events = rt.control_bus.listEvents(ctx.session_id, 0);
+      const briefs = events.filter((ev) => ev.event_type === "echo_brief");
+      expect(briefs).toHaveLength(1);
+      const payload = briefs[0]!.payload as {
+        confirmed: boolean;
+        verbatim_quotes: string[];
+        extracted_fields: Record<string, unknown>;
+      };
+      expect(payload.confirmed).toBe(false);
+      expect(payload.verbatim_quotes.length).toBeGreaterThan(0);
+      expect(payload.extracted_fields["item_or_code"]).toBe("ERR-SYS-402");
+
+      // Stage 1: subscribeSse emits immediate `: ping\n\n` before historical/live frames
+      const ac = new AbortController();
+      const gen = rt.control_bus.subscribeSse(ctx.session_id, {
+        last_event_id: 0,
+        heartbeat_seconds: 5,
+        signal: ac.signal,
+      });
+      const firstFrame = await gen.next();
+      expect(firstFrame.value).toBe(": ping\n\n");
+      ac.abort();
+      await gen.return(undefined);
+    } finally {
+      await rt.close();
+    }
   });
 });

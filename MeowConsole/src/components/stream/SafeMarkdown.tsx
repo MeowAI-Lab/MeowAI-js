@@ -12,13 +12,15 @@
  */
 
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, BookOpen, ExternalLink, GitBranch, ShieldAlert } from "lucide-react";
+import { AlertTriangle, BookOpen, Download, ExternalLink, GitBranch, ShieldAlert } from "lucide-react";
+import { buildExportBlobPayload, triggerSafeBlobDownload } from "@/shared/safe-blob-export";
 import { sanitizeTerminalOutput } from "@/shared/security-guards";
 import {
   parseStreamingMarkdown,
   type InlineToken,
   type MarkdownBlock,
 } from "@/shared/streaming-markdown";
+import { SafeEChartsCard } from "./SafeEChartsCard";
 
 interface SafeMarkdownProps {
   readonly markdown: string;
@@ -95,10 +97,34 @@ function MermaidSafeCard({
 }) {
   const [showRaw, setShowRaw] = useState(false);
   const edges = useMemo(() => {
-    const out: Array<{ from: string; to: string }> = [];
+    const out: Array<{ from: string; to: string; label?: string }> = [];
     for (const ln of code.split("\n")) {
-      const m = /^\s*([A-Za-z0-9_]+(?:\[[^\]]+\])?)\s*-->\s*([A-Za-z0-9_]+(?:\[[^\]]+\])?)/.exec(ln);
-      if (m) out.push({ from: m[1]!, to: m[2]! });
+      const seqMatch = /^\s*([A-Za-z0-9_.\u4e00-\u9fa5-]+)\s*(?:->>|-->>|->)\s*([A-Za-z0-9_.\u4e00-\u9fa5-]+)\s*:\s*(.+)$/.exec(
+        ln,
+      );
+      if (seqMatch) {
+        out.push({ from: seqMatch[1]!, to: seqMatch[2]!, label: seqMatch[3]!.trim() });
+        continue;
+      }
+      const labeledFlow =
+        /^\s*(\[\*\]|[A-Za-z0-9_]+(?:\[[^\]]+\])?)\s*--(?:>\s*\|([^|]+)\||\s+([^-][^-\n]*?)\s*-->)\s*(\[\*\]|[A-Za-z0-9_]+(?:\[[^\]]+\])?)/.exec(
+          ln,
+        );
+      if (labeledFlow) {
+        out.push({
+          from: labeledFlow[1]!,
+          to: labeledFlow[4]!,
+          label: (labeledFlow[2] ?? labeledFlow[3] ?? "").trim() || undefined,
+        });
+        continue;
+      }
+      const plainFlow =
+        /^\s*(\[\*\]|[A-Za-z0-9_]+(?:\[[^\]]+\])?)\s*-->\s*(\[\*\]|[A-Za-z0-9_]+(?:\[[^\]]+\])?)/.exec(
+          ln,
+        );
+      if (plainFlow) {
+        out.push({ from: plainFlow[1]!, to: plainFlow[2]! });
+      }
     }
     return out;
   }, [code]);
@@ -149,7 +175,13 @@ function MermaidSafeCard({
               <span className="rounded-md border border-sky-500/40 bg-sky-950/50 px-2 py-1 text-sky-100">
                 {e.from}
               </span>
-              <span className="text-slate-400" aria-hidden="true">→</span>
+              {e.label ? (
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-200">
+                  ── {e.label} ──▶
+                </span>
+              ) : (
+                <span className="text-slate-400" aria-hidden="true">→</span>
+              )}
               <span className="rounded-md border border-emerald-500/40 bg-emerald-950/50 px-2 py-1 text-emerald-100">
                 {e.to}
               </span>
@@ -275,6 +307,28 @@ function renderInline(
   });
 }
 
+function flattenInlineTokens(tokens: readonly InlineToken[]): string {
+  return tokens
+    .map((t) => {
+      switch (t.kind) {
+        case "text":
+        case "bold":
+        case "italic":
+        case "code":
+        case "math_inline":
+          return t.value;
+        case "link":
+        case "citation":
+          return t.label;
+        case "wikilink":
+          return t.alias;
+        case "image":
+          return t.alt;
+      }
+    })
+    .join("");
+}
+
 function renderBlock(
   block: MarkdownBlock,
   idx: number,
@@ -325,9 +379,32 @@ function renderBlock(
         </Tag>
       );
     }
-    case "table":
+    case "table": {
+      const exportCsv = () => {
+        const cols = block.headers.map(flattenInlineTokens);
+        const rows = block.rows.map((row) => row.map(flattenInlineTokens));
+        const payload = buildExportBlobPayload({
+          filename: `table-${idx + 1}.csv`,
+          format: "csv",
+          columns: cols,
+          rows,
+        });
+        triggerSafeBlobDownload(payload);
+      };
       return (
         <div key={idx} className="my-2.5 overflow-x-auto rounded-lg border border-slate-700">
+          <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/80 px-3 py-1 text-[11px] text-slate-400">
+            <span>结构化表格 ({block.rows.length} 行)</span>
+            <button
+              type="button"
+              data-testid={`markdown-table-export-${idx}`}
+              onClick={exportCsv}
+              className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-950/40 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-900/50"
+            >
+              <Download className="h-3 w-3" aria-hidden="true" />
+              <span>导出 CSV</span>
+            </button>
+          </div>
           <table className="w-full border-collapse text-left text-xs">
             <thead className="bg-slate-800/80 text-slate-200">
               <tr>
@@ -352,6 +429,7 @@ function renderBlock(
           </table>
         </div>
       );
+    }
     case "code":
       return (
         <div key={idx} className="my-2 overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
@@ -374,6 +452,8 @@ function renderBlock(
           unclosed={block.unclosed}
         />
       );
+    case "echarts":
+      return <SafeEChartsCard key={idx} code={block.code} unclosed={block.unclosed} />;
     case "math_block":
       return (
         <pre

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { OpenAICompatibleConfig, Rational, verifySignedBearerToken } from "@meowai/core";
+import { OpenAICompatibleConfig, Rational } from "@meowai/core";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -235,9 +235,23 @@ describe("MeowGate Final Closure Wave Regressions", () => {
     expect(outcome!.top_score).toBe(0);
     expect(Number.isNaN(outcome!.top_score)).toBe(false);
     expect(seenTp).toBe(tp);
-    const claims = verifySignedBearerToken(seenAuth, { secret, expectedAudience: "meowwiki" });
-    expect(claims.tenant_id).toBe("tenant_wiki");
-    expect(claims.roles).toEqual(["finance"]);
+    // Wave 1 alignment: MeowWiki /v1/wiki/probe uses standard HS256 JWT with aud="https://meowwiki.local/api"
+    expect(seenAuth.startsWith("Bearer ")).toBe(true);
+    const jwtParts = seenAuth.slice(7).split(".");
+    expect(jwtParts).toHaveLength(3);
+    const jwtHeader = JSON.parse(Buffer.from(jwtParts[0]!, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    const jwtPayload = JSON.parse(
+      Buffer.from(jwtParts[1]!, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    expect(jwtHeader["alg"]).toBe("HS256");
+    expect(jwtHeader["typ"]).toBe("JWT");
+    expect(jwtPayload["aud"]).toBe("https://meowwiki.local/api");
+    expect(jwtPayload["sub"]).toBe("u_wiki");
+    expect(jwtPayload["tenant_id"]).toBe("tenant_wiki");
+    expect(jwtPayload["acl_roles"]).toEqual(["finance"]);
   });
 
   it("Gate-P1-3, P1-4, P1-5: gatekeeper fail-closed unknown verdict, // exfil, FailMode.OPEN still runs L0, TTL resets", async () => {

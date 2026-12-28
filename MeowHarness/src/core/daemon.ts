@@ -1,6 +1,16 @@
 /**
- * Optional Always-On Daemon: Heartbeat, Cron (dryRun=true), Zero-Polling Inbox & ToolOffload.
+ * Optional Always-On Daemon: Heartbeat, Persistent Dual-Channel Cron (`dryRun=true`),
+ * Zero-Polling Inbox & ToolOffload (`run_in_background=true` + `>15s` async task cards).
  */
+
+import {
+  ASYNC_TASK_PROMOTION_THRESHOLD_SECONDS,
+  CronDualGuardError,
+  type NonBlockingIdleLock,
+  PersistentCronScheduler,
+  buildAsyncTaskCard,
+  formatTaskNotification,
+} from "@meowai/core";
 
 import { PolicyDeniedError } from "../domain/errors.js";
 import { PermissionTier } from "../domain/models.js";
@@ -27,7 +37,7 @@ function safeJsonSerialize(value: unknown): string {
 }
 
 /**
- * Zero-polling event-driven inbox (Promise wakeup + inline drain).
+ * Zero-polling event-driven inbox (Promise wakeup + non-blocking drain).
  */
 export class AsyncDaemonInbox {
   private readonly items: Array<Record<string, unknown>> = [];
@@ -38,6 +48,13 @@ export class AsyncDaemonInbox {
     const pending = this.waiters;
     this.waiters = [];
     for (const wake of pending) wake();
+  }
+
+  public drainNowait(): Array<Record<string, unknown>> {
+    if (this.items.length === 0) return [];
+    const drained = [...this.items];
+    this.items.length = 0;
+    return drained;
   }
 
   public async waitAndDrain(
@@ -66,14 +83,12 @@ export class AsyncDaemonInbox {
         return [];
       }
     }
-    const drained = [...this.items];
-    this.items.length = 0;
-    return drained;
+    return this.drainNowait();
   }
 }
 
 /**
- * Offloads slow tools (>threshold_seconds) to background tasks; notifies via <task_notification>.
+ * Supports explicit `run_in_background=true` and `>15s` automatic offload with standalone `<task_notification>`.
  */
 export class ToolOffloadManager {
   public readonly inbox: AsyncDaemonInbox;
@@ -85,13 +100,85 @@ export class ToolOffloadManager {
     offloadThresholdSeconds?: number;
   }) {
     this.inbox = options.inbox;
-    this.offload_threshold_seconds = options.offloadThresholdSeconds ?? 10.0;
+    this.offload_threshold_seconds =
+      options.offloadThresholdSeconds ?? ASYNC_TASK_PROMOTION_THRESHOLD_SECONDS;
+  }
+
+  private attachNotifier(taskId: string, toolName: string, taskPromise: Promise<unknown>): void {
+    this.tasks.set(taskId, taskPromise);
+    taskPromise
+      .then(
+        (result) => {
+          this.tasks.delete(taskId);
+          const notif = formatTaskNotification({
+            taskId,
+            toolName,
+            status: "completed",
+            summary: safeJsonSerialize({ status: "completed", result }),
+          });
+          this.inbox.push({
+            type: "task_notification",
+            task_id: taskId,
+            tool_name: toolName,
+            status: "completed",
+            notification: notif.xml_message,
+          });
+        },
+        (err: unknown) => {
+          this.tasks.delete(taskId);
+          const notif = formatTaskNotification({
+            taskId,
+            toolName,
+            status: "failed",
+            summary: safeJsonSerialize({
+              status: "failed",
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          });
+          this.inbox.push({
+            type: "task_notification",
+            task_id: taskId,
+            tool_name: toolName,
+            status: "failed",
+            notification: notif.xml_message,
+          });
+        },
+      )
+      .catch(() => undefined);
+  }
+
+  public launchBackground<T>(options: {
+    taskId: string;
+    toolName: string;
+    coroFn: () => Promise<T>;
+    statusUrl?: string | null;
+    streamUrl?: string | null;
+  }): Record<string, unknown> {
+    const taskPromise = Promise.resolve().then(() => options.coroFn());
+    this.attachNotifier(options.taskId, options.toolName, taskPromise);
+    const card = buildAsyncTaskCard({
+      taskId: options.taskId,
+      title: `Background tool: ${options.toolName}`,
+      elapsedSeconds: 0.0,
+      statusUrl: options.statusUrl ?? `/v1/tasks/${options.taskId}`,
+      streamUrl: options.streamUrl ?? null,
+      cancellable: true,
+    });
+    return {
+      offloaded: true,
+      background: true,
+      task_id: options.taskId,
+      status: "running_in_background",
+      async_task_card: card,
+    };
   }
 
   public async runOrOffload<T>(options: {
     taskId: string;
     toolName: string;
     coroFn: () => Promise<T>;
+    statusUrl?: string | null;
+    streamUrl?: string | null;
   }): Promise<Record<string, unknown>> {
     const taskPromise = Promise.resolve().then(() => options.coroFn());
     const thresholdMs = Math.max(1, Math.round(this.offload_threshold_seconds * 1000));
@@ -117,45 +204,26 @@ export class ToolOffloadManager {
     if (winner.kind === "done" && !timedOut) {
       return { offloaded: false, result: winner.val };
     }
-    this.tasks.set(options.taskId, taskPromise);
-    taskPromise
-      .then(
-        (result) => {
-          this.tasks.delete(options.taskId);
-          const payload = { status: "completed", result };
-          this.inbox.push({
-            type: "task_notification",
-            task_id: options.taskId,
-            tool_name: options.toolName,
-            notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${safeJsonSerialize(payload)}</task_notification>`,
-          });
-        },
-        (err: unknown) => {
-          this.tasks.delete(options.taskId);
-          const payload = {
-            status: "failed",
-            error: err instanceof Error ? err.message : String(err),
-          };
-          this.inbox.push({
-            type: "task_notification",
-            task_id: options.taskId,
-            tool_name: options.toolName,
-            notification: `<task_notification task_id="${options.taskId}" tool="${options.toolName}">${safeJsonSerialize(payload)}</task_notification>`,
-          });
-        },
-      )
-      .catch(() => undefined);
-
+    this.attachNotifier(options.taskId, options.toolName, taskPromise);
+    const card = buildAsyncTaskCard({
+      taskId: options.taskId,
+      title: `Async tool (> ${Math.round(this.offload_threshold_seconds)}s): ${options.toolName}`,
+      elapsedSeconds: this.offload_threshold_seconds,
+      statusUrl: options.statusUrl ?? `/v1/tasks/${options.taskId}`,
+      streamUrl: options.streamUrl ?? null,
+      cancellable: true,
+    });
     return {
       offloaded: true,
       task_id: options.taskId,
       status: "running_in_background",
+      async_task_card: card,
     };
   }
 }
 
 /**
- * Optional proactive always-on harness daemon (Heartbeat + Cron dual guard + Inbox).
+ * Proactive always-on harness daemon: Heartbeat + Persistent Dual-Channel Cron + Inbox.
  */
 export class AlwaysOnDaemon {
   public readonly clock: ClockPort;
@@ -164,6 +232,7 @@ export class AlwaysOnDaemon {
   public heartbeat_ticks = 0;
   public readonly last_fired: Record<string, number> = {};
   public readonly inbox: AsyncDaemonInbox;
+  private readonly scheduler: PersistentCronScheduler;
 
   public constructor(
     options: {
@@ -171,12 +240,21 @@ export class AlwaysOnDaemon {
       serverCredentialsConfigured?: boolean;
       heartbeatIntervalSeconds?: number;
       inbox?: AsyncDaemonInbox | null;
+      sqlitePath?: string | null;
     } = {},
   ) {
     this.clock = options.clock ?? new SystemClock();
     this.server_credentials_configured = options.serverCredentialsConfigured ?? false;
     this.heartbeat_interval_seconds = options.heartbeatIntervalSeconds ?? 30.0;
     this.inbox = options.inbox ?? new AsyncDaemonInbox();
+    this.scheduler = new PersistentCronScheduler({
+      sqlitePath: options.sqlitePath ?? ":memory:",
+      serverCredentialsConfigured: this.server_credentials_configured,
+    });
+  }
+
+  public close(): void {
+    this.scheduler.close();
   }
 
   public tickHeartbeat(): Record<string, unknown> {
@@ -187,13 +265,12 @@ export class AlwaysOnDaemon {
     };
   }
 
-  /**
-   * Dual guard: L2 forbidden in unattended cron; real send requires dryRun=false AND server creds.
-   */
   public triggerCronJob(options: {
     jobId: string;
     tier: PermissionTier;
     dryRun?: boolean;
+    nowUtc?: Date;
+    payload?: Record<string, unknown>;
   }): Record<string, unknown> {
     const dryRun = options.dryRun ?? true;
     if (
@@ -205,16 +282,39 @@ export class AlwaysOnDaemon {
         { ruleId: "CRON_L2_FORBIDDEN" },
       );
     }
-    this.last_fired[options.jobId] = this.clock.monotonicSeconds();
-    if (dryRun) {
-      return { job_id: options.jobId, dry_run: true, real_send: false };
-    }
-    if (!this.server_credentials_configured) {
+    if (!dryRun && !this.server_credentials_configured) {
       throw new PolicyDeniedError(
-        `Cron '${options.jobId}' needs server credentials when dryRun=false.`,
+        `Cron '${options.jobId}' needs server credentials when dry_run=False.`,
         { ruleId: "CRON_MISSING_CREDS" },
       );
     }
-    return { job_id: options.jobId, dry_run: false, real_send: true };
+    this.scheduler.server_credentials_configured = this.server_credentials_configured;
+    let res: Record<string, unknown>;
+    try {
+      res = this.scheduler.enqueueDueJob({
+        jobId: options.jobId,
+        tier: options.tier,
+        dryRun,
+        nowUtc: options.nowUtc ?? this.clock.nowUtc(),
+        payload: options.payload,
+      });
+    } catch (err) {
+      if (err instanceof CronDualGuardError) {
+        throw new PolicyDeniedError(err.message, { ruleId: "CRON_DUAL_GUARD_DENY" });
+      }
+      throw err;
+    }
+    if (res["enqueued"]) {
+      this.last_fired[options.jobId] = this.clock.monotonicSeconds();
+    }
+    return res;
+  }
+
+  public tryDeliverPendingWhenIdle(options: {
+    idleLock: NonBlockingIdleLock;
+    handler: (item: Record<string, unknown>) => void;
+    maxItems?: number;
+  }): Record<string, unknown> {
+    return this.scheduler.tryDeliverWhenIdle(options);
   }
 }

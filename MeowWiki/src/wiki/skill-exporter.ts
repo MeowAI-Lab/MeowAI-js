@@ -234,3 +234,162 @@ ${navRows || "| *(empty)* | - | 0.0 | No pages compiled yet |"}
   };
   return [zipBytes, meta];
 }
+
+// ---------------------------------------------------------------------------
+// Wave 5: Human-Gated Lesson -> Pattern -> Instinct Operational SKILL.md Promoter
+// ---------------------------------------------------------------------------
+
+export type PromotionStage = "lesson" | "pattern" | "instinct";
+
+export interface PromotionHistoryEntry {
+  readonly from: PromotionStage | null;
+  readonly to: PromotionStage;
+  readonly approved_by: string;
+  readonly rationale: string;
+  readonly timestamp: string;
+}
+
+export interface PromotableLessonRecord {
+  readonly lesson_id: string;
+  readonly skill_name: string;
+  readonly title: string;
+  readonly trigger_condition: string;
+  readonly procedure_steps: readonly string[];
+  readonly do_not_use_for: string;
+  readonly source_slugs: readonly string[];
+  stage: PromotionStage;
+  readonly history: PromotionHistoryEntry[];
+}
+
+export class WikiLessonPromoter {
+  private readonly records = new Map<string, PromotableLessonRecord>();
+
+  public registerLesson(input: {
+    lessonId: string;
+    skillName: string;
+    title: string;
+    triggerCondition: string;
+    procedureSteps: readonly string[];
+    doNotUseFor?: string;
+    sourceSlugs?: readonly string[];
+    authorId?: string;
+  }): PromotableLessonRecord {
+    if (!SAFE_SKILL_NAME_RE.test(input.skillName)) {
+      throw new WikiSchemaError(
+        `Invalid skill_name ${JSON.stringify(input.skillName)}; must match /^[a-zA-Z0-9_-]{1,64}$/.`,
+      );
+    }
+    const rec: PromotableLessonRecord = {
+      lesson_id: input.lessonId,
+      skill_name: input.skillName,
+      title: input.title.trim(),
+      trigger_condition: input.triggerCondition.trim(),
+      procedure_steps: input.procedureSteps.map((s) => s.trim()).filter(Boolean),
+      do_not_use_for:
+        (input.doNotUseFor ?? "Unverified mutations or actions outside documented scope.").trim(),
+      source_slugs: [...new Set(input.sourceSlugs ?? [])].sort(),
+      stage: "lesson",
+      history: [
+        {
+          from: null,
+          to: "lesson",
+          approved_by: input.authorId ?? "system",
+          rationale: "Initial lesson registered from Wiki synthesis/postmortem.",
+          timestamp: new Date().toISOString(),
+        },
+      ],
+    };
+    this.records.set(rec.lesson_id, rec);
+    return rec;
+  }
+
+  public getLesson(lessonId: string): PromotableLessonRecord | undefined {
+    return this.records.get(lessonId);
+  }
+
+  public promote(
+    lessonId: string,
+    options: {
+      targetStage: "pattern" | "instinct";
+      humanApproved: boolean;
+      approvedBy: string;
+      rationale?: string;
+    },
+  ): PromotableLessonRecord {
+    if (!options.humanApproved || !options.approvedBy.trim()) {
+      throw new WikiSchemaError(
+        "Human approval (`humanApproved: true` and non-empty `approvedBy`) is required to promote a lesson.",
+      );
+    }
+    const rec = this.records.get(lessonId);
+    if (!rec) {
+      throw new WikiSchemaError(`Lesson '${lessonId}' not found.`);
+    }
+    if (options.targetStage === "pattern" && rec.stage !== "lesson") {
+      throw new WikiSchemaError(
+        `Cannot promote '${lessonId}' to 'pattern' from stage '${rec.stage}' (must be 'lesson').`,
+      );
+    }
+    if (options.targetStage === "instinct" && rec.stage !== "pattern") {
+      throw new WikiSchemaError(
+        `Cannot promote '${lessonId}' to 'instinct' from stage '${rec.stage}' (must pass through 'pattern' first).`,
+      );
+    }
+    const prev = rec.stage;
+    rec.stage = options.targetStage;
+    rec.history.push({
+      from: prev,
+      to: options.targetStage,
+      approved_by: options.approvedBy.trim(),
+      rationale: (options.rationale ?? `Promoted ${prev} -> ${options.targetStage}`).trim(),
+      timestamp: new Date().toISOString(),
+    });
+    return rec;
+  }
+
+  public exportOperationalSkillMd(lessonId: string): string {
+    const rec = this.records.get(lessonId);
+    if (!rec) {
+      throw new WikiSchemaError(`Lesson '${lessonId}' not found.`);
+    }
+    if (rec.stage !== "instinct") {
+      throw new WikiSchemaError(
+        `Lesson '${lessonId}' is at stage '${rec.stage}'; must be human-promoted to 'instinct' before exporting operational SKILL.md.`,
+      );
+    }
+    const stepsMd = rec.procedure_steps.map((s, idx) => `${idx + 1}. ${s}`).join("\n");
+    const sourcesMd =
+      rec.source_slugs.length > 0
+        ? rec.source_slugs.map((s) => `- \`[[${s}]]\``).join("\n")
+        : "- *(none)*";
+    const auditMd = rec.history
+      .map((h) => `- ${h.timestamp}: \`${h.from ?? "init"} -> ${h.to}\` by \`${h.approved_by}\` (${h.rationale})`)
+      .join("\n");
+
+    return `---
+name: ${rec.skill_name}
+description: >
+  USE FOR: ${rec.trigger_condition.replace(/[\r\n]+/g, " ")}
+  DO NOT USE FOR: ${rec.do_not_use_for.replace(/[\r\n]+/g, " ")}
+---
+
+# ${rec.title}
+
+**OPERATIONAL INSTINCT (Human-Gated Promotion from MeowWiki):**
+- Trigger: ${rec.trigger_condition}
+- Stage: \`${rec.stage}\`
+
+## Procedure
+
+${stepsMd || "1. Follow verified Wiki runbook."}
+
+## Authoritative Wiki Sources
+
+${sourcesMd}
+
+## Human Promotion Audit Trail
+
+${auditMd}
+`;
+  }
+}

@@ -18,18 +18,59 @@ export interface FastIntentClassification {
   readonly latency_ms: number;
 }
 
+export type FastClassifierFn = (utterance: string) => FastIntentClassification;
+
+const OUTBOUND_CONSENT_NEGATION_RE =
+  /(?:不同意|不行|不可以|不能|不允许|别录音|不要录音|拒绝录音|没同意|不要|不用|拒绝|\b(?:no|not|never|don'?t|do\s+not|refuse|decline)\b)/i;
+const OUTBOUND_PCI_DIGIT_RE = /(?:\d[\s-]?){13,19}|\b\d{17}[\dXx]\b/;
+const OUTBOUND_PCI_EXIT_RE = /(?:已完成|输入好了|核验完成|支付完成|done|finished)/i;
+
 export class FastOutboundIntentClassifier {
   public static readonly RULES: ReadonlyArray<readonly [string, readonly string[], number]> = [
-    ["do_not_call", ["不需要", "别打了", "挂了", "退订", "骚扰", "没兴趣"], 0.96],
-    ["consent_yes", ["可以录音", "同意", "好的", "没问题", "行", "继续说"], 0.94],
-    ["pci_payment", ["银行卡", "卡号", "对公账号", "验证码", "密码", "身份证"], 0.97],
+    [
+      "pci_payment",
+      [
+        "银行卡",
+        "信用卡",
+        "卡号",
+        "对公账号",
+        "对公账户",
+        "验证码",
+        "支付密码",
+        "密码",
+        "安全码",
+        "cvv",
+        "cvc",
+        "身份证",
+        "card number",
+        "pin code",
+      ],
+      0.97,
+    ],
+    ["do_not_call", ["不需要", "别打了", "挂了", "退订", "骚扰", "没兴趣", "免打扰"], 0.96],
+    ["consent_yes", ["可以录音", "同意录音", "同意", "好的", "没问题", "继续说"], 0.94],
     ["complex_objection", ["折扣", "优惠", "便宜", "方案", "对比", "预算", "条款", "承诺"], 0.92],
     ["book_callback", ["预约", "发资料", "安排顾问", "回访", "发邮件"], 0.93],
   ];
 
+  private readonly externalClassifier: FastClassifierFn | null;
+
+  public constructor(options: { externalClassifier?: FastClassifierFn | null } = {}) {
+    this.externalClassifier = options.externalClassifier ?? null;
+  }
+
   public classify(utterance: string): FastIntentClassification {
-    const text = utterance.trim().toLowerCase();
+    if (this.externalClassifier) {
+      return this.externalClassifier(utterance);
+    }
+    const text = utterance.normalize("NFKC").trim().toLowerCase();
+    if (OUTBOUND_PCI_DIGIT_RE.test(text)) {
+      return Object.freeze({ intent: "pci_payment", confidence: 0.97, latency_ms: 12.0 });
+    }
     for (const [intent, keywords, conf] of FastOutboundIntentClassifier.RULES) {
+      if (intent === "consent_yes" && OUTBOUND_CONSENT_NEGATION_RE.test(text)) {
+        continue;
+      }
       if (keywords.some((kw) => text.includes(kw))) {
         return Object.freeze({ intent, confidence: conf, latency_ms: 12.0 });
       }
@@ -179,6 +220,8 @@ export class OutboundHybridFunnel {
   public readonly classifier: FastOutboundIntentClassifier;
   public readonly legal_store: LegalComplianceSpeechStore;
   public state: OutboundFsmState = OutboundFsmState.OPENING_DISCLOSURE;
+  public fast_path_turns = 0;
+  public llm_handoff_turns = 0;
 
   public constructor(
     options: {
@@ -188,6 +231,17 @@ export class OutboundHybridFunnel {
   ) {
     this.classifier = options.classifier ?? new FastOutboundIntentClassifier();
     this.legal_store = options.legalStore ?? new LegalComplianceSpeechStore();
+  }
+
+  public get fast_path_hit_ratio(): number {
+    const total = this.fast_path_turns + this.llm_handoff_turns;
+    if (total === 0) return 0.0;
+    return Math.round((this.fast_path_turns / total) * 10000) / 10000;
+  }
+
+  public needsLlmHandoff(userUtterance: string): boolean {
+    const clsRes = this.classifier.classify(userUtterance);
+    return clsRes.intent === "complex_objection" || clsRes.confidence < 0.75;
   }
 
   public openingPrompt(): OutboundStepResult {
@@ -209,10 +263,24 @@ export class OutboundHybridFunnel {
     userUtterance: string,
     options: { llmCandidateReply?: string | null } = {},
   ): OutboundStepResult {
+    // Hard-lock irreversible terminal state CLOSED_DNC (and CLOSED_BOOKED except explicit DNC)
+    if (this.state === OutboundFsmState.CLOSED_DNC) {
+      this.fast_path_turns += 1;
+      return Object.freeze({
+        state: OutboundFsmState.CLOSED_DNC,
+        handled_by: "fsm_terminal_dnc_lock",
+        spoken_text: "您已在免打扰名单中，本次通话已结束，不再进行任何外呼打扰，再见。",
+        pci_pause_recording: false,
+        compliance_replaced: false,
+        matched_legal_script_id: null,
+      });
+    }
+
     const clsRes = this.classifier.classify(userUtterance);
 
     if (clsRes.intent === "do_not_call") {
       this.state = OutboundFsmState.CLOSED_DNC;
+      this.fast_path_turns += 1;
       return Object.freeze({
         state: this.state,
         handled_by: "fsm_fast_path",
@@ -223,8 +291,21 @@ export class OutboundHybridFunnel {
       });
     }
 
+    if (this.state === OutboundFsmState.CLOSED_BOOKED) {
+      this.fast_path_turns += 1;
+      return Object.freeze({
+        state: OutboundFsmState.CLOSED_BOOKED,
+        handled_by: "fsm_terminal_booked_lock",
+        spoken_text: "您的顾问回访已预约完成，如需其他帮助请随时联系官方客服。",
+        pci_pause_recording: false,
+        compliance_replaced: false,
+        matched_legal_script_id: null,
+      });
+    }
+
     if (clsRes.intent === "pci_payment") {
       this.state = OutboundFsmState.PCI_SENSITIVE_CAPTURE;
+      this.fast_path_turns += 1;
       return Object.freeze({
         state: this.state,
         handled_by: "pci_gate",
@@ -236,15 +317,54 @@ export class OutboundHybridFunnel {
       });
     }
 
+    // Stay in PCI_SENSITIVE_CAPTURE with recording paused until explicit exit signal
+    if (this.state === OutboundFsmState.PCI_SENSITIVE_CAPTURE) {
+      if (OUTBOUND_PCI_EXIT_RE.test(userUtterance)) {
+        this.state = OutboundFsmState.QUALIFICATION;
+        this.fast_path_turns += 1;
+        return Object.freeze({
+          state: this.state,
+          handled_by: "pci_gate_exit",
+          spoken_text: "已确认加密核验完成，我们继续为您办理后续服务。",
+          pci_pause_recording: false,
+          compliance_replaced: false,
+          matched_legal_script_id: null,
+        });
+      }
+      this.fast_path_turns += 1;
+      return Object.freeze({
+        state: OutboundFsmState.PCI_SENSITIVE_CAPTURE,
+        handled_by: "pci_gate",
+        spoken_text: "当前仍处于财务信息加密保护阶段，录音保持暂停，请完成后告知“已完成”。",
+        pci_pause_recording: true,
+        compliance_replaced: false,
+        matched_legal_script_id: null,
+      });
+    }
+
     if (
-      this.state === OutboundFsmState.RECORDING_CONSENT &&
-      clsRes.intent === "consent_yes"
+      this.state === OutboundFsmState.OPENING_DISCLOSURE ||
+      this.state === OutboundFsmState.RECORDING_CONSENT
     ) {
-      this.state = OutboundFsmState.QUALIFICATION;
+      if (clsRes.intent === "consent_yes") {
+        this.state = OutboundFsmState.QUALIFICATION;
+        this.fast_path_turns += 1;
+        return Object.freeze({
+          state: this.state,
+          handled_by: "fsm_fast_path",
+          spoken_text: "感谢您的同意！请问您本次需要了解服务方案、合同续签还是预约顾问回访？",
+          pci_pause_recording: false,
+          compliance_replaced: false,
+          matched_legal_script_id: null,
+        });
+      }
+      this.state = OutboundFsmState.RECORDING_CONSENT;
+      this.fast_path_turns += 1;
       return Object.freeze({
         state: this.state,
-        handled_by: "fsm_fast_path",
-        spoken_text: "感谢您的同意！请问您本次需要了解服务方案、合同续签还是预约顾问回访？",
+        handled_by: "fsm_consent_gate",
+        spoken_text:
+          "为保障服务合规，需先征得您的录音同意后方可继续介绍，如您同意请说“好的”或“同意录音”，如需结束请告知。",
         pci_pause_recording: false,
         compliance_replaced: false,
         matched_legal_script_id: null,
@@ -253,6 +373,7 @@ export class OutboundHybridFunnel {
 
     if (clsRes.intent === "book_callback") {
       this.state = OutboundFsmState.CLOSED_BOOKED;
+      this.fast_path_turns += 1;
       return Object.freeze({
         state: this.state,
         handled_by: "fsm_fast_path",
@@ -265,6 +386,7 @@ export class OutboundHybridFunnel {
 
     if (clsRes.intent === "complex_objection" || clsRes.confidence < 0.75) {
       this.state = OutboundFsmState.LLM_OBJECTION_HANDOFF;
+      this.llm_handoff_turns += 1;
       const rawReply =
         options.llmCandidateReply ||
         "我们可以根据贵司具体需求安排专属顾问进一步沟通并出具正式方案。";
@@ -279,6 +401,7 @@ export class OutboundHybridFunnel {
       });
     }
 
+    this.fast_path_turns += 1;
     return Object.freeze({
       state: this.state,
       handled_by: "fsm_fast_path",

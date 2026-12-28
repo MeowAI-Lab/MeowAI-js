@@ -47,5 +47,16 @@ export function getAllAuxRetrievers(
       seen.add(r);
     }
   }
+  if (registry.ontology_client !== null) {
+    const onto = registry.ontology_client as unknown as Partial<GraphOrTreeRetrieverProtocol>;
+    if (
+      typeof onto.retrieve === "function" &&
+      typeof onto.indexDocument === "function" &&
+      !seen.has(onto as GraphOrTreeRetrieverProtocol)
+    ) {
+      out.push(onto as GraphOrTreeRetrieverProtocol);
+      seen.add(onto as GraphOrTreeRetrieverProtocol);
+    }
+  }
   return out;
 }

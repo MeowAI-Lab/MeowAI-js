@@ -22,6 +22,7 @@ export interface ResolvedRunOptions {
   readonly temperature: number | null;
   readonly allowed_tools: readonly string[] | null;
   readonly parallel_tool_calls: boolean;
+  readonly max_parallel_tool_calls: number;
   readonly wrap_up_on_limit: boolean;
   readonly stop_hook_block_cap: number;
   readonly pause_turn_cap: number;
@@ -35,6 +36,7 @@ export function createResolvedRunOptions(
     temperature?: number | null;
     allowed_tools?: readonly string[] | null;
     parallel_tool_calls?: boolean;
+    max_parallel_tool_calls?: number;
     wrap_up_on_limit?: boolean;
     stop_hook_block_cap?: number;
     pause_turn_cap?: number;
@@ -45,8 +47,12 @@ export function createResolvedRunOptions(
   const temperature = input.temperature !== undefined ? input.temperature : null;
   const stopCap = input.stop_hook_block_cap ?? 3;
   const pauseCap = input.pause_turn_cap ?? 5;
+  const maxParallelTools = input.max_parallel_tool_calls ?? 8;
   if (maxSteps < 1 || maxSteps > 20) throw new Error("max_steps must be 1..20");
   if (maxTokens < 16) throw new Error("max_tokens must be >= 16");
+  if (maxParallelTools < 1 || maxParallelTools > 64) {
+    throw new Error("max_parallel_tool_calls must be 1..64");
+  }
   if (
     temperature !== null &&
     (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)
@@ -62,6 +68,7 @@ export function createResolvedRunOptions(
     temperature,
     allowed_tools: input.allowed_tools ? Object.freeze([...input.allowed_tools]) : null,
     parallel_tool_calls: input.parallel_tool_calls ?? false,
+    max_parallel_tool_calls: maxParallelTools,
     wrap_up_on_limit: input.wrap_up_on_limit ?? true,
     stop_hook_block_cap: stopCap,
     pause_turn_cap: pauseCap,
@@ -73,6 +80,15 @@ export class RunScope {
   private readonly steerQueue: string[] = [];
   public readonly events: RunEvent[] = [];
   public readonly aux_usage: UsageMetrics[] = [];
+  public event_listener: ((eventType: string, payload: Record<string, unknown>) => unknown) | null;
+
+  public constructor(
+    options: {
+      eventListener?: ((eventType: string, payload: Record<string, unknown>) => unknown) | null;
+    } = {},
+  ) {
+    this.event_listener = options.eventListener ?? null;
+  }
 
   public requestAbort(): void {
     this.aborted = true;
@@ -133,6 +149,9 @@ export class RunContext<DepsT = unknown> {
       payload: payload ?? {},
     });
     this.scope.events.push(evt);
+    if (this.scope.event_listener !== null) {
+      this.scope.event_listener(eventType, { ...evt.payload });
+    }
     return evt;
   }
 }
@@ -146,6 +165,7 @@ export interface ModelRequest {
   tool_choice: string;
   max_tokens: number;
   temperature: number | null;
+  response_format?: unknown;
   provider_options: Record<string, unknown>;
   metadata: Record<string, unknown>;
 }
@@ -159,6 +179,7 @@ export function createModelRequest(input: {
   tool_choice?: string;
   max_tokens?: number;
   temperature?: number | null;
+  response_format?: unknown;
   provider_options?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }): ModelRequest {
@@ -171,6 +192,7 @@ export function createModelRequest(input: {
     tool_choice: input.tool_choice ?? "auto",
     max_tokens: input.max_tokens ?? 1024,
     temperature: input.temperature !== undefined ? input.temperature : null,
+    response_format: input.response_format ?? null,
     provider_options: { ...(input.provider_options ?? {}) },
     metadata: { ...(input.metadata ?? {}) },
   };
@@ -202,23 +224,31 @@ export function createToolExecutionRequest(input: {
   };
 }
 
+export type StopGateAction = "allow" | "continue" | "limit" | "defer" | "failed" | "error";
+
 export interface StopGateDecision {
-  readonly action: "allow" | "continue" | "limit";
+  readonly action: StopGateAction;
   readonly nudge_message: string;
   readonly reason: string;
+  readonly goal_status: string | null;
+  readonly condensed_lessons: readonly string[];
 }
 
 export function createStopGateDecision(
   input: {
-    action?: "allow" | "continue" | "limit";
+    action?: StopGateAction;
     nudge_message?: string;
     reason?: string;
+    goal_status?: string | null;
+    condensed_lessons?: readonly string[];
   } = {},
 ): StopGateDecision {
   return Object.freeze({
     action: input.action ?? "allow",
     nudge_message: input.nudge_message ?? "",
     reason: input.reason ?? "",
+    goal_status: input.goal_status ?? null,
+    condensed_lessons: Object.freeze([...(input.condensed_lessons ?? [])]),
   });
 }
 

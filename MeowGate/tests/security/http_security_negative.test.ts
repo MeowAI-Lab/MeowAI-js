@@ -4,11 +4,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import {
-  DEFAULT_DEV_GATE_ADMIN_TOKEN,
-  createApp,
-  issueGateBearerToken,
-} from "../../src/index.js";
+import { DEFAULT_DEV_GATE_ADMIN_TOKEN } from "../../src/index.js";
+import { createApp, issueGateBearerToken } from "../../src/server-entry.js";
 
 describe("HTTP security negative tests", () => {
   it("enforces DNS rebinding guard, signed Bearer auth, and admin kill-switch ACL", async () => {

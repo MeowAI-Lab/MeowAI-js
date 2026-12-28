@@ -21,6 +21,10 @@ export interface ToolResultEnvelopeInput {
   has_more?: boolean;
   next_cursor?: string | null;
   idempotency_key?: string | null;
+  response_format?: "concise" | "detailed" | null;
+  tool_references?: readonly string[];
+  dry_run?: boolean;
+  retryable?: boolean | null;
 }
 
 export class ToolResultEnvelope {
@@ -33,6 +37,10 @@ export class ToolResultEnvelope {
   public readonly has_more: boolean;
   public readonly next_cursor: string | null;
   public readonly idempotency_key: string | null;
+  public readonly response_format: "concise" | "detailed" | null;
+  public readonly tool_references: readonly string[];
+  public readonly dry_run: boolean;
+  public readonly retryable: boolean | null;
 
   public constructor(input: ToolResultEnvelopeInput) {
     this.status = input.status;
@@ -44,6 +52,10 @@ export class ToolResultEnvelope {
     this.has_more = input.has_more ?? false;
     this.next_cursor = input.next_cursor ?? null;
     this.idempotency_key = input.idempotency_key ?? null;
+    this.response_format = input.response_format ?? null;
+    this.tool_references = input.tool_references ? [...input.tool_references] : [];
+    this.dry_run = input.dry_run ?? false;
+    this.retryable = input.retryable !== undefined ? input.retryable : null;
 
     if (this.status === "error") {
       if (this.ok) {
@@ -64,6 +76,9 @@ export class ToolResultEnvelope {
       hasMore?: boolean;
       nextCursor?: string | null;
       idempotencyKey?: string | null;
+      responseFormat?: "concise" | "detailed" | null;
+      toolReferences?: readonly string[];
+      dryRun?: boolean;
     } = {},
   ): ToolResultEnvelope {
     const truncated = options.truncated ?? false;
@@ -76,6 +91,9 @@ export class ToolResultEnvelope {
       has_more: hasMore,
       next_cursor: options.nextCursor ?? null,
       idempotency_key: options.idempotencyKey ?? null,
+      response_format: options.responseFormat ?? null,
+      tool_references: options.toolReferences ?? [],
+      dry_run: options.dryRun ?? false,
     });
   }
 
@@ -84,6 +102,7 @@ export class ToolResultEnvelope {
     hint: string;
     data?: unknown;
     idempotencyKey?: string | null;
+    retryable?: boolean | null;
   }): ToolResultEnvelope {
     return new ToolResultEnvelope({
       status: "error",
@@ -92,6 +111,7 @@ export class ToolResultEnvelope {
       error_code: options.errorCode,
       hint: options.hint,
       idempotency_key: options.idempotencyKey ?? null,
+      retryable: options.retryable !== undefined ? options.retryable : null,
     });
   }
 
@@ -106,6 +126,10 @@ export class ToolResultEnvelope {
       has_more: this.has_more,
       next_cursor: this.next_cursor,
       idempotency_key: this.idempotency_key,
+      response_format: this.response_format,
+      tool_references: [...this.tool_references],
+      dry_run: this.dry_run,
+      retryable: this.retryable,
     };
   }
 }
@@ -294,9 +318,10 @@ export class CircuitOpenError extends MeowHarnessError {
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{10,})/gi,
-  /(?:bearer\s+)[a-z0-9._~+/-]{12,}=*/gi,
-  /(?:api[_-]?key|token|secret|password)\s*[=:]\s*[^\s,;'"`]+/gi,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})/gi,
+  /(?:bearer|basic)\s+[a-z0-9._~+/-]{12,}=*/gi,
+  /(?:["'`]?(?:api[_-]?key|token|secret|password|passwd|access[_-]?key|client[_-]?secret)["'`]?\s*[=:]\s*)(?:["'][^"'\r\n]+["']|[^\s,;'"`}\]]+)/gi,
   /eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}/g,
 ];
 
@@ -315,6 +340,7 @@ export function scrubTextSecrets(text: string, extraSecrets: readonly string[] =
 
 /**
  * Scrub secrets and explicitly detach cause chain to avoid secret leakage across re-raises.
+ * Preserves MeowHarnessError subclass identity and sanitized structured fields.
  */
 export function scrubExceptionChain(
   exc: unknown,
@@ -324,7 +350,44 @@ export function scrubExceptionChain(
   const rawMessage = exc instanceof Error ? exc.message : String(exc);
   const cleanMsg = scrubTextSecrets(rawMessage, extraSecrets);
   let out: MeowHarnessError;
-  if (exc instanceof MeowHarnessError) {
+  if (exc instanceof ApprovalRequiredError) {
+    out = new ApprovalRequiredError(cleanMsg, {
+      ticketId: scrubTextSecrets(exc.ticket_id, extraSecrets),
+      actionDigest: exc.action_digest,
+    });
+  } else if (exc instanceof TransientInfraError) {
+    out = new TransientInfraError(cleanMsg, {
+      errorCode: exc.error_code,
+      statusCode: exc.status_code,
+      retryAfterSeconds: exc.retry_after_seconds,
+    });
+  } else if (exc instanceof RunConflictError) {
+    out = new RunConflictError(cleanMsg, {
+      errorCode: exc.error_code,
+      hint: scrubTextSecrets(exc.hint, extraSecrets),
+    });
+  } else if (exc instanceof HookBlockedError) {
+    out = new HookBlockedError(
+      exc.hook_id,
+      scrubTextSecrets(exc.stderr_feedback, extraSecrets),
+    );
+  } else if (exc instanceof PolicyDeniedError) {
+    out = new PolicyDeniedError(cleanMsg, {
+      ruleId: exc.error_code,
+      hint: scrubTextSecrets(exc.hint, extraSecrets),
+    });
+  } else if (exc instanceof BudgetExceededError) {
+    out = new BudgetExceededError(cleanMsg, { errorCode: exc.error_code });
+  } else if (exc instanceof ReceiptVerificationError) {
+    out = new ReceiptVerificationError(cleanMsg, { errorCode: exc.error_code });
+  } else if (exc instanceof LoopDetectedError) {
+    out = new LoopDetectedError(cleanMsg);
+  } else if (exc instanceof TerminalBusinessError) {
+    out = new TerminalBusinessError(cleanMsg, {
+      errorCode: exc.error_code,
+      hint: scrubTextSecrets(exc.hint, extraSecrets),
+    });
+  } else if (exc instanceof MeowHarnessError) {
     out = new MeowHarnessError(cleanMsg, {
       errorClass: exc.error_class,
       errorCode: exc.error_code,

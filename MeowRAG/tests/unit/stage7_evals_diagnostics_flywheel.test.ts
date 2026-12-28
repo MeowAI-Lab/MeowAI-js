@@ -18,7 +18,6 @@ import {
   classifyFailureP01P12,
   clusterKnowledgeBlindSpots,
   contextPrecisionScore,
-  createApp,
   createFeedbackSignal,
   diagnoseLowRecallFunnel,
   evaluateRgbRobustness,
@@ -34,6 +33,7 @@ import {
   summarizeMacroFailures,
   wilsonConfidenceInterval,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 import { buildMinimalSampleDocuments } from "../fixtures.js";
 
 describe("Stage 7 (Phase 7A-7D): Quantitative Evals, Diagnostics & Operational Flywheel", () => {

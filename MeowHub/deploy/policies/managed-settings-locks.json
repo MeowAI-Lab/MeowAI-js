@@ -1,0 +1,21 @@
+{
+  "$schema": "https://meowhub.internal/schemas/managed-settings-locks.v1.json",
+  "policy_version": "2026.12.r1",
+  "non_overridable_by_user_or_repo": true,
+  "managed_hard_locks": {
+    "allow_managed_hooks_only": true,
+    "allow_managed_mcp_servers_only": true,
+    "allow_managed_permission_rules_only": true,
+    "allow_managed_read_paths_only": true,
+    "allow_managed_domains_only": true,
+    "disable_bypass_permissions_mode": true,
+    "disable_auto_mode": false
+  },
+  "allowed_managed_read_roots": ["/workspace", "/skills"],
+  "allowed_managed_domains": [
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.github.com"
+  ]
+}

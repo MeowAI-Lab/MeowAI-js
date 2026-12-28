@@ -65,7 +65,9 @@ export class RemoteOntologyClient implements OntologyClientProtocol, GraphOrTree
     this.ontologyJwtSecret =
       options.ontologyJwtSecret !== undefined
         ? options.ontologyJwtSecret?.trim() || null
-        : process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() || null;
+        : process.env["MEOWONTOLOGY_JWT_SECRET"]?.trim() ||
+          process.env["MEOW_HMAC_SECRET"]?.trim() ||
+          null;
     this.ontologyAudience = options.ontologyAudience ?? "https://meowontology.local/api";
     this.callFn = options.callFn ?? null;
     this.engine_name = options.engineName ?? "remote_meowontology";
@@ -138,10 +140,22 @@ export class RemoteOntologyClient implements OntologyClientProtocol, GraphOrTree
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      let targetUrl = `${this.baseUrl}${path}`;
+      if (method === "GET" && payload && Object.keys(payload).length > 0) {
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(payload)) {
+          if (v !== undefined && v !== null) {
+            qs.set(k, String(v));
+          }
+        }
+        const sep = targetUrl.includes("?") ? "&" : "?";
+        targetUrl = `${targetUrl}${sep}${qs.toString()}`;
+      }
+      const resp = await this.fetchImpl(targetUrl, {
         method,
         headers: this.buildAuthHeaders(ctx),
         body: method === "POST" ? JSON.stringify(payload ?? {}) : undefined,
+        redirect: "manual",
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -175,7 +189,11 @@ export class RemoteOntologyClient implements OntologyClientProtocol, GraphOrTree
     if (!this.callFn && !this.baseUrl) return [];
     let data: Record<string, unknown>;
     try {
-      data = await this.requestJson(ctx, "POST", "/v1/ontology/search", { query, top_k: topK });
+      data = await this.requestJson(ctx, "POST", "/v1/ontology/search", {
+        query,
+        top_k: topK,
+        for_llm: true,
+      });
     } catch {
       return [];
     }
@@ -227,6 +245,7 @@ export class RemoteOntologyClient implements OntologyClientProtocol, GraphOrTree
       const data = await this.requestJson(ctx, "POST", "/v1/ontology/search", {
         query,
         top_k: options.topK ?? 6,
+        for_llm: true,
       });
       return Array.isArray(data["hits"]) ? (data["hits"] as Array<Record<string, unknown>>) : [];
     } catch {
@@ -295,9 +314,36 @@ export class RemoteOntologyClient implements OntologyClientProtocol, GraphOrTree
 
   public async getSqlSchemaHints(ctx: RequestContext): Promise<Record<string, unknown>> {
     try {
-      return await this.requestJson(ctx, "GET", "/v1/ontology/schema-hints");
+      return await this.requestJson(ctx, "GET", "/v1/ontology/schema-hints", {
+        for_llm: true,
+      });
     } catch {
-      return { tables: [], er_links: [] };
+      return { tables: [], er_links: [], formulas: [], glossary_aliases: {}, ontology_version: null };
     }
+  }
+
+  public async fetchOntologyVersion(ctx: RequestContext): Promise<string | null> {
+    if (!this.callFn && !this.baseUrl) {
+      return null;
+    }
+    try {
+      const data = await this.requestJson(ctx, "GET", "/v1/ontology/version");
+      const raw = data["ontology_version"] ?? data["version"];
+      if (typeof raw === "string" && raw.trim()) {
+        return raw.trim();
+      }
+    } catch {
+      // Fallback to schema-hints if /v1/ontology/version is not exposed
+    }
+    try {
+      const hints = await this.getSqlSchemaHints(ctx);
+      const raw = hints["ontology_version"] ?? hints["version"];
+      if (typeof raw === "string" && raw.trim()) {
+        return raw.trim();
+      }
+    } catch {
+      // Ignore fallback error
+    }
+    return null;
   }
 }

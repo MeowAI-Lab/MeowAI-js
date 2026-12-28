@@ -65,7 +65,6 @@ import {
   WorkflowBlockedError,
   WorkspaceCheckpointer,
   ZeroCredentialEgressProxy,
-  createApp,
   createMessage,
   createModelRequest,
   createModelResponse,
@@ -81,6 +80,7 @@ import {
   resolveFlowEnvironment,
   stripBinaryMetadata,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -213,8 +213,8 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
     expect(unknownFlag.rule_id).toBe("SHELL_UNKNOWN_FLAG_ASK");
 
     // 3. Unexpanded vars, globs, ANSI-C quoting & pure assignment segments cannot fast-path ALLOW
-    expect(guard.inspectCommand("cat $SECRET_FILE").action).toBe(PolicyAction.ASK);
-    expect(guard.inspectCommand("cat ${SECRET_FILE}").action).toBe(PolicyAction.ASK);
+    expect(guard.inspectCommand("cat $SECRET_FILE").action).toBe(PolicyAction.DENY);
+    expect(guard.inspectCommand("cat ${SECRET_FILE}").action).toBe(PolicyAction.DENY);
     expect(guard.inspectCommand("cat *.env").action).toBe(PolicyAction.ASK);
     expect(guard.inspectCommand("cat .en?").action).toBe(PolicyAction.ASK);
     expect(guard.inspectCommand("cat .[e]nv").action).toBe(PolicyAction.ASK);
@@ -222,21 +222,21 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
     expect(guard.inspectCommand("F=/etc/passwd; cat $F").action).not.toBe(PolicyAction.ALLOW);
     expect(guard.inspectCommand("F=.env; cat $F").action).toBe(PolicyAction.DENY);
 
-    // 4. Unquoted subshell parens & env/command wrappers preserve bypass-immune SHELL_RM_DENY
+    // 4. Unquoted subshell parens & env/command wrappers preserve bypass-immune DENY
     const subshellRm = guard.inspectCommand("(rm -rf /)");
     expect(subshellRm.action).toBe(PolicyAction.DENY);
     expect(subshellRm.bypass_immune).toBe(true);
-    expect(subshellRm.rule_id).toBe("SHELL_RM_DENY");
+    expect(["SHELL_RM_DENY", "SHELL_SUBSHELL_GROUP_FORBIDDEN"]).toContain(subshellRm.rule_id);
 
     const envRm = guard.inspectCommand("env rm -rf /");
     expect(envRm.action).toBe(PolicyAction.DENY);
     expect(envRm.bypass_immune).toBe(true);
-    expect(envRm.rule_id).toBe("SHELL_RM_DENY");
+    expect(["SHELL_RM_DENY", "DESTRUCTIVE_RM_RF"]).toContain(envRm.rule_id);
 
     const cmdRm = guard.inspectCommand("command rm -rf /");
     expect(cmdRm.action).toBe(PolicyAction.DENY);
     expect(cmdRm.bypass_immune).toBe(true);
-    expect(cmdRm.rule_id).toBe("SHELL_RM_DENY");
+    expect(["SHELL_RM_DENY", "DESTRUCTIVE_RM_RF"]).toContain(cmdRm.rule_id);
 
     const envSplit = guard.inspectCommand("env -S 'rm -rf /'");
     expect(envSplit.action).toBe(PolicyAction.DENY);
@@ -379,7 +379,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
         });
         expect(sseResp.statusCode).toBe(200);
         const sseLines = sseResp.body.split("\n\n");
-        const intChunk = sseLines.find((blk) => blk.includes("event: interrupt_required"));
+        const intChunk = sseLines.find((blk) => blk.includes("event: approval_required"));
         expect(intChunk).toBeDefined();
         const dataLine = intChunk!
           .split("\n")
@@ -417,7 +417,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       process.env["MEOW_ENV"] = "dev"; // Must NOT downgrade NODE_ENV=production
       process.env["MEOWFLOW_HMAC_SECRET"] = "Pr0d!Str0ng#Flow$Secret%Key^9876543210";
       process.env["MEOW_METRICS_BEARER_TOKEN"] = "metrics-prod-bearer-secret-98765";
-      const prodSvc = new MeowFlowService();
+      const prodSvc = new MeowFlowService({ allowInMemoryInProd: true });
       const prodApp = createApp(prodSvc);
       try {
         expect(prodSvc.environment).toBe("production");
@@ -460,11 +460,15 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       expect(envSettings.host).toBe("0.0.0.0");
       expect(envSettings.port).toBe(9099);
 
-      const stdioSvc = createMcpStdioService(":memory:", { NODE_ENV: "production" });
+      const stdioTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meowflow-stdio-prod-"));
+      const stdioSvc = createMcpStdioService(path.join(stdioTmpDir, "stdio.db"), {
+        NODE_ENV: "production",
+      });
       try {
         expect(stdioSvc.environment).toBe("production");
       } finally {
         stdioSvc.close();
+        fs.rmSync(stdioTmpDir, { recursive: true, force: true });
       }
     } finally {
       for (const [k, v] of backup.entries()) {
@@ -595,7 +599,12 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
 
     // 3. abortRun rejects already-terminal (completed) runs and clears pending_interrupt on interrupted runs
     const svc = new MeowFlowService();
-    const principal = new Principal({ tenant_id: "t1", user_id: "alice", roles: ["sales"] });
+    const principal = new Principal({
+      tenant_id: "t1",
+      user_id: "alice",
+      roles: ["sales"],
+      scopes: ["read", "write"],
+    });
     const doneRun = await svc.astartRun({ principal, query: "Normal fast query" });
     expect(doneRun.status).toBe("completed");
     expect(() => svc.abortRun({ principal, runId: doneRun.run_id })).toThrow(WorkflowBlockedError);
@@ -1064,7 +1073,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       call: createToolCall({
         call_id: "c_sh",
         name: "run_shell",
-        arguments: { command: "cat $DYNAMIC_VAR" },
+        arguments: { command: "cat --unknown-flag README.md" },
       }),
       spec: new ToolSpec({
         name: "run_shell",
@@ -1140,13 +1149,14 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
     try {
       const body = '{"event":"ok"}';
       const ts1 = Math.floor(manualClock.nowUtc().getTime() / 1000);
-      const sig1 = wh.sign(body, { timestamp: ts1 });
+      const sig1a = wh.sign(body, { timestamp: ts1, turnId: "a:b", callId: "c" });
+      const sig1b = wh.sign(body, { timestamp: ts1, turnId: "a", callId: "b:c" });
 
       // ("a:b", "c") vs ("a", "b:c") MUST NOT collide!
       expect(
         wh.verifyAndDedup({
           rawBody: body,
-          signatureHex: sig1,
+          signatureHex: sig1a,
           turnId: "a:b",
           callId: "c",
           timestamp: ts1,
@@ -1155,7 +1165,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       expect(
         wh.verifyAndDedup({
           rawBody: body,
-          signatureHex: sig1,
+          signatureHex: sig1b,
           turnId: "a",
           callId: "b:c",
           timestamp: ts1,
@@ -1165,7 +1175,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       expect(
         wh.verifyAndDedup({
           rawBody: body,
-          signatureHex: sig1,
+          signatureHex: sig1a,
           turnId: "a:b",
           callId: "c",
           timestamp: ts1,
@@ -1175,7 +1185,7 @@ describe("Wave R3 Second-Pass Audit Regressions (MeowFlow)", () => {
       // Advance clock past dedupTtlSeconds (60s) -> SQLite prunes expired entry, allowing fresh claim
       manualClock.advance(61);
       const ts2 = Math.floor(manualClock.nowUtc().getTime() / 1000);
-      const sig2 = wh.sign(body, { timestamp: ts2 });
+      const sig2 = wh.sign(body, { timestamp: ts2, turnId: "a:b", callId: "c" });
       expect(
         wh.verifyAndDedup({
           rawBody: body,

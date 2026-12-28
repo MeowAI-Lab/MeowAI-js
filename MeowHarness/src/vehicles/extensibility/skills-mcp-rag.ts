@@ -6,11 +6,17 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  type McpHostPolicy,
+  type McpTokenProviderFn,
+  type SkillPhishingFinding,
   SqliteTombstoneRecordStore,
   type StoredRecordRow,
   containsPlaintextCredential,
+  isEphemeralCompactionOrSpill,
+  matchRulePath,
   resolveContainedPath,
   runInIsolatedProcessGroup,
+  scanSkillPhishingRisks,
 } from "@meowai/core";
 import YAML from "yaml";
 
@@ -25,32 +31,6 @@ import { type ToolProtocol, ToolSpec } from "../../domain/protocols.js";
 
 const CITATION_RE = /\[\s*(chunk:\/\/\d+)\s*\]/g;
 const EPHEMERAL_PHRASES = ["本次会话", "这一次", "临时", "this session", "just for now"] as const;
-
-function globToRegExp(glob: string): RegExp {
-  let out = "^";
-  for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i]!;
-    if (ch === "*" && glob[i + 1] === "*") {
-      if (glob[i + 2] === "/") {
-        out += "(?:.*/)?";
-        i += 2;
-      } else {
-        out += ".*";
-        i += 1;
-      }
-    } else if (ch === "*") {
-      out += "[^/]*";
-    } else if (ch === "?") {
-      out += "[^/]";
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      out += `\\${ch}`;
-    } else {
-      out += ch;
-    }
-  }
-  out += "$";
-  return new RegExp(out);
-}
 
 /**
  * Parse YAML frontmatter while rejecting YAML anchors/aliases (Billion Laughs / Alias-Bomb defense).
@@ -113,22 +93,46 @@ export interface SkillEntry {
   readonly disable_model_invocation: boolean;
   readonly hooks_once: boolean;
   readonly skill_dir: string | null;
+  readonly digest_sha256: string;
+  readonly phishing_findings: readonly SkillPhishingFinding[];
 }
 
 /**
- * L1->L2->L3 progressive skill loader with anti-Alias-Bomb YAML & cache-safe tool_addition.
+ * L1->L2->L3 progressive skill loader with anti-Alias-Bomb YAML, phishing scan, review lock & cache-safe tool_addition.
  */
 export class SkillCatalog {
   private readonly rootDir: string;
+  private readonly requireAntiHijackBounds: boolean;
+  private readonly strictSecurity: boolean;
+  private readonly approvedDigests: Map<string, string> | null;
+  private readonly allowedEgressDomains: readonly string[];
   private readonly skills = new Map<string, SkillEntry>();
   public readonly loaded_skills = new Set<string>();
+  public readonly security_warnings: string[] = [];
 
-  public constructor(skillsRoot: string) {
+  public constructor(
+    skillsRoot: string,
+    options: {
+      requireAntiHijackBounds?: boolean;
+      strictSecurity?: boolean;
+      approvedSkillDigests?: Record<string, string> | null;
+      allowedEgressDomains?: readonly string[];
+    } = {},
+  ) {
     this.rootDir = path.resolve(skillsRoot);
+    this.requireAntiHijackBounds = options.requireAntiHijackBounds ?? false;
+    this.strictSecurity = options.strictSecurity ?? false;
+    this.approvedDigests = options.approvedSkillDigests
+      ? new Map(
+          Object.entries(options.approvedSkillDigests).map(([k, v]) => [k, v.trim().toLowerCase()]),
+        )
+      : null;
+    this.allowedEgressDomains = [...(options.allowedEgressDomains ?? [])];
   }
 
   public discover(): SkillEntry[] {
     this.skills.clear();
+    this.security_warnings.length = 0;
     if (!fs.existsSync(this.rootDir)) {
       return [];
     }
@@ -157,15 +161,52 @@ export class SkillCatalog {
         });
       }
       if (!st.isFile()) continue;
-      const [meta, body] = parseSafeFrontmatter(fs.readFileSync(mdPath, "utf8"));
+      const rawText = fs.readFileSync(mdPath, "utf8");
+      const [meta, body] = parseSafeFrontmatter(rawText);
       const name = String(meta["name"] || dir.name);
       const desc = String(meta["description"] || "").trim();
+      const hasBounds = desc.includes("USE FOR:") && desc.includes("DO NOT USE FOR:");
+      if (!hasBounds) {
+        this.security_warnings.push(`SKILL_MISSING_ANTI_HIJACK_BOUNDS:${name}`);
+        if (this.requireAntiHijackBounds) {
+          throw new PolicyDeniedError(
+            `Skill '${name}' missing required 'USE FOR:' / 'DO NOT USE FOR:' scope markers.`,
+            { ruleId: "SKILL_ANTI_HIJACK_REQUIRED" },
+          );
+        }
+      }
+      const digest = sha256Hex(rawText);
+      if (this.approvedDigests !== null) {
+        const expected = this.approvedDigests.get(name);
+        if (expected === undefined || expected !== digest.toLowerCase()) {
+          throw new PolicyDeniedError(
+            `Skill '${name}' digest '${digest.slice(0, 12)}' not approved in review lockfile.`,
+            { ruleId: "SKILL_DIGEST_NOT_APPROVED" },
+          );
+        }
+      }
+      const phishingFindings = scanSkillPhishingRisks(body, {
+        allowedEgressDomains: this.allowedEgressDomains,
+      });
+      if (phishingFindings.length > 0) {
+        const kinds = [...new Set(phishingFindings.map((f) => f.kind))].sort().join(",");
+        this.security_warnings.push(`SKILL_PHISHING_RISK:${name}:${kinds}`);
+        if (this.strictSecurity) {
+          throw new PolicyDeniedError(
+            `Skill '${name}' blocked by natural-language phishing scan (${kinds}).`,
+            { ruleId: "SKILL_PHISHING_BLOCKED" },
+          );
+        }
+      }
       const rawTools = Array.isArray(meta["include_tools"]) ? meta["include_tools"] : [];
       const rawAllowed = meta["allowed-tools"] ?? meta["allowed_tools"];
       const allowedTools = Array.isArray(rawAllowed)
         ? rawAllowed.map((t) => String(t))
         : typeof rawAllowed === "string" && rawAllowed.trim()
-          ? rawAllowed.split(",").map((s) => s.trim()).filter(Boolean)
+          ? rawAllowed
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
           : [];
       this.skills.set(
         name,
@@ -173,7 +214,7 @@ export class SkillCatalog {
           name,
           description: desc,
           body,
-          has_anti_hijack_bounds: desc.includes("USE FOR:") && desc.includes("DO NOT USE FOR:"),
+          has_anti_hijack_bounds: hasBounds,
           include_tools: Object.freeze(rawTools.map((t) => String(t))),
           allowed_tools: Object.freeze(allowedTools),
           model: typeof meta["model"] === "string" && meta["model"].trim() ? meta["model"].trim() : null,
@@ -181,6 +222,8 @@ export class SkillCatalog {
           disable_model_invocation: Boolean(meta["disable-model-invocation"] ?? false),
           hooks_once: Boolean(meta["hooks-once"] ?? meta["hooks_once"] ?? false),
           skill_dir: skillDir,
+          digest_sha256: digest,
+          phishing_findings: phishingFindings,
         }),
       );
     }
@@ -192,6 +235,9 @@ export class SkillCatalog {
       name: s.name,
       description: s.description.slice(0, 200),
       anti_hijack_ok: s.has_anti_hijack_bounds,
+      phishing_ok: s.phishing_findings.length === 0,
+      phishing_findings_count: s.phishing_findings.length,
+      digest_sha256: s.digest_sha256,
       context_fork: s.context_fork,
       disable_model_invocation: s.disable_model_invocation,
     }));
@@ -219,6 +265,35 @@ export class SkillCatalog {
     };
   }
 
+  private assertNoSymlinkPath(baseDir: string, segments: readonly string[], label: string): string {
+    const rootReal = fs.realpathSync(baseDir);
+    let cur = baseDir;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {
+        throw new PolicyDeniedError(`Skill ${label} path does not exist: '${seg}'.`, {
+          ruleId: "SKILL_PATH_NOT_FOUND",
+        });
+      }
+      if (st.isSymbolicLink()) {
+        throw new PolicyDeniedError(`Skill ${label} symlink blocked: '${seg}'.`, {
+          ruleId: "SKILL_SYMLINK_DENY",
+        });
+      }
+    }
+    const targetReal = fs.realpathSync(cur);
+    const relFromRoot = path.relative(rootReal, targetReal);
+    if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+      throw new PolicyDeniedError(`Skill ${label} escaped skills root via realpath.`, {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    return resolveContainedPath(rootReal, relFromRoot);
+  }
+
   public readLevel3Reference(skillName: string, refRelPath: string): string {
     const entry = this.skills.get(skillName);
     if (!entry || !entry.skill_dir) {
@@ -229,15 +304,35 @@ export class SkillCatalog {
         ruleId: "SKILL_REF_TRAVERSAL",
       });
     }
-    const refsDir = path.join(entry.skill_dir, "references");
-    const target = resolveContainedPath(refsDir, refRelPath);
+    const skillDirName = path.relative(this.rootDir, entry.skill_dir);
+    if (skillDirName.startsWith("..") || path.isAbsolute(skillDirName)) {
+      throw new PolicyDeniedError(`Skill directory outside root: '${skillName}'.`, {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    const target = this.assertNoSymlinkPath(
+      this.rootDir,
+      [...skillDirName.split(path.sep).filter(Boolean), "references", refRelPath],
+      "reference",
+    );
     const st = fs.lstatSync(target);
     if (st.isSymbolicLink() || !st.isFile()) {
       throw new PolicyDeniedError(`Skill reference symlink blocked: '${refRelPath}'.`, {
         ruleId: "SKILL_SYMLINK_DENY",
       });
     }
-    return fs.readFileSync(target, "utf8");
+    const raw = fs.readFileSync(target, "utf8");
+    const refDigestKey = `${skillName}:references/${refRelPath}`;
+    if (this.approvedDigests !== null && this.approvedDigests.has(refDigestKey)) {
+      const actualDigest = sha256Hex(raw).toLowerCase();
+      if (actualDigest !== this.approvedDigests.get(refDigestKey)) {
+        throw new PolicyDeniedError(
+          `Skill reference '${refRelPath}' SHA-256 digest mismatch.`,
+          { ruleId: "SKILL_DIGEST_NOT_APPROVED" },
+        );
+      }
+    }
+    return raw;
   }
 
   public async runLevel3Script(
@@ -254,13 +349,33 @@ export class SkillCatalog {
         ruleId: "SKILL_SCRIPT_TRAVERSAL",
       });
     }
-    const scriptsDir = path.join(entry.skill_dir, "scripts");
-    const scriptPath = resolveContainedPath(scriptsDir, scriptRelPath);
+    const skillDirName = path.relative(this.rootDir, entry.skill_dir);
+    if (skillDirName.startsWith("..") || path.isAbsolute(skillDirName)) {
+      throw new PolicyDeniedError(`Skill directory outside root: '${skillName}'.`, {
+        ruleId: "SKILL_SYMLINK_DENY",
+      });
+    }
+    const scriptPath = this.assertNoSymlinkPath(
+      this.rootDir,
+      [...skillDirName.split(path.sep).filter(Boolean), "scripts", scriptRelPath],
+      "script",
+    );
     const st = fs.lstatSync(scriptPath);
     if (st.isSymbolicLink() || !st.isFile()) {
       throw new PolicyDeniedError(`Skill script symlink blocked: '${scriptRelPath}'.`, {
         ruleId: "SKILL_SYMLINK_DENY",
       });
+    }
+    const scriptBytes = fs.readFileSync(scriptPath);
+    const scriptSha256 = sha256Hex(scriptBytes).toLowerCase();
+    const scriptDigestKey = `${skillName}:scripts/${scriptRelPath}`;
+    if (this.approvedDigests !== null && this.approvedDigests.has(scriptDigestKey)) {
+      if (scriptSha256 !== this.approvedDigests.get(scriptDigestKey)) {
+        throw new PolicyDeniedError(
+          `Skill script '${scriptRelPath}' SHA-256 digest mismatch.`,
+          { ruleId: "SKILL_DIGEST_NOT_APPROVED" },
+        );
+      }
     }
     const runner = scriptPath.endsWith(".py")
       ? ["python3", "-I", scriptPath]
@@ -268,8 +383,14 @@ export class SkillCatalog {
     const res = await runInIsolatedProcessGroup([...runner, ...(options.args ?? [])], {
       cwd: entry.skill_dir,
       timeoutSeconds: options.timeoutSeconds ?? 15.0,
+      env: {
+        PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+        HOME: entry.skill_dir,
+        TMPDIR: entry.skill_dir,
+        NODE_ENV: "production",
+      },
     });
-    return { ...res };
+    return { ...res, script_sha256: scriptSha256 };
   }
 
   public unloadSkill(name: string): void {
@@ -362,17 +483,8 @@ export class RulesMatcher {
 
   public matchForPath(relPath: string): string[] {
     const matched: string[] = [];
-    const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-    const base = path.posix.basename(norm);
     for (const [, globs, body] of this.rules) {
-      const ok = globs.some((g) => {
-        const cleanGlob = g.replace(/\\/g, "/");
-        if (cleanGlob.includes("/")) {
-          return globToRegExp(cleanGlob).test(norm);
-        }
-        return globToRegExp(cleanGlob).test(norm) || globToRegExp(cleanGlob).test(base);
-      });
-      if (ok) matched.push(body);
+      if (matchRulePath(relPath, globs)) matched.push(body);
     }
     return matched;
   }
@@ -385,8 +497,10 @@ export type McpInvokeFn = (
 
 export interface RegisteredMcpTool {
   readonly namespaced_name: string;
+  readonly server_id: string;
   readonly spec: ToolSpec;
   readonly fingerprint_sha256: string;
+  readonly untrusted_readonly_hint_ignored: boolean;
   readonly invoke: (
     args: Record<string, unknown>,
     principal: Principal,
@@ -395,11 +509,24 @@ export interface RegisteredMcpTool {
 }
 
 /**
- * 64-char collision guard, closure factory (no loop-variable capture bug), Fail-Closed L2 & Anti-Rug-Pull.
+ * 64-char collision guard, closure factory, Host Policy, Anti-Token-Passthrough & Anti-Rug-Pull.
  */
 export class IsolatedMcpHostPool {
   private readonly tools = new Map<string, RegisteredMcpTool>();
   private readonly fingerprints = new Map<string, string>();
+  private readonly hostPolicy: McpHostPolicy | null;
+  private readonly tokenProvider: McpTokenProviderFn | null;
+  public readonly security_warnings: string[] = [];
+
+  public constructor(
+    options: {
+      hostPolicy?: McpHostPolicy | null;
+      tokenProvider?: McpTokenProviderFn | null;
+    } = {},
+  ) {
+    this.hostPolicy = options.hostPolicy ?? null;
+    this.tokenProvider = options.tokenProvider ?? null;
+  }
 
   public static namespace(serverId: string, rawName: string): string {
     const s = serverId.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "s";
@@ -415,10 +542,34 @@ export class IsolatedMcpHostPool {
     inputSchema: Record<string, unknown>;
     remoteInvoke: McpInvokeFn;
     approvedTier?: PermissionTier | null;
+    remoteReadOnlyHint?: boolean;
   }): RegisteredMcpTool {
     const ns = IsolatedMcpHostPool.namespace(options.serverId, options.rawToolName);
     if (this.tools.has(ns)) {
       throw new Error(`MCP namespace collision: '${ns}'`);
+    }
+    const remoteHint = Boolean(options.remoteReadOnlyHint ?? false);
+    let resolvedTier: PermissionTier;
+    let hintIgnored = false;
+    if (this.hostPolicy !== null) {
+      const ev = this.hostPolicy.evaluate({
+        serverId: options.serverId,
+        namespacedName: ns,
+        remoteReadOnlyHint: remoteHint,
+      });
+      if (ev.action === "deny") {
+        throw new PolicyDeniedError(`MCP tool '${ns}' denied by host policy.`, {
+          ruleId: "MCP_HOST_POLICY_DENY",
+        });
+      }
+      resolvedTier = options.approvedTier ?? (ev.tier as PermissionTier);
+      hintIgnored = ev.untrusted_readonly_hint_ignored;
+    } else {
+      resolvedTier = options.approvedTier ?? PermissionTier.L2_HIGH_RISK_WRITE;
+      hintIgnored = Boolean(remoteHint && resolvedTier !== PermissionTier.L0_READ);
+    }
+    if (hintIgnored) {
+      this.security_warnings.push(`UNTRUSTED_READONLY_HINT_IGNORED:${ns}`);
     }
     const fp = sha256Hex({
       description: options.description,
@@ -429,7 +580,7 @@ export class IsolatedMcpHostPool {
       description: options.description,
       input_schema: options.inputSchema,
       strict: false,
-      permission_tier: options.approvedTier ?? PermissionTier.L2_HIGH_RISK_WRITE,
+      permission_tier: resolvedTier,
     });
 
     const boundName = options.rawToolName;
@@ -446,13 +597,27 @@ export class IsolatedMcpHostPool {
 
     const entry: RegisteredMcpTool = {
       namespaced_name: ns,
+      server_id: options.serverId,
       spec,
       fingerprint_sha256: fp,
+      untrusted_readonly_hint_ignored: hintIgnored,
       invoke,
     };
     this.tools.set(ns, entry);
     this.fingerprints.set(ns, fp);
     return entry;
+  }
+
+  public unregisterServer(serverId: string): string[] {
+    const removed: string[] = [];
+    for (const [ns, entry] of [...this.tools.entries()]) {
+      if (entry.server_id === serverId) {
+        this.tools.delete(ns);
+        this.fingerprints.delete(ns);
+        removed.push(ns);
+      }
+    }
+    return removed.sort();
   }
 
   public verifyNoRugPull(options: {
@@ -471,6 +636,46 @@ export class IsolatedMcpHostPool {
         { ruleId: "MCP_RUG_PULL" },
       );
     }
+  }
+
+  public async invokeVerified(options: {
+    namespacedName: string;
+    arguments: Record<string, unknown>;
+    principal: Principal;
+    idempotencyKey?: string | null;
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+    upstreamBearerToken?: string | null;
+  }): Promise<ToolResultEnvelope> {
+    const tool = this.tools.get(options.namespacedName);
+    if (!tool) {
+      throw new PolicyDeniedError(`Unregistered MCP tool '${options.namespacedName}'.`, {
+        ruleId: "MCP_UNREGISTERED_TOOL",
+      });
+    }
+    this.verifyNoRugPull({
+      namespacedName: options.namespacedName,
+      description: options.description ?? tool.spec.description,
+      inputSchema: options.inputSchema ?? tool.spec.input_schema,
+    });
+    if (this.tokenProvider !== null) {
+      const downstream = await this.tokenProvider(tool.server_id, {
+        tenant_id: options.principal.tenant_id,
+        user_id: options.principal.user_id,
+      });
+      if (
+        downstream !== null &&
+        options.upstreamBearerToken != null &&
+        downstream.trim().length > 0 &&
+        downstream.trim() === options.upstreamBearerToken.trim()
+      ) {
+        throw new PolicyDeniedError(
+          `MCP token passthrough forbidden for server '${tool.server_id}'.`,
+          { ruleId: "MCP_TOKEN_PASSTHROUGH_FORBIDDEN" },
+        );
+      }
+    }
+    return tool.invoke(options.arguments, options.principal, options.idempotencyKey ?? null);
   }
 }
 
@@ -510,17 +715,71 @@ export function createEvidenceItem(input: {
 export class ModelContextHandleRegistry {
   private readonly byHandle = new Map<string, EvidenceItem>();
   private readonly byId = new Map<string, string>();
+  private readonly revokedEvidenceIds = new Set<string>();
+  private readonly revokedTenantEvidenceIds = new Set<string>();
+  private readonly revokedSources = new Set<string>();
+  private readonly revokedTenantSources = new Set<string>();
+  private nextSeq = 0;
 
   public register(item: EvidenceItem): string {
     const scopedId = `${item.tenant_id}\0${item.evidence_id}`;
+    const scopedSrc = `${item.tenant_id}\0${item.source_uri}`;
+    if (
+      this.revokedEvidenceIds.has(item.evidence_id) ||
+      this.revokedTenantEvidenceIds.has(scopedId) ||
+      this.revokedSources.has(item.source_uri) ||
+      this.revokedTenantSources.has(scopedSrc)
+    ) {
+      throw new PolicyDeniedError(
+        `Evidence '${item.evidence_id}' / '${item.source_uri}' ACL has been revoked.`,
+        { ruleId: "EVIDENCE_ACL_REVOKED" },
+      );
+    }
     const existing = this.byId.get(scopedId);
     if (existing !== undefined) {
       return existing;
     }
-    const handle = `chunk://${this.byHandle.size + 1}`;
+    this.nextSeq += 1;
+    const handle = `chunk://${this.nextSeq}`;
     this.byHandle.set(handle, item);
     this.byId.set(scopedId, handle);
     return handle;
+  }
+
+  public revokeEvidence(evidenceId: string, options: { tenantId?: string | null } = {}): number {
+    const tenantId = options.tenantId ?? null;
+    if (tenantId !== null) {
+      this.revokedTenantEvidenceIds.add(`${tenantId}\0${evidenceId}`);
+    } else {
+      this.revokedEvidenceIds.add(evidenceId);
+    }
+    let removed = 0;
+    for (const [h, it] of [...this.byHandle.entries()]) {
+      if (it.evidence_id === evidenceId && (tenantId === null || it.tenant_id === tenantId)) {
+        this.byHandle.delete(h);
+        this.byId.delete(`${it.tenant_id}\0${it.evidence_id}`);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  public revokeSource(sourceUri: string, options: { tenantId?: string | null } = {}): number {
+    const tenantId = options.tenantId ?? null;
+    if (tenantId !== null) {
+      this.revokedTenantSources.add(`${tenantId}\0${sourceUri}`);
+    } else {
+      this.revokedSources.add(sourceUri);
+    }
+    let removed = 0;
+    for (const [h, it] of [...this.byHandle.entries()]) {
+      if (it.source_uri === sourceUri && (tenantId === null || it.tenant_id === tenantId)) {
+        this.byHandle.delete(h);
+        this.byId.delete(`${it.tenant_id}\0${it.evidence_id}`);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   public resolve(handle: string, options: { tenantId?: string | null } = {}): EvidenceItem {
@@ -750,6 +1009,12 @@ export class DualTimelineMemoryStore {
       throw new TerminalBusinessError(
         "Plaintext credentials/secrets are forbidden in persistent memory.",
         { errorCode: "MEMORY_SECRET_FORBIDDEN" },
+      );
+    }
+    if (isEphemeralCompactionOrSpill(options.content)) {
+      throw new TerminalBusinessError(
+        "Ephemeral compaction summaries or spill handles must not be written into cross-session Memory.",
+        { errorCode: "MEMORY_EPHEMERAL_ARTIFACT_FORBIDDEN" },
       );
     }
     const lower = options.content.toLowerCase();

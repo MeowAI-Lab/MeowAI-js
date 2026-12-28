@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 
 import type { RequestContext } from "../domain/context.js";
 import {
+  TaintLevel,
   createChunk,
   createRetrievedEvidence,
   type Chunk,
@@ -21,6 +22,23 @@ import {
 import type { GraphOrTreeRetrieverProtocol } from "../domain/protocols.js";
 import { validateIngestionUrlSsrfAsync } from "../ingestion/security.js";
 import { evaluateFilterAst, type FilterGroup } from "../retrieval/query-intelligence.js";
+import { detectPromptInjection, stripInvisibleControls } from "../security/injection.js";
+
+const RESERVED_EXTERNAL_META_KEYS: ReadonlySet<string> = new Set([
+  "source_url",
+  "compressed_content",
+  "images",
+  "recency_exempt",
+  "pre_boost_score",
+  "token_embeddings",
+  "taint_level",
+  "acl_roles",
+  "tenant_id",
+  "external_knowledge_id",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 export type ExternalKbFetchFn = (
   url: string,
@@ -181,28 +199,43 @@ export class ExternalKnowledgeAPIClient implements GraphOrTreeRetrieverProtocol 
       const rec = records[i];
       if (!rec || typeof rec !== "object") continue;
       const r = rec as Record<string, unknown>;
-      const content = String(r["content"] ?? "").trim();
+      const content = stripInvisibleControls(String(r["content"] ?? "")).trim();
       if (!content) continue;
       const rawNum = Number(r["score"] ?? 0);
       const rawScore = Number.isFinite(rawNum) ? Math.max(0, Math.min(1, rawNum)) : 0;
       if (rawScore < this.scoreThreshold) continue;
 
       const idx = i + 1;
-      const title = String(r["title"] ?? `${this.knowledgeId}#${idx}`).trim();
+      const title = stripInvisibleControls(String(r["title"] ?? `${this.knowledgeId}#${idx}`)).trim();
       const metaVal = r["metadata"];
       const rawMeta: Record<string, unknown> =
         metaVal && typeof metaVal === "object" && !Array.isArray(metaVal)
           ? (metaVal as Record<string, unknown>)
           : {};
 
-      let recAcl: ReadonlySet<string> = ctx.acl_roles;
-      const rawAcl = rawMeta["acl_roles"];
-      if (Array.isArray(rawAcl)) {
-        const parsedAcl = new Set(rawAcl.map((x) => String(x).trim()).filter(Boolean));
-        if (parsedAcl.size > 0 && !ctx.canAccessRoles(parsedAcl)) {
+      // Enforce remote tenant_id match when present (fail-closed)
+      if (Object.hasOwn(rawMeta, "tenant_id") && rawMeta["tenant_id"] != null) {
+        const remoteTenant = String(rawMeta["tenant_id"]).trim();
+        if (remoteTenant !== ctx.tenant_id) {
           continue;
         }
-        if (parsedAcl.size > 0) {
+      }
+
+      let recAcl: ReadonlySet<string> = ctx.acl_roles;
+      if (Object.hasOwn(rawMeta, "acl_roles") && rawMeta["acl_roles"] !== undefined && rawMeta["acl_roles"] !== null) {
+        const rawAcl = rawMeta["acl_roles"];
+        if (!Array.isArray(rawAcl)) {
+          continue;
+        }
+        const parsedAcl = new Set(rawAcl.map((x) => String(x).trim()).filter(Boolean));
+        // Fail-Closed: explicit empty acl_roles denies non-admin access
+        if (parsedAcl.size === 0) {
+          if (!ctx.acl_roles.has("admin")) {
+            continue;
+          }
+        } else if (!ctx.canAccessRoles(parsedAcl)) {
+          continue;
+        } else {
           recAcl = parsedAcl;
         }
       }
@@ -227,6 +260,24 @@ export class ExternalKnowledgeAPIClient implements GraphOrTreeRetrieverProtocol 
       const pageNo =
         typeof pageRaw === "number" && Number.isInteger(pageRaw) && pageRaw >= 1 ? pageRaw : null;
 
+      // Whitelist-copy safe scalar metadata only; NEVER spread untrusted rawMeta or overwrite reserved keys
+      const safeMeta: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawMeta)) {
+        if (RESERVED_EXTERNAL_META_KEYS.has(k.toLowerCase())) continue;
+        if (
+          typeof v === "string" ||
+          typeof v === "number" ||
+          typeof v === "boolean" ||
+          v === null
+        ) {
+          safeMeta[k] = typeof v === "string" ? stripInvisibleControls(v) : v;
+        }
+      }
+      const injectionHit = detectPromptInjection(content);
+      if (injectionHit !== null) {
+        safeMeta["prompt_injection_flagged"] = true;
+      }
+
       const ch = createChunk({
         chunk_id: chunkId,
         doc_id: docId,
@@ -238,8 +289,9 @@ export class ExternalKnowledgeAPIClient implements GraphOrTreeRetrieverProtocol 
         end_line: Math.max(1, content.split(/\r?\n/).length),
         page_no: pageNo,
         acl_roles: recAcl,
+        taint_level: TaintLevel.UNTRUSTED,
         metadata: {
-          ...rawMeta,
+          ...safeMeta,
           pre_boost_score: Number(rawScore.toFixed(6)),
           external_knowledge_id: this.knowledgeId,
         },

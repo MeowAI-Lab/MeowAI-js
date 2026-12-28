@@ -31,7 +31,7 @@ import { ConsoleRuntime } from "@/server/runtime";
 import { DurableEventLog, SSE_RESPONSE_HEADERS } from "@/server/streaming/event-log";
 import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 
-describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract Adapters", () => {
+describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 8-Backend Contract Adapters", () => {
   it("replays missed SSE events cleanly via Last-Event-ID with initial ping and zero duplicates", async () => {
     const log = new DurableEventLog(":memory:");
     log.append({ runId: "r1", sessionId: "s1", backend: "meowrag", type: "run_started", payload: {} });
@@ -189,7 +189,7 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     expect(buildNormalizedAbortUrl("meowflow", "r1")).toContain("/abort");
     expect(buildNormalizedAbortUrl("meowharness", "r1")).toContain("/abort");
 
-    // All 7 backends standardized on `/healthz` + unified `{level, reason}` Kill Switch via MeowCore
+    // All 8 backends standardized on `/healthz` + unified `{level, reason}` Kill Switch via MeowCore
     const registry = getBackendRegistry();
     for (const cfg of Object.values(registry)) {
       expect(cfg.healthPath).toBe("/healthz");
@@ -244,7 +244,7 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     );
     expect(buildNormalizedSteerRequest("meowvoice", "vs_1", "switch topic")).toEqual({
       url: "http://127.0.0.1:8030/v1/sessions/vs_1/steer",
-      body: { action: "text", text: "switch topic" },
+      body: { action: "barge_in", text: "switch topic" },
     });
   });
 
@@ -282,15 +282,13 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
     expect(claims.roles).toContain("admin");
     expect(claims.exp).toBeGreaterThan(claims.iat);
 
-    // MeowVoice: admin receives admin bearer token; non-admin engineer & approver receive scoped signed `v1.*` tokens!
+    // MeowVoice: ALL principals (including admin!) receive scoped signed `v1.*` tokens carrying real tenant_id & roles
     const { principal: approverPrincipal } = createSignedSessionToken("approver");
     const voiceAdminHeaders = buildBackendAuthHeaders("meowvoice", adminPrincipal);
     const voiceApproverHeaders = buildBackendAuthHeaders("meowvoice", approverPrincipal);
     const voiceEngHeaders = buildBackendAuthHeaders("meowvoice", engPrincipal);
-    expect(voiceAdminHeaders.Authorization).toBe(
-      `Bearer ${process.env.MEOWVOICE_ADMIN_BEARER_TOKEN || "meowvoice-dev-admin-token"}`,
-    );
     for (const [hdrs, expectedPrincipal] of [
+      [voiceAdminHeaders, adminPrincipal],
       [voiceApproverHeaders, approverPrincipal],
       [voiceEngHeaders, engPrincipal],
     ] as const) {
@@ -306,7 +304,6 @@ describe("Gapless SSE Replay, 3D Convergent Stream Reducer & 7-Backend Contract 
       expect(vClaims.tenant_id).toBe(expectedPrincipal.tenantId);
       expect(vClaims.user_id).toBe(expectedPrincipal.userId);
       expect(vClaims.roles).toEqual(expectedPrincipal.roles);
-      expect(vClaims.roles).not.toContain("admin");
     }
 
     // P0-05: MeowHub ALWAYS receives a signed `v1.*` Bearer token carrying caller's actual tenant_id & roles

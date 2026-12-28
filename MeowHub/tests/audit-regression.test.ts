@@ -318,6 +318,7 @@ describe("MeowHub Audited Parity & Security Regressions", () => {
       vault_master_key_hex: "f4a19c8e7b2d50361a94e8c7b3f52019d6e4a8c2f1b73590e2c4a6d8b0f12345",
       admin_bearer_token: "Adm!9xQ2pL7vR4wZ8bN5cF1jM",
       scim_bearer_token: "Scm!8yW3qK6uS5xA9cP2dG4hN",
+      webhook_signing_secret: "Whk!6vN4qT9yW2pS7zC1xB5mK",
     });
     expect(prodProfileCfg.profile).toBe(RuntimeProfile.PRODUCTION);
     expect(prodProfileCfg.environment).toBe("production");

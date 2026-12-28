@@ -23,9 +23,9 @@ import {
   StateSchema,
   Topic,
   WorkflowBlockedError,
-  createApp,
   createResumeCommand,
 } from "../../src/index.js";
+import { createApp } from "../../src/server-entry.js";
 
 function makeDeferredEvent(): { set: () => void; wait: () => Promise<void> } {
   let done = false;

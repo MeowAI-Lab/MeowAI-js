@@ -16,6 +16,7 @@ import {
   configureRuntimeLogging,
   isMainCliEntry,
   resolveLlmProviderMode,
+  runStaticPreflight,
 } from "@meowai/core";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
@@ -54,10 +55,13 @@ import { MEOWRAG_VERSION } from "./version.js";
 export type CliCommandName =
   | "version"
   | "help"
+  | "info"
   | "serve"
   | "mcp-stdio"
   | "ingest"
   | "query"
+  | "search"
+  | "grep"
   | "doctor"
   | "reindex"
   | "eval"
@@ -78,8 +82,10 @@ export interface ParsedCliArgs {
   tabularMode?: "none" | "faq" | "catalog";
   questionCol?: string;
   answerCol?: string;
-  // query
+  // query / search / grep
   question?: string;
+  pattern?: string;
+  docIds?: string[];
   topK?: number;
   searchOnly?: boolean;
   // doctor
@@ -110,7 +116,10 @@ const CLI_USAGE = [
   "  serve [host] [port]   Run unified HTTP REST + SSE + MCP server",
   "  mcp-stdio             Run standard MCP Stdio server (logs to stderr only)",
   "  ingest                Offline batch ingest files, directories, or CSV/FAQ tables",
-  "  query <question>      Run offline retrieval or full RAG query against local SQLite KB",
+  "  query <question>      Run offline retrieval or full RAG query (supports -p/--prompt)",
+  "  search <query>        Run hybrid retrieval search against local SQLite KB",
+  "  grep <pattern>        Run safe regex/substring grep across local SQLite KB documents",
+  "  info                  Print MeowRAG runtime, storage, and configuration summary as JSON",
   "  doctor                Verify config, embedding ping/dim, provenance, storage & remote services",
   "  reindex               Blue-green re-index SQLite corpus with active embedding model",
   "  eval                  Run offline golden JSONL evaluation & Keep/Revert ratchet",
@@ -120,6 +129,7 @@ const CLI_USAGE = [
   "Common Options:",
   "  --host <host>             Bind host for `serve` (default: 127.0.0.1)",
   "  --port <port>             Bind port for `serve` (default: 8000)",
+  "  -p, --prompt <text>       Headless prompt/query alias for `query`/`search`",
   "  --sqlite-path <path>      SQLite WAL persistence path",
   "  --wiki-url <url>          Optional external MeowWiki base URL (:8020)",
   "  --ontology-url <url>      Optional external MeowOntology base URL (:8050)",
@@ -195,6 +205,9 @@ export function parseCliArgs(
       "answer-col": { type: "string" },
       "top-k": { type: "string" },
       "search-only": { type: "boolean" },
+      prompt: { type: "string", short: "p" },
+      pattern: { type: "string" },
+      "doc-id": { type: "string" },
       "check-remote": { type: "boolean" },
       "source-sqlite": { type: "string" },
       "target-sqlite": { type: "string" },
@@ -225,10 +238,13 @@ export function parseCliArgs(
   }
 
   const validCmds = new Set<CliCommandName>([
+    "info",
     "serve",
     "mcp-stdio",
     "ingest",
     "query",
+    "search",
+    "grep",
     "doctor",
     "reindex",
     "eval",
@@ -236,7 +252,7 @@ export function parseCliArgs(
   ]);
   if (!first || !validCmds.has(first as CliCommandName)) {
     throw new Error(
-      `Unknown subcommand: ${JSON.stringify(first)}. Expected one of: serve, mcp-stdio, ingest, query, doctor, reindex, eval, export-training, version.`,
+      `Unknown subcommand: ${JSON.stringify(first)}. Expected one of: serve, mcp-stdio, ingest, query, search, grep, info, doctor, reindex, eval, export-training, version.`,
     );
   }
 
@@ -298,19 +314,70 @@ export function parseCliArgs(
     };
   }
 
+  if (command === "info") {
+    return {
+      command,
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: values["sqlite-path"] ?? null,
+      wikiUrl: values["wiki-url"] ?? null,
+      ontologyUrl: values["ontology-url"] ?? null,
+    };
+  }
+
   if (command === "query") {
+    const promptVal = values.prompt?.trim();
     return {
       command,
       host: defaultHost,
       port: defaultPort,
       sqlitePath: values["sqlite-path"] ?? ".meowrag_state.db",
       wikiUrl: null,
-      question: subPositionals.join(" ").trim(),
+      question: promptVal || subPositionals.join(" ").trim(),
       tenantIds,
       aclRoles: aclRoles.length > 0 ? aclRoles : ["public"],
       topK: Math.max(1, Number.parseInt(values["top-k"] ?? "5", 10) || 5),
       category: values.category ?? null,
       searchOnly: Boolean(values["search-only"]),
+    };
+  }
+
+  if (command === "search") {
+    const promptVal = values.prompt?.trim();
+    return {
+      command,
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: values["sqlite-path"] ?? ".meowrag_state.db",
+      wikiUrl: null,
+      question: promptVal || subPositionals.join(" ").trim(),
+      tenantIds,
+      aclRoles: aclRoles.length > 0 ? aclRoles : ["public"],
+      topK: Math.max(1, Number.parseInt(values["top-k"] ?? "5", 10) || 5),
+      category: values.category ?? null,
+      searchOnly: true,
+    };
+  }
+
+  if (command === "grep") {
+    const patternVal = values.pattern?.trim() || values.prompt?.trim() || subPositionals.join(" ").trim();
+    const docIds = values["doc-id"]
+      ? values["doc-id"]
+          .split(",")
+          .map((d) => d.trim())
+          .filter(Boolean)
+      : undefined;
+    return {
+      command,
+      host: defaultHost,
+      port: defaultPort,
+      sqlitePath: values["sqlite-path"] ?? ".meowrag_state.db",
+      wikiUrl: null,
+      pattern: patternVal,
+      ...(docIds && docIds.length > 0 ? { docIds } : {}),
+      tenantIds,
+      aclRoles: aclRoles.length > 0 ? aclRoles : ["public"],
+      limit: Math.max(1, Number.parseInt(values.limit ?? "20", 10) || 20),
     };
   }
 
@@ -408,13 +475,14 @@ async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> 
   const resolvedWiki = parsed.wikiUrl ?? cfg.meowwiki_url;
   const resolvedOnto = parsed.ontologyUrl ?? cfg.meowontology_url;
   const resolvedAux = resolveAuxKind(parsed.auxRetriever, resolvedWiki);
-  let container: ServiceContainer;
+  const usePostgres = Boolean(cfg.database_url && !parsed.sqlitePath);
+  let effectiveCfg: RAGSettings;
 
-  if (cfg.database_url && !parsed.sqlitePath) {
-    container = await ServiceContainer.createFromSettings(
-      cfg.withUpdates({ meowwiki_url: resolvedWiki, meowontology_url: resolvedOnto }),
-      { auxRetriever: resolvedAux, ensurePgSchema: true },
-    );
+  if (usePostgres) {
+    effectiveCfg = cfg.withUpdates({
+      meowwiki_url: resolvedWiki,
+      meowontology_url: resolvedOnto,
+    });
   } else {
     const resolvedDb =
       parsed.sqlitePath ||
@@ -422,22 +490,39 @@ async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> 
       (process.env["MEOWRAG_SQLITE_PATH"] ?? "").trim() ||
       ".meowrag_state.db";
     assertSingleWorkerForSqlite({ databaseUrl: null, sqlitePath: resolvedDb });
-    container = await ServiceContainer.createLocalOffline({
-      storageMode: "sqlite",
-      sqlitePath: resolvedDb,
-      auxRetriever: resolvedAux,
-      wikiBaseUrl: resolvedWiki,
-      ontologyBaseUrl: resolvedOnto,
+    effectiveCfg = cfg.withUpdates({
+      database_url: null,
+      sqlite_path: resolvedDb,
+      meowwiki_url: resolvedWiki,
+      meowontology_url: resolvedOnto,
     });
   }
 
+  const container = await ServiceContainer.createFromSettings(effectiveCfg, {
+    auxRetriever: resolvedAux,
+    ensurePgSchema: usePostgres,
+  });
+
   const logger = configureRuntimeLogging("MeowRAG", { level: "INFO" });
+  const hasExplicitCorsEnv = Boolean(
+    process.env["MEOWRAG_CORS_ALLOWED_ORIGINS"]?.trim() ||
+      process.env["MEOW_CORS_ALLOWED_ORIGINS"]?.trim(),
+  );
   const app = createApp(container, {
-    allowedOrigins: cfg.cors_allowed_origins.length > 0 ? cfg.cors_allowed_origins : undefined,
+    allowedOrigins:
+      hasExplicitCorsEnv && cfg.cors_allowed_origins.length > 0
+        ? cfg.cors_allowed_origins
+        : undefined,
     environment: cfg.environment,
     enableAtomicApis: cfg.enable_atomic_apis,
   });
-  await app.listen({ host: parsed.host, port: parsed.port });
+  try {
+    await container.startup();
+    await app.listen({ host: parsed.host, port: parsed.port });
+  } catch (err) {
+    await container.shutdown();
+    throw err;
+  }
   logger.info("MeowRAG HTTP+SSE+MCP server listening", {
     host: parsed.host,
     port: parsed.port,
@@ -465,25 +550,49 @@ async function runServe(parsed: ParsedCliArgs, cfg: RAGSettings): Promise<void> 
 async function runMcpStdio(parsed: ParsedCliArgs): Promise<void> {
   const logger = configureRuntimeLogging("MeowRAG", { level: "INFO" });
   const cfg = RAGSettings.fromEnv();
+  const resolvedWiki = parsed.wikiUrl ?? cfg.meowwiki_url;
+  const resolvedOnto = parsed.ontologyUrl ?? cfg.meowontology_url;
+  const resolvedAux = resolveAuxKind(parsed.auxRetriever, resolvedWiki);
+  const usePostgres = Boolean(cfg.database_url && !parsed.sqlitePath);
   const resolvedDb =
     parsed.sqlitePath ||
     cfg.sqlite_path ||
     (process.env["MEOWRAG_SQLITE_PATH"] ?? "").trim() ||
     ".meowrag_state.db";
-  const resolvedWiki = parsed.wikiUrl ?? cfg.meowwiki_url;
-  const resolvedOnto = parsed.ontologyUrl ?? cfg.meowontology_url;
-  const resolvedAux = resolveAuxKind(parsed.auxRetriever, resolvedWiki);
-  const container = await ServiceContainer.createLocalOffline({
-    storageMode: "sqlite",
-    sqlitePath: resolvedDb,
+
+  let effectiveCfg: RAGSettings;
+  if (usePostgres) {
+    effectiveCfg = cfg.withUpdates({
+      meowwiki_url: resolvedWiki,
+      meowontology_url: resolvedOnto,
+    });
+  } else {
+    assertSingleWorkerForSqlite({ databaseUrl: null, sqlitePath: resolvedDb });
+    effectiveCfg = cfg.withUpdates({
+      database_url: null,
+      sqlite_path: resolvedDb,
+      meowwiki_url: resolvedWiki,
+      meowontology_url: resolvedOnto,
+    });
+  }
+
+  const container = await ServiceContainer.createFromSettings(effectiveCfg, {
     auxRetriever: resolvedAux,
-    wikiBaseUrl: resolvedWiki,
-    ontologyBaseUrl: resolvedOnto,
+    ensurePgSchema: usePostgres,
   });
   const mcp = buildMcpServer(container);
   const transport = new StdioServerTransport();
-  await mcp.connect(transport);
-  logger.info("MeowRAG MCP stdio transport connected", { sqlite_path: resolvedDb });
+  try {
+    await container.startup();
+    await mcp.connect(transport);
+  } catch (err) {
+    await container.shutdown();
+    throw err;
+  }
+  logger.info("MeowRAG MCP stdio transport connected", {
+    storage: usePostgres ? "postgres" : "sqlite",
+    sqlite_path: usePostgres ? null : resolvedDb,
+  });
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
@@ -513,6 +622,48 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
   if (preview.command === "version") {
     process.stdout.write(`meowrag ${MEOWRAG_VERSION}\n`);
+    return 0;
+  }
+  if (preview.command === "info") {
+    const cfg = RAGSettings.fromEnv();
+    const resolvedSqlite = preview.sqlitePath ?? cfg.sqlite_path;
+    const storageMode = cfg.database_url && !preview.sqlitePath
+      ? "postgres"
+      : resolvedSqlite
+        ? "sqlite"
+        : "memory";
+    const payload = {
+      service: "meowrag",
+      version: MEOWRAG_VERSION,
+      node_version: process.version,
+      environment: cfg.environment,
+      llm_provider_mode: resolveLlmProviderMode(),
+      storage_mode: storageMode,
+      sqlite_path: storageMode === "sqlite" ? resolvedSqlite : null,
+      database_configured: Boolean(cfg.database_url),
+      redis_configured: Boolean(cfg.redis_url),
+      embedding_dimension: cfg.embedding_dimension,
+      synthesis_mode: cfg.synthesis_mode,
+      enable_atomic_apis: cfg.enable_atomic_apis,
+      strict_xml_fence_all_tools: cfg.strict_xml_fence_all_tools,
+      meowwiki_configured: Boolean(preview.wikiUrl ?? cfg.meowwiki_url),
+      meowontology_configured: Boolean(preview.ontologyUrl ?? cfg.meowontology_url),
+      commands: [
+        "serve",
+        "mcp-stdio",
+        "ingest",
+        "query",
+        "search",
+        "grep",
+        "info",
+        "doctor",
+        "reindex",
+        "eval",
+        "export-training",
+        "version",
+      ],
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
   if (preview.command === "serve") {
@@ -631,9 +782,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
   }
 
-  if (preview.command === "query") {
+  if (preview.command === "query" || preview.command === "search") {
     if (!preview.question) {
-      throw new Error("`meowrag query` requires a question string.");
+      throw new Error(
+        `\`meowrag ${preview.command}\` requires a question/query string (positional or -p/--prompt).`,
+      );
     }
     const dbPath = preview.sqlitePath ?? ".meowrag_state.db";
     const tenantId = preview.tenantIds?.[0] ?? "tenant_default";
@@ -643,11 +796,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     });
     const ctx = new RequestContext({
       tenant_id: tenantId,
-      user_id: "cli_query",
+      user_id: `cli_${preview.command}`,
       acl_roles: preview.aclRoles ?? ["public"],
     });
     try {
-      if (preview.searchOnly) {
+      if (preview.command === "search" || preview.searchOnly) {
         const [items, ledger] = await container.retrieveEvidence(ctx, {
           query: preview.question,
           topK: preview.topK ?? 5,
@@ -690,6 +843,43 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
   }
 
+  if (preview.command === "grep") {
+    if (!preview.pattern) {
+      throw new Error("`meowrag grep` requires a pattern (positional, --pattern, or -p).");
+    }
+    const dbPath = preview.sqlitePath ?? ".meowrag_state.db";
+    const tenantId = preview.tenantIds?.[0] ?? "tenant_default";
+    const container = await ServiceContainer.createLocalOffline({
+      storageMode: "sqlite",
+      sqlitePath: dbPath,
+    });
+    const ctx = new RequestContext({
+      tenant_id: tenantId,
+      user_id: "cli_grep",
+      acl_roles: preview.aclRoles ?? ["public"],
+    });
+    try {
+      const matches = await container.doc_store.grepDocuments(ctx, preview.pattern, {
+        docIds: preview.docIds ?? null,
+        limit: preview.limit ?? 20,
+      });
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            pattern: preview.pattern,
+            count: matches.length,
+            matches,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    } finally {
+      await container.shutdown();
+    }
+  }
+
   if (preview.command === "doctor") {
     const cfg = RAGSettings.fromEnv();
     const dbPath = preview.sqlitePath ?? cfg.sqlite_path ?? ":memory:";
@@ -697,6 +887,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const ontoUrl = preview.ontologyUrl ?? cfg.meowontology_url;
     const checks: Array<Record<string, unknown>> = [];
     let healthy = true;
+    const pf = runStaticPreflight({
+      service: "meowrag",
+      environment: cfg.environment,
+      configuredEmbeddingDim: cfg.embedding_dimension,
+    });
+    if (!pf.ok) {
+      healthy = false;
+    }
+    checks.push({ name: "startup_preflight", ok: pf.ok, report: pf });
     const container = await ServiceContainer.createLocalOffline({
       storageMode: dbPath !== ":memory:" ? "sqlite" : "memory",
       sqlitePath: dbPath,

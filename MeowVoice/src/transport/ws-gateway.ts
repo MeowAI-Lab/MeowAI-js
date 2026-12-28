@@ -76,6 +76,13 @@ export class CallProtocolAllowlist {
     "client.text",
     "client.video_frame",
     "client.dtmf",
+    "client.transport_stats",
+    "client.avatar_degraded",
+    "client.avatar_recovered",
+    "client.aec_status",
+    "client.audio_device_changed",
+    "client.vad_provisional_transcript",
+    "client.interim_transcript",
     "client.ping",
   ]);
 
@@ -115,8 +122,10 @@ export interface WsConnectionGuardState {
   readonly pending_frames: Buffer[];
 }
 
-function nowMonotonicSeconds(): number {
-  return Number(process.hrtime.bigint()) / 1e9;
+const MONOTONIC_EPOCH_NS = process.hrtime.bigint();
+
+export function nowMonotonicSeconds(): number {
+  return Number(process.hrtime.bigint() - MONOTONIC_EPOCH_NS) / 1e9;
 }
 
 /**
@@ -149,12 +158,17 @@ export class WsConnectionGovernor {
     this.expected_bearer_token = options.expected_bearer_token;
     this._admin_bearer_token = options.admin_bearer_token ?? null;
     this._signed_bearer_secret = options.signed_bearer_secret ?? null;
-    this._stream_token_secret =
+    const rawStreamSecret =
       options.stream_token_secret ||
       crypto
         .createHash("sha256")
         .update(`meowvoice-stream:${options.expected_bearer_token}`, "utf8")
         .digest("hex");
+    // Explicit domain-separated key derivation so vst1 stream tokens NEVER share raw HMAC key with v1.* Bearer tokens
+    this._stream_token_secret = crypto
+      .createHmac("sha256", Buffer.from(rawStreamSecret, "utf8"))
+      .update("meowvoice:vst1-stream-token:v1", "utf8")
+      .digest("hex");
     this.preauth_max_payload_bytes = options.preauth_max_payload_bytes ?? 128 * 1024;
     this.max_pending_per_ip = options.max_pending_per_ip ?? 8;
     this.max_pending_frames = options.max_pending_frames ?? 16;
@@ -166,23 +180,43 @@ export class WsConnectionGovernor {
     return this._pending_by_ip.size;
   }
 
-  /** Issue a short-lived, session-bound HMAC stream token (NEVER exposes master auth_bearer_token). */
+  private static tokenDigest(token: string): string {
+    return crypto.createHash("sha256").update(token, "utf8").digest("hex");
+  }
+
+  private static isCanonicalToken(token: string): boolean {
+    return token.length > 0 && token === token.trim() && !/\s/.test(token);
+  }
+
+  private isRevoked(token: string): boolean {
+    const normalized = token.trim();
+    if (!normalized) return true;
+    return this._revoked_tokens.has(WsConnectionGovernor.tokenDigest(normalized));
+  }
+
+  /** Issue a short-lived, session-bound HMAC stream token with domain separation (NEVER exposes master auth_bearer_token). */
   public issueEphemeralStreamToken(input: {
     session_id: string;
+    tenant_id?: string | null;
     ttl_seconds?: number;
     now_ts?: number | null;
   }): string {
+    const sessionId = input.session_id.trim();
+    if (!sessionId) {
+      throw new WsSecurityError("INVALID_SESSION_ID", "session_id must be non-empty", 1008);
+    }
     const ttlSeconds = input.ttl_seconds ?? 300;
     const now = input.now_ts ?? Math.floor(Date.now() / 1000);
-    const payload = {
-      sid: input.session_id,
+    const payload: Record<string, unknown> = {
+      sid: sessionId,
       exp: now + ttlSeconds,
       jti: crypto.randomBytes(8).toString("hex"),
+      ...(input.tenant_id ? { tid: input.tenant_id } : {}),
     };
     const payloadB64 = b64urlEncode(canonicalizeJcs(payload));
     const sig = crypto
       .createHmac("sha256", Buffer.from(this._stream_token_secret, "utf8"))
-      .update(payloadB64, "ascii")
+      .update(`vst1.${payloadB64}`, "ascii")
       .digest();
     const sigB64 = b64urlEncode(sig);
     return `vst1.${payloadB64}.${sigB64}`;
@@ -192,10 +226,14 @@ export class WsConnectionGovernor {
     token: string,
     options: {
       session_id?: string | null;
+      tenant_id?: string | null;
       now_ts?: number | null;
       ignore_expiry_for_live_stream?: boolean;
     } = {},
   ): boolean {
+    if (!WsConnectionGovernor.isCanonicalToken(token)) {
+      return false;
+    }
     const parts = token.split(".");
     if (parts.length !== 3 || parts[0] !== "vst1") {
       return false;
@@ -205,7 +243,7 @@ export class WsConnectionGovernor {
     const expectedSig = b64urlEncode(
       crypto
         .createHmac("sha256", Buffer.from(this._stream_token_secret, "utf8"))
-        .update(payloadB64, "ascii")
+        .update(`vst1.${payloadB64}`, "ascii")
         .digest(),
     );
     if (!timingSafeEqualStr(sigB64, expectedSig)) {
@@ -221,6 +259,12 @@ export class WsConnectionGovernor {
     } catch {
       return false;
     }
+    if (typeof data["sid"] !== "string" || data["sid"].trim().length === 0) {
+      return false;
+    }
+    if (typeof data["jti"] !== "string" || data["jti"].trim().length === 0) {
+      return false;
+    }
     const now = options.now_ts ?? Math.floor(Date.now() / 1000);
     if (typeof data["exp"] !== "number" || !Number.isInteger(data["exp"])) {
       return false;
@@ -228,7 +272,18 @@ export class WsConnectionGovernor {
     if (!options.ignore_expiry_for_live_stream && now >= data["exp"]) {
       return false;
     }
-    if (options.session_id != null && data["sid"] !== options.session_id) {
+    // Fail-closed: session_id MUST be supplied and strictly match the token's bound sid
+    if (typeof options.session_id !== "string" || options.session_id.trim().length === 0) {
+      return false;
+    }
+    if (data["sid"] !== options.session_id) {
+      return false;
+    }
+    if (
+      options.tenant_id != null &&
+      data["tid"] !== undefined &&
+      data["tid"] !== options.tenant_id
+    ) {
       return false;
     }
     return true;
@@ -351,9 +406,11 @@ export class WsConnectionGovernor {
         state.authenticated &&
         presentedToken.startsWith("vst1.");
       const tokenStillValid = isLiveCarrierStreamToken
-        ? !this._revoked_tokens.has(presentedToken) &&
+        ? WsConnectionGovernor.isCanonicalToken(presentedToken) &&
+          !this.isRevoked(presentedToken) &&
           this.verifyEphemeralStreamToken(presentedToken, {
             session_id: options.session_id,
+            tenant_id: options.tenant_id,
             now_ts: options.now_ts,
             ignore_expiry_for_live_stream: true,
           })
@@ -374,7 +431,11 @@ export class WsConnectionGovernor {
   }
 
   public revokeToken(token: string): void {
-    this._revoked_tokens.add(token);
+    const normalized = token.trim();
+    if (!normalized) {
+      return;
+    }
+    this._revoked_tokens.add(WsConnectionGovernor.tokenDigest(normalized));
   }
 
   public clearRevokedTokens(): void {
@@ -385,7 +446,7 @@ export class WsConnectionGovernor {
     presentedToken: string,
     options: { session_id?: string | null; tenant_id?: string | null; now_ts?: number | null } = {},
   ): boolean {
-    if (!presentedToken || this._revoked_tokens.has(presentedToken)) {
+    if (!WsConnectionGovernor.isCanonicalToken(presentedToken) || this.isRevoked(presentedToken)) {
       return false;
     }
     if (timingSafeEqualStr(presentedToken, this.expected_bearer_token)) {

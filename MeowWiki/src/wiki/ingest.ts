@@ -1,11 +1,16 @@
 /**
- * 5-Step Fan-Out Wiki Ingest Compiler, Mermaid Normalizer, Conflict Escalation & Source Retraction.
+ * 5-Step Fan-Out Wiki Ingest Compiler, Pluggable Entity/Concept/Decision Extractor,
+ * Mermaid Normalizer, Conflict Escalation, Explicit Supersession & Source Retraction.
  */
 
 import crypto from "node:crypto";
 
 import type { RequestContext } from "../domain/context.js";
-import { OptimisticLockConflictError, TenantAccessDeniedError } from "../domain/errors.js";
+import {
+  OptimisticLockConflictError,
+  TenantAccessDeniedError,
+  WikiPageNotFoundError,
+} from "../domain/errors.js";
 import { WikiShrinkViolationError, antiShrinkMerge } from "./compiler.js";
 import {
   HumanLockedBlockViolationError,
@@ -24,15 +29,98 @@ import type { SQLiteWikiStore } from "./store.js";
 const SKU_OR_ERR_RE = /\b(?:[A-Z]{2,5}-[A-Z0-9-]+|ERR-[A-Z0-9-]+)\b/g;
 const PROTOCOL_RE = /\b(?:PROTO-[A-Z0-9]+|HTTP\/2|MQTT|gRPC|REST|GraphQL|OAuth2)\b/gi;
 const WARRANTY_CLAIM_RE = /([A-Z]{2,5}-[A-Z0-9-]+)[^\n。]*?(\d+)\s*年[^\n。]*?质保/g;
+const CONCEPT_LINE_RE = /^(?:#{1,6}\s+)?(?:Concept|概念)\s*[:：]\s*(.+)$/gim;
+const DECISION_LINE_RE = /^(?:#{1,6}\s+)?(?:Decision|决策|ADR-\d+)\s*[:：]?\s*(.+)$/gim;
+const KV_PARAM_RE =
+  /(?:^|[\s\-*•|])([A-Za-z][A-Za-z0-9_-]{1,31}|[\u4e00-\u9fff]{2,12})\s*[:：=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|min|m|h|days|天|年|小时|分钟|秒|kb|mb|gb|tb|%|qps|rps|rpm|w|kw|v|a|hz|khz|mhz|ghz)?(?=$|[\s,，。；;|)])/gim;
 const MERMAID_BLOCK_RE = /(```mermaid\s*\n)([\s\S]*?)(\n```)/g;
-const UNQUOTED_NODE_RE = /(\b[A-Za-z0-9_]+)\[([^"\]\n]*[()/:][^"\]\n]*)\]/g;
+const UNQUOTED_NODE_RE = /(\b[A-Za-z0-9_]+)\[([^"\]\n()/:]*[()/:][^"\]\n]*)\]/g;
+
+export interface ExtractedWikiTarget {
+  readonly kind: "entity" | "concept" | "decision";
+  readonly name: string;
+  readonly slugSegment?: string;
+  readonly summary?: string;
+  readonly matchingLines?: readonly string[];
+}
+
+export interface WikiEntityExtractorProtocol {
+  extract(source: RawSource): Promise<ExtractedWikiTarget[]> | ExtractedWikiTarget[];
+}
+
+export class DefaultWikiEntityExtractor implements WikiEntityExtractorProtocol {
+  private readonly maxFanout: number;
+
+  public constructor(options: { maxFanoutEntities?: number } = {}) {
+    this.maxFanout = options.maxFanoutEntities ?? 12;
+  }
+
+  public extract(source: RawSource): ExtractedWikiTarget[] {
+    const targets: ExtractedWikiTarget[] = [];
+    const seen = new Set<string>();
+
+    const skusAndErrs = [...new Set(source.content.match(SKU_OR_ERR_RE) ?? [])].sort();
+    for (const ent of skusAndErrs) {
+      if (targets.length >= this.maxFanout) break;
+      const key = `entity:${ent}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push({ kind: "entity", name: ent });
+      }
+    }
+
+    for (const match of source.content.matchAll(CONCEPT_LINE_RE)) {
+      if (targets.length >= this.maxFanout) break;
+      const name = (match[1] ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
+      if (!name) continue;
+      const key = `concept:${name.toLowerCase()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push({ kind: "concept", name });
+      }
+    }
+
+    for (const match of source.content.matchAll(DECISION_LINE_RE)) {
+      if (targets.length >= this.maxFanout) break;
+      const fullHeading = (match[0] ?? "").trim().replace(/^#{1,6}\s+/, "");
+      const name = fullHeading.slice(0, 80);
+      if (!name) continue;
+      const key = `decision:${name.toLowerCase()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push({ kind: "decision", name });
+      }
+    }
+
+    return targets;
+  }
+}
+
+function extractKvParameters(text: string): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("```")) continue;
+    for (const m of trimmed.matchAll(KV_PARAM_RE)) {
+      const k = (m[1] ?? "").trim().toLowerCase();
+      const v = (m[2] ?? "").trim();
+      const unit = (m[3] ?? "").trim().toLowerCase();
+      if (!k || !v || k === "version" || k === "line" || k === "l" || k === "step") continue;
+      const normVal = `${v}${unit ? ` ${unit}` : ""}`;
+      const set = out.get(k) ?? new Set<string>();
+      set.add(normVal);
+      out.set(k, set);
+    }
+  }
+  return out;
+}
 
 export function normalizeMermaidBlocks(markdown: string): string {
   return markdown.replace(
     MERMAID_BLOCK_RE,
     (_full, prefix: string, rawBody: string, suffix: string) => {
       let body = rawBody.replace(/<br\s*\/?>/gi, " / ");
-      body = body.replace(/<[^>]+>/g, "");
+      body = body.replace(/<\/?[a-zA-Z][^>]*>/g, "");
       body = body.replace(
         UNQUOTED_NODE_RE,
         (_m, nodeId: string, label: string) => `${nodeId}["${label.trim()}"]`,
@@ -69,6 +157,7 @@ function extractSummary(title: string, content: string): string {
 /**
  * Intersect ACL role sets conservatively:
  * - `"public"` grants universal read access so it imposes no restriction on its own.
+ * - Empty role set is Fail-Closed (`["admin"]`).
  * - Any restricted source narrows the allowed roles to the intersection of all restricted sources.
  * - Mutually exclusive restricted sources fail closed to `["admin"]` (never widen to `"public"`).
  */
@@ -78,7 +167,10 @@ export function intersectAclRoleSets(aclSets: ReadonlyArray<ReadonlySet<string>>
   }
   let restrictedIntersection: Set<string> | null = null;
   for (const roleSet of aclSets) {
-    if (roleSet.size === 0 || roleSet.has("public")) {
+    if (roleSet.size === 0) {
+      return ["admin"];
+    }
+    if (roleSet.has("public")) {
       continue;
     }
     if (restrictedIntersection === null) {
@@ -144,11 +236,18 @@ export function buildAclSlugSuffix(aclRoles: ReadonlySet<string>): string {
   return `--${prefix}-${digest}`;
 }
 
+function targetDirPrefix(kind: ExtractedWikiTarget["kind"]): string {
+  if (kind === "concept") return "concepts";
+  if (kind === "decision") return "decisions";
+  return "entities";
+}
+
 export class WikiIngestEngine {
   private readonly store: SQLiteWikiStore;
   private readonly maxLines: number;
   private readonly retentionFloor: number;
   private readonly maxFanout: number;
+  private readonly extractor: WikiEntityExtractorProtocol;
 
   public constructor(
     store: SQLiteWikiStore,
@@ -156,12 +255,16 @@ export class WikiIngestEngine {
       maxLinesPerPage?: number;
       retentionFloor?: number;
       maxFanoutEntities?: number;
+      entityExtractor?: WikiEntityExtractorProtocol | null;
     } = {},
   ) {
     this.store = store;
     this.maxLines = options.maxLinesPerPage ?? 400;
     this.retentionFloor = options.retentionFloor ?? 0.7;
     this.maxFanout = options.maxFanoutEntities ?? 12;
+    this.extractor =
+      options.entityExtractor ??
+      new DefaultWikiEntityExtractor({ maxFanoutEntities: this.maxFanout });
   }
 
   public async ingestSource(
@@ -185,13 +288,15 @@ export class WikiIngestEngine {
       };
     }
 
-    const skusAndErrs = [...new Set(savedRaw.content.match(SKU_OR_ERR_RE) ?? [])].sort();
+    const extractedTargets = (await this.extractor.extract(savedRaw)).slice(0, this.maxFanout);
+    const skusAndErrs = extractedTargets
+      .filter((t) => t.kind === "entity")
+      .map((t) => t.name);
     const protocols = [
       ...new Set(
         (savedRaw.content.match(PROTOCOL_RE) ?? []).map((p) => p.replace(/\s+/g, " ").trim()),
       ),
     ].sort();
-    const entityTargets = skusAndErrs.slice(0, this.maxFanout);
 
     const affectedSlugs: string[] = [];
     let conflictsDetected = 0;
@@ -201,7 +306,10 @@ export class WikiIngestEngine {
     const aclSuffix = buildAclSlugSuffix(savedRaw.acl_roles);
 
     // Step 2: Compile 1:1 `sources/<id>` summary page
-    const entityLinks = entityTargets.map((e) => `entities/${slugifySegment(e)}${aclSuffix}`);
+    const targetLinks = extractedTargets.map((t) => {
+      const seg = t.slugSegment ? slugifySegment(t.slugSegment) : slugifySegment(t.name);
+      return `${targetDirPrefix(t.kind)}/${seg}${aclSuffix}`;
+    });
     const srcFacts: string[] = [];
     const rawLinesList = savedRaw.content.split(/\r?\n/);
     for (let i = 0; i < rawLinesList.length; i += 1) {
@@ -213,8 +321,8 @@ export class WikiIngestEngine {
     const cappedFacts = srcFacts.slice(0, Math.max(10, this.maxLines - 30));
 
     const inferredLinks =
-      entityLinks.length > 0
-        ? entityLinks.map((slug, idx) => `[[${slug}|${entityTargets[idx]}]]`).join(", ")
+      targetLinks.length > 0
+        ? targetLinks.map((slug, idx) => `[[${slug}|${extractedTargets[idx]!.name}]]`).join(", ")
         : "暂无跨页实体关联";
 
     const sourceBody = normalizeMermaidBlocks(
@@ -243,34 +351,41 @@ export class WikiIngestEngine {
     });
     affectedSlugs.push(sourcePage.frontmatter.slug);
 
-    // Step 3 & 4: Fan-out update linked entity pages + explicit conflict/contradiction detection
-    for (const ent of entityTargets) {
-      const entSlug = `entities/${slugifySegment(ent)}${aclSuffix}`;
-      const matchingLines: string[] = [];
-      let inEntitySectionLevel: number | null = null;
+    // Step 3 & 4: Fan-out update linked entity/concept/decision pages + conflict detection
+    for (const target of extractedTargets) {
+      const ent = target.name;
+      const seg = target.slugSegment ? slugifySegment(target.slugSegment) : slugifySegment(ent);
+      const entSlug = `${targetDirPrefix(target.kind)}/${seg}${aclSuffix}`;
 
-      for (let i = 0; i < rawLinesList.length; i += 1) {
-        const line = rawLinesList[i] ?? "";
-        const hMatch = /^(#{1,6})\s+/.exec(line);
-        if (hMatch) {
-          const lvl = hMatch[1]!.length;
-          if (line.includes(ent)) {
-            inEntitySectionLevel = lvl;
-            matchingLines.push(
-              `- [src: ${savedRaw.rel_path}#L${i + 1}] ${line.trim().replace(/^[#*\-\s]+/, "")}`,
-            );
-            continue;
+      let matchingLines: string[];
+      if (target.matchingLines && target.matchingLines.length > 0) {
+        matchingLines = [...target.matchingLines];
+      } else {
+        matchingLines = [];
+        let inSectionLevel: number | null = null;
+        for (let i = 0; i < rawLinesList.length; i += 1) {
+          const line = rawLinesList[i] ?? "";
+          const hMatch = /^(#{1,6})\s+/.exec(line);
+          if (hMatch) {
+            const lvl = hMatch[1]!.length;
+            if (line.includes(ent)) {
+              inSectionLevel = lvl;
+              matchingLines.push(
+                `- [src: ${savedRaw.rel_path}#L${i + 1}] ${line.trim().replace(/^[#*\-\s]+/, "")}`,
+              );
+              continue;
+            }
+            if (inSectionLevel !== null && lvl <= inSectionLevel) {
+              inSectionLevel = null;
+            }
           }
-          if (inEntitySectionLevel !== null && lvl <= inEntitySectionLevel) {
-            inEntitySectionLevel = null;
-          }
-        }
-        if (inEntitySectionLevel !== null || line.includes(ent)) {
-          const cleanLn = line.trim();
-          if (cleanLn) {
-            matchingLines.push(
-              `- [src: ${savedRaw.rel_path}#L${i + 1}] ${cleanLn.replace(/^[#*\-\s]+/, "")}`,
-            );
+          if (inSectionLevel !== null || line.includes(ent)) {
+            const cleanLn = line.trim();
+            if (cleanLn) {
+              matchingLines.push(
+                `- [src: ${savedRaw.rel_path}#L${i + 1}] ${cleanLn.replace(/^[#*\-\s]+/, "")}`,
+              );
+            }
           }
         }
       }
@@ -289,9 +404,10 @@ export class WikiIngestEngine {
           : sortedRoles;
 
       let conflictNote = "";
-      let pageStatus: WikiPageStatus = "active";
+      let pageStatus: WikiPageStatus | null = null;
 
       if (existingEnt !== null) {
+        // 4a. Warranty year contradiction check
         const oldYears = new Set<string>();
         for (const m of existingEnt.body.matchAll(WARRANTY_CLAIM_RE)) {
           if (m[1] === ent && m[2]) oldYears.add(m[2]);
@@ -302,15 +418,15 @@ export class WikiIngestEngine {
         }
         const oldArr = [...oldYears].sort();
         const newArr = [...newYears].sort();
-        const differs =
+        const warrantyDiffers =
           oldArr.length > 0 &&
           newArr.length > 0 &&
           (oldArr.length !== newArr.length || oldArr.some((v, idx) => v !== newArr[idx]));
 
-        if (differs) {
+        if (warrantyDiffers) {
           conflictsDetected += 1;
           pageStatus = "contested";
-          conflictNote =
+          conflictNote +=
             "\n\n## Contested / Disagreements\n" +
             `- [open-question] 检测到 ${ent} 质保年限跨源冲突：` +
             `既有记录 [${oldArr.join(", ")}] 年 vs 新来源 \`${savedRaw.rel_path}\` 声称 [${newArr.join(", ")}] 年，待人工复核裁决。\n`;
@@ -325,6 +441,40 @@ export class WikiIngestEngine {
               acl_roles: entAclRoles,
             }),
           );
+        }
+
+        // 4b. Generic key-value parameter conflict check
+        const oldKv = extractKvParameters(existingEnt.body);
+        const newKv = extractKvParameters(matchingLines.join("\n"));
+        for (const [paramKey, newVals] of newKv.entries()) {
+          const oldVals = oldKv.get(paramKey);
+          if (!oldVals || oldVals.size === 0) continue;
+          const oldSorted = [...oldVals].sort();
+          const newSorted = [...newVals].sort();
+          const kvDiffers =
+            oldSorted.length !== newSorted.length ||
+            oldSorted.some((v, idx) => v !== newSorted[idx]);
+          if (kvDiffers) {
+            conflictsDetected += 1;
+            pageStatus = "contested";
+            if (!conflictNote.includes("## Contested / Disagreements")) {
+              conflictNote += "\n\n## Contested / Disagreements\n";
+            }
+            conflictNote +=
+              `- [open-question] 检测到 ${ent} 参数 \`${paramKey}\` 跨源冲突：` +
+              `既有记录 [${oldSorted.join(", ")}] vs 新来源 \`${savedRaw.rel_path}\` 声称 [${newSorted.join(", ")}]，待人工复核裁决。\n`;
+            await this.store.createReview(
+              createWikiReviewItem({
+                tenant_id: ctx.tenant_id,
+                kind: "contradiction",
+                slug: entSlug,
+                severity: "HIGH",
+                summary: `实体 ${ent} 参数 ${paramKey} 冲突 (${JSON.stringify(oldSorted)} vs ${JSON.stringify(newSorted)})`,
+                diff_preview: matchingLines.slice(0, 3).join("\n"),
+                acl_roles: entAclRoles,
+              }),
+            );
+          }
         }
       }
 
@@ -347,18 +497,39 @@ export class WikiIngestEngine {
       }
 
       mergedBody = normalizeMermaidBlocks(mergedBody);
+      const maxBodyLines = this.maxLines - 25;
       const bodyLines = mergedBody.split(/\r?\n/);
-      if (bodyLines.length > this.maxLines - 25) {
-        mergedBody = bodyLines.slice(0, this.maxLines - 25).join("\n");
+      if (bodyLines.length > maxBodyLines) {
+        if (conflictNote.trim()) {
+          const noteLines = conflictNote.trim().split(/\r?\n/);
+          const keepHead = Math.max(10, maxBodyLines - noteLines.length - 1);
+          mergedBody = `${bodyLines.slice(0, keepHead).join("\n")}\n\n${noteLines.join("\n")}`;
+        } else {
+          mergedBody = bodyLines.slice(0, maxBodyLines).join("\n");
+        }
       }
+
+      const defaultTitleSuffix =
+        target.kind === "concept"
+          ? " 概念说明"
+          : target.kind === "decision"
+            ? ""
+            : " 技术档案";
+      const defaultSummary =
+        target.summary ??
+        (target.kind === "concept"
+          ? `${ent} 概念定义与关联索引`
+          : target.kind === "decision"
+            ? `${ent} 架构与策略决策记录`
+            : `${ent} 规格/排障/质保聚合页`);
 
       const savedEnt = await this.mergeAndSavePage({
         ctx,
         existing: existingEnt,
         slug: entSlug,
-        title: existingEnt ? existingEnt.frontmatter.title : `${ent} 技术档案`,
-        pageType: "entity",
-        summary: existingEnt ? existingEnt.frontmatter.summary : `${ent} 规格/排障/质保聚合页`,
+        title: existingEnt ? existingEnt.frontmatter.title : `${ent}${defaultTitleSuffix}`,
+        pageType: target.kind,
+        summary: existingEnt ? existingEnt.frontmatter.summary : defaultSummary,
         aliases: [ent],
         tags: [savedRaw.category],
         newSources: [savedRaw.rel_path],
@@ -387,6 +558,109 @@ export class WikiIngestEngine {
       action: "compiled",
       affected_slugs: affectedSlugs,
       conflicts_detected: conflictsDetected,
+    };
+  }
+
+  public async supersedePage(
+    ctx: RequestContext,
+    options: {
+      oldSlug: string;
+      newSlug: string;
+      reason?: string;
+      validTo?: Date | null;
+    },
+  ): Promise<{
+    superseded: boolean;
+    old_slug: string;
+    new_slug: string;
+    old_version: number;
+    new_version: number;
+    valid_to: string;
+  }> {
+    const oldSlug = options.oldSlug.trim().replace(/^\/+|\/+$/g, "");
+    const newSlug = options.newSlug.trim().replace(/^\/+|\/+$/g, "");
+    if (!oldSlug || !newSlug || oldSlug === newSlug) {
+      throw new OptimisticLockConflictError(
+        "oldSlug and newSlug must be distinct non-empty wiki slugs.",
+      );
+    }
+    const oldPage = await this.store.getPage(ctx, oldSlug);
+    if (!oldPage) {
+      throw new WikiPageNotFoundError(oldSlug);
+    }
+    const newPage = await this.store.getPage(ctx, newSlug);
+    if (!newPage) {
+      throw new WikiPageNotFoundError(newSlug);
+    }
+
+    const validTo = options.validTo ?? new Date();
+    const reason = (options.reason ?? `Superseded by ${newSlug}`).trim();
+
+    const oldLinkLine = `> **Superseded**: Replaced by [[${newSlug}|${newPage.frontmatter.title}]] (${validTo.toISOString()}). Reason: ${reason}`;
+    const newLinkLine = `> **Supersedes**: Replaces [[${oldSlug}|${oldPage.frontmatter.title}]] (${validTo.toISOString()}). Reason: ${reason}`;
+
+    const updatedOldBody = oldPage.body.includes(`[[${newSlug}`)
+      ? oldPage.body
+      : `${oldPage.body.trim()}\n\n${oldLinkLine}\n`;
+    const updatedNewBody = newPage.body.includes(`[[${oldSlug}`)
+      ? newPage.body
+      : `${newPage.body.trim()}\n\n${newLinkLine}\n`;
+
+    const savedOld = await this.store.savePage(
+      createWikiPageRecord({
+        frontmatter: {
+          ...oldPage.frontmatter,
+          status: "superseded",
+          valid_to: validTo,
+          last_verified: new Date(),
+        },
+        body: updatedOldBody,
+      }),
+      {
+        expectedVersion: oldPage.frontmatter.version,
+        reason: `supersede:${newSlug}`,
+        authorId: ctx.user_id,
+        callerCtx: ctx,
+      },
+    );
+
+    const savedNew = await this.store.savePage(
+      createWikiPageRecord({
+        frontmatter: {
+          ...newPage.frontmatter,
+          last_verified: new Date(),
+        },
+        body: updatedNewBody,
+      }),
+      {
+        expectedVersion: newPage.frontmatter.version,
+        reason: `supersedes:${oldSlug}`,
+        authorId: ctx.user_id,
+        callerCtx: ctx,
+      },
+    );
+
+    const logAcl = intersectAclRoleSets([
+      new Set(savedOld.frontmatter.acl_roles),
+      new Set(savedNew.frontmatter.acl_roles),
+    ]);
+    await this.store.appendLog(
+      createWikiLogEntry({
+        tenant_id: ctx.tenant_id,
+        operation: "edit",
+        summary: `Superseded '${oldSlug}' with '${newSlug}': ${reason}`,
+        affected_slugs: [oldSlug, newSlug],
+        acl_roles: logAcl,
+      }),
+    );
+
+    return {
+      superseded: true,
+      old_slug: oldSlug,
+      new_slug: newSlug,
+      old_version: savedOld.frontmatter.version,
+      new_version: savedNew.frontmatter.version,
+      valid_to: validTo.toISOString(),
     };
   }
 
@@ -590,11 +864,10 @@ export class WikiIngestEngine {
               if (err instanceof TenantAccessDeniedError) {
                 throw err;
               }
-              if (
-                err instanceof OptimisticLockConflictError ||
-                err instanceof HumanLockedBlockViolationError
-              ) {
+              if (err instanceof HumanLockedBlockViolationError) {
                 manualReason = "human_locked";
+              } else if (err instanceof OptimisticLockConflictError) {
+                manualReason = "concurrent_conflict";
               } else {
                 throw err;
               }

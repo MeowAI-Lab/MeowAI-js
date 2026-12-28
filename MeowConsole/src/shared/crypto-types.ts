@@ -43,6 +43,61 @@ export const DiffHunkSchema = z.object({
 });
 export type DiffHunk = z.infer<typeof DiffHunkSchema>;
 
+/** Objective backend Verifier constraints for `edit_and_approve` fields */
+export const FieldConstraintSchema = z.object({
+  min: z.number().optional(),
+  max: z.number().optional(),
+  maxDeltaPercent: z.number().positive().optional(),
+  enumValues: z.array(z.union([z.string(), z.number(), z.boolean()])).optional(),
+  pattern: z.string().optional(),
+});
+export type FieldConstraint = z.infer<typeof FieldConstraintSchema>;
+
+/** Structured Clarify mini-form field descriptor */
+export const ClarifyFieldSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  type: z.enum(["text", "number", "select"]).default("text"),
+  required: z.boolean().default(false),
+  placeholder: z.string().optional(),
+  options: z.array(z.string()).optional(),
+});
+export type ClarifyField = z.infer<typeof ClarifyFieldSchema>;
+
+/** 3-Tier Async SLA Escalation State Machine (T+4h remind -> T+12h escalate -> T+24h fail-closed cancel) */
+export const SlaStageSchema = z.enum([
+  "none",
+  "reminded_4h",
+  "escalated_12h",
+  "expired_24h",
+]);
+export type SlaStage = z.infer<typeof SlaStageSchema>;
+
+export const SlaEventSchema = z.object({
+  stage: SlaStageSchema,
+  at: z.string(),
+  detail: z.string(),
+});
+export type SlaEvent = z.infer<typeof SlaEventSchema>;
+
+/** Regulated domains requiring licensed human sign-off (e.g. clinical, financial, legal) */
+export const RegulatedDomainSchema = z.enum(["none", "healthcare", "finance", "legal"]);
+export type RegulatedDomain = z.infer<typeof RegulatedDomainSchema>;
+
+export const PiiMaskTierSchema = z.enum(["full_mask", "partial_verify", "audit_view"]);
+export type PiiMaskTier = z.infer<typeof PiiMaskTierSchema>;
+
+export const PiiAccessLogEntrySchema = z.object({
+  logId: z.string(),
+  tenantId: z.string(),
+  viewerId: z.string(),
+  viewerRoles: z.array(z.string()),
+  maskTier: PiiMaskTierSchema,
+  ticketIds: z.array(z.string()),
+  accessedAt: z.string(),
+});
+export type PiiAccessLogEntry = z.infer<typeof PiiAccessLogEntrySchema>;
+
 /** Browser-safe approval ticket view (NEVER contains unmasked PII or signing secrets!) */
 export const ApprovalTicketViewSchema = z.object({
   ticketId: z.string(),
@@ -75,8 +130,19 @@ export const ApprovalTicketViewSchema = z.object({
   /** Stateless tamper-proof HMAC-SHA256 challenge issued by BFF over JCS(ticket snapshot) */
   hmacChallenge: z.string(),
   piiFieldsRedacted: z.array(z.string()).default([]),
+  piiMaskTier: PiiMaskTierSchema.optional(),
   emiliaReconcileHint: z.string().optional(),
   slaTier: z.enum(["sync", "async_4h", "async_12h", "async_24h"]).default("sync"),
+  slaStage: SlaStageSchema.optional(),
+  escalatedTo: z.string().optional(),
+  slaHistory: z.array(SlaEventSchema).optional(),
+  fieldConstraints: z.record(z.string(), FieldConstraintSchema).optional(),
+  regulatedDomain: RegulatedDomainSchema.optional(),
+  requiredLicense: z.string().optional(),
+  impactAmountDisplay: z.string().optional(),
+  clarifyFields: z.array(ClarifyFieldSchema).optional(),
+  undoTicketId: z.string().optional(),
+  traceId: z.string().optional(),
 });
 export type ApprovalTicketView = z.infer<typeof ApprovalTicketViewSchema>;
 
@@ -86,6 +152,7 @@ export const ApprovalSubmitRequestSchema = z.object({
   hmacChallenge: z.string().min(16),
   editedArgs: z.record(z.string(), z.unknown()).optional(),
   responseText: z.string().max(4000).optional(),
+  clarifyAnswers: z.record(z.string(), z.unknown()).optional(),
   reason: z.string().max(1000).default(""),
   expectedPlanHash: z.string().optional(),
   /** Optional explicit reconciliation confirmation for EMILIA indeterminate states */
@@ -125,9 +192,11 @@ export const ApprovalRejectionCodeSchema = z.enum([
   "OPTIMISTIC_LOCK_CONFLICT",
   "DENIED_SELF_APPROVAL",
   "DENIED_APPROVER_ROLE",
+  "DENIED_REGULATED_LICENSE",
   "IDEMPOTENCY_ALREADY_CONSUMED",
   "PLAN_HASH_DRIFT",
   "EDITED_ARGS_VALIDATION_FAILED",
+  "EDITED_ARGS_VERIFIER_REJECTED",
   "EDIT_AND_APPROVE_UNSUPPORTED",
   "RESPOND_UNSUPPORTED",
   "HUMAN_RESPONSE_REQUIRED",

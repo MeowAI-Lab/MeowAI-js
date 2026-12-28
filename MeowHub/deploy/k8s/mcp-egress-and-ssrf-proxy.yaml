@@ -1,0 +1,42 @@
+# Stage 4 Network Fence Reference: CoreDNS Port 53 Domain Audit, SSRF Proxy & Host Ollama Rules
+# - Blocks cloud IMDS (169.254.169.254 & fd00:ec2::254) and arbitrary RFC1918 egress.
+# - Allows controlled container -> host Ollama ONLY when explicitly allowlisted
+#   (`OLLAMA_HOST=0.0.0.0`, `extra_hosts: ["host.docker.internal:host-gateway"]`).
+# - WSL2 Redline: NEVER mount persistent SQLite/Vector volumes under `/mnt/c/`!
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meowhub-ssrf-and-dns-audit-config
+data:
+  coredns-audit.conf: |
+    .:53 {
+        errors
+        log . "{remote}:{port} - {>id} {type} {class} {name} {proto} {rcode}"
+        forward . /etc/resolv.conf
+        cache 30
+    }
+  ssrf-proxy.yaml: |
+    blocked_cidrs:
+      - 127.0.0.0/8
+      - 0.0.0.0/8
+      - 169.254.169.254/32
+      - 169.254.0.0/16
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - ::1/128
+      - ::/128
+      - fe80::/10
+      - fc00::/7
+      - fd00:ec2::254/128
+      - ::ffff:0:0/96
+    explicit_private_host_allowlist:
+      # Opt-in only for private self-hosted Ollama (requires OLLAMA_HOST=0.0.0.0 on host)
+      - "host.docker.internal:11434"
+    vpc_service_controls:
+      enforce_perimeter: true
+      protected_services:
+        - "managed-agents"
+        - "enterprise-knowledge-base"
+        - "vector-index-service"

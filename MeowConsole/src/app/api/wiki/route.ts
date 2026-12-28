@@ -33,6 +33,20 @@ function stripLineNumberPrefixes(content: string): string {
     .join("\n");
 }
 
+function encodeSafeWikiSlugPath(slug: string): string {
+  return slug
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+function stripMermaidFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:mermaid)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
+  return fenced ? fenced[1]!.trim() : trimmed;
+}
+
 async function fetchLiveMeowWikiSnapshot(
   principal: SessionPrincipal,
   traceparent: string,
@@ -52,7 +66,7 @@ async function fetchLiveMeowWikiSnapshot(
 
   try {
     const headers = buildBackendAuthHeaders("meowwiki", principal, traceparent);
-    const [pagesRes, docmapRes] = await Promise.all([
+    const [pagesRes, docmapRes, mindmapRes, timelineRes, cardsRes, claimsRes] = await Promise.all([
       fetch(`${baseUrl}/v1/wiki/pages`, {
         method: "GET",
         headers,
@@ -60,6 +74,30 @@ async function fetchLiveMeowWikiSnapshot(
         signal: AbortSignal.timeout(2500),
       }),
       fetch(`${baseUrl}/v1/wiki/docmap`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(2500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/v1/wiki/views/mindmap`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(2500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/v1/wiki/views/timeline`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(2500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/v1/wiki/views/cards`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(2500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/v1/wiki/views/claims`, {
         method: "GET",
         headers,
         redirect: "error",
@@ -97,7 +135,7 @@ async function fetchLiveMeowWikiSnapshot(
 
         if (!p.markdown && slug !== "untitled") {
           try {
-            const detailRes = await fetch(
+            let detailRes = await fetch(
               `${baseUrl}/v1/wiki/pages/${encodeURIComponent(slug)}`,
               {
                 method: "GET",
@@ -106,6 +144,18 @@ async function fetchLiveMeowWikiSnapshot(
                 signal: AbortSignal.timeout(1500),
               },
             );
+            if (!detailRes.ok && slug.includes("/")) {
+              await detailRes.body?.cancel().catch(() => undefined);
+              detailRes = await fetch(
+                `${baseUrl}/v1/wiki/pages/${encodeSafeWikiSlugPath(slug)}`,
+                {
+                  method: "GET",
+                  headers,
+                  redirect: "error",
+                  signal: AbortSignal.timeout(1500),
+                },
+              );
+            }
             if (detailRes.ok) {
               const detail = (await detailRes.json()) as {
                 content?: string;
@@ -221,24 +271,89 @@ async function fetchLiveMeowWikiSnapshot(
       byDomain.set(domain, list);
     }
 
+    // Resolve live multi-view projections (preferring `markdown ?? mermaid ?? content` and `events ?? items ?? timeline`)
+    let liveMindmap = "";
+    if (mindmapRes && mindmapRes.ok) {
+      const mm = (await mindmapRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawMm = mm?.markdown ?? mm?.mermaid ?? mm?.content;
+      if (typeof rawMm === "string" && rawMm.trim()) {
+        liveMindmap = stripMermaidFence(rawMm);
+      }
+    }
+    if (!liveMindmap && enrichedPages.length > 0) {
+      liveMindmap = `graph TD\n${enrichedPages
+        .map((p, idx) => `  N${idx}["${p.title.replace(/"/g, "'")}"]`)
+        .join("\n")}`;
+    }
+
+    let liveTimeline: WikiWorkbenchSnapshot["views"]["timeline"] = [];
+    if (timelineRes && timelineRes.ok) {
+      const tl = (await timelineRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawEvents = tl?.events ?? tl?.items ?? tl?.timeline;
+      if (Array.isArray(rawEvents)) {
+        liveTimeline = rawEvents
+          .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === "object"))
+          .map((ev) => ({
+            date: String(ev.updated_at ?? ev.date ?? ev.timestamp ?? ""),
+            title: String(ev.title ?? ev.summary ?? ev.slug ?? "Wiki event"),
+            slug: String(ev.slug ?? ""),
+          }));
+      }
+    }
+
+    let liveCards: WikiWorkbenchSnapshot["views"]["cards"] = [];
+    if (cardsRes && cardsRes.ok) {
+      const cd = (await cardsRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawCards = cd?.cards ?? cd?.items;
+      if (Array.isArray(rawCards)) {
+        liveCards = rawCards
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+          .map((c) => ({
+            term: String(c.term ?? c.question ?? c.title ?? c.slug ?? ""),
+            definition: String(c.definition ?? c.answer ?? c.summary ?? ""),
+            slug: String(c.slug ?? ""),
+          }));
+      }
+    }
+    if (liveCards.length === 0) {
+      liveCards = enrichedPages.map((p) => ({
+        term: p.title,
+        definition: p.markdown.slice(0, 160),
+        slug: p.slug,
+      }));
+    }
+
+    let liveClaims: WikiWorkbenchSnapshot["views"]["claims"] = [];
+    if (claimsRes && claimsRes.ok) {
+      const cl = (await claimsRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawClaims = cl?.claims ?? cl?.items;
+      if (Array.isArray(rawClaims)) {
+        liveClaims = rawClaims
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+          .map((c) => ({
+            claim: String(c.claim ?? c.statement ?? c.text ?? ""),
+            verified: Boolean(c.verified ?? c.supported ?? true),
+            source:
+              typeof c.source === "string"
+                ? c.source
+                : Array.isArray(c.sources) && c.sources.length > 0
+                  ? String(c.sources[0])
+                  : typeof c.slug === "string"
+                    ? c.slug
+                    : "",
+          }));
+      }
+    }
+
     return {
       lintHealthScore: 100,
       obsidianSyncStatus: `connected (live MeowWiki ${baseUrl})`,
       pages: enrichedPages,
       views: {
-        mindmap:
-          enrichedPages.length > 0
-            ? `graph TD\n${enrichedPages
-                .map((p, idx) => `  N${idx}["${p.title.replace(/"/g, "'")}"]`)
-                .join("\n")}`
-            : "",
-        timeline: [],
-        cards: enrichedPages.map((p) => ({
-          term: p.title,
-          definition: p.markdown.slice(0, 160),
-          slug: p.slug,
-        })),
-        claims: [],
+        mindmap: liveMindmap,
+        timeline: liveTimeline,
+        cards: liveCards,
+        claims: liveClaims,
         indexTree: Array.from(byDomain.entries()).map(([domain, slugs]) => ({ domain, slugs })),
       },
       graph: { nodes, edges },

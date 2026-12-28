@@ -40,7 +40,11 @@ const BLOCKED_DOH_HOSTS = new Set([
 
 const BOUNDED_ACCEPT_ENCODING = "identity, gzip";
 
-const INVISIBLE_UNICODE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const INVISIBLE_UNICODE_RE =
+  /(?:\u00ad|\u200b|\u200c|\u200d|\u200e|\u200f|[\u202a-\u202e]|[\u2060-\u206f]|\ufeff|[\ufe00-\ufe0f]|[\u{e0000}-\u{e007f}])/gu;
+const PII_PEM_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PII_LUHN_CARD_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
 const URL_QUERY_RE = /(https?|wss?):\/\/([^/\s]+)([^\s]*)/gi;
 const GENERIC_SECRET_RE =
   /(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/g;
@@ -477,6 +481,9 @@ export class DialTimeDnsPinningGuard {
     }
 
     const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+    if (port === 53) {
+      throw new SsrfBlockedError(`SSRF_BLOCKED_DNS_PORT:${rawHost}:53`);
+    }
     if (this.blockDohDot && (port === 853 || BLOCKED_DOH_HOSTS.has(rawHost))) {
       throw new SsrfBlockedError(`DOH_DOT_BYPASS_BLOCKED:${rawHost}:${port}`);
     }
@@ -705,6 +712,153 @@ export async function pinnedFetch(
   }
 }
 
+export interface PinnedHttpResponse {
+  readonly status_code: number;
+  readonly headers: Record<string, string>;
+  readonly body: Buffer;
+  readonly pinned: PinnedDialTarget;
+  readonly request_url: string;
+}
+
+export type PinnedFetchImpl = (
+  url: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: string | Buffer | Uint8Array;
+    redirect: "manual" | "error";
+    dispatcher?: Agent;
+    signal?: AbortSignal;
+    pinned: PinnedDialTarget;
+  },
+) => Promise<Response>;
+
+/**
+ * High-level fail-closed, dial-time DNS-pinned HTTP fetch:
+ * - Resolves DNS once via `DialTimeDnsPinningGuard.validateAndPinAsync`
+ * - Enforces IP pinning + TLS SNI via `createPinnedUndiciAgent`
+ * - Rejects ALL 3xx redirects fail-closed (`UPSTREAM_REDIRECT_BLOCKED_FAIL_CLOSED`)
+ * - Streams response chunks enforcing `maxResponseBytes` cap (`UPSTREAM_RESPONSE_EXCEEDS_CAP`)
+ */
+export async function pinnedHttpFetch(
+  urlStr: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | Uint8Array;
+    allowedDomains?: Iterable<string> | null;
+    resolverOverride?: Record<string, string[]>;
+    resolver?: AsyncIpResolver | null;
+    allowHttpPlain?: boolean;
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+    fetchImpl?: PinnedFetchImpl | null;
+  } = {},
+): Promise<PinnedHttpResponse> {
+  const guard = new DialTimeDnsPinningGuard({
+    allowedDomains: options.allowedDomains ?? undefined,
+    resolverOverride: options.resolverOverride,
+  });
+  const reqHeaders = options.headers ?? {};
+  const explicitHost = Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === "host")?.[1];
+  const pinned = await guard.validateAndPinAsync(urlStr, {
+    hostHeader: explicitHost ?? null,
+    allowHttpPlain: options.allowHttpPlain ?? false,
+    resolver: options.resolver ?? undefined,
+  });
+
+  const outboundHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    const lk = k.toLowerCase();
+    if (lk === "host" || lk === "accept-encoding") continue;
+    outboundHeaders[k] = v;
+  }
+  outboundHeaders["Accept-Encoding"] = pinned.safe_accept_encoding;
+  const defaultPort = pinned.scheme === "https" ? 443 : 80;
+  outboundHeaders["Host"] =
+    pinned.port === defaultPort ? pinned.hostname : `${pinned.hostname}:${pinned.port}`;
+
+  const byteCap = Math.max(1, Math.floor(options.maxResponseBytes ?? 16 * 1024 * 1024));
+  const method = (options.method ?? "GET").toUpperCase();
+  const timeoutMs = options.timeoutMs ?? 30_000;
+
+  let agent: Agent | null = null;
+  let resp: Response | null = null;
+  try {
+    if (options.fetchImpl) {
+      resp = await options.fetchImpl(urlStr, {
+        method,
+        headers: outboundHeaders,
+        body: options.body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+        pinned,
+      });
+    } else {
+      agent = createPinnedUndiciAgent(pinned, {
+        connectTimeoutMs: Math.min(timeoutMs, 10_000),
+        headersTimeoutMs: timeoutMs,
+        bodyTimeoutMs: timeoutMs,
+      });
+      const reqInit: UndiciRequestInit = {
+        method,
+        headers: outboundHeaders,
+        body: options.body,
+        redirect: "manual",
+        dispatcher: agent,
+        signal: AbortSignal.timeout(timeoutMs),
+      };
+      resp = (await undiciFetch(urlStr, reqInit)) as unknown as Response;
+    }
+
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new SsrfBlockedError(`UPSTREAM_REDIRECT_BLOCKED_FAIL_CLOSED:${resp.status}`);
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > byteCap) {
+            await reader.cancel().catch(() => undefined);
+            throw new SsrfBlockedError(`UPSTREAM_RESPONSE_EXCEEDS_CAP:${byteCap}`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+    }
+
+    const respHeaders: Record<string, string> = {};
+    resp.headers.forEach((v, k) => {
+      respHeaders[k] = v;
+    });
+
+    return {
+      status_code: resp.status,
+      headers: respHeaders,
+      body: Buffer.concat(chunks),
+      pinned,
+      request_url: urlStr,
+    };
+  } finally {
+    if (resp?.body && !resp.bodyUsed) {
+      await resp.body.cancel().catch(() => undefined);
+    }
+    if (agent) {
+      try {
+        await agent.close();
+      } catch {
+        await agent.destroy().catch(() => undefined);
+      }
+    }
+  }
+}
+
 export function validateUrlSsrf(
   urlStr: string,
   options: {
@@ -742,6 +896,9 @@ export function validateUrlSsrf(
     }
   }
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  if (port === 53) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DNS_PORT:${hostname}:53`);
+  }
   if (port === 853 || BLOCKED_DOH_HOSTS.has(hostname)) {
     throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}:${port}`);
   }
@@ -822,6 +979,9 @@ export async function validateUrlSsrfAsync(
     }
   }
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : scheme === "https" ? 443 : 80;
+  if (port === 53) {
+    throw new SsrfBlockedError(`SSRF_BLOCKED_DNS_PORT:${hostname}:53`);
+  }
   if (port === 853 || BLOCKED_DOH_HOSTS.has(hostname)) {
     throw new SsrfBlockedError(`SSRF_BLOCKED_DOH_ENDPOINT:${hostname}:${port}`);
   }
@@ -875,6 +1035,28 @@ export async function validateUrlSsrfAsync(
 
 export function stripInvisibleUnicode(text: string): string {
   return text.replace(INVISIBLE_UNICODE_RE, "");
+}
+
+export function normalizeUntrustedText(text: string): string {
+  const first = stripInvisibleUnicode(text);
+  const normalized = first.normalize("NFKC");
+  return stripInvisibleUnicode(normalized);
+}
+
+function luhnValidDigits(digits: string): boolean {
+  if (!/^\d{13,19}$/.test(digits)) {
+    return false;
+  }
+  let total = 0;
+  for (let i = 0; i < digits.length; i += 1) {
+    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    total += d;
+  }
+  return total % 10 === 0;
 }
 
 export function scrubUrlsForLogs(text: string): string {
@@ -1133,6 +1315,23 @@ export interface PiiRedactionResult {
 }
 
 export class FailClosedPiiRedactor {
+  private readonly externalDetector: ((text: string) => string) | null;
+  private readonly failClosedPlaceholder: string;
+  private readonly requireLuhnForCards: boolean;
+
+  public constructor(
+    options: {
+      externalDetector?: ((text: string) => string) | null;
+      failClosedPlaceholder?: string;
+      requireLuhnForCards?: boolean;
+    } = {},
+  ) {
+    this.externalDetector = options.externalDetector ?? null;
+    this.failClosedPlaceholder =
+      options.failClosedPlaceholder ?? "[REDACTED_PII_GATEWAY_FAIL_CLOSED]";
+    this.requireLuhnForCards = options.requireLuhnForCards ?? false;
+  }
+
   public redact(
     text: string,
     options: { forceFailureForTest?: boolean } = {},
@@ -1141,9 +1340,21 @@ export class FailClosedPiiRedactor {
       if (options.forceFailureForTest) {
         throw new Error("Simulated PII detector outage");
       }
-      let out = stripInvisibleUnicode(text);
+      let out = normalizeUntrustedText(text);
+      if (this.externalDetector !== null) {
+        out = this.externalDetector(out);
+      }
       const triggered: string[] = [];
+      PII_PEM_KEY_RE.lastIndex = 0;
+      if (PII_PEM_KEY_RE.test(out)) {
+        triggered.push("private_key_pem");
+        PII_PEM_KEY_RE.lastIndex = 0;
+        out = out.replace(PII_PEM_KEY_RE, "[REDACTED_PRIVATE_KEY]");
+      }
       for (const [label, pattern, replacement] of PII_RULES) {
+        if (label === "bank_card" && this.requireLuhnForCards) {
+          continue;
+        }
         pattern.lastIndex = 0;
         if (pattern.test(out)) {
           triggered.push(label);
@@ -1151,10 +1362,25 @@ export class FailClosedPiiRedactor {
           out = out.replace(pattern, replacement);
         }
       }
+      if (this.requireLuhnForCards) {
+        let cardHit = false;
+        PII_LUHN_CARD_RE.lastIndex = 0;
+        out = out.replace(PII_LUHN_CARD_RE, (raw) => {
+          const digits = raw.replace(/[^0-9]/g, "");
+          if (luhnValidDigits(digits)) {
+            cardHit = true;
+            return "[REDACTED_BANK_CARD]";
+          }
+          return raw;
+        });
+        if (cardHit) {
+          triggered.push("bank_card");
+        }
+      }
       return { redacted_text: out, triggered_labels: triggered };
     } catch {
       return {
-        redacted_text: "[REDACTED_PII_GATEWAY_FAIL_CLOSED]",
+        redacted_text: this.failClosedPlaceholder,
         triggered_labels: ["fail_closed_error"],
       };
     }
@@ -1224,6 +1450,7 @@ export function resolveContainedPath(
 
 interface ParsedZipEntry {
   filename: string;
+  gpFlag: number;
   compressionMethod: number;
   crc32: number;
   compressedSize: number;
@@ -1261,6 +1488,7 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
     if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
       throw new SandboxSecurityError("INVALID_ZIP_ARCHIVE:CORRUPT_CENTRAL_DIR");
     }
+    const gpFlag = buf.readUInt16LE(cursor + 8);
     const compressionMethod = buf.readUInt16LE(cursor + 10);
     const crc32 = buf.readUInt32LE(cursor + 16);
     const compressedSize = buf.readUInt32LE(cursor + 20);
@@ -1270,10 +1498,14 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
     const commentLen = buf.readUInt16LE(cursor + 32);
     const externalAttr = buf.readUInt32LE(cursor + 38);
     const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    if (cursor + 46 + nameLen + extraLen + commentLen > buf.length) {
+      throw new SandboxSecurityError("INVALID_ZIP_ARCHIVE:TRUNCATED_CENTRAL_DIR_ENTRY");
+    }
     const filename = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
 
     entries.push({
       filename,
+      gpFlag,
       compressionMethod,
       crc32,
       compressedSize,
@@ -1287,16 +1519,247 @@ function parseZipCentralDirectory(buf: Buffer): ParsedZipEntry[] {
   return entries;
 }
 
+function validateZipEntryName(name: string, allowProtectedMetadata: boolean): string {
+  if (!name || name.includes("\0")) {
+    throw new SandboxSecurityError(`ZIP_SLIP_PATH_FORBIDDEN:${name}`);
+  }
+  if (name.includes("\\") || name.startsWith("/") || /^[A-Za-z]:/.test(name)) {
+    throw new SandboxSecurityError(`ZIP_SLIP_PATH_FORBIDDEN:${name}`);
+  }
+  const parts = name.split("/");
+  if (parts.includes("..") || path.posix.isAbsolute(name)) {
+    throw new SandboxSecurityError(`ZIP_SLIP_PATH_FORBIDDEN:${name}`);
+  }
+  for (const seg of parts) {
+    const cleanedSeg = seg.replace(/[ .]+$/, "");
+    if (seg.includes(":")) {
+      throw new SandboxSecurityError(`NTFS_ADS_STREAM_FORBIDDEN:${seg}`);
+    }
+    if (WINDOWS_SFN_RE.test(cleanedSeg)) {
+      throw new SandboxSecurityError(`WINDOWS_8_3_SFN_BLOCKED:${seg}`);
+    }
+    if (!allowProtectedMetadata && PROTECTED_METADATA_SEGMENTS.has(cleanedSeg.toLowerCase())) {
+      throw new SandboxSecurityError(`PROTECTED_METADATA_WRITE_FORBIDDEN:${cleanedSeg}`);
+    }
+  }
+  return path.posix.normalize(name);
+}
+
+/**
+ * Extract ZIP archive into memory with strict Zip-Slip, symlink (0o120000), encrypted entry,
+ * real streamed byte cap, live post-inflate compression ratio, and nested-zip defenses.
+ */
+export function safeExtractZipBytes(
+  rawZip: Buffer | Uint8Array,
+  options: {
+    maxMembers?: number;
+    maxTotalUncompressedBytes?: number;
+    maxSingleFileBytes?: number;
+    maxCompressionRatio?: number;
+    allowNestedZip?: boolean;
+    allowProtectedMetadata?: boolean;
+    verifyCrc32?: boolean;
+  } = {},
+): Record<string, Buffer> {
+  const maxMembers = options.maxMembers ?? 200;
+  const maxTotal = options.maxTotalUncompressedBytes ?? 32 * 1024 * 1024;
+  const maxSingle = options.maxSingleFileBytes ?? 8 * 1024 * 1024;
+  const maxRatio = options.maxCompressionRatio ?? 50.0;
+  const allowNestedZip = options.allowNestedZip ?? false;
+  const allowProtectedMetadata = options.allowProtectedMetadata ?? false;
+  const verifyCrc32 = options.verifyCrc32 ?? false;
+
+  const buf = Buffer.from(rawZip);
+  const entries = parseZipCentralDirectory(buf);
+  if (entries.length > maxMembers) {
+    throw new SandboxSecurityError(`ZIP_MEMBER_CAP_EXCEEDED:${entries.length}>${maxMembers}`);
+  }
+
+  const extracted = Object.create(null) as Record<string, Buffer>;
+  const seenNames = new Set<string>();
+  let totalWritten = 0;
+
+  for (const entry of entries) {
+    const name = entry.filename;
+    if ((entry.gpFlag & 1) !== 0) {
+      throw new SandboxSecurityError(`ZIP_ENCRYPTED_ENTRY_FORBIDDEN:${name}`);
+    }
+    if (name.endsWith("/")) {
+      continue;
+    }
+    const unixMode = (entry.externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new SandboxSecurityError(`ZIP_SYMLINK_FORBIDDEN:${name}`);
+    }
+
+    const normName = validateZipEntryName(name, allowProtectedMetadata);
+    if (seenNames.has(normName)) {
+      throw new SandboxSecurityError(`ZIP_DUPLICATE_ENTRY_FORBIDDEN:${name}`);
+    }
+    seenNames.add(normName);
+
+    if (!allowNestedZip && normName.toLowerCase().endsWith(".zip")) {
+      throw new SandboxSecurityError(`ZIP_NESTED_ARCHIVE_FORBIDDEN:${name}`);
+    }
+
+    const lfh = entry.localHeaderOffset;
+    if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
+      throw new SandboxSecurityError(`INVALID_ZIP_LOCAL_HEADER:${name}`);
+    }
+    const lfhGpFlag = buf.readUInt16LE(lfh + 6);
+    if ((lfhGpFlag & 1) !== 0) {
+      throw new SandboxSecurityError(`ZIP_ENCRYPTED_ENTRY_FORBIDDEN:${name}`);
+    }
+    const lfhNameLen = buf.readUInt16LE(lfh + 26);
+    const lfhExtraLen = buf.readUInt16LE(lfh + 28);
+    const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataStart > buf.length || dataEnd > buf.length) {
+      throw new SandboxSecurityError(`INVALID_ZIP_DATA_RANGE:${name}`);
+    }
+    const rawSlice = buf.subarray(dataStart, dataEnd);
+
+    const allowedForEntry = Math.min(maxSingle, maxTotal - totalWritten);
+    let payload: Buffer;
+    if (entry.compressionMethod === 0) {
+      if (rawSlice.length > allowedForEntry) {
+        throw new SandboxSecurityError(
+          `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten + rawSlice.length}>${maxTotal}`,
+        );
+      }
+      payload = Buffer.from(rawSlice);
+    } else if (entry.compressionMethod === 8) {
+      try {
+        payload = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, allowedForEntry) });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code ?? "";
+        const msg = err instanceof Error ? err.message : "";
+        if (
+          code === "ERR_BUFFER_TOO_LARGE" ||
+          msg.includes("maxOutputLength") ||
+          msg.includes("Cannot create a Buffer")
+        ) {
+          throw new SandboxSecurityError(`ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:>${allowedForEntry}`);
+        }
+        throw new SandboxSecurityError(`ZIP_DECOMPRESSION_FAILED:${name}`);
+      }
+      if (payload.length > allowedForEntry) {
+        throw new SandboxSecurityError(
+          `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten + payload.length}>${maxTotal}`,
+        );
+      }
+    } else {
+      throw new SandboxSecurityError(`ZIP_UNSUPPORTED_METHOD:${entry.compressionMethod}`);
+    }
+
+    if (verifyCrc32 && zipCrc32(payload) !== entry.crc32) {
+      throw new SandboxSecurityError(`ZIP_CRC32_MISMATCH:${name}`);
+    }
+
+    if (
+      maxRatio > 0 &&
+      entry.compressedSize > 0 &&
+      payload.length >= 4096 &&
+      payload.length / entry.compressedSize > maxRatio
+    ) {
+      throw new SandboxSecurityError(
+        `ZIP_BOMB_COMPRESSION_RATIO_EXCEEDED:${name}:${(payload.length / entry.compressedSize).toFixed(1)}>${maxRatio}`,
+      );
+    }
+
+    totalWritten += payload.length;
+    if (totalWritten > maxTotal) {
+      throw new SandboxSecurityError(`ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:${totalWritten}>${maxTotal}`);
+    }
+    extracted[normName] = payload;
+  }
+
+  return extracted;
+}
+
+/** Zero-dependency deflated ZIP archive builder (used for repacking metadata-stripped DOCX). */
+export function buildZipArchive(entries: Readonly<Record<string, Buffer | Uint8Array>>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+  let count = 0;
+
+  for (const [name, rawVal] of Object.entries(entries)) {
+    const data = Buffer.from(rawVal);
+    const compressed = zlib.deflateRawSync(data);
+    const crc = zipCrc32(data);
+    const nameBuf = Buffer.from(name, "utf8");
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compressed.length, 18);
+    lfh.writeUInt32LE(data.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+
+    localParts.push(lfh, nameBuf, compressed);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compressed.length, 20);
+    cdh.writeUInt32LE(data.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+
+    centralParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + compressed.length;
+    count += 1;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(count, 8);
+  eocd.writeUInt16LE(count, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
 export function safeExtractZipStreaming(
   zipBytes: Buffer | Uint8Array,
   destRoot: string,
   options: {
     maxMembers?: number;
     maxExtractedBytes?: number;
+    maxSingleFileBytes?: number;
+    maxCompressionRatio?: number | null;
+    allowNestedZip?: boolean;
   } = {},
 ): string[] {
   const maxMembers = options.maxMembers ?? 2000;
   const maxExtractedBytes = options.maxExtractedBytes ?? 32 * 1024 * 1024;
+  const maxSingleFileBytes = options.maxSingleFileBytes ?? maxExtractedBytes;
+  const maxCompressionRatio =
+    options.maxCompressionRatio === undefined ? 100.0 : options.maxCompressionRatio;
+  const allowNestedZip = options.allowNestedZip ?? true;
   const buf = Buffer.from(zipBytes);
 
   fs.mkdirSync(destRoot, { recursive: true });
@@ -1312,6 +1775,9 @@ export function safeExtractZipStreaming(
 
   for (const entry of entries) {
     const name = entry.filename;
+    if ((entry.gpFlag & 1) !== 0) {
+      throw new SandboxSecurityError(`ZIP_ENCRYPTED_ENTRY_FORBIDDEN:${name}`);
+    }
     if (name.endsWith("/")) {
       continue;
     }
@@ -1319,8 +1785,11 @@ export function safeExtractZipStreaming(
     if (unixMode === 0o120000) {
       throw new SandboxSecurityError(`ZIP_SYMLINK_FORBIDDEN:${name}`);
     }
-    if (name.startsWith("/") || name.split("/").includes("..")) {
+    if (name.includes("\\") || name.startsWith("/") || name.split("/").includes("..")) {
       throw new SandboxSecurityError(`ZIP_SLIP_PATH_FORBIDDEN:${name}`);
+    }
+    if (!allowNestedZip && name.toLowerCase().endsWith(".zip")) {
+      throw new SandboxSecurityError(`ZIP_NESTED_ARCHIVE_FORBIDDEN:${name}`);
     }
 
     const target = resolveContainedPath(root, name, { allowProtectedMetadata: false });
@@ -1343,6 +1812,10 @@ export function safeExtractZipStreaming(
     if (lfh + 30 > buf.length || buf.readUInt32LE(lfh) !== 0x04034b50) {
       throw new SandboxSecurityError(`INVALID_ZIP_LOCAL_HEADER:${name}`);
     }
+    const lfhGpFlag = buf.readUInt16LE(lfh + 6);
+    if ((lfhGpFlag & 1) !== 0) {
+      throw new SandboxSecurityError(`ZIP_ENCRYPTED_ENTRY_FORBIDDEN:${name}`);
+    }
     const lfhNameLen = buf.readUInt16LE(lfh + 26);
     const lfhExtraLen = buf.readUInt16LE(lfh + 28);
     const dataStart = lfh + 30 + lfhNameLen + lfhExtraLen;
@@ -1352,7 +1825,7 @@ export function safeExtractZipStreaming(
     }
     const rawSlice = buf.subarray(dataStart, dataEnd);
 
-    const remaining = maxExtractedBytes - totalWritten;
+    const remaining = Math.min(maxSingleFileBytes, maxExtractedBytes - totalWritten);
     let payload: Buffer;
     if (entry.compressionMethod === 0) {
       if (rawSlice.length > remaining) {
@@ -1363,16 +1836,16 @@ export function safeExtractZipStreaming(
       payload = rawSlice;
     } else if (entry.compressionMethod === 8) {
       try {
-        // Bounded C++ zlib decompression aborts BEFORE allocating past remaining bytes;
-        // use maxOutputLength >= 1 so valid 0-byte deflate entries at remaining===0 do not trip ERR_OUT_OF_RANGE.
         payload = zlib.inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, remaining) });
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code ?? "";
         const msg = err instanceof Error ? err.message : "";
-        if (code === "ERR_BUFFER_TOO_LARGE" || msg.includes("maxOutputLength") || msg.includes("Cannot create a Buffer")) {
-          throw new SandboxSecurityError(
-            `ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:>${maxExtractedBytes}`,
-          );
+        if (
+          code === "ERR_BUFFER_TOO_LARGE" ||
+          msg.includes("maxOutputLength") ||
+          msg.includes("Cannot create a Buffer")
+        ) {
+          throw new SandboxSecurityError(`ZIP_BOMB_STREAM_BYTE_CAP_EXCEEDED:>${maxExtractedBytes}`);
         }
         throw new SandboxSecurityError(`ZIP_DECOMPRESSION_FAILED:${name}`);
       }
@@ -1387,6 +1860,18 @@ export function safeExtractZipStreaming(
 
     if (zipCrc32(payload) !== entry.crc32) {
       throw new SandboxSecurityError(`ZIP_CRC32_MISMATCH:${name}`);
+    }
+
+    if (
+      maxCompressionRatio !== null &&
+      maxCompressionRatio > 0 &&
+      entry.compressedSize > 0 &&
+      payload.length >= 4096 &&
+      payload.length / entry.compressedSize > maxCompressionRatio
+    ) {
+      throw new SandboxSecurityError(
+        `ZIP_BOMB_COMPRESSION_RATIO_EXCEEDED:${name}:${(payload.length / entry.compressedSize).toFixed(1)}>${maxCompressionRatio}`,
+      );
     }
 
     totalWritten += payload.length;

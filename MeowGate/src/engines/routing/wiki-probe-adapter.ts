@@ -2,7 +2,9 @@
  * Loose-coupled MeowWiki 0-LLM `/v1/wiki/probe` Adapter for MeowGate Pre-Router.
  */
 
-import { issueSignedBearerToken } from "@meowai/core";
+import crypto from "node:crypto";
+
+import { b64urlEncode, validateUrlSsrfAsync } from "@meowai/core";
 
 import { type Principal, type RouteDecision, RouteTarget } from "../../domain/models.js";
 
@@ -22,6 +24,45 @@ export interface WikiProbeOutcome {
   readonly version: number;
 }
 
+const DEFAULT_MEOWWIKI_AUDIENCE = "https://meowwiki.local/api";
+const MAX_WIKI_PROBE_QUERY_LEN = 2000;
+
+function firstNonEmptyEnv(...values: Array<string | null | undefined>): string | null {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return null;
+}
+
+function issueHs256Jwt(params: {
+  secret: string;
+  sub: string;
+  tenantId: string;
+  roles: readonly string[];
+  audience: string;
+  ttlSeconds?: number;
+}): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = b64urlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payloadB64 = b64urlEncode(
+    JSON.stringify({
+      sub: params.sub,
+      tenant_id: params.tenantId,
+      acl_roles: [...params.roles],
+      roles: [...params.roles],
+      scopes: ["read"],
+      aud: params.audience,
+      iat: nowSec,
+      exp: nowSec + Math.max(10, Math.trunc(params.ttlSeconds ?? 60)),
+    }),
+  );
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sig = crypto.createHmac("sha256", params.secret).update(signingInput, "utf8").digest();
+  return `${signingInput}.${b64urlEncode(sig)}`;
+}
+
 export class RemoteMeowWikiProbeAdapter {
   private readonly baseUrl: string | null;
   private readonly serviceToken: string | null;
@@ -30,6 +71,7 @@ export class RemoteMeowWikiProbeAdapter {
   private readonly probeFn: WikiProbeFn | null;
   private readonly conceptThreshold: number;
   private readonly timeoutSeconds: number;
+  private readonly enforceSsrfGuard: boolean;
   private readonly fetchImpl: typeof fetch;
   public degraded_calls = 0;
 
@@ -42,17 +84,19 @@ export class RemoteMeowWikiProbeAdapter {
       probeFn?: WikiProbeFn | null;
       conceptRouteThreshold?: number;
       timeoutSeconds?: number;
+      enforceSsrfGuard?: boolean;
       fetchImpl?: typeof fetch;
     } = {},
   ) {
+    this.enforceSsrfGuard = options.enforceSsrfGuard ?? false;
     this.baseUrl = options.wikiBaseUrl ? options.wikiBaseUrl.replace(/\/+$/, "") : null;
     this.serviceToken = options.serviceToken ?? null;
-    this.hmacSecret =
-      options.hmacSecret ??
-      process.env["MEOWWIKI_HMAC_SECRET"] ??
-      process.env["MEOW_HMAC_SECRET"] ??
-      null;
-    this.audience = options.audience ?? "meowwiki";
+    this.hmacSecret = firstNonEmptyEnv(
+      options.hmacSecret,
+      process.env["MEOWWIKI_JWT_SECRET"],
+      process.env["MEOW_HMAC_SECRET"],
+    );
+    this.audience = options.audience ?? DEFAULT_MEOWWIKI_AUDIENCE;
     this.probeFn = options.probeFn ?? null;
     this.conceptThreshold = options.conceptRouteThreshold ?? 0.55;
     this.timeoutSeconds = options.timeoutSeconds ?? 2.5;
@@ -64,9 +108,13 @@ export class RemoteMeowWikiProbeAdapter {
     query: string;
     traceparent?: string | null;
   }): Promise<WikiProbeOutcome | null> {
+    const trimmedQuery = options.query.trim();
+    if (!trimmedQuery || trimmedQuery.length > MAX_WIKI_PROBE_QUERY_LEN) {
+      return null;
+    }
     let raw: Record<string, unknown>;
     try {
-      raw = await this.callRemote(options.principal, options.query, {
+      raw = await this.callRemote(options.principal, trimmedQuery, {
         traceparent: options.traceparent ?? null,
       });
     } catch {
@@ -80,15 +128,21 @@ export class RemoteMeowWikiProbeAdapter {
       const n = Number(v ?? 0.0);
       return Number.isFinite(n) ? Math.max(0.0, Math.min(1.0, n)) : 0.0;
     };
+    const rawSlug = raw["hit_slug"] ?? raw["top_slug"];
+    const rawTitle = raw["hit_title"] ?? raw["top_title"];
+    const rawSnippet = raw["digest_snippet"] ?? raw["top_snippet"];
+    const rawCoverage = raw["lexical_coverage"] ?? raw["coverage"];
+    const rawVersion = Number(raw["version"]);
+    const safeVersion = Number.isInteger(rawVersion) && rawVersion > 0 ? rawVersion : 1;
     return Object.freeze({
       shortcut_eligible: Boolean(raw["shortcut_eligible"] ?? false),
       top_score: clamp01(raw["top_score"]),
       score_gap: clamp01(raw["score_gap"]),
-      coverage: clamp01(raw["coverage"]),
-      top_slug: raw["top_slug"] ? String(raw["top_slug"]) : null,
-      top_title: raw["top_title"] ? String(raw["top_title"]) : null,
-      top_snippet: raw["top_snippet"] ? String(raw["top_snippet"]) : null,
-      version: Number(raw["version"] ?? 1),
+      coverage: clamp01(rawCoverage),
+      top_slug: rawSlug ? String(rawSlug) : null,
+      top_title: rawTitle ? String(rawTitle) : null,
+      top_snippet: rawSnippet ? String(rawSnippet) : null,
+      version: safeVersion,
     });
   }
 
@@ -160,6 +214,10 @@ export class RemoteMeowWikiProbeAdapter {
     if (!this.baseUrl) {
       return {};
     }
+    const targetUrl = `${this.baseUrl}/v1/wiki/probe`;
+    if (this.enforceSsrfGuard) {
+      await validateUrlSsrfAsync(targetUrl);
+    }
     const headers: Record<string, string> = {
       Accept: "application/json",
       "Content-Type": "application/json",
@@ -167,12 +225,11 @@ export class RemoteMeowWikiProbeAdapter {
       "X-Meow-Roles": principal.roles.join(","),
     };
     if (this.hmacSecret) {
-      const perReqJwt = issueSignedBearerToken({
+      const perReqJwt = issueHs256Jwt({
         secret: this.hmacSecret,
+        sub: principal.user_id,
         tenantId: principal.tenant_id,
-        userId: principal.user_id,
         roles: principal.roles,
-        scopes: ["read"],
         audience: this.audience,
         ttlSeconds: 60,
       });
@@ -183,10 +240,11 @@ export class RemoteMeowWikiProbeAdapter {
     if (options.traceparent) {
       headers["traceparent"] = options.traceparent;
     }
-    const resp = await this.fetchImpl(`${this.baseUrl}/v1/wiki/probe`, {
+    const resp = await this.fetchImpl(targetUrl, {
       method: "POST",
       headers,
       body: JSON.stringify({ query }),
+      redirect: "error",
       signal: AbortSignal.timeout(Math.max(100, this.timeoutSeconds * 1000)),
     });
     if (!resp.ok) {

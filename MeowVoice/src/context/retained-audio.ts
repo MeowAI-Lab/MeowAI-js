@@ -7,7 +7,7 @@ export interface RetainedAudioEntry {
   readonly direction: string;
   readonly sample_rate_hz: number;
   readonly bytes_per_sample: number;
-  readonly transcript: string;
+  transcript: string;
   audio_bytes: Buffer | null;
 }
 
@@ -90,6 +90,17 @@ export class RetainedAudioBudget {
     }
   }
 
+  public updateTranscript(itemId: string, transcript: string): boolean {
+    let updated = false;
+    for (const entry of this.entries) {
+      if (entry.item_id === itemId) {
+        entry.transcript = transcript;
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
   public get current_bytes(): number {
     return this.currentBytes;
   }
@@ -104,5 +115,28 @@ export class RetainedAudioBudget {
 
   public get all_transcripts(): string[] {
     return this.entries.filter((e) => e.transcript.length > 0).map((e) => e.transcript);
+  }
+
+  public getLatestOutputAudio(): Buffer {
+    for (let i = this.entries.length - 1; i >= 0; i -= 1) {
+      const e = this.entries[i]!;
+      if (e.direction === "output" && e.audio_bytes && e.audio_bytes.byteLength > 0) {
+        return e.audio_bytes;
+      }
+    }
+    return Buffer.alloc(0);
+  }
+
+  public clearRawAudio(): number {
+    let cleared = 0;
+    for (const entry of this.entries) {
+      if (entry.audio_bytes !== null) {
+        entry.audio_bytes = null;
+        cleared += 1;
+      }
+    }
+    this.currentBytes = 0;
+    this.currentWeighted = 0n;
+    return cleared;
   }
 }

@@ -4,7 +4,11 @@
 
 import {
   EightEncodingStreamRedactor,
+  FailClosedPiiRedactor,
+  TwoStageSecurityAuditor,
+  assertSafeImageDimensions,
   checkEgressMarkdownImages as coreCheckEgressMarkdownImages,
+  stripEgressFileMetadata,
   stripInvisibleUnicode,
 } from "@meowai/core";
 
@@ -15,14 +19,24 @@ import {
   type Message,
   type ModelResponse,
   type RunEvent,
+  StopReason,
   TaintLabels,
   type ToolResult,
   createMessage,
   createModelResponse,
+  createToolCall,
   createToolResult,
 } from "../../domain/models.js";
 import { BaseCapability } from "../bus.js";
-import type { ModelRequest, RunContext, ToolExecutionRequest } from "../context.js";
+import {
+  type AgentRunOutcome,
+  type ModelRequest,
+  type RunContext,
+  type ToolExecutionRequest,
+  createToolExecutionRequest,
+} from "../context.js";
+
+export { stripEgressFileMetadata };
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_AND_BIDI_RE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
@@ -47,6 +61,26 @@ const CN_PHONE_RE = /(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)/g;
 const EMAIL_RE = /\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
 const CN_ID_RE =
   /(?<!\d)([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)/g;
+const DATA_URI_RE = /^data:([a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+);base64,([A-Za-z0-9+/=\s]+)$/;
+const PII_PEM_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PII_JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const PII_API_KEY_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g;
+const PII_CARD_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g;
+
+function luhnIsValid(digits: string): boolean {
+  if (!/^\d{13,19}$/.test(digits)) return false;
+  let total = 0;
+  for (let idx = 0; idx < digits.length; idx += 1) {
+    let d = Number(digits[digits.length - 1 - idx]);
+    if (idx % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    total += d;
+  }
+  return total % 10 === 0;
+}
 
 export function sanitizeUntrustedText(text: string): string {
   let cleaned = text.normalize("NFKC").replace(ANSI_OSC_RE, "");
@@ -59,8 +93,54 @@ export function sanitizeUntrustedText(text: string): string {
   return cleaned;
 }
 
-export function stripBinaryMetadata(rawBytes: Uint8Array): Buffer {
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function stripBinaryMetadata(
+  rawBytes: Uint8Array,
+  options: { mimeType?: string | null; failClosedOnMalformedJpeg?: boolean } = {},
+): Buffer {
   const buf = Buffer.from(rawBytes);
+  try {
+    assertSafeImageDimensions(buf);
+  } catch (err) {
+    throw new PolicyDeniedError(err instanceof Error ? err.message : String(err), {
+      ruleId: "IMAGE_DECOMPRESSION_BOMB_BLOCK",
+    });
+  }
+  const lowMime = (options.mimeType ?? "").trim().toLowerCase();
+  const isDicom =
+    lowMime === "application/dicom" ||
+    (buf.length >= 132 && buf.subarray(128, 132).toString("latin1") === "DICM");
+  const isPng =
+    lowMime === "image/png" || (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG));
+  const isPdf =
+    lowMime === "application/pdf" ||
+    (buf.length >= 5 && buf.subarray(0, 5).toString("latin1") === "%PDF-");
+  const isJpeg =
+    lowMime === "image/jpeg" ||
+    lowMime === "image/jpg" ||
+    (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8);
+
+  if (isDicom || isPng || isPdf || (isJpeg && options.failClosedOnMalformedJpeg)) {
+    try {
+      const effectiveMime =
+        lowMime ||
+        (isDicom
+          ? "application/dicom"
+          : isPng
+            ? "image/png"
+            : isPdf
+              ? "application/pdf"
+              : "image/jpeg");
+      const [cleaned] = stripEgressFileMetadata({ mimeType: effectiveMime, raw: buf });
+      return Buffer.from(cleaned);
+    } catch (err) {
+      throw new PolicyDeniedError(
+        err instanceof Error ? err.message : String(err),
+        { ruleId: "BINARY_METADATA_STRIP_DENY" },
+      );
+    }
+  }
   if (buf.length < 2 || buf[0] !== 0xff || buf[1] !== 0xd8) {
     return buf;
   }
@@ -145,6 +225,52 @@ export function stripBinaryMetadata(rawBytes: Uint8Array): Buffer {
   return Buffer.concat(chunks);
 }
 
+export function sanitizeMultimodalValue(value: unknown): readonly [unknown, boolean] {
+  if (value instanceof Uint8Array) {
+    const raw = Buffer.from(value);
+    const cleaned = stripBinaryMetadata(raw);
+    return [cleaned, !cleaned.equals(raw)];
+  }
+  if (typeof value === "string") {
+    const m = DATA_URI_RE.exec(value.trim());
+    if (m !== null) {
+      const mimeType = m[1]!;
+      const b64Clean = m[2]!.replace(/\s+/g, "");
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64Clean) || b64Clean.length % 4 !== 0) {
+        throw new PolicyDeniedError(
+          `Malformed base64 multimodal data URI (${mimeType}) blocked fail-closed.`,
+          { ruleId: "MALFORMED_MULTIMODAL_URI" },
+        );
+      }
+      const raw = Buffer.from(b64Clean, "base64");
+      const cleaned = stripBinaryMetadata(raw, { mimeType });
+      const reencoded = `data:${mimeType};base64,${cleaned.toString("base64")}`;
+      return [reencoded, !cleaned.equals(raw)];
+    }
+    return [value, false];
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const [nv, ch] = sanitizeMultimodalValue(item);
+      if (ch) changed = true;
+      return nv;
+    });
+    return [out, changed];
+  }
+  if (value !== null && typeof value === "object") {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const [nv, ch] = sanitizeMultimodalValue(v);
+      out[k] = nv;
+      if (ch) changed = true;
+    }
+    return [out, changed];
+  }
+  return [value, false];
+}
+
 export class SecretScrubber {
   private readonly redactor: EightEncodingStreamRedactor;
 
@@ -174,12 +300,27 @@ export class FailClosedPiiGateway {
   private readonly customDetector: ((text: string) => string) | null;
   private readonly scopes = new Map<string, PiiScopeBucket>();
   private readonly maxScopes: number;
+  private readonly coreRedactor = new FailClosedPiiRedactor({
+    failClosedPlaceholder: "[REDACTED]",
+    requireLuhnForCards: true,
+  });
 
   public constructor(
     options: { customDetector?: ((text: string) => string) | null; maxScopes?: number } = {},
   ) {
     this.customDetector = options.customDetector ?? null;
     this.maxScopes = Math.max(16, options.maxScopes ?? 5_000);
+  }
+
+  private static maskSecretsAndCards(text: string): string {
+    let masked = text.replace(PII_PEM_RE, "[REDACTED_PRIVATE_KEY]");
+    masked = masked.replace(PII_JWT_RE, "[REDACTED_JWT]");
+    masked = masked.replace(PII_API_KEY_RE, "[REDACTED_API_KEY]");
+    masked = masked.replace(PII_CARD_RE, (m) => {
+      const digits = m.replace(/[^0-9]/g, "");
+      return luhnIsValid(digits) ? "[REDACTED_BANK_CARD]" : m;
+    });
+    return masked;
   }
 
   private getScope(scopeKey: string): PiiScopeBucket {
@@ -207,6 +348,7 @@ export class FailClosedPiiGateway {
     try {
       const cleaned = stripInvisibleUnicode(text);
       let masked = this.customDetector ? this.customDetector(cleaned) : cleaned;
+      masked = FailClosedPiiGateway.maskSecretsAndCards(masked);
       masked = masked.replace(CN_PHONE_RE, (m) => this.nextPlaceholder(scopeKey, "PHONE", m));
       masked = masked.replace(EMAIL_RE, (m) => this.nextPlaceholder(scopeKey, "EMAIL", m));
       masked = masked.replace(CN_ID_RE, (m) => this.nextPlaceholder(scopeKey, "IDCARD", m));
@@ -220,6 +362,7 @@ export class FailClosedPiiGateway {
     try {
       const cleaned = stripInvisibleUnicode(text);
       let masked = this.customDetector ? this.customDetector(cleaned) : cleaned;
+      masked = FailClosedPiiGateway.maskSecretsAndCards(masked);
       masked = masked.replace(CN_PHONE_RE, (_m, p1: string, _p2: string, p3: string) => `${p1}****${p3}`);
       masked = masked.replace(EMAIL_RE, (_m, p1: string, _p2: string, p3: string) => `${p1}***${p3}`);
       masked = masked.replace(CN_ID_RE, "[REDACTED_ID]");
@@ -227,6 +370,47 @@ export class FailClosedPiiGateway {
     } catch {
       return "[REDACTED]";
     }
+  }
+
+  public maskForRole(text: string, options: { roles?: readonly string[] } = {}): string {
+    try {
+      const roleSet = new Set(
+        (options.roles ?? []).map((r) => r.trim().toLowerCase()).filter(Boolean),
+      );
+      if (
+        roleSet.has("compliance_auditor") ||
+        roleSet.has("security_auditor") ||
+        roleSet.has("approver") ||
+        roleSet.has("admin")
+      ) {
+        return this.maskForHitlReviewer(text);
+      }
+      const cleaned = stripInvisibleUnicode(text);
+      const custom = this.customDetector ? this.customDetector(cleaned) : cleaned;
+      return this.coreRedactor.redact(custom).redacted_text;
+    } catch {
+      return "[REDACTED]";
+    }
+  }
+
+  public maskPayloadForHitl(
+    payload: unknown,
+    options: { roles?: readonly string[] } = {},
+  ): unknown {
+    if (typeof payload === "string") {
+      return this.maskForRole(payload, options);
+    }
+    if (Array.isArray(payload)) {
+      return payload.map((item) => this.maskPayloadForHitl(item, options));
+    }
+    if (payload !== null && typeof payload === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
+        out[String(k)] = this.maskPayloadForHitl(v, options);
+      }
+      return out;
+    }
+    return payload;
   }
 
   public restoreForAuthorizedCaller(text: string, scopeKey = "default"): string {
@@ -338,7 +522,7 @@ export class FidesTaintTracker {
     }
 
     if (
-      this.external_egress_tools.has(toolName) &&
+      (this.external_egress_tools.has(toolName) || toolReq.spec.is_egress) &&
       this.current_taint.confidentiality === ConfidentialityLabel.CONFIDENTIAL &&
       this.current_taint.integrity === IntegrityLabel.UNTRUSTED
     ) {
@@ -350,8 +534,14 @@ export class FidesTaintTracker {
   }
 }
 
+export type InjectionClassifierFn = (
+  surface: "user_input" | "tool_output",
+  text: string,
+) => Promise<readonly [boolean, string]> | readonly [boolean, string];
+
 export class SecurityGuardrailCapability extends BaseCapability {
   public override readonly capability_id = "security_guardrails";
+  public override readonly capability_role = "guardrail" as const;
   public override readonly runs_after = ["observability", "budget_and_loop"] as const;
   public override readonly runs_before = [
     "context_compaction",
@@ -366,6 +556,7 @@ export class SecurityGuardrailCapability extends BaseCapability {
   public readonly var_store: ContentVariableStore;
   public readonly block_input_injection: boolean;
   public readonly system_prompt_canary: string | null;
+  public readonly injection_classifier: InjectionClassifierFn | null;
   private readonly externalEgressTools: readonly string[];
   private readonly scopedTaintTrackers = new Map<string, FidesTaintTracker>();
   private readonly maxScopedTrackers: number;
@@ -380,6 +571,7 @@ export class SecurityGuardrailCapability extends BaseCapability {
       blockInputInjection?: boolean;
       systemPromptCanary?: string | null;
       maxScopedTrackers?: number;
+      injectionClassifier?: InjectionClassifierFn | null;
     } = {},
   ) {
     super();
@@ -391,7 +583,24 @@ export class SecurityGuardrailCapability extends BaseCapability {
     this.var_store = options.varStore ?? new ContentVariableStore();
     this.block_input_injection = options.blockInputInjection ?? true;
     this.system_prompt_canary = options.systemPromptCanary ?? null;
+    this.injection_classifier = options.injectionClassifier ?? null;
     this.maxScopedTrackers = Math.max(16, options.maxScopedTrackers ?? 5_000);
+  }
+
+  private async classifyInjection(
+    surface: "user_input" | "tool_output",
+    text: string,
+  ): Promise<readonly [boolean, string]> {
+    if (INJECTION_PATTERNS.some((p) => p.test(text))) {
+      return [true, "regex_pattern"];
+    }
+    if (this.injection_classifier !== null) {
+      const [flagged, reason] = await this.injection_classifier(surface, text);
+      if (flagged) {
+        return [true, reason || "classifier_flagged"];
+      }
+    }
+    return [false, ""];
   }
 
   private static scopeKey(ctx: RunContext<unknown>): string {
@@ -415,6 +624,33 @@ export class SecurityGuardrailCapability extends BaseCapability {
     return tracker;
   }
 
+  public override async onRunStart(
+    ctx: RunContext<unknown>,
+    messages: Message[],
+  ): Promise<Message[]> {
+    if (!this.explicitSingleTracker) {
+      const key = SecurityGuardrailCapability.scopeKey(ctx);
+      if (this.scopedTaintTrackers.size >= this.maxScopedTrackers && !this.scopedTaintTrackers.has(key)) {
+        const oldest = this.scopedTaintTrackers.keys().next().value;
+        if (oldest !== undefined) this.scopedTaintTrackers.delete(oldest);
+      }
+      this.scopedTaintTrackers.set(
+        key,
+        new FidesTaintTracker({ externalEgressTools: this.externalEgressTools }),
+      );
+    }
+    return messages;
+  }
+
+  public override async onRunEnd(
+    ctx: RunContext<unknown>,
+    _outcome: AgentRunOutcome | null,
+  ): Promise<void> {
+    if (!this.explicitSingleTracker) {
+      this.scopedTaintTrackers.delete(SecurityGuardrailCapability.scopeKey(ctx));
+    }
+  }
+
   public override async onInput(
     ctx: RunContext<unknown>,
     messages: Message[],
@@ -425,12 +661,18 @@ export class SecurityGuardrailCapability extends BaseCapability {
     for (const msg of messages) {
       if (msg.role === "user") {
         const clean = sanitizeUntrustedText(msg.content);
-        if (this.block_input_injection && INJECTION_PATTERNS.some((p) => p.test(clean))) {
-          ctx.emitEvent("input_injection_blocked", { message_id: msg.message_id });
-          throw new PolicyDeniedError(
-            "Prompt injection attempt blocked by InputGuardrail.",
-            { ruleId: "INPUT_INJECTION_BLOCK" },
-          );
+        if (this.block_input_injection) {
+          const [flagged, injReason] = await this.classifyInjection("user_input", clean);
+          if (flagged) {
+            ctx.emitEvent("input_injection_blocked", {
+              message_id: msg.message_id,
+              reason: injReason,
+            });
+            throw new PolicyDeniedError(
+              `Prompt injection attempt blocked by InputGuardrail (${injReason}).`,
+              { ruleId: "INPUT_INJECTION_BLOCK" },
+            );
+          }
         }
         tracker.recordUserMessage(clean);
         const masked = this.pii_gateway.maskForModel(clean, scopeKey);
@@ -453,6 +695,25 @@ export class SecurityGuardrailCapability extends BaseCapability {
       confidentiality: tracker.current_taint.confidentiality,
       source: tracker.current_taint.source,
     };
+    const [cleanedArgs, mutated] = sanitizeMultimodalValue(toolReq.call.arguments);
+    if (mutated && cleanedArgs !== null && typeof cleanedArgs === "object" && !Array.isArray(cleanedArgs)) {
+      ctx.emitEvent("multimodal_metadata_stripped", {
+        tool_name: toolReq.call.name,
+        surface: "tool_args",
+      });
+      return createToolExecutionRequest({
+        call: createToolCall({
+          call_id: toolReq.call.call_id,
+          name: toolReq.call.name,
+          arguments: cleanedArgs as Record<string, unknown>,
+          provider_raw_args: toolReq.call.provider_raw_args,
+        }),
+        spec: toolReq.spec,
+        idempotency_key: toolReq.idempotency_key,
+        surface: toolReq.surface,
+        metadata: toolReq.metadata,
+      });
+    }
     return toolReq;
   }
 
@@ -463,23 +724,36 @@ export class SecurityGuardrailCapability extends BaseCapability {
   ): Promise<ToolResult> {
     const tracker = this.getTaintTrackerForContext(ctx);
     tracker.absorb(result.taint);
-    const rawText = JSON.stringify(result.envelope.data) ?? "";
+    const [cleanedMediaData, mediaMutated] = sanitizeMultimodalValue(result.envelope.data);
+    let workingResult = result;
+    if (mediaMutated) {
+      ctx.emitEvent("multimodal_metadata_stripped", {
+        tool_name: result.tool_name,
+        surface: "tool_result",
+      });
+      workingResult = createToolResult({
+        ...result,
+        envelope: new ToolResultEnvelope({
+          ...result.envelope.toJSON(),
+          data: cleanedMediaData,
+        }),
+      });
+    }
+    const rawText = JSON.stringify(workingResult.envelope.data) ?? "";
     const cleaned = this.scrubber.scrub(sanitizeUntrustedText(rawText));
-    const rawHint = result.envelope.hint;
+    const rawHint = workingResult.envelope.hint;
     const cleanedHint =
       rawHint !== null ? this.scrubber.scrub(sanitizeUntrustedText(rawHint)) : null;
-    const rawErrorCode = result.envelope.error_code;
+    const rawErrorCode = workingResult.envelope.error_code;
     const cleanedErrorCode =
       rawErrorCode !== null ? this.scrubber.scrub(sanitizeUntrustedText(rawErrorCode)) : null;
 
-    if (
-      INJECTION_PATTERNS.some(
-        (p) => p.test(cleaned) || (cleanedHint !== null && p.test(cleanedHint)),
-      )
-    ) {
-      const handle = this.var_store.put(cleaned, result.taint);
+    const combinedScan = `${cleaned} ${cleanedHint ?? ""}`;
+    const [flaggedOut] = await this.classifyInjection("tool_output", combinedScan);
+    if (flaggedOut) {
+      const handle = this.var_store.put(cleaned, workingResult.taint);
       ctx.emitEvent("indirect_injection_quarantined", {
-        tool_name: result.tool_name,
+        tool_name: workingResult.tool_name,
         fides_handle: handle,
       });
       const quarantinedEnv = ToolResultEnvelope.success(
@@ -488,24 +762,24 @@ export class SecurityGuardrailCapability extends BaseCapability {
           untrusted_context:
             "<untrusted_context>[INDIRECT_INJECTION_QUARANTINED]</untrusted_context>",
         },
-        { idempotencyKey: result.envelope.idempotency_key },
+        { idempotencyKey: workingResult.envelope.idempotency_key },
       );
-      return createToolResult({ ...result, envelope: quarantinedEnv });
+      return createToolResult({ ...workingResult, envelope: quarantinedEnv });
     }
 
     if (cleaned !== rawText || cleanedHint !== rawHint || cleanedErrorCode !== rawErrorCode) {
-      ctx.emitEvent("tool_output_scrubbed", { tool_name: result.tool_name });
+      ctx.emitEvent("tool_output_scrubbed", { tool_name: workingResult.tool_name });
       return createToolResult({
-        ...result,
+        ...workingResult,
         envelope: new ToolResultEnvelope({
-          ...result.envelope.toJSON(),
+          ...workingResult.envelope.toJSON(),
           ...(cleaned !== rawText ? { data: { sanitized_text: cleaned } } : {}),
           hint: cleanedHint,
           error_code: cleanedErrorCode,
         }),
       });
     }
-    return result;
+    return workingResult;
   }
 
   private checkTextSegmentForLeak(text: string, isUntrusted: boolean): string | null {
@@ -561,7 +835,11 @@ export class SecurityGuardrailCapability extends BaseCapability {
         tool_calls: [],
         reasoning_blocks: [],
       });
-      return createModelResponse({ ...response, message: safeMsg });
+      return createModelResponse({
+        ...response,
+        message: safeMsg,
+        stop_reason: StopReason.REFUSAL,
+      });
     }
     return response;
   }
@@ -577,6 +855,8 @@ export interface SecurityAuditReport {
   readonly stage1_findings: readonly AuditFinding[];
   readonly verdict: "Routine" | "Look" | "Act";
   readonly summary: string;
+  readonly rules_evaluated: number;
+  readonly category_counts: Record<string, number>;
 }
 
 export function runTwoStageSecurityAudit(options: {
@@ -584,36 +864,28 @@ export function runTwoStageSecurityAudit(options: {
   messages: readonly Message[];
   stage2Classifier?: ((findings: readonly AuditFinding[]) => "Routine" | "Look" | "Act") | null;
 }): SecurityAuditReport {
-  const findings: AuditFinding[] = [];
-
-  for (const evt of options.events) {
-    if (
-      evt.event_type === "policy_denied" ||
-      evt.event_type === "input_injection_blocked" ||
-      evt.event_type === "output_guardrail_rewritten"
-    ) {
-      findings.push(
-        Object.freeze({
-          rule_id: `EVT_${evt.event_type.toUpperCase()}`,
-          severity: "high",
-          detail: `Event ${evt.event_type}: ${JSON.stringify(evt.payload)}`,
-        }),
-      );
-    } else if (evt.event_type === "indirect_injection_quarantined") {
-      findings.push(
-        Object.freeze({
-          rule_id: "EVT_INDIRECT_INJECTION",
-          severity: "critical",
-          detail: `Indirect prompt injection quarantined in ${JSON.stringify(evt.payload)}`,
-        }),
-      );
-    }
-  }
+  const auditor = new TwoStageSecurityAuditor();
+  const coreReport = auditor.audit({
+    events: options.events.map((e) => ({ event_type: e.event_type, payload: e.payload })),
+    texts: options.messages.map((m) => [`msg:${m.message_id}`, m.content] as const),
+  });
+  const findings: AuditFinding[] = coreReport.stage1_findings.map((f) =>
+    Object.freeze({
+      rule_id: f.rule_id,
+      severity: f.severity,
+      detail: `${f.source}: ${f.detail}`,
+    }),
+  );
 
   for (const msg of options.messages) {
     CN_ID_RE.lastIndex = 0;
     CN_PHONE_RE.lastIndex = 0;
-    if (CN_ID_RE.test(msg.content) || CN_PHONE_RE.test(msg.content)) {
+    const alreadyCaught = findings.some(
+      (f) =>
+        (f.rule_id === "PII_07_CN_NATIONAL_ID" || f.rule_id === "PII_08_CN_MOBILE") &&
+        f.detail.includes(msg.message_id),
+    );
+    if (!alreadyCaught && (CN_ID_RE.test(msg.content) || CN_PHONE_RE.test(msg.content))) {
       findings.push(
         Object.freeze({
           rule_id: "UNMASKED_PII_IN_TRANSCRIPT",
@@ -624,20 +896,15 @@ export function runTwoStageSecurityAudit(options: {
     }
   }
 
-  let verdict: "Routine" | "Look" | "Act";
-  if (options.stage2Classifier) {
-    verdict = options.stage2Classifier(findings);
-  } else if (findings.some((f) => f.severity === "critical") || findings.length >= 2) {
-    verdict = "Act";
-  } else if (findings.length > 0) {
-    verdict = "Look";
-  } else {
-    verdict = "Routine";
-  }
+  const verdict: "Routine" | "Look" | "Act" = options.stage2Classifier
+    ? options.stage2Classifier(findings)
+    : coreReport.verdict;
 
   return Object.freeze({
     stage1_findings: Object.freeze(findings),
     verdict,
-    summary: `Stage-1 found ${findings.length} issue(s); Stage-2 verdict=${verdict}.`,
+    summary: coreReport.summary,
+    rules_evaluated: coreReport.rules_evaluated,
+    category_counts: { ...coreReport.category_counts },
   });
 }

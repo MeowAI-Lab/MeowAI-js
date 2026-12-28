@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { parseFractionOrDecimalToMicroUsd } from "@/shared/cost-math";
 import { StartRunRequestSchema } from "@/shared/protocol";
+import { CrossChunkThinkingSplitter } from "@/shared/security-guards";
 import {
   attachSessionCookies,
   buildBackendAuthHeaders,
@@ -11,9 +12,11 @@ import {
 import {
   buildNormalizedStartRequest,
   buildNormalizedStreamUrl,
+  doesBackendSupportEditAndApprove,
   normalizeBackendSseFrame,
 } from "@/server/adapters/backend-adapters";
 import { getConsoleRuntime } from "@/server/runtime";
+import { TextDeltaCoalescer } from "@/server/streaming/event-log";
 import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 
 export const runtime = "nodejs";
@@ -70,7 +73,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
   }
 
-  const { backend, input, sessionId: reqSessionId, mode } = parsed.data;
+  const {
+    backend,
+    input,
+    sessionId: reqSessionId,
+    mode,
+    strategy,
+    waitTimeoutSeconds,
+    pageContext,
+    outputStyle,
+    selectionAnchor,
+  } = parsed.data;
   const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
   const session = runtimeSvc.getOrCreateSession(
     principal,
@@ -274,7 +287,62 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           sessionId: session.sessionId,
           tenantId: principal.tenantId,
           mode,
+          strategy,
+          waitTimeoutSeconds,
+          pageContext,
+          outputStyle,
+          selectionAnchor,
         });
+
+        const registerAsyncCardPayload = (cardPayload: Record<string, unknown>): void => {
+          const cardObj =
+            cardPayload.card && typeof cardPayload.card === "object"
+              ? (cardPayload.card as Record<string, unknown>)
+              : cardPayload;
+          const nodes = Array.isArray(cardObj.nodes)
+            ? (cardObj.nodes as Array<Record<string, unknown>>)
+            : [];
+          const rootNode = nodes.find((n) => n && n.id === "root") ?? nodes[0];
+          const rootProps =
+            rootNode && rootNode.props && typeof rootNode.props === "object"
+              ? (rootNode.props as Record<string, unknown>)
+              : {};
+          const taskId = String(
+            rootProps.task_id ??
+              rootProps.taskId ??
+              cardPayload.task_id ??
+              cardPayload.run_id ??
+              runId,
+          );
+          const nowIso = new Date().toISOString();
+          runtimeSvc.upsertAsyncTask({
+            taskId,
+            runId,
+            sessionId: session.sessionId,
+            tenantId: principal.tenantId,
+            ownerId: principal.userId,
+            backend,
+            title: String(rootNode?.title ?? cardPayload.title ?? `后台异步任务 (${backend})`),
+            status: "running_in_background",
+            elapsedSeconds:
+              typeof rootProps.elapsed_seconds === "number"
+                ? rootProps.elapsed_seconds
+                : typeof cardPayload.elapsed_seconds === "number"
+                  ? cardPayload.elapsed_seconds
+                  : 15,
+            thresholdSeconds:
+              typeof rootProps.threshold_seconds === "number" ? rootProps.threshold_seconds : 15,
+            statusUrl: String(rootProps.status_url ?? rootProps.statusUrl ?? `/api/stream/runs/${runId}`),
+            streamUrl:
+              typeof rootProps.stream_url === "string"
+                ? rootProps.stream_url
+                : `/api/stream/runs/${runId}`,
+            cancellable: rootProps.cancellable !== false,
+            optimisticUpdateAllowed: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        };
         const headers = {
           ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
           "Content-Type": "application/json",
@@ -291,23 +359,480 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           throw new Error(`Upstream ${backend} returned HTTP ${upstream.status}`);
         }
 
-        const consumeSseStream = async (body: ReadableStream<Uint8Array>): Promise<void> => {
+        const consumeSseStream = async (
+          body: ReadableStream<Uint8Array>,
+          minRemoteSeq = 0,
+        ): Promise<number> => {
           const reader = body.getReader();
           const decoder = new TextDecoder();
+          const thinkingSplitter = new CrossChunkThinkingSplitter();
+          let activeTextPhase: "commentary" | "final" = "final";
+          let thinkingBlockOpen = false;
+          let framesDispatched = 0;
+
+          const emitCoalescedText = (delta: string): void => {
+            if (!delta) return;
+            if (firstTokenMs === undefined) {
+              firstTokenMs = Date.now();
+            }
+            if (activeTextPhase === "final") {
+              accumulatedText += delta;
+            }
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "text_delta",
+              payload:
+                activeTextPhase === "commentary"
+                  ? { delta, phase: "commentary" }
+                  : { delta },
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
+            });
+          };
+
+          const textCoalescer = new TextDeltaCoalescer(emitCoalescedText, 4096, 100);
+
+          const emitThinkingPiece = (thinkingDelta: string): void => {
+            if (!thinkingDelta) return;
+            if (!thinkingBlockOpen) {
+              thinkingBlockOpen = true;
+              runtimeSvc.eventLog.append({
+                runId,
+                sessionId: session.sessionId,
+                backend,
+                type: "thinking_start",
+                payload: { blockId: "think_stream", summary: "深度推理中…" },
+                revision: activeRun.revision,
+                traceparent: trace.traceparent,
+                tenantId: principal.tenantId,
+                ownerId: principal.userId,
+              });
+            }
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "thinking_delta",
+              payload: { blockId: "think_stream", delta: thinkingDelta },
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
+            });
+          };
+
+          const flushBufferedTextAndThinking = (closeThink = false): void => {
+            if (closeThink) {
+              const tail = thinkingSplitter.flush();
+              if (tail.thinkingDelta) emitThinkingPiece(tail.thinkingDelta);
+              if (tail.textDelta) textCoalescer.pushText(tail.textDelta);
+              if (thinkingBlockOpen) {
+                thinkingBlockOpen = false;
+                runtimeSvc.eventLog.append({
+                  runId,
+                  sessionId: session.sessionId,
+                  backend,
+                  type: "thinking_end",
+                  payload: { blockId: "think_stream" },
+                  revision: activeRun.revision,
+                  traceparent: trace.traceparent,
+                  tenantId: principal.tenantId,
+                  ownerId: principal.userId,
+                });
+              }
+            }
+            textCoalescer.flush();
+          };
+
           let buf = "";
           let curEvent = "message";
+          let curFrameId = "";
+          let dataLines: string[] = [];
+
+          const dispatchBufferedFrame = (): void => {
+            if (dataLines.length === 0) {
+              curEvent = "message";
+              curFrameId = "";
+              return;
+            }
+            const payloadStr = dataLines.join("\n").trim();
+            const eventNameForFrame = curEvent;
+            const frameIdForFrame = curFrameId;
+            dataLines = [];
+            curEvent = "message";
+            curFrameId = "";
+
+            if (!payloadStr || payloadStr === "[DONE]") return;
+            let rawJson: Record<string, unknown>;
+            try {
+              const parsedJson = JSON.parse(payloadStr) as unknown;
+              if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+                return;
+              }
+              rawJson = parsedJson as Record<string, unknown>;
+            } catch {
+              // Safely ignore malformed SSE JSON frame without crashing stream
+              return;
+            }
+
+            const observedSeq =
+              typeof rawJson.seq === "number" && Number.isFinite(rawJson.seq)
+                ? rawJson.seq
+                : frameIdForFrame && /^\d+$/.test(frameIdForFrame)
+                  ? Number.parseInt(frameIdForFrame, 10)
+                  : 0;
+            if (observedSeq > 0) {
+              if (minRemoteSeq > 0 && observedSeq <= minRemoteSeq) {
+                return;
+              }
+              runtimeSvc.setActiveRunLastRemoteEventId(runId, String(observedSeq));
+            }
+            framesDispatched += 1;
+
+            if (!activeRun.remoteRunId) {
+              const frameRunId =
+                typeof rawJson.run_id === "string" && rawJson.run_id.trim()
+                  ? rawJson.run_id.trim()
+                  : typeof rawJson.session_id === "string" && rawJson.session_id.trim()
+                    ? rawJson.session_id.trim()
+                    : rawJson.payload &&
+                        typeof rawJson.payload === "object" &&
+                        !Array.isArray(rawJson.payload) &&
+                        typeof (rawJson.payload as Record<string, unknown>).run_id === "string" &&
+                        String((rawJson.payload as Record<string, unknown>).run_id).trim()
+                      ? String((rawJson.payload as Record<string, unknown>).run_id).trim()
+                      : undefined;
+              if (frameRunId) {
+                runtimeSvc.setActiveRunRemoteId(runId, frameRunId);
+              }
+            }
+
+            const norm = normalizeBackendSseFrame({
+              backend,
+              eventName: eventNameForFrame,
+              rawData: rawJson,
+            });
+
+            if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
+              const nextPhase: "commentary" | "final" =
+                norm.payload.phase === "commentary" ? "commentary" : "final";
+              if (nextPhase !== activeTextPhase) {
+                textCoalescer.flush();
+                activeTextPhase = nextPhase;
+              }
+              const split = thinkingSplitter.feed(norm.payload.delta);
+              if (split.thinkingDelta) {
+                textCoalescer.flush();
+                emitThinkingPiece(split.thinkingDelta);
+              }
+              if (split.textDelta) {
+                if (thinkingBlockOpen) {
+                  thinkingBlockOpen = false;
+                  runtimeSvc.eventLog.append({
+                    runId,
+                    sessionId: session.sessionId,
+                    backend,
+                    type: "thinking_end",
+                    payload: { blockId: "think_stream" },
+                    revision: activeRun.revision,
+                    traceparent: trace.traceparent,
+                    tenantId: principal.tenantId,
+                    ownerId: principal.userId,
+                  });
+                }
+                textCoalescer.pushText(split.textDelta);
+              }
+              return;
+            }
+
+            // Flush any buffered text/thinking strictly BEFORE every non-text semantic frame!
+            flushBufferedTextAndThinking(
+              norm.type === "run_completed" ||
+                norm.type === "run_aborted" ||
+                norm.type === "run_error" ||
+                norm.type === "approval_required",
+            );
+
+            if (norm.type === "run_error") {
+              spanStatus = "ERROR";
+              spanStopReason = "error";
+            } else if (norm.type === "run_completed") {
+              if (typeof norm.payload.finishReason === "string") {
+                spanStopReason = norm.payload.finishReason;
+              }
+              const exactCost = norm.payload.cost_usd_exact ?? norm.payload.costUsdExact;
+              if (typeof exactCost === "string" && exactCost.trim()) {
+                try {
+                  observedCostMicroUsd = parseFractionOrDecimalToMicroUsd(exactCost.trim()).toString();
+                } catch {
+                  // Ignore malformed cost string
+                }
+              }
+            } else if (norm.type === "usage_updated" && norm.payload.usage && typeof norm.payload.usage === "object") {
+              const u = norm.payload.usage as Record<string, unknown>;
+              if (typeof u.costMicroUsd === "string" && /^\d+$/.test(u.costMicroUsd)) {
+                observedCostMicroUsd = u.costMicroUsd;
+              }
+              if (typeof u.cacheHitRatio === "number" && Number.isFinite(u.cacheHitRatio)) {
+                observedCacheHitRatio = u.cacheHitRatio;
+              }
+            }
+
+            if (norm.type === "approval_required") {
+              const nestedPayload =
+                norm.payload.payload &&
+                typeof norm.payload.payload === "object" &&
+                !Array.isArray(norm.payload.payload)
+                  ? (norm.payload.payload as Record<string, unknown>)
+                  : undefined;
+              const readOptionalStr = (...keys: string[]): string | undefined => {
+                for (const source of [norm.payload, nestedPayload]) {
+                  if (!source) continue;
+                  for (const key of keys) {
+                    const val = source[key];
+                    if (typeof val === "string" && val.trim().length > 0) {
+                      return val.trim();
+                    }
+                  }
+                }
+                return undefined;
+              };
+              const readOptionalRecord = (
+                ...keys: string[]
+              ): Record<string, unknown> | undefined => {
+                for (const source of [norm.payload, nestedPayload]) {
+                  if (!source) continue;
+                  for (const key of keys) {
+                    const val = source[key];
+                    if (val && typeof val === "object" && !Array.isArray(val)) {
+                      return val as Record<string, unknown>;
+                    }
+                  }
+                }
+                return undefined;
+              };
+              const explicitTicketId = readOptionalStr("ticket_id", "ticketId");
+              // Console-P1-5: When MeowHub emits a pre-approval tool_approval_request frame
+              // without a real mhapr_* ticket_id, do NOT fabricate a ghost apr_<uuid> approval card!
+              if (backend === "meowhub" && !explicitTicketId) {
+                runtimeSvc.eventLog.append({
+                  runId,
+                  sessionId: session.sessionId,
+                  backend,
+                  type: "state_delta",
+                  payload: {
+                    originalEvent: "tool_approval_request_pending",
+                    toolName: readOptionalStr("tool_name", "toolName") ?? "high_risk_action",
+                    summary:
+                      readOptionalStr("summary", "reason") ??
+                      "Awaiting authoritative MeowHub approval ticket...",
+                  },
+                  revision: activeRun.revision,
+                  traceparent: trace.traceparent,
+                  tenantId: principal.tenantId,
+                  ownerId: principal.userId,
+                });
+                return;
+              }
+              pausedForApproval = true;
+              spanStopReason = "approval-pending";
+              const rawTicketId =
+                explicitTicketId ??
+                `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+              let ticketView = runtimeSvc.approvals.getTicket(rawTicketId, principal.tenantId);
+              if (!ticketView) {
+                const toolName =
+                  readOptionalStr("tool_name", "toolName") ?? "high_risk_action";
+                const rawArgs =
+                  readOptionalRecord("args", "proposed_args", "arguments") ?? {};
+                const riskTierRaw = readOptionalStr("risk_tier", "riskTier") ?? "";
+                const riskTier =
+                  riskTierRaw === "L0_READ" ||
+                  riskTierRaw === "L1_REVERSIBLE_WRITE" ||
+                  riskTierRaw === "L2_HIGH_RISK_WRITE" ||
+                  riskTierRaw === "L3_CRITICAL_RESTRICTED"
+                    ? riskTierRaw
+                    : "L2_HIGH_RISK_WRITE";
+                const planHash = readOptionalStr("plan_hash", "planHash");
+                const remoteHmacChallenge = readOptionalStr(
+                  "hmac_challenge",
+                  "hmacChallenge",
+                );
+                const remoteHmacSignature = readOptionalStr(
+                  "hmac_signature",
+                  "hmacSignature",
+                );
+                const remoteToolCallId = readOptionalStr("tool_call_id", "toolCallId");
+                const remoteInputDigest = readOptionalStr("input_digest", "inputDigest");
+                const remoteActionDigest = readOptionalStr("action_digest", "actionDigest");
+                const remoteTenantId = readOptionalStr(
+                  "tenant_id",
+                  "tenantId",
+                  "org_id",
+                  "orgId",
+                );
+                const remotePolicyVersion = readOptionalStr(
+                  "policy_version",
+                  "policyVersion",
+                );
+                const summary =
+                  readOptionalStr("summary", "reason") ??
+                  `Upstream ${backend} requested approval for '${toolName}'`;
+                const targetResourceId =
+                  readOptionalStr("target_resource_id", "targetResourceId") ??
+                  `${backend}:${activeRun.remoteRunId ?? runId}`;
+                const rawExpectedVer =
+                  norm.payload.expected_version ?? nestedPayload?.expected_version;
+                const rawEditable =
+                  norm.payload.editable_fields ??
+                  norm.payload.editableFields ??
+                  nestedPayload?.editable_fields ??
+                  nestedPayload?.editableFields;
+                const IMMUTABLE_ARG_KEYS = new Set([
+                  "tenant_id",
+                  "tenantId",
+                  "org_id",
+                  "orgId",
+                  "ticket_id",
+                  "ticketId",
+                  "action_digest",
+                  "actionDigest",
+                  "plan_hash",
+                  "planHash",
+                  "signature",
+                  "hmac_challenge",
+                  "hmac_signature",
+                ]);
+                const editableFields: string[] = Array.isArray(rawEditable)
+                  ? rawEditable.filter(
+                      (f): f is string =>
+                        typeof f === "string" && f.trim().length > 0 && !IMMUTABLE_ARG_KEYS.has(f.trim()),
+                    )
+                  : doesBackendSupportEditAndApprove(backend)
+                    ? Object.keys(rawArgs).filter((k) => !IMMUTABLE_ARG_KEYS.has(k))
+                    : [];
+
+                ticketView = runtimeSvc.approvals.createTicket({
+                  ticketId: rawTicketId,
+                  runId,
+                  sessionId: session.sessionId,
+                  backend,
+                  tenantId: principal.tenantId,
+                  requesterId: principal.userId,
+                  actionType: `${backend}_hitl_approval`,
+                  toolName,
+                  targetResourceId,
+                  riskTier,
+                  rawSummary: summary,
+                  blastRadiusSummary: `${backend} tool execution (${toolName})`,
+                  rawProposedArgs: rawArgs,
+                  editableFields,
+                  expectedVersion:
+                    typeof rawExpectedVer === "number" &&
+                    Number.isInteger(rawExpectedVer) &&
+                    rawExpectedVer >= 0
+                      ? rawExpectedVer
+                      : 1,
+                  policyVersion: runtimeSvc.getOpsSnapshot(principal.tenantId).activePolicyVersion,
+                  planHash,
+                  remoteHmacChallenge,
+                  remoteHmacSignature,
+                  remoteToolCallId,
+                  remoteInputDigest,
+                  remoteActionDigest,
+                  remoteTenantId,
+                  remotePolicyVersion,
+                });
+              }
+
+              // Emit ONLY the redacted `ApprovalTicketView` (zero raw upstream HMAC/secrets/PII!)
+              runtimeSvc.eventLog.append({
+                runId,
+                sessionId: session.sessionId,
+                backend,
+                type: "approval_required",
+                payload: { ticket: ticketView },
+                revision: activeRun.revision,
+                traceparent: trace.traceparent,
+                tenantId: principal.tenantId,
+                ownerId: principal.userId,
+              });
+              return;
+            }
+
+            if (norm.type === "async_task_card") {
+              registerAsyncCardPayload(norm.payload);
+            } else if (norm.type === "echo_brief") {
+              runtimeSvc.registerEchoBrief({
+                briefId: String(norm.payload.briefId ?? `brief_${runId}`),
+                runId,
+                sessionId: session.sessionId,
+                tenantId: principal.tenantId,
+                ownerId: principal.userId,
+                backend,
+                verbatimQuotes: Array.isArray(norm.payload.verbatimQuotes)
+                  ? (norm.payload.verbatimQuotes as string[])
+                  : [],
+                modelInferences: Array.isArray(norm.payload.modelInferences)
+                  ? (norm.payload.modelInferences as string[])
+                  : [],
+                proposedGoal: String(norm.payload.proposedGoal ?? ""),
+                constraints: Array.isArray(norm.payload.constraints)
+                  ? (norm.payload.constraints as string[])
+                  : [],
+                openQuestions: Array.isArray(norm.payload.openQuestions)
+                  ? (norm.payload.openQuestions as string[])
+                  : [],
+                revisionsDetected: Array.isArray(norm.payload.revisionsDetected)
+                  ? (norm.payload.revisionsDetected as string[])
+                  : [],
+                status: "pending",
+              });
+            }
+
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: norm.type,
+              payload: norm.payload,
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
+            });
+
+            if (norm.type === "run_completed") {
+              runtimeSvc.updateAsyncTasksForRun(runId, principal.tenantId, "completed");
+              if (!assistantPersisted) {
+                persistAssistantMessage(accumulatedText);
+                assistantPersisted = true;
+              }
+            } else if (norm.type === "run_error") {
+              runtimeSvc.updateAsyncTasksForRun(runId, principal.tenantId, "failed");
+            } else if (norm.type === "run_aborted") {
+              runtimeSvc.updateAsyncTasksForRun(runId, principal.tenantId, "cancelled");
+            }
+          };
 
           const processLine = (ln: string): void => {
             const trimmed = ln.trimEnd();
             if (trimmed === "") {
-              // Reset SSE event name per SSE spec on every blank frame delimiter
-              curEvent = "message";
+              dispatchBufferedFrame();
+              return;
+            }
+            if (trimmed.startsWith(":")) {
               return;
             }
             if (trimmed.startsWith("id:")) {
-              const evId = trimmed.slice(3).trim();
-              if (evId) {
-                runtimeSvc.setActiveRunLastRemoteEventId(runId, evId);
+              curFrameId = trimmed.slice(3).trim();
+              if (curFrameId) {
+                runtimeSvc.setActiveRunLastRemoteEventId(runId, curFrameId);
               }
               return;
             }
@@ -316,250 +841,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               return;
             }
             if (trimmed.startsWith("data:")) {
-              const payloadStr = trimmed.slice(5).trim();
-              if (!payloadStr || payloadStr === "[DONE]") return;
-              let rawJson: Record<string, unknown>;
-              try {
-                const parsedJson = JSON.parse(payloadStr) as unknown;
-                if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
-                  return;
-                }
-                rawJson = parsedJson as Record<string, unknown>;
-              } catch {
-                // Safely ignore malformed SSE JSON frame without crashing stream
-                return;
-              }
-              if (typeof rawJson.seq === "number" && Number.isFinite(rawJson.seq)) {
-                runtimeSvc.setActiveRunLastRemoteEventId(runId, String(rawJson.seq));
-              }
-              if (!activeRun.remoteRunId) {
-                const frameRunId =
-                  typeof rawJson.run_id === "string" && rawJson.run_id.trim()
-                    ? rawJson.run_id.trim()
-                    : typeof rawJson.session_id === "string" && rawJson.session_id.trim()
-                      ? rawJson.session_id.trim()
-                      : rawJson.payload &&
-                          typeof rawJson.payload === "object" &&
-                          !Array.isArray(rawJson.payload) &&
-                          typeof (rawJson.payload as Record<string, unknown>).run_id === "string" &&
-                          String((rawJson.payload as Record<string, unknown>).run_id).trim()
-                        ? String((rawJson.payload as Record<string, unknown>).run_id).trim()
-                        : undefined;
-                if (frameRunId) {
-                  runtimeSvc.setActiveRunRemoteId(runId, frameRunId);
-                }
-              }
-
-              const norm = normalizeBackendSseFrame({
-                backend,
-                eventName: curEvent,
-                rawData: rawJson,
-              });
-
-              if (norm.type === "text_delta" && typeof norm.payload.delta === "string") {
-                if (firstTokenMs === undefined && norm.payload.delta.length > 0) {
-                  firstTokenMs = Date.now();
-                }
-                accumulatedText += norm.payload.delta;
-              }
-
-              if (norm.type === "run_error") {
-                spanStatus = "ERROR";
-                spanStopReason = "error";
-              } else if (norm.type === "run_completed") {
-                if (typeof norm.payload.finishReason === "string") {
-                  spanStopReason = norm.payload.finishReason;
-                }
-                const exactCost = norm.payload.cost_usd_exact ?? norm.payload.costUsdExact;
-                if (typeof exactCost === "string" && exactCost.trim()) {
-                  try {
-                    observedCostMicroUsd = parseFractionOrDecimalToMicroUsd(exactCost.trim()).toString();
-                  } catch {
-                    // Ignore malformed cost string
-                  }
-                }
-              } else if (norm.type === "usage_updated" && norm.payload.usage && typeof norm.payload.usage === "object") {
-                const u = norm.payload.usage as Record<string, unknown>;
-                if (typeof u.costMicroUsd === "string" && /^\d+$/.test(u.costMicroUsd)) {
-                  observedCostMicroUsd = u.costMicroUsd;
-                }
-                if (typeof u.cacheHitRatio === "number" && Number.isFinite(u.cacheHitRatio)) {
-                  observedCacheHitRatio = u.cacheHitRatio;
-                }
-              }
-
-              if (norm.type === "approval_required") {
-                const nestedPayload =
-                  norm.payload.payload &&
-                  typeof norm.payload.payload === "object" &&
-                  !Array.isArray(norm.payload.payload)
-                    ? (norm.payload.payload as Record<string, unknown>)
-                    : undefined;
-                const readOptionalStr = (
-                  ...keys: string[]
-                ): string | undefined => {
-                  for (const source of [norm.payload, nestedPayload]) {
-                    if (!source) continue;
-                    for (const key of keys) {
-                      const val = source[key];
-                      if (typeof val === "string" && val.trim().length > 0) {
-                        return val.trim();
-                      }
-                    }
-                  }
-                  return undefined;
-                };
-                const readOptionalRecord = (
-                  ...keys: string[]
-                ): Record<string, unknown> | undefined => {
-                  for (const source of [norm.payload, nestedPayload]) {
-                    if (!source) continue;
-                    for (const key of keys) {
-                      const val = source[key];
-                      if (val && typeof val === "object" && !Array.isArray(val)) {
-                        return val as Record<string, unknown>;
-                      }
-                    }
-                  }
-                  return undefined;
-                };
-                const explicitTicketId = readOptionalStr("ticket_id", "ticketId");
-                // Console-P1-5: When MeowHub emits a pre-approval tool_approval_request frame
-                // without a real mhapr_* ticket_id, do NOT fabricate a ghost apr_<uuid> approval card!
-                if (backend === "meowhub" && !explicitTicketId) {
-                  runtimeSvc.eventLog.append({
-                    runId,
-                    sessionId: session.sessionId,
-                    backend,
-                    type: "state_delta",
-                    payload: {
-                      originalEvent: "tool_approval_request_pending",
-                      toolName: readOptionalStr("tool_name", "toolName") ?? "high_risk_action",
-                      summary:
-                        readOptionalStr("summary", "reason") ??
-                        "Awaiting authoritative MeowHub approval ticket...",
-                    },
-                    revision: activeRun.revision,
-                    traceparent: trace.traceparent,
-                    tenantId: principal.tenantId,
-                    ownerId: principal.userId,
-                  });
-                  return;
-                }
-                pausedForApproval = true;
-                spanStopReason = "approval-pending";
-                const rawTicketId =
-                  explicitTicketId ??
-                  `apr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-
-                let ticketView = runtimeSvc.approvals.getTicket(rawTicketId, principal.tenantId);
-                if (!ticketView) {
-                  const toolName =
-                    readOptionalStr("tool_name", "toolName") ?? "high_risk_action";
-                  const rawArgs =
-                    readOptionalRecord("args", "proposed_args", "arguments") ?? {};
-                  const riskTierRaw = readOptionalStr("risk_tier", "riskTier") ?? "";
-                  const riskTier =
-                    riskTierRaw === "L0_READ" ||
-                    riskTierRaw === "L1_REVERSIBLE_WRITE" ||
-                    riskTierRaw === "L2_HIGH_RISK_WRITE" ||
-                    riskTierRaw === "L3_CRITICAL_RESTRICTED"
-                      ? riskTierRaw
-                      : "L2_HIGH_RISK_WRITE";
-                  const planHash = readOptionalStr("plan_hash", "planHash");
-                  const remoteHmacChallenge = readOptionalStr(
-                    "hmac_challenge",
-                    "hmacChallenge",
-                  );
-                  const remoteHmacSignature = readOptionalStr(
-                    "hmac_signature",
-                    "hmacSignature",
-                  );
-                  const remoteToolCallId = readOptionalStr("tool_call_id", "toolCallId");
-                  const remoteInputDigest = readOptionalStr("input_digest", "inputDigest");
-                  const remoteActionDigest = readOptionalStr("action_digest", "actionDigest");
-                  const remoteTenantId = readOptionalStr(
-                    "tenant_id",
-                    "tenantId",
-                    "org_id",
-                    "orgId",
-                  );
-                  const remotePolicyVersion = readOptionalStr(
-                    "policy_version",
-                    "policyVersion",
-                  );
-                  const summary =
-                    readOptionalStr("summary", "reason") ??
-                    `Upstream ${backend} requested approval for '${toolName}'`;
-                  const targetResourceId =
-                    readOptionalStr("target_resource_id", "targetResourceId") ??
-                    `${backend}:${activeRun.remoteRunId ?? runId}`;
-                  const rawExpectedVer =
-                    norm.payload.expected_version ?? nestedPayload?.expected_version;
-
-                  ticketView = runtimeSvc.approvals.createTicket({
-                    ticketId: rawTicketId,
-                    runId,
-                    sessionId: session.sessionId,
-                    backend,
-                    tenantId: principal.tenantId,
-                    requesterId: principal.userId,
-                    actionType: `${backend}_hitl_approval`,
-                    toolName,
-                    targetResourceId,
-                    riskTier,
-                    rawSummary: summary,
-                    blastRadiusSummary: `${backend} tool execution (${toolName})`,
-                    rawProposedArgs: rawArgs,
-                    expectedVersion:
-                      typeof rawExpectedVer === "number" &&
-                      Number.isInteger(rawExpectedVer) &&
-                      rawExpectedVer >= 0
-                        ? rawExpectedVer
-                        : 1,
-                    policyVersion: runtimeSvc.getOpsSnapshot(principal.tenantId).activePolicyVersion,
-                    planHash,
-                    remoteHmacChallenge,
-                    remoteHmacSignature,
-                    remoteToolCallId,
-                    remoteInputDigest,
-                    remoteActionDigest,
-                    remoteTenantId,
-                    remotePolicyVersion,
-                  });
-                }
-
-                // Emit ONLY the redacted `ApprovalTicketView` (zero raw upstream HMAC/secrets/PII!)
-                runtimeSvc.eventLog.append({
-                  runId,
-                  sessionId: session.sessionId,
-                  backend,
-                  type: "approval_required",
-                  payload: { ticket: ticketView },
-                  revision: activeRun.revision,
-                  traceparent: trace.traceparent,
-                  tenantId: principal.tenantId,
-                  ownerId: principal.userId,
-                });
-                return;
-              }
-
-              runtimeSvc.eventLog.append({
-                runId,
-                sessionId: session.sessionId,
-                backend,
-                type: norm.type,
-                payload: norm.payload,
-                revision: activeRun.revision,
-                traceparent: trace.traceparent,
-                tenantId: principal.tenantId,
-                ownerId: principal.userId,
-              });
-
-              if (norm.type === "run_completed" && !assistantPersisted) {
-                persistAssistantMessage(accumulatedText);
-                assistantPersisted = true;
-              }
+              dataLines.push(trimmed.slice(5).trimStart());
             }
           };
 
@@ -574,7 +856,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
                 processLine(ln);
               }
             }
-            // Console-P2-7: Flush TextDecoder and process any trailing non-empty line on EOF!
+            // Console-P2-7: Flush TextDecoder, trailing line, multi-line data frame & coalescer on EOF!
             buf += decoder.decode();
             if (buf.length > 0) {
               for (const trailingLine of buf.split("\n")) {
@@ -582,9 +864,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               }
               buf = "";
             }
+            dispatchBufferedFrame();
+            flushBufferedTextAndThinking(true);
           } finally {
+            textCoalescer.dispose();
             reader.releaseLock();
           }
+          return framesDispatched;
         };
 
         const contentType = upstream.headers.get("content-type") ?? "";
@@ -633,6 +919,32 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             runtimeSvc.setActiveRunRemoteId(runId, remoteId);
           }
 
+          if (
+            data.async_task_card &&
+            typeof data.async_task_card === "object" &&
+            !Array.isArray(data.async_task_card)
+          ) {
+            const cardObj = data.async_task_card as Record<string, unknown>;
+            const cardPayload = {
+              surfaceId:
+                typeof cardObj.surfaceId === "string" ? cardObj.surfaceId : `async_${remoteId ?? runId}`,
+              card: cardObj,
+              run_id: remoteId ?? runId,
+            };
+            registerAsyncCardPayload(cardPayload);
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "async_task_card",
+              payload: cardPayload,
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+              tenantId: principal.tenantId,
+              ownerId: principal.userId,
+            });
+          }
+
           // W1-09: Execute true Step-2 SSE subscription for twoStepStream backends (MeowFlow/Harness/Voice/Hub)!
           if (startReq.twoStepStream && remoteId) {
             const explicitStream =
@@ -652,11 +964,52 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               throw new Error(`Two-step stream ${streamUrl} failed with HTTP ${streamRes.status}`);
             }
             await consumeSseStream(streamRes.body);
+
+            // Stage 1 BFF->Upstream Gapless Reconnect: on transient premature EOF for durable
+            // two-step streams (`meowflow` / `meowharness`), retry up to 2 times with `Last-Event-ID`.
+            const canUpstreamResume =
+              (backend === "meowflow" || backend === "meowharness") &&
+              Boolean(activeRun.lastRemoteEventId);
+            if (canUpstreamResume) {
+              for (let attempt = 1; attempt <= 2; attempt += 1) {
+                const alreadyPaused =
+                  pausedForApproval ||
+                  data.status === "interrupted" ||
+                  data.status === "requires_action" ||
+                  runtimeSvc.eventLog.replayAfter(runId, 0).some((e) => e.type === "approval_required");
+                if (
+                  runtimeSvc.eventLog.isTerminal(runId) ||
+                  alreadyPaused ||
+                  activeRun.controller.signal.aborted
+                ) {
+                  break;
+                }
+                const lastId = activeRun.lastRemoteEventId;
+                if (!lastId) break;
+                const minSeq = /^\d+$/.test(lastId) ? Number.parseInt(lastId, 10) : 0;
+                const resumeRes = await fetch(streamUrl, {
+                  method: "GET",
+                  headers: {
+                    ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
+                    Accept: "text/event-stream",
+                    "Last-Event-ID": lastId,
+                  },
+                  redirect: "error",
+                  signal: AbortSignal.any([activeRun.controller.signal, AbortSignal.timeout(60_000)]),
+                }).catch(() => null);
+                if (!resumeRes || !resumeRes.ok || !resumeRes.body) {
+                  break;
+                }
+                const advanced = await consumeSseStream(resumeRes.body, minSeq);
+                if (advanced === 0) break;
+              }
+            }
             // If backend is paused awaiting HITL approval, do NOT emit premature stream error!
             const replayedEvents = runtimeSvc.eventLog.replayAfter(runId, 0);
             const isPausedApproval =
               pausedForApproval ||
               data.status === "interrupted" ||
+              data.status === "requires_action" ||
               replayedEvents.some((e) => e.type === "approval_required");
             pausedForApproval = isPausedApproval;
             if (
